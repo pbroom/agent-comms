@@ -3196,7 +3196,7 @@ class SessionHost:
                 if mine:
                     s.attempt = None
                 valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended
-                         and (self.may_start is None or self.may_start()))    # (S2: nothing past the self-stop gate)    # (S2: nothing past the self-stop gate)
+                         and (self.may_start is None or self.may_start()))    # (S2: nothing past the self-stop gate)
                 if started and valid:
                     self._attach(s, la, now, a.bind)    # (kept or not: decided in the `finally`, from the registry)
                 elif not started and valid and (
