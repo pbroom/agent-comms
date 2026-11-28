@@ -248,6 +248,9 @@ BOUNDARIES = {
     # (Ownership C3-2b-1, review rounds 1 and 2, R4.2 and R6) a supervised launch's own lock (a `Launch` field)
     ("shimlaunch.py", "state_lock"): "a launch's own lock: its lifecycle, its one release, its accept (an RLock, a "
                                      "Launch field)",
+    # (Ownership C3-2b-3, B) a pending supervised start's own lock (`_Attempt`): its withdrawal and its GO boundary
+    ("session_host.py", "self.lock"): "a supervised start attempt's lock: its withdrawal and its GO boundary (a Lock, "
+                                      "an _Attempt field)",
 }
 HOST_LOCK_ATTRS = {"lock", "ack_lock", "report_lock", "_steer_stop_lock",     # (their names where they are entered)
                    "_wlock", "_rlock", "_wait_lock", "state_lock"}

@@ -1,0 +1,563 @@
+"""Ownership C3-2b-3, B: hosted sessions started through the per-group supervisor in TWO PHASES, driven only by tests
+through the session host's test-only seam (`SessionHost(supervision=...)`). DESIGN_NOTES "Ownership C3-2b-3".
+
+The pass RESERVES one start attempt under the runner lock (`_reserve`); the loop thread launches it once it has let
+the lock go (`run_attempt`: `shimlaunch.launch`, the journal's syncs and GO); under the lock again the attempt is
+re-checked and the launch STORED on the session, then accepted (`attach_attempts`), or given up off the lock
+(`give_up`), and the abandoned launches are released on their proof (`sweep`). Close, cancel, shutdown and the
+watchdog WITHDRAW an attempt under the lock at any point; the GO boundary (`proceed`) honours it. Every route an
+attached supervised process would need next (its reads, its stops) is C3-2b-4's and FAILS CLOSED here
+(`SupervisedRouteUnfinished`), never through a numeric signal or probe.
+
+REAL processes and REAL signals (macOS): the shims are this test's own children, through `shimlaunch.launch`; the CLI
+is tests/stand_in_claude.py installed as `claude`. Nothing is signalled but through its own handle (and by the shims,
+which signal only their own groups). Every wait is bounded; every shim is let go (its writer closed) and reaped
+through its handle at the end."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("the shim is macOS-only (kqueue, libproc)", allow_module_level=True)
+
+from agent_comms import groupshim, node_groups, session_host, shimchild, shimjournal, shimlaunch   # noqa: E402
+from agent_comms.dispatch import DispatchConfig, SessionsConfig   # noqa: E402
+from agent_comms.node_sessions import SessionRunner   # noqa: E402
+from agent_comms.session_host import SessionHost, Supervision, SupervisedRouteUnfinished   # noqa: E402
+
+from conftest import PROJECT   # noqa: E402
+from test_dispatch import FakeSpawner   # noqa: E402
+from test_session_host import SHIPPED, FakeSessionChild   # noqa: E402
+
+SID = "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c"
+SIB = "b66694f5-8c10-476a-ba2f-489c99218ed7"
+WAIT = 20.0
+ROOT = Path(__file__).resolve().parents[1]
+HELD, LIVE, STOPPING, PROVISIONAL = (node_groups.Groups.HELD, node_groups.Groups.LIVE, node_groups.Groups.STOPPING,
+                                     node_groups.Groups.PROVISIONAL)
+
+
+def wait_for(pred, timeout: float = WAIT, step: float = 0.01):
+    deadline = time.monotonic() + timeout
+    while True:
+        v = pred()
+        if v or time.monotonic() >= deadline:
+            return v
+        time.sleep(step)
+
+
+def install_stand_in(directory: Path, pad: int = 0) -> list[str]:
+    """The stand-in, as an executable named `claude` (the adapter goes by that name); `pad` bytes of one more argument
+    make the GO frame larger than a pipe holds."""
+    exe = directory / "claude"
+    directory.mkdir(parents=True, exist_ok=True)
+    exe.write_text(f"#!{sys.executable}\n" + (ROOT / "tests" / "stand_in_claude.py").read_text())
+    exe.chmod(0o700)
+    return [str(exe)] + SHIPPED[1:] + (["--append-system-prompt", "x" * pad] if pad else [])
+
+
+class Sup:
+    """One node's supervised-start world: a journal, owners, a private marker directory, and the test's hooks at
+    `shimlaunch.launch`'s pauses (`at[step](launch)`). `launches()`: every launch it saw, for the cleanup."""
+
+    def __init__(self, tmp: Path, select=None):
+        self.tmp = tmp
+        self.log_dir = tmp / "node-logs"
+        self.journal = shimjournal.journal_for(self.log_dir)
+        self.owners = shimlaunch.Owners()
+        self.markers = shimchild.make_marker_dir(str(tmp / "markers"))
+        self.at: dict = {}
+        self.seen: list = []
+        self.supervision = Supervision(journal=self.journal, owners=self.owners, marker_dir=self.markers,
+                                       select=select, go_timeout=WAIT, pause=self._pause)
+
+    def _pause(self, step, launch):
+        if launch not in self.seen:
+            self.seen.append(launch)
+        hook = self.at.get(step)
+        if hook is not None:
+            hook(launch)
+
+    def ids(self):
+        return [r.launch_id for r in self.journal.load()]
+
+    def sweep_until_released(self, groups) -> None:
+        """The proof phase's sweep, repeated (bounded) until every parked launch is released on its proof."""
+        assert wait_for(lambda: (shimlaunch.sweep_abandoned(groups, self.journal, self.owners),
+                                 self.owners.parked() == [])[1]), [la.lifecycle for la in self.owners.parked()]
+
+    def cleanup(self) -> None:
+        for la in self.seen:
+            h = la.handle
+            if h is None:
+                continue
+            try:
+                h._kill_shim(signal.SIGCONT)
+            except OSError:
+                pass
+            if h.shim_poll() is None:
+                h.close_commands()
+                if not wait_for(lambda: h.shim_poll() is not None, 15):
+                    h._kill_shim()
+            wait_for(lambda: h.shim_poll() is not None, 10)
+            h.close()
+
+
+@pytest.fixture
+def sup(tmp_path):
+    s = Sup(tmp_path)
+    try:
+        yield s
+    finally:
+        s.cleanup()
+
+
+def host_config(tmp: Path, template: list[str], kill_grace: float = 1) -> DispatchConfig:
+    work = tmp / "checkout"
+    work.mkdir(exist_ok=True)
+    return DispatchConfig.from_dict({"runners": {"claude-code": template}, "worktrees": {PROJECT: str(work)},
+                                     "timeout_minutes": 30, "kill_grace_seconds": kill_grace})
+
+
+@pytest.fixture
+def hsup(sup, tmp_path):
+    """A real SessionHost through the seam, its CLI the stand-in (no FakeSpawner: nothing unsupervised starts)."""
+    sup.config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.host = SessionHost(sup.config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    sup.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    return sup
+
+
+def reserve(hsup, *messages):
+    for i, text in enumerate(messages or ("hello",), 1):
+        hsup.host.send(SID, text, message_id=str(i))
+    hsup.host.tick()
+    s = hsup.host.sessions[SID]
+    assert s.attempt is not None and s.child is None, "reserved, nothing started under the lock"
+    return s
+
+
+# ---------------------------------------------------------------- B.1 to B.4: reserve, launch off the lock, attach
+
+
+def test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_accepted(hsup, monkeypatch):
+    """B.1 to B.4, the whole first start: the pass reserves (nothing launched, nothing recorded, no entry; the session
+    is "starting"); the launch happens apart from the pass (its record durable, its entry PROVISIONAL, parked in
+    Owners); the attach STORES it on the session first and only then accepts it: LIVE, the session's own (unparked),
+    its handle is the session's process (and `abandon` refuses it: an accepted launch is its receiver's to stop). The
+    next pass fails closed (its reads are C3-2b-4's) and changes nothing."""
+    host = hsup.host
+    stored_at_accept = []
+    real_accept = shimlaunch.Launch.accept
+
+    def accept(self, groups, pause=None):
+        stored_at_accept.append(host.sessions[SID].launch is self and host.sessions[SID].child is self.handle)
+        return real_accept(self, groups, pause)
+    monkeypatch.setattr(shimlaunch.Launch, "accept", accept)
+    s = reserve(hsup)
+    assert s.state == "starting" and hsup.ids() == [] and host.groups.entries == {} and hsup.seen == []
+    host.tick()
+    [a] = host.reserved_attempts()
+    assert host.reserved_attempts() == [], "taken once"
+    host.run_attempt(a)
+    la = a.launch
+    assert la.outcome == shimlaunch.STARTED and a.go_begun and a.withdrawn() is None
+    assert hsup.ids() == [la.launch_id] and host.groups.state(la.token) == PROVISIONAL
+    assert hsup.owners.parked() == [la], "owned from the return until it is accepted"
+    assert host.attach_attempts() == []
+    assert s.child is la.handle and s.launch is la and s.supervised and s.attempt is None
+    assert (s.group_token, s.group_key) == (la.token, la.key)
+    assert host.groups.state(la.token) == LIVE and hsup.owners.parked() == []
+    assert stored_at_accept == [True], "stored where every stop and shutdown path finds it, THEN accepted"
+    assert s.proc_start == la.record.shim_start and s.proc_start is not None
+    assert shimlaunch.abandon(host.groups, la) is False and host.groups.state(la.token) == LIVE
+    assert la.handle._cmd is not None, "nothing was let go"
+    with pytest.raises(SupervisedRouteUnfinished):
+        host.tick()
+    assert [m.id for m in s.inbox] == ["1"] and s.writing is None and s.in_flight is None, "nothing written"
+
+
+def test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_nothing_more(hsup):
+    """B.1: while the start is pending, `tick` neither starts another process for the session nor writes to it; a
+    second message waits in the inbox behind the first, exactly as behind a process that is starting. One launch
+    only, then both messages still in order once it is attached."""
+    host = hsup.host
+    s = reserve(hsup)
+    host.send(SID, "second", message_id="2")
+    for _ in range(3):
+        host.tick()
+    assert len(host._attempts) == 1 and [m.id for m in s.inbox] == ["1", "2"] and s.child is None
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    assert host.attach_attempts() == [] and s.child is a.launch.handle
+    assert [m.id for m in s.inbox] == ["1", "2"] and len(hsup.ids()) == 1 and len(hsup.seen) == 1
+
+
+def test_a_pending_start_holds_its_slot(sup, tmp_path):
+    """B.1: with `max_live` = 1, a session whose supervised start is pending holds the one slot, as the process it
+    starts will: another session's message waits (no second start is reserved), and nothing idle is stopped for it."""
+    d = {"runners": {"claude-code": install_stand_in(tmp_path / "bin")}, "worktrees": {PROJECT: str(tmp_path)},
+         "timeout_minutes": 30, "kill_grace_seconds": 1, "sessions": {"enabled": True, "max_live": 1}}
+    config = DispatchConfig.from_dict(d)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    SessionRunner(None, config, sup.log_dir, host=host)        # (it sets the host's admission: its slots)
+    for sid in (SID, SIB):
+        host.open(sid, agent="claude", runtime="claude-code", project=PROJECT)
+    host.send(SID, "first", message_id="1")
+    host.tick()
+    assert host.sessions[SID].attempt is not None
+    host.send(SIB, "second", message_id="1")
+    for _ in range(2):
+        host.tick()
+    assert host.sessions[SIB].attempt is None and len(host._attempts) == 1, "its slot is taken by the pending start"
+
+
+# ---------------------------------------------------------------- B.3: withdrawn at each point, never attached
+
+
+POINTS = ["reserved", "started", "committed", "go", "went", "returned"]
+BEFORE_GO = {"reserved", "started", "committed", "go"}
+
+
+@pytest.mark.parametrize("action", ["close", "cancel", "shutdown", "reopened"])
+@pytest.mark.parametrize("point", POINTS)
+def test_a_start_withdrawn_at_each_point_is_never_attached_and_ends_owned(hsup, point, action):
+    """B.3 and B.4: a close, a cancel of its turn, a shutdown, or the session closed, forgotten and opened again (a
+    new incarnation), at each point from the reserve to the store: before the shim exists, after it started, after the
+    commit, at the GO boundary (before GO), after GO went, and after the launch returned. Before GO: nothing is ever
+    started (no launch at all, or WITHDRAWN: no byte of GO; the shim's never-started proof). From GO on: the launch is
+    never attached and never accepted (never LIVE); it is given up off the lock (fenced STOPPING, its writer closed,
+    ABANDONED, owned by `Owners`, the attempt recorded it), and the shim stops its CLI. In every case the session has
+    no process and the sweep then releases everything on its proof: no record, no entry, no owner left."""
+    host = hsup.host
+    confirmed = []
+    real_confirm = host.groups.confirm_live
+    host.groups.confirm_live = lambda token: (confirmed.append(token), real_confirm(token))[1]
+    s = reserve(hsup)
+
+    def act(*_):
+        if action == "close":
+            host.close(SID)
+        elif action == "cancel":
+            host.cancel(SID, "1", "cancelled by its sender")
+        elif action == "shutdown":
+            host.stop_all()
+        else:
+            host.close(SID)
+            host.forget(SID)
+            host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    if point == "reserved":
+        act()
+    elif point != "returned":
+        hsup.at[point] = act
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    if point == "returned":
+        act()
+    assert a.withdrawn() is not None
+    give_up = host.attach_attempts()
+    host.give_up(give_up)
+    now = host.sessions[SID]
+    assert now.child is None and now.launch is None and now.attempt is None and confirmed == []
+    if point == "reserved":
+        assert a.launch is None and hsup.seen == [], "withdrawn before it began: nothing launched"
+    elif point in BEFORE_GO:
+        la = a.launch
+        assert la.outcome == shimlaunch.WITHDRAWN and not la.handle.went and give_up == []
+        assert la in hsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED
+        assert wait_for(lambda: la.handle.shim_poll() is not None) and la.handle.shim_poll() == groupshim.EXIT_NOGO
+    else:
+        la = a.launch
+        assert la.outcome == shimlaunch.STARTED and give_up == [la] and a.go_begun
+        assert la in hsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "owned when given up"
+        assert host.groups.state(la.token) == STOPPING and host.groups.blocked(now.cwd), "fenced"
+        assert wait_for(lambda: la.handle.shim_poll() is not None) and la.handle.shim_poll() == groupshim.EXIT_EMPTY
+    hsup.sweep_until_released(host.groups)
+    assert hsup.ids() == [] and host.groups.entries == {} and not host.groups.blocked(now.cwd)
+    if action == "cancel":
+        assert list(now.inbox) == []
+    elif action == "shutdown":
+        assert [m.id for m in now.inbox] == ["1"], "the message waits for the next node process"
+
+
+# ---------------------------------------------------------------- B.4: accept refused or raising
+
+
+@pytest.mark.parametrize("how", ["refused", "raised-before-live", "raised-after-live"])
+def test_accept_refused_or_raising(hsup, monkeypatch, how):
+    """B.4: the launch is STORED, then accepted. Refused (its entry was fenced meanwhile) or raised before the LIVE
+    commit (`is_live` False): stopping: un-stored, given up (STOPPING, writer closed, owned), the message waits, the
+    sweep releases it on its proof. Raised after the LIVE commit (`is_live` True): started, attached as normal."""
+    host = hsup.host
+    s = reserve(hsup)
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    la = a.launch
+    real_accept = shimlaunch.Launch.accept
+    if how == "refused":
+        host.groups.stopping(la.token)
+    elif how == "raised-before-live":
+        monkeypatch.setattr(shimlaunch.Launch, "accept", lambda self, groups, pause=None: 1 / 0)
+    else:
+        monkeypatch.setattr(shimlaunch.Launch, "accept",
+                            lambda self, groups, pause=None: (real_accept(self, groups), 1 / 0)[1])
+    give_up = host.attach_attempts()
+    monkeypatch.undo()
+    if how == "raised-after-live":
+        assert give_up == [] and s.child is la.handle and host.groups.state(la.token) == LIVE
+        return
+    assert give_up == [la] and s.child is None and s.launch is None and s.group_token is None
+    assert [m.id for m in s.inbox] == ["1"], "the message waits"
+    host.give_up(give_up)
+    assert la in hsup.owners.parked() and host.groups.state(la.token) == STOPPING
+    hsup.sweep_until_released(host.groups)
+    assert hsup.ids() == [] and host.groups.entries == {}
+
+
+# ---------------------------------------------------------------- the runner: nothing waits under its lock behind GO
+
+
+@pytest.fixture
+def rsup(tmp_path):
+    """A real SessionRunner against the test hub; sessions named in `chosen` are supervised, the rest get the test's
+    fake processes (fake pids, never asked of the OS: a fake group probe and signaller)."""
+    from test_hosted_sessions import node_config, session_env
+    senv = session_env(tmp_path)
+    chosen: set = set()
+    (tmp_path / "sup").mkdir(exist_ok=True)
+    sup = Sup(tmp_path / "sup", select=lambda s: s.session_id in chosen)
+    sup.chosen, sup.senv = chosen, senv
+    config = node_config(senv, runners={"claude-code": install_stand_in(tmp_path / "bin", pad=256 * 1024)},
+                         kill_grace_seconds=1)
+    sup.spawner = FakeSpawner(child=FakeSessionChild)
+    sup.runner = SessionRunner(senv.laptop, config, tmp_path / "real-logs", long_poll=0, sync_seconds=0,
+                               spawner=sup.spawner, supervision=sup.supervision, group_alive=lambda pid: False,
+                               signal_group=lambda pid, sig: None, probe=lambda pid, start: "gone",
+                               start_of=lambda pid: None)
+    try:
+        yield sup
+    finally:
+        sup.cleanup()
+
+
+def blocked_in_go(rsup, text="b"):
+    """A supervised session's pass, on its own thread, with its shim stopped (through its own handle) right after the
+    commit and a GO frame larger than the pipe holds: the loop thread is blocked in GO, off the runner lock."""
+    from test_hosted_sessions import start
+    sid = start(rsup.senv, text)["session_id"]
+    rsup.chosen.add(sid)
+    stopped = []
+
+    def committed(la):
+        la.handle._kill_shim(signal.SIGSTOP)
+        stopped.append(la)
+    rsup.at["committed"] = committed
+    errors = []
+    t = threading.Thread(target=lambda: _run(rsup.runner.pass_once, errors), daemon=True)
+    t.start()
+    assert wait_for(lambda: stopped and stopped[0].handle._go_attempted), "GO is being written"
+    assert t.is_alive() and not stopped[0].handle.went
+    return sid, stopped[0], t, errors
+
+
+def _run(fn, errors):
+    try:
+        fn()
+    except BaseException as e:      # (reported by the test)
+        errors.append(e)
+
+
+def test_a_siblings_due_kill_is_served_on_time_while_a_launch_is_blocked_in_go(rsup):
+    """B.5: an unsupervised sibling is being stopped (its process ignores TERM). A supervised session's launch is
+    blocked in GO on the loop thread (its shim does not read). When the sibling's grace is over, the deadline watchdog
+    takes the runner lock and sends the sibling its KILL at once: nothing waits under that lock behind GO. Then GO
+    completes and the launch is attached and accepted."""
+    from test_hosted_sessions import P2, start
+    runner = rsup.runner
+    sib = start(rsup.senv, "sibling", project=P2)["session_id"]
+    runner.pass_once()
+    [child] = rsup.spawner.children
+    child.exits_on_terminate = False
+    s_sib = runner.host.sessions[sib]
+    sid, la, t, errors = blocked_in_go(rsup)
+    with runner.lock:                       # (taken at once: the loop thread is in GO, off the lock)
+        runner.host._stop(s_sib, runner.clock())
+    stopped_at = s_sib.stopping_since
+    assert stopped_at is not None and child.terminated == 1
+    assert wait_for(lambda: runner.clock() - stopped_at >= runner.host.kill_grace, WAIT, 0.02)
+    began = time.monotonic()
+    runner.enforce_deadlines()
+    took = time.monotonic() - began
+    assert child.killed == 1 and took < 1.0, (child.killed, took)
+    assert t.is_alive() and not la.handle.went, "GO was still blocked when the KILL went"
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    s = runner.host.sessions[sid]
+    assert s.child is la.handle and runner.host.groups.state(la.token) == LIVE
+
+
+def test_shutdown_returns_from_its_join_while_a_launch_is_blocked_and_the_launch_ends_owned_and_fenced(rsup):
+    """B.5: the shutdown waits its one-second join for the loop thread, which is blocked in GO, then goes on without
+    it: it withdraws the pending start under the runner lock and returns. The launch then completes, finds the node
+    stopping, is never attached or accepted, and ends OWNED (found through `Owners`, ABANDONED) and FENCED (STOPPING,
+    its record kept), its writer closed: the shim stops its CLI and proves the group gone, and the sweep releases it."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    host = runner.host
+    given_up = []
+    real_give_up = host.give_up
+
+    def give_up(launches):
+        real_give_up(launches)
+        given_up.append((list(launches), rsup.owners.parked(), host.groups.state(la.token),
+                         host.groups.blocked(la.cwd), rsup.ids()))
+    host.give_up = give_up
+    runner.thread = t
+    began = time.monotonic()
+    runner.shutdown()
+    took = time.monotonic() - began
+    assert 0.9 <= took < 10 and t.is_alive(), took
+    s = host.sessions[sid]
+    assert s.attempt is not None and s.attempt.withdrawn() == "shutdown"
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    assert s.child is None and s.launch is None and s.attempt is None
+    [(launches, parked, state, blocked, ids)] = given_up
+    assert launches == [la] and la in parked, "owned: found through Owners"
+    assert state == STOPPING and blocked and ids == [la.launch_id], "fenced, its record kept"
+    assert la.lifecycle in (shimlaunch.Launch.ABANDONED, shimlaunch.Launch.RELEASED)
+    assert wait_for(lambda: la.handle.shim_poll() is not None) and la.handle.shim_poll() == groupshim.EXIT_EMPTY
+    rsup.sweep_until_released(runner.host.groups)
+    assert rsup.ids() == [] and runner.host.groups.entries == {}
+
+
+def test_the_watchdog_cancels_a_pending_start(rsup):
+    """B.1 and B.5: past the node's self-stop deadline nothing starts: the deadline watchdog withdraws a pending
+    supervised start under the runner lock (at once, while the loop thread is in the middle of the launch, off the
+    lock), and the launch stops at the GO boundary: WITHDRAWN, nothing started, nothing attached; the message waits."""
+    from test_hosted_sessions import start
+    runner = rsup.runner
+    sid = start(rsup.senv, "b")["session_id"]
+    rsup.chosen.add(sid)
+    inside, go_on = threading.Event(), threading.Event()
+    rsup.at["started"] = lambda la: (inside.set(), go_on.wait(WAIT))
+    errors = []
+    t = threading.Thread(target=lambda: _run(runner.pass_once, errors), daemon=True)
+    t.start()
+    assert inside.wait(WAIT)
+    real = runner._silent
+    runner._silent = lambda now=None: True
+    try:
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert time.monotonic() - began < 1.0
+    finally:
+        runner._silent = real
+    s = runner.host.sessions[sid]
+    assert s.attempt.withdrawn() == "self-stop"
+    go_on.set()
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    [la] = rsup.seen
+    assert la.outcome == shimlaunch.WITHDRAWN and not la.handle.went
+    assert s.child is None and s.attempt is None and [m.id for m in s.inbox] != []
+    rsup.sweep_until_released(runner.host.groups)
+
+
+# ---------------------------------------------------------------- fail closed; no numeric signal or probe
+
+
+def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reaches_a_supervised_process(
+        sup, tmp_path, monkeypatch):
+    """Until C3-2b-4, every route an attached supervised process would need next (its reads, its stops, the shutdown's
+    steps and watch) raises SupervisedRouteUnfinished, LOUDLY and before anything of that session is changed. An
+    unsupervised sibling is still served by the same calls (its TERM and KILL at shutdown). And across the launch,
+    the attach and every one of those routes: no `os.kill`/`os.killpg` is made by this process, no group probe or
+    group listing is asked for, and the supervised token is never asked `may_signal` nor vetoed."""
+    calls: dict = {"kill": [], "killpg": [], "probe": [], "absent": [], "members": [], "may": [], "veto": [],
+                   "signal_group": []}
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SID
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: (calls["probe"].append(pid), False)[1],
+                       signal_group=lambda pid, sig: calls["signal_group"].append((pid, sig)),
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    for sid in (SID, SIB):
+        host.open(sid, agent="claude", runtime="claude-code", project=PROJECT)
+        host.send(sid, "hello", message_id="1")
+    host.tick()
+    [sib_child] = spawner.children
+    sib_child.exits_on_terminate = False
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    assert host.attach_attempts() == []
+    la, s = a.launch, host.sessions[SID]
+    assert s.supervised and not host.sessions[SIB].supervised
+    real_kill, real_killpg = os.kill, os.killpg
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (calls["kill"].append((pid, sig)), real_kill(pid, sig))[1])
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (calls["killpg"].append((pid, sig)),
+                                                        real_killpg(pid, sig))[1])
+    monkeypatch.setattr(node_groups, "group_absent", lambda pgid: calls["absent"].append(pgid) or False)
+    monkeypatch.setattr(node_groups, "group_members", lambda pgid: calls["members"].append(pgid) or None)
+    real_may, real_veto = host.groups.may_signal, host.groups.veto
+    host.groups.may_signal = lambda token: (calls["may"].append(token), real_may(token))[1]
+    host.groups.veto = lambda token: (calls["veto"].append(token), real_veto(token))[1]
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    before = (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token))
+    routes = {"tick": host.tick, "close": lambda: host.close(SID), "runner.alive": runner.alive,
+              "runner.unproved": lambda: runner.unproved(0.1)}
+    for name, route in routes.items():
+        with pytest.raises(SupervisedRouteUnfinished):
+            route()
+        assert (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token)) == before, name
+    host.cancel(SID, "1", "cancelled")      # (the queued message: no stop is needed for it)
+    with pytest.raises(SupervisedRouteUnfinished):
+        host.park(SID)
+    with pytest.raises(SupervisedRouteUnfinished):
+        runner.signal()                     # (the sibling's TERM first, then the refusal)
+    assert sib_child.terminated == 1
+    with pytest.raises(SupervisedRouteUnfinished):
+        runner.kill()
+    assert sib_child.killed == 1, "the sibling's KILL, then the refusal"
+    with pytest.raises(SupervisedRouteUnfinished):
+        host.stop_all()
+    assert host.sessions[SIB].child is None, "the sibling was shut down as on main"
+    assert s.child is la.handle and host.groups.state(la.token) == LIVE, "the supervised one untouched"
+    assert calls["kill"] == [] and calls["killpg"] == [] and calls["absent"] == [] and calls["members"] == []
+    assert la.handle.pid not in calls["probe"] and la.token not in calls["may"] and la.token not in calls["veto"]
+    assert all(pid != la.handle.pid for pid, _ in calls["signal_group"])
+    monkeypatch.undo()
+    state = json.loads((Path(sup.log_dir) / session_host.STATE_FILE).read_text())
+    assert state[SID]["pid"] is None and state[SID]["proc_start"] is None, \
+        "no shim pid in node-sessions.json: the legacy recovery signals a recorded pid by number"
+
+
+# ---------------------------------------------------------------- the seam is test-only
+
+
+def test_no_code_under_agent_comms_passes_the_supervision_seam_and_no_config_key_selects_it():
+    """The seam is unreachable from production: no call under agent_comms/ passes `supervision=` (nor a `**` mapping
+    to a SessionHost or SessionRunner that could carry it, beyond the runner's own pass-through of its keywords), and
+    `[dispatch.sessions]` refuses a `supervisor` key (C3-2b-5 adds the switch)."""
+    found = []
+    for path in sorted((ROOT / "agent_comms").rglob("*.py")):
+        for n in ast.walk(ast.parse(path.read_text())):
+            if isinstance(n, ast.Call) and any(k.arg == "supervision" for k in n.keywords):
+                found.append((path.name, n.lineno))
+    assert found == [], found
+    with pytest.raises(ValueError, match="unknown setting"):
+        SessionsConfig.from_dict({"supervisor": False})
+    with pytest.raises(ValueError, match="unknown setting"):
+        SessionsConfig.from_dict({"supervisor": True})

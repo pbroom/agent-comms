@@ -22,7 +22,9 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          "SJ": "agent_comms/shimjournal.py", "SL": "agent_comms/shimlaunch.py", "GR": "agent_comms/node_groups.py",
          "NR": "agent_comms/node.py", "SH": "agent_comms/shimchild.py",
          # (Ownership C3-2b-1, review round 1) the handle's spawn hand-off, run against the launch tests
-         "SHL": "agent_comms/shimchild.py"}
+         "SHL": "agent_comms/shimchild.py",
+         # (Ownership C3-2b-3) the two-phase supervised start, run against its own tests
+         "HSV": "agent_comms/session_host.py", "NSV": "agent_comms/node_sessions.py", "SLV": "agent_comms/shimlaunch.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
     ('A', "F S's init: no origin", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and scalar is None'),
     ('A', "F S's init: no scalar", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and quiet'),
@@ -135,7 +137,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('NS', 'R7-1 the steer deadlines inside the one section', '            try:\n                self._steer_watch(now)\n                self.host.steer_deadlines(into=self.watched_steer, watchdog=True)\n            except Exception:\n                log.exception("hosted sessions: the steer deadlines failed")\n', '        if not self.lock.acquire(timeout=self.watch_seconds):\n            return\n        try:\n            self._steer_watch(now)\n            self.host.steer_deadlines(into=self.watched_steer, watchdog=True)\n        except Exception:\n            log.exception("hosted sessions: the steer deadlines failed")\n        finally:\n            self.lock.release()\n'),
     ('L', 'R7-2 stop_all is an entry point (successor)', '        if not name.startswith("_") and type(value) is type(entries)', '        if not name.startswith("_") and name != "stop_all" and type(value) is type(entries)'),
     ('L', "A3 the exception's type only (successor: the chain)", '        chain.append((_type_name(e), tuple(frames), link if nxt is not None else None))', '        chain.append((f"{_type_name(e)}: {e}", tuple(frames), link if nxt is not None else None))'),
-    ('H', "T stop_all's final save in a finally (re-anchored)", '        finally:\n            self._save_state()\n        return self._take_outbox()', '        finally:\n            pass\n        self._save_state()\n        return self._take_outbox()'),
+    ('H', "T stop_all's final save in a finally (re-anchored; again: C3-2b-3)", '        finally:\n            self._save_state()\n        if unfinished:', '        finally:\n            pass\n        self._save_state()\n        if unfinished:'),
     ('H', "D1 a raising SIGTERM keeps main's clock", '                s.child.terminate()\n\n    def _release_steer', '                try:\n                    s.child.terminate()\n                except BaseException:\n                    s.stopping_since = None\n                    raise\n\n    def _release_steer'),
     ('H', 'E2 a registry miss is not a refusal (re-anchored)', '            if got == self.groups.BUSY:\n', '            if got in (self.groups.BUSY, self.groups.MISSING):\n'),
     ('G', 'D3 a barrier there before is ALREADY (re-anchored: C1)', '                        if groups[token][0] in (self.STOPPING, self.HELD):     # (C1: a HELD one too, unchanged)\n                            return self.ALREADY', '                        if False:\n                            return self.ALREADY'),
@@ -461,6 +463,28 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SL', 'C3-2b-3 P0.a the no-record path also needs nothing at the record path', '        if not launch.committed and not journal.exists(launch.launch_id):', '        if not launch.committed:'),
     ('SL', 'C3-2b-3 P0.b an ended CLI whose shim runs is fenced STOPPING', '            if handle.leader_code is not None:\n                groups.stopping(launch.token)', '            if False:\n                groups.stopping(launch.token)'),
     ('SL', 'C3-2b-3 P0.b a running CLI is left alone', '            if handle.leader_code is not None:\n                groups.stopping(launch.token)', '            if True:\n                groups.stopping(launch.token)'),
+    # (Ownership C3-2b-3, B: the two-phase supervised start; each runs tests/test_supervised_launch.py)
+    ('HSV', 'C3-2b-3 B.1 a pending start blocks a second start and any write', '            if s.attempt is not None:\n                return      # (C3-2b-3, B.1) its supervised start is pending', '            if False:\n                return      # (C3-2b-3, B.1) its supervised start is pending'),
+    ('NSV', 'C3-2b-3 B.1 a pending start holds its slot', '                if x.child is not None or x.attempt is not None\n', '                if x.child is not None\n'),
+    ('NSV', 'C3-2b-3 B.1 the watchdog cancels pending starts', '                    self.host.withdraw_starts("self-stop")\n                    # (rulings S and X)', '                    pass\n                    # (rulings S and X)'),
+    ('NSV', 'C3-2b-3 B.2 the launch runs with the runner lock let go', '        for a in todo:\n            host.run_attempt(a)\n        with hostlog.BOUNDARY, self.lock:\n            give_up', '        with hostlog.BOUNDARY, self.lock:\n            for a in todo:\n                host.run_attempt(a)\n            give_up'),
+    ('HSV', 'C3-2b-3 B.3 an ended session withdraws its start', '        self._withdraw(s, "ended")      # (C3-2b-3, B.3', '        pass      # (C3-2b-3, B.3'),
+    ('HSV', 'C3-2b-3 B.3 a cancel of its turn withdraws the start', '                        self._withdraw(s, "cancelled")', '                        pass'),
+    ('HSV', 'C3-2b-3 B.3 the shutdown withdraws the starts', '        self.withdraw_starts("shutdown")    # (C3-2b-3, B.3', '        pass    # (C3-2b-3, B.3'),
+    ('HSV', 'C3-2b-3 B.3 the GO boundary honours a withdrawal', '            if self.invalid is not None:\n                return False\n            self.go_begun = True', '            self.go_begun = True'),
+    ('SLV', 'C3-2b-3 B.3 the GO boundary is asked before GO', '        if proceed is not None and not proceed(out):', '        if False:'),
+    ('HSV', 'C3-2b-3 B.3 a withdrawn start is never attached', '            valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended)', '            valid = (mine and not stopping and s.child is None and not s.ended)'),
+    ('SLV', 'C3-2b-3 B.3 a launch given up is fenced', '            groups.stopping(launch.token)\n        finally:\n            launch.lifecycle = Launch.ABANDONED', '            pass\n        finally:\n            launch.lifecycle = Launch.ABANDONED'),
+    ('SLV', "C3-2b-3 B.3 a launch given up has its writer closed", '            launch.handle.close_commands()\n    except Exception:\n        pass        # (the pipe is gone already', '            pass\n    except Exception:\n        pass        # (the pipe is gone already'),
+    ('SLV', 'C3-2b-3 B.3 an accepted launch is never given up', '        if launch.lifecycle != Launch.HANDED_OFF or groups.state(launch.token) == node_groups.Groups.LIVE:', '        if launch.lifecycle != Launch.HANDED_OFF:'),
+    ('HSV', 'C3-2b-3 B.4 stored first, then accepted', '        s.launch, s.child, s.group_token, s.group_key = la, la.handle, la.token, la.key\n        try:\n            ok = la.accept(self.groups)\n', '        try:\n            ok = la.accept(self.groups)\n            s.launch, s.child, s.group_token, s.group_key = la, la.handle, la.token, la.key\n'),
+    ('HSV', 'C3-2b-3 B.4 a refused accept is stopping, never kept', '        if not ok:\n            s.launch = s.child = s.group_token = s.group_key = None', '        if False:\n            s.launch = s.child = s.group_token = s.group_key = None'),
+    ('HSV', 'C3-2b-3 B.4 an accept that raised asks is_live', '            ok = la.is_live(self.groups)', '            ok = True'),
+    ('HSV', "C3-2b-3 B.4 the start time is the shim's, from its record", '        self._started(s, la.handle, getattr(la.record, "shim_start", None), now)', '        self._started(s, la.handle, None, now)'),
+    ('NSV', 'C3-2b-3 fail closed: the shutdown TERM never reaches a supervised process', '                    unfinished.append(s.session_id)     # (C3-2b-3: never `may_signal` or a number; refused below)\n                    continue', '                    pass'),
+    ('NSV', 'C3-2b-3 fail closed: the shutdown KILL serves the siblings first', '                    unfinished.append(s.session_id)     # (C3-2b-3: never a probe, `may_signal`, a veto or a number)\n                    continue', '                    pass'),
+    ('HSV', "C3-2b-3 fail closed: the host's shutdown leaves a supervised process out", '        live = [s for s in self.sessions.values() if s.child is not None and not self._supervised(s)]', '        live = [s for s in self.sessions.values() if s.child is not None]'),
+    ('HSV', 'C3-2b-3 no shim pid in the legacy state file', '        data = {s.session_id: {"pid": None if s.supervised else getattr(s.child, "pid", None),', '        data = {s.session_id: {"pid": getattr(s.child, "pid", None),'),
     ('SL', 'C3-2b-2 P0.2 a commit that raised with its file left counts as committed', '    out.committed = True    # (Part 0.2: a record is, or may be, at its path', '    pass    # (Part 0.2: a record is, or may be, at its path'),
     ('SJ', 'C3-2b-2 P0.2 a missing journal directory is already gone', '        except FileNotFoundError:\n            # (C3-2b-2, Part 0.2) No journal directory', '        except NotADirectoryError:\n            # (C3-2b-2, Part 0.2) No journal directory'),
     ('SL', 'C3-2b-2 P0.3 a running shim is KEPT with the registry untouched', '        if handle is not None and handle.shim_poll() is None:\n            # (C3-2b-2, Part 0.3)', '        if False:\n            # (C3-2b-2, Part 0.3)'),
@@ -473,7 +497,9 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # are pinned statically by test_hostlog
         "SJ": ["tests/test_shim_journal.py", "tests/test_shim_restore.py"], "SL": ["tests/test_shim_launch.py"],
         "GR": ["tests/test_shim_restore.py", "tests/test_shim_launch.py"], "NR": ["tests/test_shim_restore.py"],
-        "SH": ["tests/test_hostlog.py"], "SHL": ["tests/test_shim_launch.py"]}
+        "SH": ["tests/test_hostlog.py"], "SHL": ["tests/test_shim_launch.py"],
+        "HSV": ["tests/test_supervised_launch.py"], "NSV": ["tests/test_supervised_launch.py"],
+        "SLV": ["tests/test_supervised_launch.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",
          "tests/test_ownership_c1.py", "tests/test_hostlog.py", "tests/test_shutdown_latch.py"]
 REST = ["tests/test_claude_correlation.py", "tests/test_codex_steering.py", "tests/test_steering_off_tripwire.py", "tests/test_session_restart.py",
