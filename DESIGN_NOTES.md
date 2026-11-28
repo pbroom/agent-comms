@@ -21469,8 +21469,16 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - the shutdown's watch on proof;
   - parked HANDED_OFF launches;
   - a steering session's stops.
-- **C3-2b-5:** the switch (off), the e2e section, the node-death test, and **a supervised steering pin** (review round
-  1, limit (iii) as ruled: required before the switch is enabled).
+- **C3-2b-5:** the switch (off), the e2e section, the node-death test.
+- **To land before the switch is enabled** (review rounds 1 and 2), each as its own small PR where it touches every
+  session:
+  - **a supervised steering pin** (review round 1, limit (iii) as ruled);
+  - **the shared read path's unprocessed frames** (review round 2, R4), for ALL sessions: the shared read path drops
+    the unprocessed frames of a batch when one frame's handling raises: retain unprocessed frames across a raise and
+    make frame handling resumable;
+  - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
+    (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
+    waits behind that file I/O.
 - **Still the owner's:** the trust boundary.
 
 ### Runs (AGENT_COMMS_MANAGED=1)
@@ -21624,7 +21632,8 @@ observed, applied and fenced by the first observation after the read returns.
   after the read returns.
 - **(ii) Accepted:** `Launch.state_lock` is owned by the single loop thread (the attach under the runner lock;
   `release` off it, on the same thread). This must be revisited before any other caller of the proof phase is added.
-- **(iii)** A supervised steering pin is required before the switch is enabled. It is listed under C3-2b-5.
+- **(iii)** A supervised steering pin is required before the switch is enabled. It is listed under "To land before
+  the switch is enabled".
 - **(iv) Accepted:** `full_confirmed` stays False for a supervised session, so its children see a workspace
   ceiling: conservative, accepted for this slice.
 - **(v) Not accepted as equivalent:** the settlement guard is kept and pinned (R3).
@@ -21720,3 +21729,92 @@ These were run without `AGENT_COMMS_MANAGED=1`: the shell refused the environmen
   - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests (7 min 28 s);
   - `tests/test_[i-z]*.py`: 3197 passed, 5 failed: the known `wait.sh` tests (6 min 5 s);
   - in all, 6402 passed, 10 skipped, the known 8 failed.
+
+### Review round 2
+
+Sol: R3 resolved; the per-target phase checks incarnation and launch; skipping a running shim's marker changes no
+release eligibility; no ordinary-session change; no supervised numeric path. Three findings, ruled:
+
+#### R4: a save that fails after a frame batch left the pipe (a pin and a recorded limit; `_read` unchanged)
+
+- **The sequence:** `_read` takes a batch from the pipe before processing it. The batch holds the `ready` frame (the
+  turn's `init`) and then the turn's native result. The `ready` frame's state save fails (ENOSPC), so the result,
+  already out of the pipe, is lost with the rest of the batch. `_read` and `_correct_start_mode` are main's, and an
+  ordinary session loses the rest of a batch the same way today.
+- **Not changed here.** The fix is recorded under "To land before the switch is enabled".
+- **The pin:**
+  `test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_once_and_releases_only_after[final-reads|pass-read]`,
+  with real frames from the stand-in and the save failure injected when the `ready` frame is handled. The batch is
+  read either:
+  - by the exit's application (main's final reads, under the proof phase's per-session catch: the fence stays, and
+    a later pass finishes the bookkeeping); or
+  - by the pass's own read, before the exit is applied: the host error's end would need a stop of a running CLI, so
+    it is refused once (D fails closed).
+- **What the pin shows, on both paths:**
+  - exactly ONE failed turn, "the process exited (code 0) before the turn ended";
+  - nothing delivered twice;
+  - at the fault, the record is there, no release has been attempted and the turn is not settled;
+  - every release comes after the one settlement, on the proof.
+- **Compared with main:** the supervised path does nothing worse than main here: no release before settlement, no
+  second settlement, no replay. It passed on 2e72957 unchanged. The one difference: main ends the session with
+  "host error", while the supervised session stays and its turn fails as an exit.
+
+#### R5: every known exit is fenced before any bookkeeping starts
+
+- **The fix:** `apply_proofs` now works in two steps.
+  - First it applies and FENCES every matching observation of the batch (`apply_observation`: memory and the
+    registry only).
+  - Only then does it run each one's bookkeeping (final reads, settlement) and apply any release
+    (`finish_observation`).
+  - Each step has its own per-session catch. This is the only place where more than one observation is applied in
+    one critical section: the second sub-phase applies one target at a time.
+- **The pin:** `test_r5_every_known_exit_is_fenced_before_any_bookkeeping_starts` (failed first on 2e72957):
+  - two CLIs exit before they were ever ready, each leaving a member of its group alive (the stand-in's `crash` with
+    `leave-member`);
+  - A's `_correct_start_mode` (its stderr read) is made to stall;
+  - while it stalls, B's checkout already refuses admission.
+- **Recorded, not fixed here:** the stderr read stays under the runner lock, as on main for every session, so "the
+  watchdog waits behind locked stderr I/O" is in the list to land before the switch.
+
+#### R6: a shim's observed end stops every write while its proof is pending
+
+- **The fix:** `SupervisedView.over` is now also true once the shim's own terminal status is observed, even with the
+  CLI's exit unknown and with no proof result.
+  - `_over(s)` then takes no further step for the session: no fresh turn, no continuation of a staged write, and no
+    read or timer, until the proof result is applied.
+  - The launch stays fenced (the raw end's STOPPING from decision 1) and attached.
+- **The pin:** `test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending[fresh|staged]` (both failed first on
+  2e72957: 64 and 131072 bytes written):
+  - the shim is killed through its handle before LEADER_EXIT, while the stand-in CLI still reads stdin;
+  - the proof's classification (`observe`) is made to fail;
+  - in one case a message is queued after the end; in the other, a 4 MB turn is already part written (staged);
+  - across the next tick and a further one: zero bytes reach the CLI's stdin, the launch stays fenced and attached,
+    and nothing is released.
+
+#### Rows (HSF)
+
+- **New:** "C3-2b-3b R5 every observation of a batch is fenced before any bookkeeping starts" and "C3-2b-3b R6 a
+  shim's observed end stops every write while its proof is pending".
+- **Re-anchored:** "C3-2b-3b R1 one session's apply that raises skips no other and keeps its fence" (now on the
+  bookkeeping step's catch).
+- **R4 has no row,** since no code changed for it. What its pin covers (authorization by completed bookkeeping, the
+  settlement guard, the per-session catch) is covered by the existing rows.
+- **Applied by hand, one at a time, each caught:**
+  - the three above;
+  - the rows anchored in the code that moved: "R3 the settlement guard" (now in `finish_observation`), "C an exit
+    fences first", "C LOST holds the checkout", "R3 a loss after an exit makes the checkout HELD", "R2 decision 1 a
+    shim's end is fenced before its proof is read";
+  - the rows that read the widened `over`: "C the launch stays attached until its release is applied" and "D a stop
+    is refused only while the supervised CLI runs".
+
+#### Runs (on dd13dbd's code; without `AGENT_COMMS_MANAGED=1`)
+
+- **The round-2 tests:** 5 passed.
+- **tests/test_supervised_facts.py, tests/test_supervised_launch.py and tests/test_shim_mutation_rows.py:** 491
+  passed.
+- **The shim, session, steering, ownership, node and hostlog files, in parallel:** 2267 passed.
+- **The whole suite, serially, in three single-process chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed (2 min 16 s);
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests (7 min 26 s);
+  - `tests/test_[i-z]*.py`: 3204 passed, 5 failed: the known `wait.sh` tests (6 min 6 s);
+  - in all, 6409 passed, 10 skipped, the known 8 failed.
