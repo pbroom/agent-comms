@@ -577,6 +577,23 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
         "no shim pid in node-sessions.json: the legacy recovery signals a recorded pid by number"
 
 
+def test_the_state_file_records_no_number_for_a_supervised_process_even_if_its_view_carried_one(hsup):
+    """(Addendum to C3-2b-3b review round 1, M3) The legacy state file is pid-free for a supervised session through two
+    nets: the narrow view has no process identity (`SupervisedView.pid` None: row "C3-2b-3b A the view has no process
+    identity"), and `_save_state` records no pid for a supervised session whatever its child says. Since C3-2b-3b the
+    first makes the second unobservable in a whole life, so the second is pinned here on its own: a view made to carry
+    the shim's number is still saved with none (the legacy recovery signals a recorded pid by number)."""
+    host = hsup.host
+    s = reserve(hsup)
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    assert host.attach_attempts() == [] and s.supervised
+    s.child.pid = a.launch.handle.pid        # (this view only: a number it must never carry into the file)
+    host._save_state()
+    state = json.loads((Path(hsup.log_dir) / session_host.STATE_FILE).read_text())
+    assert state[SID]["pid"] is None and state[SID]["proc_start"] is None, state[SID]
+
+
 # ---------------------------------------------------------------- the seam is test-only
 
 
@@ -886,14 +903,21 @@ def test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_t
 
 def test_p0e_n2_a_failed_starts_ended_is_reported_in_the_same_pass(rsup, monkeypatch):
     """N2: the launch raises (a failed start): the attach ends the session as main ends one whose spawn failed, and
-    its `ended` reaches the hub in THAT same pass, through the runner's one handoff (`_emit`) and its reports."""
+    its `ended` reaches the hub in THAT same pass, through the runner's one handoff (`_emit`) and its reports. (Addendum
+    to C3-2b-3b review round 1, M1) It is handed off AT THE ATTACH: already out of the host's outbox when the sweep and
+    the proof phase begin (either may block on a proof read), not only by the proof phase's later handoff."""
     from test_hosted_sessions import show, start
     runner, senv = rsup.runner, rsup.senv
     sid = start(senv, "a")["session_id"]
     rsup.chosen.add(sid)
     monkeypatch.setattr(shimlaunch, "launch", lambda **kw: 1 / 0)
+    at_sweep, real_sweep = [], runner.host.sweep
+    runner.host.sweep = lambda: (at_sweep.append((runner.host.outbox_head(),
+                                                  [e["kind"] for s_, e in runner.pending if s_ == sid])),
+                                 real_sweep())[1]
     runner.pass_once()
     assert runner.host.sessions[sid].ended
+    assert at_sweep and at_sweep[0][0] is None and "ended" in at_sweep[0][1], at_sweep
     assert show(senv, sid)["state"] == "ended", show(senv, sid)["state"]
 
 

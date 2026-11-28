@@ -21607,6 +21607,31 @@ shims, bounded waits), then the fix, then a mutation row, applied by hand.
   All were caught. "R1 one session's apply ..." and "R3 no release once ..." were caught only after the two
   cross-session and in-window tests were added.
 
+#### Addendum: the three rows the mutation run missed on d030e27
+
+- **M1, "C3-2b-3b P0.e N2 a failed start's ended goes out in the same pass":**
+  - *Why it survived:* it became equivalent. The proof phase's later `_emit([])` hands the `ended` off in the same
+    pass anyway.
+  - *The fix:* `test_p0e_n2_...` now also asserts that the `ended` has already left the host's outbox, and is in the
+    report queue, when the sweep begins. The sweep and the proof phase may block on a proof read.
+- **M2, "C3-2b-3 R2 the pass serves every other session before the refusal":**
+  - *Why it survived:* its pin, `test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling`, is in
+    tests/test_supervised_facts.py, but the row's key (HSV) runs only tests/test_supervised_launch.py.
+  - *The fix:* the row's key is now HSF, which runs both files.
+- **M3, "C3-2b-3 no shim pid in the legacy state file":**
+  - *Why it survived:* this PR's narrow view has `pid` None, so the guard in `_save_state` became unobservable in a
+    whole life: `getattr(s.child, "pid", None)` is None anyway.
+  - *What decides it now:* two nets. The view's `pid = None` is the first; it is row "C3-2b-3b A the view has no
+    process identity", which is caught. The guard is the second, and is kept: the legacy recovery signals a recorded
+    pid by number.
+  - *The fix:* the row stays on the guard, and the guard is pinned on its own by
+    `test_the_state_file_records_no_number_for_a_supervised_process_even_if_its_view_carried_one`, in which a view made
+    to carry the shim's number is still saved with none.
+- **Applied by hand, each caught:**
+  - M1: at the sweep, the `ended` was still in the outbox and none was queued;
+  - M2: the sibling was never spawned (`[child] = spawner.children` found none);
+  - M3: the state file recorded the shim's pid.
+
 #### Runs
 
 These were run without `AGENT_COMMS_MANAGED=1`: the shell refused the environment prefix.
