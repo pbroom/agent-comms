@@ -100,7 +100,7 @@ from . import hostlog, node_groups, providers, runner_preflight, session_access,
 from .dispatch import (DispatchConfig, _signal_group, _within, child_env, probe_process, process_start,
                        render_argv, spawn_piped, stop_verified, with_writable_roots)
 from .providers import Event, ProviderSession, validate_model, validate_session_id
-from .shimchild import ShimChild
+from .shimchild import STATUS_UNKNOWN, ShimChild
 
 # (Review round 5, ruling W) The threads that run the node's deadline watchdog (node_sessions registers its own). On
 # them the host only reads clocks and memory, takes the cutoff lock, makes a claim, sends signals and appends events
@@ -321,6 +321,20 @@ def observe(la: Any) -> Observation:
              shimlaunch.UNKNOWN: "unknown"}.get(kind)
     return Observation(leader_code=code if code is not None else h.leader_code, shim_status=h.shim_poll(),
                        proof=proof, start_unknown=bool(h.start_unknown))
+
+
+def observe_quickly(la: Any) -> Observation:
+    """(C3-2b-3b, review round 1, R2) The proof phase's FIRST, non-blocking observation of a supervised launch, made
+    off the runner lock for every target before any marker read. Its only calls: the shim's status through the
+    handle's own `waitpid(pid, WNOHANG)` (`shim_poll`: it never waits for the shim), which also pumps the event pipe
+    (a NON-BLOCKING pipe read, bounded per call, and drained to its EOF only once the shim has exited); and `refused()`,
+    which is the same status read. NO marker read, no journal I/O: nothing that can stall on a filesystem. What it can
+    tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit 2 or 7); an
+    empty or lost proof needs the marker, and is the second sub-phase's (`observe`)."""
+    h = la.handle
+    status = h.shim_poll()
+    proof = "unknown" if status == STATUS_UNKNOWN else ("refused" if h.refused() else None)
+    return Observation(leader_code=h.leader_code, shim_status=status, proof=proof, start_unknown=bool(h.start_unknown))
 
 
 def group_alive(pgid: int) -> bool:
@@ -619,12 +633,19 @@ class Session:
     # and the supervised launch whose handle is `child` once one is attached (`shimlaunch.Launch`)
     attempt: Any = None
     launch: Any = None
-    # (C3-2b-3b, C) The attached supervised process's TERMINAL BOOKKEEPING, apart from its proof: None until a fact
-    # is applied; then "exit" (its CLI's exit: fenced, drained, settled), "refused" (never started) or "lost" (the
-    # anchor gone without a proof, or an unknown status: HELD). Set ONCE, by the apply step under the runner lock, so a
-    # repeated observation or a retried release never settles twice; the release is authorized only for "exit" and
-    # "refused", and only from then on
-    sup_done: str | None = None
+    # (C3-2b-3b, C; review round 1, R1 and R3) The attached supervised process's TERMINAL OBSERVATION and its
+    # BOOKKEEPING, kept apart (each written only by the apply step, under the runner lock):
+    # - `sup_seen`: what was seen, and what owns the checkout: None (running), "exit" (its CLI's exit: fenced
+    #   STOPPING), "refused" (never started: fenced) or "lost" (the anchor gone without a proof, or an unknown status:
+    #   HELD). The fence is applied AT the observation. "lost" may follow "exit" (R3: the checkout becomes HELD, the
+    #   settled turn untouched); nothing follows "lost";
+    # - `sup_read`: its final reads were made (once: what was consumed is never read again);
+    # - `sup_settled`: its turn was settled (or failed, or requeued), once: COMPLETED bookkeeping. A step that raises
+    #   leaves it unset, and a later pass finishes only what is unfinished.
+    # The release is authorized only by completed bookkeeping of an "exit" or a "refused" (never "lost")
+    sup_seen: str | None = None
+    sup_read: bool = False
+    sup_settled: bool = False
 
     @property
     def supervised(self) -> bool:
@@ -3360,7 +3381,7 @@ class SessionHost:
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
-        s.sup_done = None
+        s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
             ok = la.accept(self.groups)
         except Exception:
@@ -3401,22 +3422,38 @@ class SessionHost:
 
     def proof_targets(self) -> list[tuple]:
         """(C3-2b-3b, B.1; under the runner lock) What the proof phase observes: every attached supervised launch,
-        keyed by (session id, session incarnation, launch), with whether its release is AUTHORIZED: only once its
-        terminal bookkeeping is done (`sup_done` "exit" or "refused", set by an earlier apply step). Memory only."""
-        return [(s.session_id, s.gen, s.launch, s.sup_done in ("exit", "refused"))
+        keyed by (session id, session incarnation, launch), with whether its release is AUTHORIZED: only by COMPLETED
+        bookkeeping (`sup_settled`) of an "exit" or a "refused" (`sup_seen`; never "lost"), applied by an earlier apply
+        step, of an earlier pass or of this one. Memory only."""
+        return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"))
                 for s in self.sessions.values() if s.launch is not None and self._supervised(s)]
 
+    def observe_targets(self, targets: list[tuple]) -> list[tuple]:
+        """(C3-2b-3b, review round 1, R2) The proof phase's FIRST sub-phase, OFF the runner lock: every target observed
+        WITHOUT anything that can block (`observe_quickly`: a non-blocking `waitpid`, a non-blocking pipe read; no
+        marker, no journal), so that every terminal observation (an exit, an unknown status, a refusal) is applied and
+        FENCED under the lock before any marker read or release, for this launch or any other, can stall the loop."""
+        results = []
+        for sid, gen, la, _ in targets:
+            try:
+                results.append((sid, gen, la, observe_quickly(la), None))
+            except Exception:
+                log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
+        return results
+
     def prove(self, targets: list[tuple]) -> list[tuple]:
-        """(C3-2b-3b, B.2) OFF the runner lock, on the loop thread: for each target, an observation of its full handle
-        (`observe`: events pumped, the shim's status, the proof read) and, for an AUTHORIZED one only, its release
-        (`shimlaunch.release`: on proof, the journal record removed, then the registry entry lifted). Reads and writes
-        nothing of a session. (session id, incarnation, launch, observation, release result or None) each."""
+        """(C3-2b-3b, B.2; review round 1, R2) The proof phase's SECOND sub-phase, OFF the runner lock, once every
+        terminal observation of the first is applied and fenced: for each target, an observation of its full handle
+        (`observe`: the proof read, the marker) and, for an AUTHORIZED one whose observation still supports it (not
+        lost or unknown: R3), its release (`shimlaunch.release`: on proof, the journal record removed, then the
+        registry entry lifted). Reads and writes nothing of a session."""
         sup = self.supervision
         results = []
         for sid, gen, la, authorized in targets:
             try:
                 obs = observe(la)
-                rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la) if authorized else None
+                rel = (shimlaunch.release(self.groups, sup.journal, sup.owners, la)
+                       if authorized and obs.proof not in ("lost", "unknown") else None)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
@@ -3425,15 +3462,21 @@ class SessionHost:
 
     def apply_proofs(self, results: list[tuple]) -> list:
         """(C3-2b-3b, B.3; under the runner lock) Each result is applied ONLY to its own session, incarnation and launch
-        (the session still there, `gen` the same, `s.launch is la`); a stale one is dropped. Returns the launches whose
-        release was applied, for their full handles' pipes to be closed off the lock."""
+        (the session still there, `gen` the same, `s.launch is la`); a stale one is dropped. (Review round 1, R1) One
+        session's application that raises is said and skips no other: its fence, applied at its observation, stays,
+        and its unfinished bookkeeping is finished by a later pass. Returns the launches whose release was applied,
+        for their full handles' pipes to be closed off the lock."""
         now, released = self.clock(), []
         for sid, gen, la, obs, rel in results:
             s = self.sessions.get(sid)
             if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):
                 continue        # (stale: an old incarnation, or a replaced launch)
-            if self.apply_observation(s, obs, rel, now):
-                released.append(la)
+            try:
+                if self.apply_observation(s, obs, rel, now):
+                    released.append(la)
+            except Exception:
+                log.exception("session %s: applying what its supervised process did raised; its fence stays and the "
+                              "next pass finishes its bookkeeping", sid)
         return released
 
     LOST_DETAIL = ("the supervisor of the session's process was lost (its exit could not be proved): the turn is "
@@ -3441,19 +3484,21 @@ class SessionHost:
     REFUSED_DETAIL = "the agent's process never started"
 
     def apply_observation(self, s: Session, obs: Observation, rel: str | None, now: float) -> bool:
-        """(C3-2b-3b, C; under the runner lock, for the matching incarnation only) The three facts, in Sol's order:
-        FENCE, SETTLE, THEN RELEASE. The view's cached facts are updated from the observation first. Then, once only
-        (`sup_done`, the terminal bookkeeping, apart from the proof):
-        - LOST or UNKNOWN (asked first, also while the CLI's exit is unknown): HELD at once (the checkout fenced,
-          proof-only); what the CLI wrote and is there is read through main's final-read path; a turn STILL unsettled
-          is failed once with LOST_DETAIL (one that produced its native result stands); nothing is ever released;
-        - REFUSED (the shim exited before any fork: nothing was ever started): fenced; a message being written, or
-          written into a stdin no process read, goes back first in the inbox, as for a start that did not happen; its
-          release is authorized;
-        - the CLI's EXIT known (or the group proved empty): FIRST the checkout fenced (STOPPING: no admission beside
-          an unproved group from this moment), THEN main's final reads (`_read`, the steer drain, the start-mode
-          correction) so output that arrived with the exit is delivered, THEN the turn settled once exactly as main
-          does (`_went_by_itself`); START_UNKNOWN is this path (it may have run); its release is authorized.
+        """(C3-2b-3b, C; review round 1, R1 to R3; under the runner lock, for the matching incarnation only) The three
+        facts, in Sol's order: FENCE, SETTLE, THEN RELEASE. The view's cached facts are updated first (monotonically:
+        a fact once seen is never unseen). Then two steps, kept apart:
+        1. the OWNERSHIP transition, at the observation (`sup_seen`), whatever the turn's state:
+           - LOST or UNKNOWN (asked first, also while the CLI's exit is unknown, and also after an exit: R3): HELD at
+             once (fenced, proof-only), said once (facts only); no release is authorized from then on;
+           - REFUSED (the shim exited before any fork): fenced (STOPPING);
+           - the CLI's EXIT known (or the group proved empty; START_UNKNOWN is this path: it may have run): fenced
+             (STOPPING) at once: no admission beside an unproved group from this moment;
+        2. the BOOKKEEPING, once, and only what is unfinished (`sup_read`, then `sup_settled`; a step that raises
+           leaves the rest for a later pass, its fence kept): main's final reads (output that arrived with the exit
+           is delivered; what was consumed is never read again), then the turn settled exactly as main does
+           (`_went_by_itself`) for an exit, or a turn STILL unsettled failed once with LOST_DETAIL for a loss (a native
+           result stands), or, for a refusal, a message being written or written into a stdin no process read put
+           back first in the inbox. An exit or a refusal's release is authorized only once this is complete.
         The launch stays attached (no respawn) until its release result is applied: then (True) main's end of the
         process (`_released`), and the session stays, to respawn for a later message."""
         if rel in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
@@ -3462,38 +3507,65 @@ class SessionHost:
         v = s.child
         if obs.leader_code is not None:
             v.leader_code = obs.leader_code
-        v.shim_status, v.proof = obs.shim_status, obs.proof
+        if obs.shim_status is not None:
+            v.shim_status = obs.shim_status
+        if obs.proof is not None:
+            v.proof = obs.proof
         v.start_unknown = v.start_unknown or obs.start_unknown
-        if s.sup_done is not None:
+        seen = self._terminal(v)
+        if seen is None:
             return False
-        out = self._outbox
+        if seen == "lost":
+            if s.sup_seen != "lost":
+                self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only, first)
+                s.sup_seen = "lost"
+                log.warning("session %s: the supervisor of its process was lost: its checkout stays held (nothing is "
+                            "released)", s.session_id)
+        elif s.sup_seen is None:
+            self.groups.stopping(s.group_token)     # (FIRST: the fence, at the observation)
+            s.sup_seen = seen
+        if not s.sup_settled:
+            self._settle(s, now)
+        return False
+
+    @staticmethod
+    def _terminal(v: SupervisedView) -> str | None:
+        """What the view's facts say owns the checkout now: "lost" (a lost or unknown proof, before anything else),
+        "refused", "exit" (the CLI's exit, or the group proved empty), or None (still running)."""
         if v.proof in ("lost", "unknown"):
-            self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only, first)
-            s.sup_done = "lost"
-            self._final_reads(s, now, out)
-            if s.in_flight is not None or s.writing is not None:
-                s.outbuf.clear()
-                self._fail(s, self.LOST_DETAIL, out)
-            log.warning("session %s: the supervisor of its process was lost: its checkout stays held (nothing is "
-                        "released)", s.session_id)
-        elif v.proof == "refused":
-            self.groups.stopping(s.group_token)
-            s.sup_done = "refused"
+            return "lost"
+        if v.proof == "refused":
+            return "refused"
+        if v.leader_code is not None or v.proof == "empty":
+            return "exit"
+        return None
+
+    def _settle(self, s: Session, now: float) -> None:
+        """(C3-2b-3b, review round 1, R1) The terminal BOOKKEEPING of `sup_seen`, finishing only what is unfinished:
+        the final reads once (`sup_read`), then the turn once (`sup_settled`, set last: an exception before it leaves
+        the settlement for a later pass). The caller's guard on `sup_settled` (the settlement guard, kept: limit (v) as
+        ruled) is what keeps it from running twice; `_went_by_itself` acting only on a turn still in flight is NOT
+        relied on (its handshake branch fails a QUEUED message)."""
+        out = self._outbox
+        if s.sup_seen == "refused":
             for m in (s.in_flight, s.writing):
                 if m is not None:
                     s.inbox.appendleft(m)       # (never read by any process: waits, as behind a start not made)
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
-        elif v.leader_code is not None or v.proof == "empty":
-            self.groups.stopping(s.group_token)     # (FIRST: the fence)
-            s.sup_done = "exit"
-            self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
-            self._went_by_itself(s, v.leader_code, s.ready, s.checking, out)   # (THEN: settled, once)
         else:
-            return False
+            if not s.sup_read:
+                self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
+                s.sup_read = True
+            if s.sup_seen == "lost":
+                if s.in_flight is not None or s.writing is not None:
+                    s.outbuf.clear()
+                    self._fail(s, self.LOST_DETAIL, out)
+            else:
+                self._went_by_itself(s, s.child.leader_code, s.ready, s.checking, out)   # (THEN: settled, once)
+        s.sup_settled = True
         self._save_state()
-        return False
 
     def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
@@ -3524,7 +3596,7 @@ class SessionHost:
         finally:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
-            s.sup_done = None
+            s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None

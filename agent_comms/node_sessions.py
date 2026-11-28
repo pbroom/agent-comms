@@ -1058,6 +1058,18 @@ class SessionRunner:
             if self.stopping.is_set():
                 host.withdraw_starts("shutdown")
             todo = host.reserved_attempts()
+            quick_targets = [] if self.stopping.is_set() else host.proof_targets()
+        # (C3-2b-3b, review round 1, R2) THE PROOF PHASE'S FIRST SUB-PHASE, before anything here can block (a launch's
+        # GO, the sweep, any marker read): every attached supervised launch observed WITHOUT blocking
+        # (`observe_targets`: a non-blocking `waitpid`, a non-blocking pipe read), then, under the runner lock, every
+        # terminal observation (an exit, an unknown status, a refusal) applied: FENCED at once, and its bookkeeping
+        # made. So no known exit sits unfenced behind unrelated proof I/O, and C1's sharing rule holds until then.
+        quick = host.observe_targets(quick_targets)
+        if quick:
+            with hostlog.BOUNDARY, self.lock:
+                if not self.stopping.is_set():
+                    host.apply_proofs(quick)
+                    self._emit([])
         for a in todo:
             host.run_attempt(a)
         with hostlog.BOUNDARY, self.lock:
@@ -1079,13 +1091,14 @@ class SessionRunner:
             log.exception("hosted sessions: the sweep of abandoned supervised starts failed; the next pass retries")
         if self.stopping.is_set():
             return
-        # (C3-2b-3b, B) THE PROOF PHASE, on this loop thread:
+        # (C3-2b-3b, B) THE PROOF PHASE'S SECOND SUB-PHASE, on this loop thread, once the first (above) has applied and
+        # fenced every terminal observation it could make without blocking:
         # 1. under the runner lock, what to observe, each keyed by (session id, incarnation, launch), with whether its
-        #    release is authorized (its terminal bookkeeping done by an earlier apply);
-        # 2. with the lock LET GO: each handle's events pumped, its shim's status observed, its proof read, and the
-        #    authorized releases made (the journal record removed, then the registry entry lifted): no marker read,
-        #    `waitpid` or journal sync is ever made under the runner lock, so a blocked one delays no deadline the
-        #    watchdog serves (a sibling's due KILL);
+        #    release is authorized (its terminal bookkeeping COMPLETED by an apply of an earlier pass or of this one);
+        # 2. with the lock LET GO: each proof read (the marker), and the authorized releases whose observation still
+        #    supports them (the journal record removed, then the registry entry lifted): no marker read, `waitpid` or
+        #    journal sync is ever made under the runner lock, so a blocked one delays no deadline the watchdog serves
+        #    (a sibling's due KILL), and no known exit's fence (applied in the first sub-phase);
         # 3. under the lock again, each result applied only to its own session, incarnation and launch (a stale one is
         #    dropped): the facts in Sol's order (fence, settle, then release) and, for an applied release, main's end
         #    of the process; what that published goes out in this pass, through the one handoff;
