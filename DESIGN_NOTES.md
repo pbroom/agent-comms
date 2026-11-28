@@ -21468,7 +21468,10 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     classified in the proof phase;
   - the shutdown's watch on proof;
   - parked HANDED_OFF launches;
-  - a steering session's stops.
+  - a steering session's stops;
+  - (Sol, review round 3) a proof classification that keeps failing leaves a launch attached and STOPPING with no
+    deadline outcome: extend the R6 pin through deadline expiry and recovery, and make a persistent proof failure
+    visible as held work. (A handshake message is stranded in that state too; see "Review round 3".)
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
 - **To land before the switch is enabled** (review rounds 1 and 2), each as its own small PR where it touches every
   session:
@@ -21844,3 +21847,57 @@ matter of TIMING, and decision 1 is what made it so.
   - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests (7 min 26 s);
   - `tests/test_[i-z]*.py`: 3204 passed, 5 failed: the known `wait.sh` tests (6 min 6 s);
   - in all, 6409 passed, 10 skipped, the known 8 failed.
+
+### Review round 3
+
+Sol approved 82dbe17 (R4 accepted, R5 resolved; one should, recorded under C3-2b-4). An automated reviewer on PR #130
+then found R7, judged valid.
+
+#### R7: a handshake message is failed once when the supervisor is lost
+
+- **The gap:** a supervisor lost while its CLI is still in its handshake leaves the starting message in the inbox,
+  with nothing in flight or being written. `_settle`'s "lost" branch failed only a turn in flight or being written,
+  yet marked the bookkeeping complete. With the launch HELD and `_over` true, that message was never reported and
+  never reached the handshake timeout.
+- **The fix:** the "lost" branch now fails the starting message through `_fail_start`, with `LOST_DETAIL`, exactly
+  once (the settlement guard). It applies under main's own handshake condition: never ready for a provider that
+  waits for ready, or still being asked about bypass (`checking`). A later queued message stays in the inbox. The
+  branch for a turn in flight or being written, and the exit path, are unchanged.
+- **The pin:** `test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost` (failed first on 82dbe17 with
+  no report). It uses a supervised Codex session; the Codex stand-in gains a `hold-thread-start` file, which holds
+  its handshake.
+  - two messages are queued and the shim is killed through its handle;
+  - exactly one failure, for message 1, with the LOST reason;
+  - message 2 is still in the inbox;
+  - the checkout is HELD and the launch attached; nothing is released; no second report on later passes.
+- **Row (HSF):** "C3-2b-3b R7 a handshake message is failed once when the supervisor is lost".
+
+#### The other terminal paths
+
+- **"exit" before ready:** confirmed. `_settle` calls `_went_by_itself`, whose handshake branch fails the starting
+  message once through `_fail_start`.
+- **"refused":** confirmed. A message being written goes back first in the inbox, and the starting message (never
+  out of it) stays. After the release on proof, a new start is made for it, as for a start that did not happen.
+  Pin 5 now also shows it retried and answered.
+  - *Read from the code, not pinned:* a shim that refuses on every attempt would be retried on every pass, with no
+    bound and no report.
+- **R6's proof-pending state** (a shim seen dead, its proof not yet applied): a handshake message CAN be stranded
+  there. `_over` takes no step, so there is no handshake timeout and no report, for as long as the classification
+  keeps failing. Once a proof result is applied, LOST fails it (R7) and an exit fails it (`_went_by_itself`). This
+  belongs with Sol's should for C3-2b-4.
+
+#### Runs (without `AGENT_COMMS_MANAGED=1`)
+
+- **The new test and the extended pin 5:** 2 passed.
+- **tests/test_supervised_facts.py, tests/test_supervised_launch.py and tests/test_shim_mutation_rows.py:** 493
+  passed.
+- **The session files (`tests/test_session*.py`), in parallel:** 154 passed.
+- **The whole suite, serially, in three single-process chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed;
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests;
+  - `tests/test_[i-z]*.py`, first run: 3205 passed, 6 failed: the known 5 `wait.sh` tests, and
+    `tests/test_shim_launch.py::test_a_full_command_pipe_is_pending_and_a_later_retry_is_queued`. That test passed
+    alone and in its whole file, and this round touches neither shimlaunch nor that file; the chunk ran slower (9 min
+    38 s);
+  - `tests/test_[i-z]*.py`, re-run: 3206 passed, 5 failed: the known `wait.sh` tests;
+  - in all (with the re-run), 6411 passed, 10 skipped, the known 8 failed.
