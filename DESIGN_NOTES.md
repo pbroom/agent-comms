@@ -21466,3 +21466,11 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - a steering session's stops.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
 - **Still the owner's:** the trust boundary.
+
+### Runs (AGENT_COMMS_MANAGED=1)
+
+- The targeted files, in parallel: 2809 passed, 1 failed (a `wait.sh` test).
+- The whole suite, serially, in two single-process chunks:
+  - `[i-z]`: 3172 passed, 5 failed (the `wait.sh` tests);
+  - `[a-h]`: 3205 passed, 10 skipped, 3 failed (the three tests/test_hosted_spawn.py tests);
+  - in all, 6377 passed, 10 skipped, the known 8 failed.
