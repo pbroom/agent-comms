@@ -195,9 +195,15 @@ class _Attempt:
     RESERVED, LAUNCHING, DONE = "reserved", "launching", "done"
 
     def __init__(self, seq: int, session_id: str, gen: int, turn: str | None, argv: list, env: dict, cwd: str,
-                 log: str, stderr_log: str):
+                 log: str, stderr_log: str, bind: str | None = None, gate: Callable[[], bool] | None = None):
         self.seq, self.session_id, self.gen, self.turn = seq, session_id, gen, turn
         self.argv, self.env, self.cwd, self.log, self.stderr_log = argv, env, cwd, log, stderr_log
+        # (Review round 3, S1) the binding the process is started with: the one its environment (`env`) carries, from
+        # the reserve; recorded as the process's own (`proc_bind`) at the attach, so main's `unbound` sees a change
+        self.bind = bind
+        # (Review round 3, S2) the host's start gate (`SessionHost.may_start`: the node's self-stop deadline), asked
+        # again at the GO boundary (`proceed`)
+        self.gate = gate
         self.state = _Attempt.RESERVED
         self.lock = threading.Lock()    # (a host lock: `with hostlog.BOUNDARY, a.lock:`)
         self.invalid: str | None = None
@@ -215,9 +221,18 @@ class _Attempt:
             return self.invalid
 
     def proceed(self, launch: Any) -> bool:
-        """The GO boundary (shimlaunch.launch's `proceed`), on the launching thread, off the runner lock."""
+        """The GO boundary (shimlaunch.launch's `proceed`), on the launching thread, off the runner lock. (Review round
+        3, S2) The start gate is asked again here, BEFORE this record's lock is taken (so the two never nest): past
+        the node's self-stop deadline nothing starts, as on main, where the gate and the spawn are one critical
+        section. Answered False (or raising): the start is withdrawn ("self-stop") and no byte of GO is written."""
+        try:
+            allowed = self.gate is None or bool(self.gate())
+        except Exception:
+            allowed = False
         with hostlog.BOUNDARY, self.lock:
             self.launch = launch
+            if not allowed and self.invalid is None:
+                self.invalid = "self-stop"
             if self.invalid is not None:
                 return False
             self.go_begun = True
@@ -3068,13 +3083,15 @@ class SessionHost:
             proc_start = self.start_of(child.pid)
         except Exception:
             proc_start = None
-        self._started(s, child, proc_start, now)
+        self._started(s, child, proc_start, now, s.bind)
 
-    def _started(self, s: Session, child: Any, proc_start: Any, now: float) -> None:
+    def _started(self, s: Session, child: Any, proc_start: Any, now: float, proc_bind: str | None) -> None:
         """Main's bookkeeping of a process that has just started (`_spawn`'s own tail; C3-2b-3: also an attached
-        supervised one, `_attach`, whose start time is the shim's, from its journal record: no process probe)."""
+        supervised one, `_attach`, whose start time is the shim's, from its journal record: no process probe).
+        `proc_bind`: the binding the process was started with (main: the session's now; a supervised one: the
+        attempt's, from its reserve, review round 3 S1, so a binding changed since makes it `unbound`)."""
         s.child, s.ready, s.stopping_since, s.killed = child, False, None, False
-        s.proc_bind = s.bind
+        s.proc_bind = proc_bind
         s.proc_start = proc_start
         s.outbuf = bytearray(b"".join(s.provider.on_open()))
         s.busy_since = now if s.provider.waits_for_ready or s.checking else None     # a handshake has its own limit
@@ -3109,7 +3126,8 @@ class SessionHost:
         nor writes to it; a later message waits in the inbox behind it, as behind a process that is starting."""
         stderr_log = str(self.sessions_dir / f"{s.session_id}.stderr.log")
         a = _Attempt(next(self._attempt_seq), s.session_id, s.gen, s.inbox[0].id if s.inbox else None, list(argv),
-                     dict(self._env(s)), s.cwd, str(self.sessions_dir / f"{s.session_id}.shim.log"), stderr_log)
+                     dict(self._env(s)), s.cwd, str(self.sessions_dir / f"{s.session_id}.shim.log"), stderr_log,
+                     bind=s.bind, gate=self.may_start)
         s.attempt = a
         self._attempts.append(a)
         log.info("session %s: a supervised start is reserved (attempt %s)", s.session_id, a.seq)
@@ -3177,9 +3195,10 @@ class SessionHost:
                 mine = s is not None and s.gen == a.gen and s.attempt is a
                 if mine:
                     s.attempt = None
-                valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended)
+                valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended
+                         and (self.may_start is None or self.may_start()))    # (S2: nothing past the self-stop gate)    # (S2: nothing past the self-stop gate)
                 if started and valid:
-                    self._attach(s, la, now)    # (kept or not: decided in the `finally`, from the registry)
+                    self._attach(s, la, now, a.bind)    # (kept or not: decided in the `finally`, from the registry)
                 elif not started and valid and (
                         a.error is not None or (la is not None and la.outcome == shimlaunch.GO_FAILED)):
                     e = a.error if a.error is not None else la.error
@@ -3201,7 +3220,7 @@ class SessionHost:
                     give_up.append(la)
         return give_up
 
-    def _attach(self, s: Session, la: Any, now: float) -> bool:
+    def _attach(self, s: Session, la: Any, now: float, bind: str | None) -> bool:
         """(C3-2b-3, B.4) STORE the launch on the session where every stop and shutdown path finds it, THEN `accept()`.
         True (LIVE), or `accept()` raised and the launch `is_live`: started, main's bookkeeping (`_started`), its start
         time the shim's from its journal record. A refused `accept()` (its entry fenced meanwhile), or one that raised
@@ -3217,7 +3236,7 @@ class SessionHost:
             s.launch = s.child = s.group_token = s.group_key = None
             log.warning("session %s: its supervised start was refused at acceptance: it is stopped", s.session_id)
             return False
-        self._started(s, la.handle, getattr(la.record, "shim_start", None), now)
+        self._started(s, la.handle, getattr(la.record, "shim_start", None), now, bind)    # (S1: the reserve's binding)
         return True
 
     def give_up(self, launches: list) -> None:

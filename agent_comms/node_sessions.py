@@ -987,7 +987,11 @@ class SessionRunner:
                 self._unlatch(fetch_sent, now)
             if self._silent(now):
                 self.host.withdraw_starts("self-stop")      # (C3-2b-3: past that deadline nothing starts)
-                self._emit(self.host.stop_turns(self._self_stop_detail()))
+                # (C3-2b-3, review round 3, N3) through `_served`, like the pass's other host calls: once a supervised
+                # session can be busy (C3-2b-3b), its refusal here is kept for the end of the pass. Not reachable now
+                # (a supervised session is never written to, so never busy): tests/test_supervised_launch.py pins the
+                # wrapping statically; C3-2b-3b must pin it with a busy supervised session.
+                self._emit(self._served(lambda: self.host.stop_turns(self._self_stop_detail())))
             self._steer_watch(now)
             if self.fresh:
                 self._hand_over(now)
@@ -998,12 +1002,22 @@ class SessionRunner:
                 self._hand_over(now)        # the message behind a turn that just ended is written in this same pass
                 self._emit(self._served(self.host.tick))
             self._after_tick(now)
-        self._launch_phase()
+        launch_error = None
+        try:
+            self._launch_phase()
+        except SupervisedRouteUnfinished as e:
+            self._refused.append(e)
+        except Exception as e:
+            # (C3-2b-3, review round 3, N1) kept until after this pass's reports (every session's, ordinary ones
+            # included), then raised; with the seam unused the launch phase does nothing
+            launch_error = e
         if ok and (self.pending or any(self.reported.get(sid) != st for sid, st in self.status.items())):
             ok = self._flush()
         if reach and not ok:
             self.fresh = False
             self.retry_at = self.clock() + RETRY_SECONDS
+        if launch_error is not None:
+            raise launch_error
         if self._refused:
             # (C3-2b-3, review round 1, R2) Loud, once per pass, after the whole pass served every other session (its
             # reads, writes, reaps and deadlines, the later launch phase, the reports): a supervised session's route

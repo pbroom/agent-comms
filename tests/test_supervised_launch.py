@@ -772,7 +772,7 @@ def test_r5_abandonment_is_published_per_attempt_before_a_later_one_can_raise(hs
         host.run_attempt(sec)
         assert sec.launch.outcome == shimlaunch.STARTED
 
-        def attach(s, la, now):
+        def attach(s, la, now, *rest):
             s.launch, s.child, s.group_token, s.group_key = la, la.handle, la.token, la.key
             raise RuntimeError("injected: the attachment's bookkeeping raised")
         monkeypatch.setattr(host, "_attach", attach)
@@ -791,3 +791,77 @@ def test_r5_abandonment_is_published_per_attempt_before_a_later_one_can_raise(hs
     assert wait_for(lambda: (host.sweep(), hsup.owners.parked() == [])[1])
     assert all(la.handle.shim_poll() == groupshim.EXIT_EMPTY for la in rejected), "released only on proof"
     assert hsup.ids() == [] and host.groups.entries == {}
+
+
+# ---------------------------------------------------------------- review round 3
+
+B1, B2 = "1" * 64, "2" * 64
+
+
+@pytest.mark.parametrize("now", ["re-granted", "revoked"])
+def test_s1_a_binding_changed_between_the_reserve_and_the_attach_makes_the_process_unbound(sup, tmp_path, now):
+    """S1: the attempt's environment carries the session's binding key from the RESERVE (B1). If the session's binding
+    changes before the attach (a re-grant to B2, or a revoke), the process the attach records is still B1's
+    (`proc_bind` from the attempt), so main's `unbound` sees it as stale."""
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT, bind=B1)
+    host.send(SID, "hello", message_id="1")
+    host.tick()
+    s = host.sessions[SID]
+    [a] = host.reserved_attempts()
+    assert a.bind == B1 and a.env.get(session_host.BIND_ENV[1]) == B1, "the reserve's key, in the process's env"
+    s.bind = B2 if now == "re-granted" else None
+    host.run_attempt(a)
+    assert host.attach_attempts() == [] and s.supervised
+    assert s.proc_bind == B1 and s.unbound, (s.proc_bind, s.bind)
+
+
+@pytest.mark.parametrize("where", ["at-the-go-boundary", "at-the-attach"])
+def test_s2_past_the_start_gate_nothing_is_started_or_attached(hsup, where):
+    """S2: the node's self-stop start gate (`may_start`) is asked at the reserve, AND again at the GO boundary (past
+    it: WITHDRAWN, no byte of GO, nothing started) and at the attach (a launch whose GO went before the gate closed is
+    given up, never attached). The message waits in the inbox either way; the launch is released on its proof."""
+    host = hsup.host
+    allowed = [True]
+    host.may_start = lambda: allowed[0]
+    s = reserve(hsup)
+    [a] = host.reserved_attempts()
+    if where == "at-the-go-boundary":
+        hsup.at["go"] = lambda la: allowed.__setitem__(0, False)
+    host.run_attempt(a)
+    la = a.launch
+    if where == "at-the-go-boundary":
+        assert la.outcome == shimlaunch.WITHDRAWN and not la.handle.went and a.withdrawn() == "self-stop"
+    else:
+        assert la.outcome == shimlaunch.STARTED
+        allowed[0] = False
+    give_up = host.attach_attempts()
+    host.give_up(give_up)
+    assert s.child is None and s.launch is None and [m.id for m in s.inbox] == ["1"]
+    assert give_up == ([] if where == "at-the-go-boundary" else [la])
+    assert la.lifecycle == shimlaunch.Launch.ABANDONED and la in hsup.owners.parked()
+    hsup.sweep_until_released(host.groups)
+
+
+def test_n1_a_launch_phase_that_raises_waits_for_the_passs_reports(rsup, monkeypatch):
+    """N1: the launch phase raises (here: its attachment). The pass still sends its reports first, every session's,
+    the ordinary one's included (its message is "delivered" at the hub after this very pass), and then raises."""
+    from test_hosted_sessions import P2, msg, start
+    runner, senv = rsup.runner, rsup.senv
+    o = start(senv, "one", project=P2)["session_id"]
+    a = start(senv, "a")["session_id"]
+    rsup.chosen.add(a)
+    monkeypatch.setattr(runner.host, "attach_attempts", lambda stopping=False: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        runner.pass_once()
+    assert rsup.spawner.children and rsup.spawner.children[0].turns() == ["one"]
+    assert msg(senv, o, 1)["state"] == "delivered", "the pass's reports went before its launch phase's error"
+
+
+def test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_the_pass():
+    """N3 (a static pin: a supervised session cannot be busy before C3-2b-3b, which must pin it with a busy one): the
+    loop's own self-stop call goes through `_served`, as its other host calls do."""
+    src = (ROOT / "agent_comms" / "node_sessions.py").read_text()
+    assert "self._emit(self._served(lambda: self.host.stop_turns(self._self_stop_detail())))" in src
+    assert "self._emit(self.host.stop_turns(" not in src
