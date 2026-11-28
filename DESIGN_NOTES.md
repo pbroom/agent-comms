@@ -21370,8 +21370,8 @@ here are the second sub-phase.)
 | Step | Lock | What |
 | --- | --- | --- |
 | 1 | the runner lock | `proof_targets()`: every attached supervised launch, keyed by (session id, `gen`, launch), with whether its release is AUTHORIZED (since review round 1: `sup_settled`, of an "exit" or a "refused" `sup_seen`) |
-| 2 | none | `prove()`: `observe(la)` (events pumped, `shim_poll`, `classify`: the marker read) and, for an authorized one only, `shimlaunch.release` |
-| 3 | the runner lock | `apply_proofs()`: each result applied only if the session is there, its `gen` matches and `s.launch is la` (a stale result is dropped); then `_emit([])` |
+| 2 | none | `prove()`: `observe(la)` (events pumped, `shim_poll`, `classify`: the marker read) and, for an authorized one only, `shimlaunch.release` (since decision 1: ONE target at a time, observed without blocking first; see "Decision 1" below) |
+| 3 | the runner lock | `apply_proofs()`: each result applied only if the session is there, its `gen` matches and `s.launch is la` (a stale result is dropped); then `_emit([])` (since decision 1: for that one target, before the next is proven) |
 | 4 | none | the released launches' full handles closed |
 
 A blocked proof read blocks only the loop thread, off the lock. The watchdog still takes the runner lock and sends a
@@ -21524,7 +21524,7 @@ shims, bounded waits), then the fix, then a mutation row, applied by hand.
 | 1b | none | `observe_targets()`: `observe_quickly(la)` for EVERY target |
 | 1c | the runner lock | `apply_proofs()` of those observations: every terminal one applied and FENCED; `_emit([])` |
 | (then) | as before | the launches, the attach, `give_up`, the sweep |
-| 2 | as in B above | `proof_targets()`, then `prove()` (`observe`: the marker read; `release`), then `apply_proofs()` |
+| 2 | as in B above | `proof_targets()`, then, for ONE target at a time, `prove([target])` off the lock and `apply_proofs()` under it (decision 1, below) |
 
 - **What sub-phase 1b calls, and why none of it can block:**
   - `ShimChild.shim_poll()` is `_observe`: `waitpid(pid, WNOHANG)` on the node's own unreaped child, which returns
@@ -21539,10 +21539,58 @@ shims, bounded waits), then the fix, then a mutation row, applied by hand.
   - A exits with a member surviving, while B's marker read blocks;
   - a start in A's checkout is REFUSED;
   - the watchdog sends an ordinary sibling its due KILL in under 1 s.
-- **Residual, stated:** an exit that first becomes observable after sub-phase 1b stays unfenced until the second
-  sub-phase's results are applied. That includes an exit pumped by the second sub-phase's `observe` of an earlier
-  target, and a blocked marker read of a later target postpones it. Applying each target's result under the lock
-  before proving the next would close this window. It is not done here.
+- **The window handed back at 4263c56 is closed** by decision 1, below.
+
+#### Decision 1: the invariant, built and pinned
+
+**The invariant.** No terminal observation made by ANY step is ever followed by a potentially blocking call before
+it has been applied and fenced under the runner lock. "Any step" means the first sub-phase, or the second
+sub-phase's own observation of a target. The blocking calls are a marker read, `release`, a journal sync, the sweep,
+or the next target's proof.
+
+**The shape chosen: per-target apply, made strict.** The alternative (a second sub-phase that carries no new exit
+observation at all) would need the first sub-phase to fence a shim's raw end too. It would also leave an exit in the
+gap between the two sub-phases to the next pass, so it is not smaller. The per-target shape has three parts:
+
+1. **One target at a time.** `_launch_phase` proves ONE target (`prove([target])`, off the lock) and then applies
+   its result (`apply_proofs`, under the runner lock taken for that target alone) before it proves the next. The lock
+   is never held across a proof.
+2. **No blocking call after a new fact.** `prove` first observes the target without blocking (`observe_quickly`).
+   It returns that observation as it is, with no marker read and no release, in two cases:
+   - the shim still runs: nothing can be proved while it runs, so a running shim's marker is never read;
+   - the observation sees any fact not yet applied to the view (`_new`, against the facts `proof_targets` captured
+     under the lock): the CLI's exit, the shim's end, a refusal or an unknown status, first seen now.
+
+   Only a target whose shim's end is already applied, and so fenced, gets the marker read and the release. Its event
+   pipe is then drained to EOF with no writer left, so nothing new can arrive during that read.
+3. **The raw end is fenced.** A shim's end seen before its proof is read (a status, no proof yet) fences the
+   checkout (STOPPING; HELD is never undone) at once. LOST (HELD) or the exit is applied when the proof says.
+
+**Why the invariant holds:**
+- **The first sub-phase** observes without blocking and applies everything before the launches, the attach, the
+  sweep and the second sub-phase.
+- **In the second sub-phase,** a new fact is returned before any blocking call, and applied under the lock before the
+  next target. The only blocking calls (a marker read, `release` with its journal removal) are made for a launch that
+  is already fenced and can carry nothing new.
+
+**Pins:**
+- `test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next_targets_proof_read` (failing first
+  on ec0d2d8):
+  - targets A, then B;
+  - A exits with a member surviving after the first sub-phase saw it running (the stand-in's new `exit-on PATH`,
+    written just after the first sub-phase);
+  - B's proof read blocks;
+  - A's checkout is refused, and the sibling's due KILL is served in under 1 s.
+- `test_r2_a_marker_is_read_only_once_the_shims_end_is_applied_and_fenced`:
+  - no marker read while the shim runs;
+  - the shim is killed inside the second sub-phase, and the end that observation first sees is applied (fenced)
+    before any marker read.
+- **Moved: pin 7 and `test_r2_a_known_exit_...`.** They now block the proof read of an ended launch, the only marker
+  read left: a running launch's marker is no longer read.
+
+**The limit (with limit (i)).** An exit that happens while the loop thread is blocked, and that nothing has observed
+yet, is outside the invariant: nobody has seen it, and C1's sharing rule holds until an exit is observed. It is
+observed, applied and fenced by the first observation after the read returns.
 
 #### R3: exit, then LOST
 
@@ -21571,11 +21619,14 @@ shims, bounded waits), then the fix, then a mutation row, applied by hand.
 #### Limits, as ruled
 
 - **(i) Accepted, with a proviso:** the loop stall (the next pass waits for a blocked proof read) can no longer
-  postpone a known exit's fence or a sibling's due KILL (R2; the residual is stated above).
+  postpone a known exit's fence or a sibling's due KILL (R2 and decision 1: the invariant above). The limit: an exit
+  that happens while the loop thread is blocked and that nothing has observed yet is fenced only once it is observed,
+  after the read returns.
 - **(ii) Accepted:** `Launch.state_lock` is owned by the single loop thread (the attach under the runner lock;
   `release` off it, on the same thread). This must be revisited before any other caller of the proof phase is added.
 - **(iii)** A supervised steering pin is required before the switch is enabled. It is listed under C3-2b-5.
-- **(iv) Accepted,** as handed back at d030e27; nothing changed for it.
+- **(iv) Accepted:** `full_confirmed` stays False for a supervised session, so its children see a workspace
+  ceiling: conservative, accepted for this slice.
 - **(v) Not accepted as equivalent:** the settlement guard is kept and pinned (R3).
 
 #### Rows (HSF/NSF; R/D 10 new, 6 re-anchored)
@@ -21606,6 +21657,17 @@ shims, bounded waits), then the fix, then a mutation row, applied by hand.
 
   All were caught. "R1 one session's apply ..." and "R3 no release once ..." were caught only after the two
   cross-session and in-window tests were added.
+- **Decision 1 (4 new, 3 re-anchored):**
+  - new: "C3-2b-3b R2 decision 1 each target's result is applied before the next target is proven" (NSF), "... a
+    running shim's marker is never read", "... a fact the second sub-phase first sees is applied before any proof
+    read", "... a shim's end is fenced before its proof is read";
+  - re-anchored: "B the proof is read with the runner lock let go", "B a release only once its bookkeeping is done",
+    "R3 no release once the proof no longer supports it".
+
+  Applied by hand, one at a time, each caught: the seven above, and also "B a result is applied only to its own
+  session, incarnation and launch" (pin 6), "R2 terminal observations are fenced before any blocking proof work"
+  (pin 7, both R2 pins and the R1 cross-session pin) and "R2 the first observation makes no marker read" (the three
+  R2 pins). Pin 8 caught the locked-proof mutant.
 
 #### Addendum: the three rows the mutation run missed on d030e27
 
@@ -21647,3 +21709,14 @@ These were run without `AGENT_COMMS_MANAGED=1`: the shell refused the environmen
     ("this board server runs in a process the board launched") (7 min 30 s);
   - `tests/test_[i-z]*.py`: 3190 passed, 5 failed: the known `wait.sh` tests (6 min 5 s);
   - in all, 6395 passed, 10 skipped, the known 8 failed.
+
+#### Runs after decision 1 (on 56b3686's code; without `AGENT_COMMS_MANAGED=1`)
+
+- The two new tests: 2 passed.
+- tests/test_supervised_facts.py, tests/test_supervised_launch.py and tests/test_shim_mutation_rows.py: 484 passed.
+- `tests/test_shim*.py`, `test_session*.py`, `test_node*.py` and `test_hostlog*.py`, in parallel: 861 passed.
+- **The whole suite, serially, in three single-process chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed (2 min 17 s);
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests (7 min 28 s);
+  - `tests/test_[i-z]*.py`: 3197 passed, 5 failed: the known `wait.sh` tests (6 min 5 s);
+  - in all, 6402 passed, 10 skipped, the known 8 failed.
