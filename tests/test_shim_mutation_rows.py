@@ -16,8 +16,8 @@ check = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check)
 
 MINE = [r for r in check.ROWS if "C3-2b-1" in r[1]]
-# (Ownership C3-2b-2) This PR's own rows: Part 0 ("P0.") and the wiring
-NEXT = [r for r in check.ROWS if "C3-2b-2" in r[1] and r not in MINE]
+# (Ownership C3-2b-2, C3-2b-3) The later PRs' own rows: their Parts 0 ("P0.") and the wiring
+NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1]) and r not in MINE]
 # Rows anchored on text in the files these PRs change: they must not have gone stale with them
 TOUCHED = [r for r in check.ROWS if r[0] in ("G", "N", "GS", "SC", "H", "NS", "D") and r not in MINE and r not in NEXT]
 
@@ -25,9 +25,10 @@ TOUCHED = [r for r in check.ROWS if r[0] in ("G", "N", "GS", "SC", "H", "NS", "D
 def test_this_prs_rows_exist():
     names = {r[1] for r in MINE}
     # (19 new and 3 re-anchored at first; review round 1: 1 removed, 16 new, 6 re-anchored, one of them a C1 row;
-    # review round 2: 6 new, 3 re-anchored; review round 3: 3 new, 2 re-anchored)
-    assert len(MINE) == len(names) == 47, sorted(names)
-    assert len([r for r in MINE if "C3-2b-1 r1" in r[1]]) == 22, sorted(names)
+    # review round 2: 6 new, 3 re-anchored; review round 3: 3 new, 2 re-anchored; C3-2b-3 Part 0.d: "an interrupt
+    # after the hand-over is parked again" removed with the re-park it mutated)
+    assert len(MINE) == len(names) == 46, sorted(names)
+    assert len([r for r in MINE if "C3-2b-1 r1" in r[1]]) == 21, sorted(names)
     assert len([r for r in MINE if "C3-2b-1 r2" in r[1]]) == 9, sorted(names)
     assert len([r for r in MINE if "C3-2b-1 r3" in r[1]]) == 5, sorted(names)
     for key in ("SJ", "SL", "GR", "NR", "SH", "SHL"):
@@ -39,6 +40,13 @@ def test_the_next_prs_rows_exist():
     names = {r[1] for r in NEXT}
     assert len(NEXT) == len(names), sorted(names)
     assert len([r for r in NEXT if "C3-2b-2 P0." in r[1]]) == 9, sorted(names)
+    # (C3-2b-3) Part 0's rows: a, b twice; and B's (the two-phase start), each run against its own tests
+    assert len([r for r in NEXT if "C3-2b-3 P0." in r[1]]) == 3, sorted(names)
+    mine_b = [r for r in NEXT if r[1].startswith("C3-2b-3 ") and "P0." not in r[1]]
+    # (21 in B; review round 1: R1 one, R2 two, R3 two; review round 2: R5 one; round 3: S1, S2 two, N1, N3)
+    assert len(mine_b) == 32, sorted(r[1] for r in mine_b)
+    for key in ("HSV", "NSV", "SLV"):
+        assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 
 
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED, ids=[r[1] for r in MINE + NEXT + TOUCHED])

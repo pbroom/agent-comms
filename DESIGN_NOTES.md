@@ -20921,4 +20921,395 @@ switched on.
 
 ### Runs (Part 0)
 
-In the hand-back.
+On 447b224 (the tree merged as #128), with AGENT_COMMS_MANAGED=1 in the environment:
+- the targeted files (shim, journal, restore, static, mutation rows, groupshim, spawn discipline, hostlog, ownership,
+  node, session, hosted, steering, shutdown latch), in parallel: 2842 passed, 3 failed (the three tests in
+  tests/test_hosted_spawn.py that fail under AGENT_COMMS_MANAGED=1);
+- the full suite, `-n auto --dist worksteal`: 6263 passed, 10 skipped, 8 failed (those three, and the five `wait.sh`
+  tests in tests/test_interactive_wake.py and test_interactive_wake_round1.py, which fail under the same variable).
+
+## Ownership C3-2b-3: the two-phase supervised start (test-driven only); the three facts are cut to the next PR
+
+The brief for C3-2b-3 asked for Part 0 (the review of #128), then B (the off-lock launch phase) and C (the off-lock
+proof phase and the three facts at every site that reads the child). It also said: if B and C together are clearly more
+than one reviewable PR, do B, with every read of a supervised child still failing closed, and stop. **This branch is
+Part 0 and B.** C is proposed below as C3-2b-3b.
+
+**Reachable from tests only.**
+- Supervision is selected by the session host's seam, `SessionHost(supervision=Supervision(...))`; a
+  `SessionRunner` passes its keywords through to its host. No call under agent_comms/ passes it, and
+  `[dispatch.sessions]` refuses a `supervisor` key: `test_no_code_under_agent_comms_passes_the_supervision_seam_and_no_config_key_selects_it`.
+- `Supervision.select(session)` chooses which sessions it supervises (all of them when None), so a test can keep an
+  unsupervised sibling beside a supervised one.
+- With the seam unused the existing suite passes unchanged.
+
+### Part 0 (the review of #128)
+
+| | Fix | Test |
+| --- | --- | --- |
+| a | `release` takes the no-record path only when `not committed and not journal.exists(launch_id)` (one lstat, in `release`, which no host lock is held around). On #128 an interrupt inside `_settle`, after a commit that left its file and before `committed` was set, made the sweep answer RELEASED with the record still on disk | `test_p0a_an_interrupt_in_settle_before_committed_is_set_keeps_the_record_path` |
+| b | In `release`'s "the shim still runs" branch, a CLI that has ENDED (`handle.leader_code`, already pumped by `shim_poll`: no extra I/O) has its entry marked STOPPING before KEPT, so the checkout is fenced as on main; a running CLI is left alone | `test_p0b_a_healthy_running_cli_is_left_alone_and_an_ended_one_is_fenced`; `test_a_cli_that_exits_while_a_member_...` now expects STOPPING; `test_part0_3_...` still expects LIVE for a running CLI |
+| c | `accept` unparks only when it answers True; refused or raised, the launch stays parked for its proof | `test_part0_1_a_started_launch_stays_parked_until_accept_answers[refused\|raised]` |
+| d | The re-park at the top of `_unwind` is removed, with its row ("C3-2b-1 r1 R4 an interrupt after the hand-over is parked again"). Nothing can unpark a launch before `_unwind`: `launch` parks it before its shim exists and never unparks it before it returns; a concurrent `release` answers KEPT for an ACTIVE launch; the sweep SKIPS a HANDED_OFF one; only the receiver calls `accept` | the existing every-step tests (`test_r1_an_interrupt_at_every_step_...`) |
+| e | The misplaced test docstring; "Runs (Part 0)" above | |
+
+### B. The two-phase start
+
+**The one predicate (A).** `Session.supervised` (through `SessionHost._supervised`) is True when the attached handle is
+a `ShimChild`. It is decided from the handle's kind alone, never from the configuration.
+
+**The attempt record** (`session_host._Attempt`). One per supervised start, for one session, its incarnation (`gen`)
+and the turn at the head of its inbox. The registry's PROVISIONAL entry fences the checkout, but cannot say which
+session and turn own the start; the record does.
+- Its argv, environment, cwd and log paths are computed when it is reserved, under the runner lock, so nothing of the
+  session is read off the lock.
+- `invalid` (why it was withdrawn) and `go_begun` are written only under the record's own `lock`, a host lock held for
+  a few memory operations.
+
+| State | Who moves it there, under which lock | `tick` | the watchdog | close / end | cancel of its turn | shutdown |
+| --- | --- | --- | --- | --- | --- | --- |
+| RESERVED | the pass (`_spawn` → `_reserve`), under the runner lock | no second start for the session, nothing written (`_write` returns); a later message waits in the inbox; the attempt holds the session's `max_live` slot; state "starting" | past the self-stop deadline: withdraws it (`withdraw_starts`) | `_end` withdraws it | `cancel` withdraws it when it was for that turn | `signal()`, `stop_all()` and the launch phase (once stopping) withdraw it |
+| LAUNCHING | the loop thread (`reserved_attempts`, under the lock), then `run_attempt` OFF the lock | as RESERVED | as RESERVED: under the runner lock, which the launching thread does not hold, so it waits for nothing | as RESERVED | as RESERVED | as RESERVED; the one-second join does not wait for this thread |
+| (the GO boundary) | `proceed`, on the launching thread, under the record's lock only | | | | | |
+| DONE | `run_attempt` (in a `finally`) | | | | | |
+| left the host | `attach_attempts`, under the runner lock: re-checked, then stored and accepted, or published ABANDONED (R3) | | | | | the shutdown's decision is read here, in this same critical section (R1) |
+
+**Who publishes the shutdown decision, and under which lock (review round 1, R1).**
+- `SessionRunner.signal()` and `SessionHost.stop_all()` withdraw every pending start under the runner lock, before
+  they enumerate what to stop.
+- The attachment re-checks the withdrawal (and `stopping`) under that same lock, in the critical section that stores
+  and accepts the launch.
+- So the runner lock is the one boundary. A launch is either attached before the shutdown's enumeration, which then
+  sees it (today: refused loudly, its TERM being C3-2b-4's), or refused and given up.
+- `stopping`, set before the lock, stays the early steer cutoff, unchanged.
+
+**The GO boundary** (`shimlaunch.launch(..., proceed=)`, new).
+- It is asked once, after the admission and right before GO, under the record's lock.
+- Withdrawn before it: no byte of GO is written; the entry is made HELD and the writer closed; the launch comes back
+  WITHDRAWN, ABANDONED and parked; the shim publishes its never-started proof; the sweep releases it.
+- Not withdrawn: `go_begun` is set and GO is written. A withdrawal after that cannot stop GO, but the result is never
+  attached.
+- The launch is recorded on the attempt at that moment. So from the GO boundary on, the attempt and `Owners` both
+  have it, whatever follows.
+
+**Attach** (`attach_attempts`, then `_attach`, under the runner lock).
+- The re-check: the session is still there; it is the same incarnation; this is still its attempt; the attempt was not
+  withdrawn; the node is not stopping; the session has no process and has not ended.
+- Only then is the launch STORED on the session (`launch`, `child` = its handle, `group_token`, `group_key`), and only
+  then `accept()`ed (pinned: stored at the moment `accept` is called).
+- True, or `accept` raised and `is_live` is True: started. Main's bookkeeping follows (`_started`, factored out of
+  `_spawn` unchanged), with the start time the shim's from its journal record (no process probe).
+- Refused, or raised with `is_live` False: stopping. The launch is un-stored and given up.
+- STARTED but failing the re-check: never attached and never accepted; given up.
+- Nothing started (NOT_ADMITTED, REFUSED_AFTER_COMMIT, WITHDRAWN): the message waits in the inbox, as behind a start
+  the registry refused.
+- GO_FAILED, or the launch raised: the session ends as main ends one whose spawn failed.
+
+**Given up** (review round 1, R3: two steps).
+1. Its cleanup eligibility is PUBLISHED under the runner lock, in the critical section of `attach_attempts` that drops
+   the attempt (`shimlaunch.abandon`, memory only). For a HANDED_OFF launch that is not LIVE: the entry is marked
+   STOPPING (fenced), and the launch becomes ABANDONED and is parked in `Owners`.
+2. OFF the lock, its writer is closed (`SessionHost.give_up` → `shimlaunch.let_go`, idempotent, never raises). The shim
+   takes the closed writer as the node letting go: TERM, KILL after the grace, then the proof.
+
+`SessionHost.sweep`, off the lock in every launch phase, first `let_go`es every parked ABANDONED launch, completing a
+close that never ran or raised. Then `sweep_abandoned` releases each launch on its proof. `abandon` refuses an
+accepted, LIVE launch.
+
+**Who owns a launch whose receiver is lost before storing it:** the attempt record, which holds the launch from the GO
+boundary on, and `Owners`.
+- Before GO: owned by `Owners` (parked by `launch`), released by the sweep.
+- From GO: owned by both, given up, released by the sweep.
+- Pinned: every withdrawn-after-GO case, and the shutdown-join case, find the launch in `Owners.parked()`, fenced
+  STOPPING with its record.
+
+**The runner's launch phase** (`SessionRunner._launch_phase`; the loop thread, after the pass's locked section; a no-op
+without the seam):
+1. under the lock: take the reserved attempts (withdrawn first if the node is stopping);
+2. with the lock let go: `run_attempt` each;
+3. under the lock: `attach_attempts(stopping=...)`;
+4. with the lock let go: `give_up`, then `sweep`.
+
+Nothing waits under the runner lock behind GO or a proof read:
+- the watchdog serves every sibling's deadlines;
+- a close, a cancel, a shutdown or the watchdog withdraws at any point;
+- the record's lock is never held across GO.
+
+**Fails closed until C3-2b-4** (`SupervisedRouteUnfinished`). Raised loudly, before anything of that session is
+changed, and after the step was done for every unsupervised sibling:
+- (review round 1, R2) PER SESSION in a pass.
+  - `SessionHost._tick` skips each attached supervised session: it is not read, written, signalled or probed. Every
+    other session's pass runs in full, in main's order, and then ONE `SupervisedRouteUnfinished` naming the refused
+    sessions is raised at the end. What the pass published stays in the outbox.
+  - `SessionRunner.pass_once` keeps that refusal (`_served`: `tick`, the reconcile's closes and cancels, `_park`),
+    finishes its whole pass (`_after_tick`, the launch phase, the reports), and raises the first refusal once, at
+    its end.
+  - What a caller observes: `host.tick()` and `runner.pass_once()` raise once per pass, after every other session was
+    served; the loop logs it every pass.
+  - Slot-making (`_admit`) never picks a supervised session to park.
+  - `_steps` and `_reap` keep their own refusal, as defence in depth;
+- `_stop`, `_end`, `close`, a cancel of the live turn, `park`, `_reserved_stop`, `_kill_if_due` (and `kill_due` serves
+  the siblings first), `stop_turns`, `stop_all`, C1's `_release`;
+- the runner's `signal`, `kill`, `_going`/`alive` and `unproved`.
+
+The narrower answers instead of a refusal:
+- `full_confirmed` is False for a supervised process (its `poll()` reads a file);
+- `node-sessions.json` records a supervised process with no pid and no start time. The journal is its record, and the
+  legacy recovery (`stop_verified`) signals a recorded pid by number.
+
+**What the pins prove** (tests/test_supervised_launch.py; real shims, the stand-in CLI as `claude`, real signals only
+to the test's own children through their handles):
+- `test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_accepted`: the whole first start; stored
+  before accept; LIVE; unparked; `abandon` refuses it; the next pass fails closed and writes nothing.
+- `test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_nothing_more`.
+- `test_a_pending_start_holds_its_slot`.
+- `test_a_start_withdrawn_at_each_point_is_never_attached_and_ends_owned[point x action]`: 6 points (reserved,
+  started, committed, go, went, returned) × close, cancel, shutdown, and the session closed, forgotten and opened again
+  (a new incarnation).
+  - Before GO nothing starts (no launch, or WITHDRAWN with the never-started proof).
+  - From GO on: never attached, never accepted (`confirm_live` never called); given up, owned, fenced; the CLI stopped.
+  - Then everything is released by proof.
+- `test_accept_refused_or_raising[refused|raised-before-live|raised-after-live]`.
+- `test_a_siblings_due_kill_is_served_on_time_while_a_launch_is_blocked_in_go`: the real runner. Its loop thread is
+  blocked in GO (the shim SIGSTOPped through its handle; a 256 KiB argument, so the GO frame is larger than a pipe
+  holds). The sibling's due KILL is sent by `enforce_deadlines` in under a second, while GO is still blocked.
+- `test_shutdown_returns_from_its_join_while_a_launch_is_blocked_and_the_launch_ends_owned_and_fenced`.
+- `test_the_watchdog_cancels_a_pending_start`.
+- `test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reaches_a_supervised_process`:
+  - each route raises and changes nothing of that session;
+  - the unsupervised sibling still gets its TERM, its KILL and main's shutdown;
+  - no `os.kill`/`os.killpg` and no group listing is made;
+  - the shim's pid is never probed; its token is never asked `may_signal` nor vetoed;
+  - its state entry has no pid.
+
+**Mutation rows** (21, file keys `HSV`, `NSV` and `SLV`, each run against tests/test_supervised_launch.py), named
+"C3-2b-3 B.1 ...", "B.2 ...", "B.3 ...", "B.4 ...", "C3-2b-3 fail closed: ..." and "C3-2b-3 no shim pid in the legacy
+state file". Also:
+- 3 Part 0 rows, and 2 re-anchored Part 0 rows of C3-2b-2;
+- "T stop_all's final save in a finally (re-anchored; again: C3-2b-3)";
+- one row removed (Part 0.d).
+
+The script was not run here; the orchestrator runs it. Hand-applied and caught here:
+- a withdrawn start is never attached;
+- stored first, then accepted;
+- the host's shutdown leaves a supervised process out (the shim's pid was probed by number);
+- Part 0: 0.a (`not committed` alone) and 0.c (unpark whatever `accept` answers), each caught by its own test.
+
+Not written, because they would be equivalent under the layered guards:
+- removing one of two refusals on the same route (`close` → `_end`, `park` → `_stop`, the reading guard and `_reap`'s);
+- the attempt's incarnation check, which every way of replacing a session also covers by withdrawing first (an end
+  withdraws);
+- `stopping=` in the attach, since the shutdown withdraws first.
+
+### Proposed: C3-2b-3b, the three facts and the proof phase (still test-driven only)
+
+C builds on B unchanged:
+1. **A memory-only observation on `ShimChild`.** The CLI's exit as last pumped, the shim's status as last observed,
+   the last proof result. Locked callers get a view that cannot cause a marker read: for example, the session's
+   `child` becomes a narrow view whose `poll()` answers from memory, with `pid` None. The full handle stays reachable
+   only from the proof phase.
+2. **The proof phase**, a fifth step of `_launch_phase`, off the lock. It pumps events, reads `empty()`/`classify`, and
+   calls `shimlaunch.release` for the session's own launch. Under the lock, each result is applied only to the
+   matching incarnation (`s.launch is la`).
+3. **The three facts at every site B now fails closed** (`_reap`, `_went_by_itself` and the rest):
+   - CLI ended, group unproved: drain and settle the turn once; fenced (Part 0.b gives the STOPPING); handle and record
+     kept.
+   - LOST or UNKNOWN: the turn failed once with a stated reason; HELD.
+   - REFUSED: released as never started.
+   - START_UNKNOWN: a run that may have touched the checkout.
+4. Its pins: a CLI that exits while a member survives; the shim killed through its handle mid-turn; refused; START_UNKNOWN;
+   a turn settled once; a blocked proof read never delaying a sibling's KILL.
+5. (Review round 3) N2: emit a failed start's `ended` in the same pass, from the attach's locked section. N4: show
+   a withdrawn pending start as no longer "starting" in the shutdown's final status. N3: pin the `_served` self-stop
+   call with a busy supervised session.
+
+**Then C3-2b-4** (stops and shutdown by command: `request_term`/`request_kill`, PENDING retried, CLOSED classified in
+the proof phase; the post-KILL watch on proof, including parked HANDED_OFF launches), and **C3-2b-5** (the switch, off,
+with the e2e section and the node-death test), as accepted.
+
+### Runs
+
+With AGENT_COMMS_MANAGED=1 in the environment:
+- tests/test_supervised_launch.py alone: 35 passed.
+- The targeted files (supervised launch, shim, journal, restore, static, mutation rows, groupshim, spawn discipline,
+  hostlog, ownership, node, session, hosted, steering, shutdown latch), in parallel: 2902 passed, 3 failed (the three
+  tests in tests/test_hosted_spawn.py that fail under that variable).
+- The full suite, `-n auto --dist worksteal`: 6323 passed, 10 skipped, 8 failed (those three, and the five `wait.sh`
+  tests).
+
+### Review round 1 (Sol on 16679a1: the five choices accepted; R1 and R2 blockers, R3 should; R4 from the mutation run)
+
+**R1. The shutdown decision and the attachment, at one boundary.**
+- **Reading taken:** the ruling's second option, which 16679a1 already had. The attachment reads the decision inside
+  the critical section that stores and accepts (`attach_attempts(stopping=...)` is evaluated under the runner lock,
+  and so is each attempt's withdrawal). The shutdown takes that lock after setting `stopping` and before enumerating,
+  and publishes its decision there by withdrawing every pending start (`signal()`, `stop_all()`).
+- **Why that is sufficient:** both sides commit under the same lock, so one comes wholly before the other. If the
+  attachment comes first, the enumeration sees the attached session. If the shutdown comes first, the attachment finds
+  its attempt withdrawn and gives the launch up.
+- **No product change:** the boundary is now said where it is (`_launch_phase`, `signal`). No lock wait was added, and
+  the steer cutoff is untouched.
+- **Pins** (both PASS on 16679a1 too: I found no interleaving in which an attachment escapes the enumeration, so no
+  failing-first test could be written; a decision for the reviewer if that reading is wrong):
+  - `test_r1_shutdown_between_the_launch_and_its_attachment_refuses_the_attachment`: held after the launch returned
+    and before the attachment. The shutdown's `signal()` runs (it waits for nothing); the launch is never stored or
+    accepted, and ends owned, fenced, released on proof.
+  - `test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_it`: held inside the attachment's
+    critical section, right before `accept()`. `signal()` sets `stopping` at once, then waits for the lock; the launch
+    is accepted (LIVE); `signal()`'s enumeration then sees it and refuses loudly.
+- **Row:** "C3-2b-3 R1 the shutdown publishes its decision under the runner lock before it enumerates".
+
+**R2. Fail closed per supervised session.**
+- What changed is described under "Fails closed until C3-2b-4" above.
+- **Test (failed on 16679a1):** `test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused`. One
+  supervised session is attached and one ordinary session runs in the same runner. The ordinary session's process
+  starts, two turns are written, read and settled, and its close and reap complete; a second supervised session's
+  launch phase runs and attaches; every pass raises once, at its end, naming the supervised session, whose turn is
+  untouched.
+- **Rows:** "C3-2b-3 R2 the pass serves every other session before the refusal"; "C3-2b-3 R2 the runner's pass completes
+  before the refusal".
+
+**R3. Cleanup eligibility before the attempt is dropped.** What changed is described under "Given up" above.
+- **Test (failed on 16679a1):** `test_r3_a_give_up_that_never_finishes_leaves_a_launch_the_sweep_releases_on_proof[never-runs|raises]`.
+  The close never runs (or raises). The launch is ABANDONED, parked and fenced STOPPING, with its writer still open.
+  `sweep_abandoned` finds it and KEEPS it (no proof). The host's sweep closes the writer, and it is released only once
+  the shim has proved its group gone.
+- **Rows:** "C3-2b-3 R3 cleanup eligibility is published before the attempt is dropped"; "C3-2b-3 R3 the sweep completes
+  a give-up whose close never ran". The row "C3-2b-3 B.3 a launch given up has its writer closed" now anchors in
+  `let_go`, with the same text.
+
+**R4. "C3-2b-2 P0.2 a commit that raised with its file left counts as committed": not equivalent.**
+- **The sequence:** after `_settle` left the record and installed HELD, the record file is removed by someone else
+  before the release.
+  - With the fact: the release goes through the proof, which removes the (absent) record and LIFTS the entry.
+  - Without it: `journal.exists` alone says "no record", and the release answers RELEASED with the HELD entry left for
+    good.
+- **Pinned:** `test_r4_a_failed_commits_record_removed_before_its_release_is_still_released_with_its_fence`. It passes
+  with the assignment; with the assignment removed by hand it failed, the entry left behind.
+- **The row is kept**, re-anchored as "C3-2b-2 P0.2 a commit that raised with its file left counts as committed
+  (re-anchored: C3-2b-3 R4, pinned)", with a comment at the assignment.
+
+**Also re-anchored:** "C3-2b-3 B.2 the launch runs with the runner lock let go (re-anchored: review round 1)", because
+the R1 comment changed its text.
+
+**Hand-applied and caught:** the R2 host row, the R3 publication row, and R4's row (each failed its own test, with
+the outcome assertion).
+
+**Runs** (AGENT_COMMS_MANAGED=1):
+- the targeted files, in parallel: 2913 passed, 3 failed (the three tests in tests/test_hosted_spawn.py that fail under
+  that variable);
+- the full suite, `-n auto --dist worksteal`: 6334 passed, 10 skipped, 8 failed (those three and the five `wait.sh`
+  tests).
+
+### Review round 2 (Sol on 9060d88: APPROVED; R1 withdrawn; one should, R5)
+
+- **R1 is withdrawn by the reviewer.** The reading above is confirmed: one runner-lock boundary, either attached and
+  then enumerated, or withdrawn and then refused. R2 is resolved. R4 is confirmed (`committed` kept; no second
+  fence-removal rule).
+- **R5 [should]. Abandonment is published per attempt, before anything else can raise.** Before: `attach_attempts`
+  dropped each DONE attempt in its loop, but abandoned the rejected launches in a second loop after it. So an
+  exception while handling a later attempt (its `_end`, its attachment's bookkeeping) left an earlier rejected launch
+  HANDED_OFF: parked, but invisible to the abandoned-only sweep. Now each attempt's handling is wrapped in a
+  `try`/`finally`.
+  - The `finally` decides from the registry: a started launch that is NOT stored on its session as an accepted, LIVE
+    one is un-stored if need be, made ABANDONED (parked, fenced STOPPING, memory only), and added to the returned list
+    for the off-lock close.
+  - It does this for that attempt in the step that dropped it, whatever its own handling raised. So no started,
+    un-attached launch is ever off `_attempts` without being ABANDONED.
+  - An accepted (LIVE) launch is never abandoned, also when `_started`'s bookkeeping raised after `accept`.
+  - An exception still propagates (loud). The attempts not yet handled stay DONE in `_attempts` for the next call, and
+    a launch abandoned before the raise has its close completed by the next `sweep`.
+- **Test** (both cases failed on 9060d88, the first launch left `handed_off`):
+  `test_r5_abandonment_is_published_per_attempt_before_a_later_one_can_raise[raises-in-its-end|started-and-raises-in-its-attach]`.
+  Two DONE attempts in one call: the first a started launch withdrawn after GO; the second either a failed start whose
+  `_end` raises, or a started launch whose attachment raises after storing it. Every rejected launch is ABANDONED,
+  parked and fenced, with the second un-stored. `sweep_abandoned` finds them and KEEPS them while their shims run, and
+  they are released only on proof.
+- **Rows:**
+  - "C3-2b-3 R5 abandonment is published for each attempt even when its handling raises" (the `finally` made a
+    fall-through). Hand-applied and caught by the `started-and-raises-in-its-attach` case. The other case pins the
+    per-attempt publication itself, the defect on 9060d88.
+  - "C3-2b-3 R3 cleanup eligibility is published before the attempt is dropped (re-anchored: R5)".
+  - "C3-2b-3 B.3 a withdrawn start is never attached" still matches exactly once: its text is now indented one level
+    deeper and still contained.
+
+### Review round 3 (PR #129: Sol APPROVED e617e0e; the independent review said "OK to merge", with two shoulds and four nits; the gate's serial run failed once)
+
+**G1. The serial-suite failure was a thread an earlier test leaked, not a supervised route.**
+- **What happened.** `test_every_unfinished_route_fails_closed_...` recorded one `os.kill(22309, 0)` through its
+  process-wide patch of `os.kill`.
+- **The cause.** tests/test_interactive_wake.py's `test_board_wait_leaves_when_claude_is_gone` started
+  `waiter._watch({"CLAUDE_PID": str(os.getpid())}, ...)`: a daemon thread watching the pytest process's OWN pid.
+  That pid never goes, so the thread never ended, and it called `waiter._alive` (`os.kill(pid, 0)`) every
+  `WATCH_SECONDS` for the rest of the serial run. The file sorts before test_supervised_launch.py.
+- **Reproduced:** with that leak rebuilt in a temporary test run first (not committed), the new exact pin passes and
+  prints the calls it allowed: `Thread-1 (loop)`, `(<pytest pid>, 0)`, frames `waiter.py:140 → 135 → 122`. The
+  recorded call has exactly that shape.
+- **Ruled out by reading.** Every route the test drives refuses before any probe for the supervised session:
+  `tick`, `close`, `alive`, `unproved`, `park`, `signal`, `kill`, `stop_all`. The host is built with the test's own
+  `probe`, `group_alive` and `signal_group`, and its `group_absent` is derived from that `group_alive`. Nothing
+  calls `dispatch.probe_process`, `waiter._alive`, `ShimChild._kill_shim` or `abandon_before_go` there.
+- **The leak, fixed** in that test's own body: its live "Claude" is now a child of the test, killed and reaped
+  through its handle in a `finally`, and the test asserts the watcher's thread then ends.
+- **The pin, made exact.** It fails if:
+  - the test's own thread (which drives every route) makes any `os.kill`/`os.killpg` or group listing;
+  - ANY thread signals or probes one of the supervised process's numbers: the shim's pid from its handle and
+    journal record, the CLI's pid and process group from its STARTED event, and their negatives;
+  - the host's group probe or its group signaller is asked about those numbers;
+  - the supervised token is asked `may_signal` or vetoed.
+
+  A call from another thread about another pid is printed, not failed. Every recorded call keeps its thread name and
+  a short stack (file:line only), printed on failure.
+- **Rows resting on this test:** "C3-2b-3 fail closed: the host's shutdown leaves a supervised process out" (applied
+  by hand: caught, the shim's pid probed by the host, its caller printed); "C3-2b-3 fail closed: the shutdown TERM
+  never reaches a supervised process" (applied by hand: caught); "C3-2b-3 fail closed: the shutdown KILL serves the
+  siblings first" and "C3-2b-3 no shim pid in the legacy state file" (their assertions are unchanged).
+
+**S1. The process's binding is the reserve-time one.** `_Attempt.bind` is taken at the reserve, the binding its
+environment carries. The attach records it as `proc_bind` (`_started(..., proc_bind)`; main's `_spawn` passes the
+session's binding, unchanged), so main's `unbound` sees a re-grant or a revoke made in between.
+- Test: `test_s1_a_binding_changed_between_the_reserve_and_the_attach_makes_the_process_unbound[re-granted|revoked]`.
+- Row: "C3-2b-3 S1 the process's binding is the reserve-time one".
+
+**S2. The start gate, again at the GO boundary and at the attach.**
+- **What `may_start` takes** (`SessionRunner._may_start`): the clock, `latched_at`, and at the deadline only
+  `latch_lock`, a plain lock held for one assignment. No I/O, and no lock held across I/O.
+- **The GO boundary.** `_Attempt.proceed` asks the gate BEFORE it takes the attempt's lock, so the two locks never
+  nest. Answered False (or raising): withdrawn ("self-stop"), no byte of GO, outcome WITHDRAWN.
+- **The attach.** `attach_attempts`' re-check (`valid`) asks it too: a launch whose GO went before the deadline but
+  is attached after it is given up. One consequence: a failed start found past the gate no longer ends its session;
+  its message waits, as main's gate makes it wait.
+- Test: `test_s2_past_the_start_gate_nothing_is_started_or_attached[at-the-go-boundary|at-the-attach]`.
+- Rows: "C3-2b-3 S2 the GO boundary asks the start gate"; "C3-2b-3 S2 nothing is attached past the start gate".
+
+**N1.** `pass_once` keeps an ordinary exception from the launch phase until after the pass's reports, then raises
+it; a `SupervisedRouteUnfinished` joins `_refused`, as before. Without the seam the launch phase does nothing.
+- Test: `test_n1_a_launch_phase_that_raises_waits_for_the_passs_reports`: an ordinary session's message is
+  "delivered" at the hub after the very pass whose launch phase raised.
+- Row: "C3-2b-3 N1 the launch phase's exception waits for the pass's reports".
+
+**N3.** The pass's self-stop call goes through `_served`. It cannot be reached now (a supervised session is never
+written to, so never busy). It is pinned statically by
+`test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_the_pass`; **C3-2b-3b must pin it with a
+busy supervised session.**
+- Row: "C3-2b-3 N3 the pass's self-stop call keeps a refusal for the end of the pass".
+
+**Re-anchored:** "C3-2b-3 B.3 a withdrawn start is never attached (re-anchored: review round 3)"; "C3-2b-3 B.4 the start
+time is the shim's, from its record (re-anchored: review round 3)".
+
+**Failing first.** The S1 and S2 code was changed before their tests were written. Each new test (S1 ×2, S2 ×2,
+N1) was then shown to FAIL with its fix reverted by hand, which is that row's mutant; all five failed.
+
+**Deferred to C3-2b-3b (added to what it must add):**
+- **N2.** A failed start's `ended` event is emitted one pass late: the attach's locked section does not emit the
+  outbox.
+- **N4.** A withdrawn pending start still shows as "starting" in the shutdown's final status.
+
+**Runs** (AGENT_COMMS_MANAGED=1):
+- The targeted files, in parallel: 2552 passed, 1 failed (a `wait.sh` test).
+- The whole suite, SERIALLY, in two single-process chunks (the 10-minute foreground limit does not fit one 14-minute
+  process). The chunks are `tests/test_[a-h]*.py` and `tests/test_[i-z]*.py`; the second runs test_interactive_wake.py
+  before test_supervised_launch.py, as the failing order did.
+  - `[i-z]`: 3143 passed, 5 failed (the `wait.sh` tests).
+  - `[a-h]`: 3205 passed, 10 skipped, 3 failed (the three tests/test_hosted_spawn.py tests).
+  - In all, 6348 passed, 10 skipped, the known 8 failed.

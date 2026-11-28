@@ -11,15 +11,18 @@
    handle (`shimchild`) or the launch helpers (`shimlaunch`) but those two (the helpers import the handle); `groupshim`
    is imported only by the handle; the journal (`shimjournal`) only by `node.py` and the helpers; and `node.py` uses
    nothing of the journal but its start-up `restore`. So the journal is always empty in production, and a node behaves
-   exactly as before."""
+   exactly as before.
+   (Ownership C3-2b-3) The session host now imports the helpers and the handle, for its two-phase supervised start;
+   it reaches them only through its TEST-ONLY seam (`SessionHost(supervision=...)`), which no code under agent_comms/
+   passes and no config key selects (tests/test_supervised_launch.py pins both). Nothing else may import them."""
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "agent_comms"
-GUARDED = {"shimchild": {"shimlaunch.py"}, "shimlaunch": set(), "groupshim": {"shimchild.py"},
-           "shimjournal": {"node.py", "shimlaunch.py"}}
+GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py"},
+           "groupshim": {"shimchild.py"}, "shimjournal": {"node.py", "shimlaunch.py"}}
 
 
 def _modules():
@@ -126,8 +129,8 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
                 found.append((rel, line, mod))
     assert found == [], found
     importers = {mod: {rel for rel, src in _modules() if any(m == mod for m, _ in _imports(src))} for mod in GUARDED}
-    assert importers == {"shimchild": {"shimlaunch.py"}, "shimlaunch": set(), "groupshim": {"shimchild.py"},
-                         "shimjournal": {"node.py", "shimlaunch.py"}}, importers
+    assert importers == {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py"},
+                         "groupshim": {"shimchild.py"}, "shimjournal": {"node.py", "shimlaunch.py"}}, importers
 
 
 def test_node_uses_nothing_of_the_journal_but_its_restore():

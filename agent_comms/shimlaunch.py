@@ -3,9 +3,10 @@
 closed). DESIGN_NOTES "Ownership C3-2b-1: the journal, restore-and-reserve, and the launch helpers (nothing can start
 a shim yet)" and its "review round 1" have the crash windows, the launch states and the results as tables.
 
-UNREACHABLE in this PR: no config path, spawn site, session host, runner, provider or node path imports or calls this
-module (tests/test_shim_static.py pins it). The next PR makes a supervised spawn reachable, behind a switch, with the
-complete stop, shutdown, release and recovery-fence paths.
+UNREACHABLE from production: (C3-2b-3) the session host imports it for its two-phase supervised start, reached only
+through its TEST-ONLY seam (`SessionHost(supervision=...)`), which no code under agent_comms/ passes and no config key
+selects (tests/test_shim_static.py and tests/test_supervised_launch.py pin both). The switch comes with C3-2b-5, once
+the stop, shutdown and release paths (C3-2b-4) are complete.
 
 Locks and I/O (a rule the wiring is bound by). Every helper here is called WITHOUT any host lock held. `launch` commits
 the journal (two full syncs, three the first time) and writes GO, and `release` reads the marker
@@ -32,6 +33,8 @@ STARTED = "started"                         # GO confirmed whole; the entry stil
 NOT_ADMITTED = "not_admitted"               # the checkout was fenced (or admission closed) at the first look: nothing
 REFUSED_AFTER_COMMIT = "refused_after_commit"   # fenced at the admission after the commit: no GO; record + HELD: (b)
 GO_FAILED = "go_failed"                     # GO failed or is ambiguous: record + entry (STOPPING) retained: (b)
+WITHDRAWN = "withdrawn"                     # (C3-2b-3) the receiver withdrew the start before GO (`proceed`): no GO;
+#                                             record + HELD, the writer closed (never started): (b)
 FAILED = "failed"                           # raised (an interrupt included): (a) or (b), as `launch` says; `error`
 # `release` results
 RELEASED = "released"                       # THIS call removed the record and lifted the entry (exactly one call does)
@@ -100,8 +103,9 @@ class Launch:
         its NORMAL stop and shutdown paths, as any LIVE group (the exception is usually the node's own shutdown); False,
         it is fenced (HELD), and is stopped and released on its proof like a launch whose `accept` answered False.
 
-        (C3-2b-2, Part 0.1) A STARTED launch stays parked in its `Owners` from `launch`'s return until here: `accept`
-        unparks it whatever it answers (True, False, or raised), since the receiver stored it before calling.
+        (C3-2b-2, Part 0.1; C3-2b-3, Part 0.c) A STARTED launch stays parked in its `Owners` from `launch`'s return
+        until `accept` answers TRUE, which unparks it (the receiver stored it before calling, and owns it now). A
+        refused `accept`, or one that raised, leaves it parked for its proof: `release` unparks it.
 
         `pause(step, launch)`: TEST-ONLY, at "accepting" (before `confirm_live`) and "accepted" (its result
         recorded)."""
@@ -112,13 +116,12 @@ class Launch:
                 _pause(pause, "accepting", self)
                 done = groups.confirm_live(self.token)
                 _pause(pause, "accepted", self)
-                return done
             except BaseException:
                 groups.hold_if_provisional(self.token)
                 raise
-            finally:
-                if self.owners is not None:
-                    self.owners.unpark(self)    # (Part 0.1: the receiver, which stored it first, owns it now)
+            if done is True and self.owners is not None:
+                self.owners.unpark(self)        # (Part 0.c: accepted only; else parked until its proof's release)
+            return done
 
     def is_live(self, groups: node_groups.Groups) -> bool:
         """(Review round 3, R7) Whether this launch's entry is LIVE in the registry (a query under its lock): what the
@@ -169,7 +172,8 @@ def _pause(pause: Callable[[str, Launch], None] | None, step: str, out: Launch) 
 def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, marker_dir: str, cwd: str,
            argv: list[str], env: dict[str, str], kill_grace: float, log: str, stderr_log: str, piped: bool = True,
            python: str | None = None, go_timeout: float = 5.0, start_of: Callable[[int], Any] = process_start,
-           test_gate: str | None = None, pause: Callable[[str, Launch], None] | None = None) -> Launch:
+           test_gate: str | None = None, pause: Callable[[str, Launch], None] | None = None,
+           proceed: Callable[[Launch], bool] | None = None) -> Launch:
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
     1. A first look (`groups.blocked`): a fenced checkout (or closed admission) gets NOT_ADMITTED, nothing done.
@@ -200,6 +204,13 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
     concurrent `release` (a sweep over `owners`) finds it and does nothing (R6). (One stated limit: a shim that does
     not exit even after its SIGKILL within the bound stays parked, unreaped; no GO was ever attempted for it, so no
     CLI exists.)
+
+    `proceed(launch)` (C3-2b-3, the receiver's GO boundary): asked once, right before GO is written, after the
+    admission. False (the receiver withdrew the start: a close, a cancel, a shutdown, the watchdog): no byte of GO is
+    written, the entry is made HELD, the writer closed (the shim publishes its never-started proof), and the launch is
+    returned WITHDRAWN, ABANDONED and parked, (b): the sweep releases it on that proof. True: GO is written, and from
+    then on the receiver can only give the result up (`abandon`), never stop GO. The receiver records the launch
+    there, so it has it from that moment whatever follows.
 
     `pause(step, launch)`: TEST-ONLY (the node never passes it), at "started", "committed", "admitted", "go", "went"
     and "handed"."""
@@ -236,6 +247,13 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
             return out
         _pause(pause, "admitted", out)
         _pause(pause, "go", out)
+        if proceed is not None and not proceed(out):
+            # (C3-2b-3, B.3) the start was withdrawn before GO: nothing is started; fenced and owned until the proof
+            groups.restore_held(out.token, [k], cwd)
+            out.handle.close_commands()
+            out.outcome = WITHDRAWN
+            _move(out, Launch.ABANDONED, (Launch.ACTIVE,))
+            return out
         try:
             out.handle.go(argv, cwd=cwd, env=env, kill_grace=kill_grace, timeout=go_timeout)
         except Exception as e:
@@ -260,8 +278,10 @@ def _unwind(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
             e: BaseException) -> None:
     """`launch`'s one handler: settle the launch in state (a) or (b) (see `launch`), then the caller raises. The
     launch stays ACTIVE (no sweep acts on it) while it is settled, and becomes ABANDONED (eligible for cleanup) after,
-    even if this is cut short (R6): it never reached its receiver, so a HANDED_OFF one becomes ABANDONED too."""
-    owners.park(out)        # (again: an interrupt may have come after `launch` unparked it)
+    even if this is cut short (R6): it never reached its receiver, so a HANDED_OFF one becomes ABANDONED too. (C3-2b-3,
+    Part 0.d) It is still parked here: `launch` parks it before its shim can exist and never unparks it before it
+    returns (Part 0.1); a concurrent `release` answers KEPT for an ACTIVE launch, the sweep SKIPS a HANDED_OFF one,
+    and only its receiver, which does not have it yet, calls `accept`. So no re-park is needed."""
     out.outcome, out.error = FAILED, e
     try:
         _settle(groups, journal, owners, out, step)
@@ -280,7 +300,10 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
     # (b): a record is (or may be) durable. FIRST the fence (in memory, under the registry lock: an existing entry,
     # PROVISIONAL, LIVE or STOPPING, becomes HELD; with none, one is installed), THEN the writer closed (the shim
     # cleans up on EOF: never started, or its CLI stopped); the owner stays parked for the proof (`release`)
-    out.committed = True    # (Part 0.2: a record is, or may be, at its path: `release` takes the record's path)
+    # (Part 0.2: a record is, or may be, at its path: `release` takes the record's path.) Not equivalent to `release`'s
+    # `journal.exists` (C3-2b-3 review round 1, R4): if the file is gone by the release (removed by someone else),
+    # only this fact sends the release through the proof, which lifts the HELD entry installed below
+    out.committed = True
     groups.restore_held(out.token, [out.key], out.cwd)
     if handle is not None:
         handle.close_commands()
@@ -304,11 +327,13 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
     FIRST (`journal.remove`, inside the proof: a removal that fails is no proof, and the caller asks again), THEN the
     in-memory reservation is lifted. `lost()`, an UNKNOWN shim status, or no evidence yet (the shim still running, a
     member of its group still alive): nothing is released, the registry entry is HELD (fenced, proof-only), and the
-    caller keeps asking. (C3-2b-2, Part 0.3) While the shim still RUNS there can be no evidence: KEPT, and the
-    registry is not touched at all (a healthy LIVE group is never fenced here). A launch that never committed
-    (`committed` False, Part 0.2: NOT_ADMITTED, or one that failed before its commit created anything, whose
-    abandoned shim was not yet reaped) is released once its shim, if any, is reaped by its handle: no record is
-    removed and no registry entry is touched. The released owner is unparked.
+    caller keeps asking. (C3-2b-2, Part 0.3) While the shim still RUNS there can be no evidence: KEPT, and a CLI
+    still running is left exactly as it is (a healthy LIVE group is never fenced here); (C3-2b-3, Part 0.b) a CLI
+    that has ended while its shim runs (a member of its group alive) is marked STOPPING, fenced as on main. A launch
+    that never committed (`committed` False AND nothing at its record's path, Part 0.2 and C3-2b-3 Part 0.a:
+    NOT_ADMITTED, or one that failed before its commit created anything, whose abandoned shim was not yet reaped) is
+    released once its shim, if any, is reaped by its handle: no record is removed and no registry entry is touched.
+    The released owner is unparked.
 
     `pause(step, launch)`: TEST-ONLY, at "record-removed" (the record gone, the reservation still installed)."""
     with hostlog.BOUNDARY, launch.state_lock:
@@ -317,9 +342,11 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
         if launch.lifecycle == Launch.ACTIVE:
             return KEPT
         handle = launch.handle
-        if not launch.committed:
-            # (Part 0.2) No record was ever made durable (nothing was committed, and nothing a failed commit left):
-            # there is no record to remove and no entry was ever installed; released once its shim, if any, is reaped
+        if not launch.committed and not journal.exists(launch.launch_id):
+            # (Part 0.2; C3-2b-3, Part 0.a) No record was ever made durable: nothing was committed (`committed`) AND
+            # nothing is at the record's path (one lstat: a commit that left its file and was cut before `committed`
+            # was set takes the record's path below). No record to remove and no entry was ever installed; released
+            # once its shim, if any, is reaped
             if handle is not None and handle.shim_poll() is None:
                 return KEPT
             launch.lifecycle = Launch.RELEASED
@@ -327,9 +354,12 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
             return RELEASED
         if handle is not None and handle.shim_poll() is None:
             # (C3-2b-2, Part 0.3) The shim runs: no evidence can exist (both `empty()` and `refused()` need its own
-            # terminal status), so nothing is asked of the release rule, and the registry is NOT touched: a healthy
-            # LIVE group is never fenced or made HELD here. (Whoever must fence a checkout whose CLI ended while its
-            # group is unproved does it itself: the session host's reap.)
+            # terminal status), so nothing is asked of the release rule, and the registry is never made HELD here: a
+            # healthy LIVE group is left exactly as it is. (C3-2b-3, Part 0.b) But a CLI that has ENDED (its
+            # LEADER_EXIT already pumped by `shim_poll`: no extra I/O) while its group is unproved is fenced as main
+            # fences a leader that went leaving members: the entry is marked STOPPING (a HELD one stays HELD).
+            if handle.leader_code is not None:
+                groups.stopping(launch.token)
             return KEPT
 
         def proof() -> bool:
@@ -358,6 +388,42 @@ def release_if_abandoned(groups: node_groups.Groups, journal: Journal, owners: O
         if launch.lifecycle == Launch.ABANDONED:
             return release(groups, journal, owners, launch, pause=pause)
         return ALREADY_RELEASED if launch.lifecycle == Launch.RELEASED else SKIPPED
+
+
+def abandon(groups: node_groups.Groups, launch: Launch) -> bool:
+    """(C3-2b-3) The receiver gives up a STARTED launch it will never keep: it was withdrawn after GO went (a close, a
+    cancel, a shutdown or the watchdog came while GO was in flight, or before the receiver could store it), or its
+    `accept()` was refused, or raised before the LIVE commit. Under the launch's own lock (and the registry's, briefly),
+    a HANDED_OFF launch whose
+    entry is not LIVE: its entry is marked STOPPING (fenced; a HELD one stays HELD), it becomes ABANDONED and stays
+    parked in its `Owners` (parked again if need be), so `sweep_abandoned` takes it. MEMORY ONLY (review round 1, R3):
+    the receiver calls it in the same critical section in which it lets go of its own record of the start (the
+    session host: under its runner lock), so cleanup eligibility is published before that record goes; the writer's
+    close is `let_go`, off that lock. False, nothing changed, for any other launch (an accepted, LIVE one is stopped by
+    its receiver's normal paths)."""
+    with hostlog.BOUNDARY, launch.state_lock:
+        if launch.lifecycle != Launch.HANDED_OFF or groups.state(launch.token) == node_groups.Groups.LIVE:
+            return False
+        try:
+            groups.stopping(launch.token)
+        finally:
+            launch.lifecycle = Launch.ABANDONED
+            if launch.owners is not None:
+                launch.owners.park(launch)
+    return True
+
+
+def let_go(launch: Launch) -> None:
+    """(C3-2b-3, review round 1, R3) Close an ABANDONED launch's writer, which the shim takes as the node letting go:
+    TERM, KILL after the grace, repeated, then the proof. Idempotent (a writer closed already is left as it is), never
+    raises. Off every host lock. Every ABANDONED launch's writer is closed (or is to be: `launch` closes its own on
+    each ABANDONED exit), so the host's sweep may call this for every parked ABANDONED launch before it sweeps: a
+    give-up whose close never ran is completed there."""
+    try:
+        if launch.handle is not None:
+            launch.handle.close_commands()
+    except Exception:
+        pass        # (the pipe is gone already: the shim has had its EOF, or has exited)
 
 
 def sweep_abandoned(groups: node_groups.Groups, journal: Journal, owners: Owners) -> dict[str, str]:

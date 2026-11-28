@@ -557,13 +557,20 @@ def test_board_wait_leaves_when_claude_is_gone():
     import threading
     left = threading.Event()
     waiter.WATCH_SECONDS, old = 0.05, waiter.WATCH_SECONDS
+    # (C3-2b-3, review round 3, G1) The live "Claude" is a child of this test, ended (and reaped) through its own
+    # handle in the `finally`, so the watcher's thread ends with the test: it watched this pytest process's own pid
+    # before, so it never ended, and probed that pid (`os.kill(pid, 0)`) for the rest of the run
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    alive = threading.Event()
     try:
         waiter._watch({"CLAUDE_PID": str(gone.pid)}, left.set)
         assert left.wait(2), "the Claude Code process that ran the hook has exited"
-        alive = threading.Event()
-        waiter._watch({"CLAUDE_PID": str(os.getpid())}, alive.set)
+        waiter._watch({"CLAUDE_PID": str(live.pid)}, alive.set)
         assert not alive.wait(0.3)
     finally:
+        live.kill()
+        live.wait(10)
+        assert alive.wait(5), "the watcher's thread ended with its Claude"
         waiter.WATCH_SECONDS = old
 
 
