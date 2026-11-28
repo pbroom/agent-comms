@@ -716,3 +716,53 @@ def test_r3_a_give_up_that_never_finishes_leaves_a_launch_the_sweep_releases_on_
     assert wait_for(lambda: (host.sweep(), hsup.owners.parked() == [])[1]), la.lifecycle
     assert la.handle.shim_poll() == groupshim.EXIT_EMPTY, "released only on its proof"
     assert hsup.ids() == [] and host.groups.entries == {}
+
+
+@pytest.mark.parametrize("second", ["raises-in-its-end", "started-and-raises-in-its-attach"])
+def test_r5_abandonment_is_published_per_attempt_before_a_later_one_can_raise(hsup, monkeypatch, tmp_path, second):
+    """R5: two DONE attempts in ONE `attach_attempts` call. The first is a started launch whose start was withdrawn
+    (its session closed after GO). The second raises while it is handled: a failed start whose `_end` raises, or a
+    started launch whose attachment raises after storing it (before `accept`). The call raises; still the first launch
+    is ABANDONED, parked and fenced, and so is the second when it was a started, rejected launch (un-stored): each
+    published in the step that dropped its attempt. The abandoned-only sweep finds them (KEPT while their shims run),
+    and they are released only on their proof (the host's sweep closes their writers first)."""
+    host = hsup.host
+    other = tmp_path / "other-checkout"         # (its own checkout: a PROVISIONAL entry fences its own)
+    other.mkdir()
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, "hello", message_id="1")
+    host.send(SIB, "hello", message_id="1")
+    host.tick()
+    first, sec = host.reserved_attempts()
+    assert (first.session_id, sec.session_id) == (SID, SIB)
+    host.run_attempt(first)
+    host.close(SID)                             # (the first: withdrawn after GO)
+    if second == "raises-in-its-end":
+        monkeypatch.setattr(shimlaunch, "launch", lambda **kw: 1 / 0)
+        host.run_attempt(sec)                   # (the launch raised: a failed start, nothing of it started)
+        monkeypatch.undo()
+        assert sec.error is not None and sec.launch is None
+        monkeypatch.setattr(host, "_end", lambda *a, **k: 1 / 0)
+    else:
+        host.run_attempt(sec)
+        assert sec.launch.outcome == shimlaunch.STARTED
+
+        def attach(s, la, now):
+            s.launch, s.child, s.group_token, s.group_key = la, la.handle, la.token, la.key
+            raise RuntimeError("injected: the attachment's bookkeeping raised")
+        monkeypatch.setattr(host, "_attach", attach)
+    with pytest.raises((ZeroDivisionError, RuntimeError)):
+        host.attach_attempts()
+    monkeypatch.undo()
+    rejected = [first.launch] + ([sec.launch] if second != "raises-in-its-end" else [])
+    for la in rejected:
+        assert la.lifecycle == shimlaunch.Launch.ABANDONED and la in hsup.owners.parked(), la.lifecycle
+        assert host.groups.state(la.token) == STOPPING and host.groups.blocked(la.cwd)
+    assert first not in host._attempts and sec not in host._attempts
+    s2 = host.sessions[SIB]
+    assert s2.child is None and s2.launch is None, "a rejected launch is never left stored"
+    found = shimlaunch.sweep_abandoned(host.groups, hsup.journal, hsup.owners)
+    assert all(found.get(la.launch_id) == shimlaunch.KEPT for la in rejected), found
+    assert wait_for(lambda: (host.sweep(), hsup.owners.parked() == [])[1])
+    assert all(la.handle.shim_poll() == groupshim.EXIT_EMPTY for la in rejected), "released only on proof"
+    assert hsup.ids() == [] and host.groups.entries == {}

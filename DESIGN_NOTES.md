@@ -21197,3 +21197,35 @@ the outcome assertion).
   that variable);
 - the full suite, `-n auto --dist worksteal`: 6334 passed, 10 skipped, 8 failed (those three and the five `wait.sh`
   tests).
+
+### Review round 2 (Sol on 9060d88: APPROVED; R1 withdrawn; one should, R5)
+
+- **R1 is withdrawn by the reviewer.** The reading above is confirmed: one runner-lock boundary, either attached and
+  then enumerated, or withdrawn and then refused. R2 is resolved. R4 is confirmed (`committed` kept; no second
+  fence-removal rule).
+- **R5 [should]. Abandonment is published per attempt, before anything else can raise.** Before: `attach_attempts`
+  dropped each DONE attempt in its loop, but abandoned the rejected launches in a second loop after it. So an
+  exception while handling a later attempt (its `_end`, its attachment's bookkeeping) left an earlier rejected launch
+  HANDED_OFF: parked, but invisible to the abandoned-only sweep. Now each attempt's handling is wrapped in a
+  `try`/`finally`.
+  - The `finally` decides from the registry: a started launch that is NOT stored on its session as an accepted, LIVE
+    one is un-stored if need be, made ABANDONED (parked, fenced STOPPING, memory only), and added to the returned list
+    for the off-lock close.
+  - It does this for that attempt in the step that dropped it, whatever its own handling raised. So no started,
+    un-attached launch is ever off `_attempts` without being ABANDONED.
+  - An accepted (LIVE) launch is never abandoned, also when `_started`'s bookkeeping raised after `accept`.
+  - An exception still propagates (loud). The attempts not yet handled stay DONE in `_attempts` for the next call, and
+    a launch abandoned before the raise has its close completed by the next `sweep`.
+- **Test** (both cases failed on 9060d88, the first launch left `handed_off`):
+  `test_r5_abandonment_is_published_per_attempt_before_a_later_one_can_raise[raises-in-its-end|started-and-raises-in-its-attach]`.
+  Two DONE attempts in one call: the first a started launch withdrawn after GO; the second either a failed start whose
+  `_end` raises, or a started launch whose attachment raises after storing it. Every rejected launch is ABANDONED,
+  parked and fenced, with the second un-stored. `sweep_abandoned` finds them and KEEPS them while their shims run, and
+  they are released only on proof.
+- **Rows:**
+  - "C3-2b-3 R5 abandonment is published for each attempt even when its handling raises" (the `finally` made a
+    fall-through). Hand-applied and caught by the `started-and-raises-in-its-attach` case. The other case pins the
+    per-attempt publication itself, the defect on 9060d88.
+  - "C3-2b-3 R3 cleanup eligibility is published before the attempt is dropped (re-anchored: R5)".
+  - "C3-2b-3 B.3 a withdrawn start is never attached" still matches exactly once: its text is now indented one level
+    deeper and still contained.

@@ -3168,29 +3168,37 @@ class SessionHost:
         give_up: list = []
         now = self.clock()
         for a in [x for x in self._attempts if x.state == _Attempt.DONE]:
-            self._attempts.remove(a)
-            s = self.sessions.get(a.session_id)
-            mine = s is not None and s.gen == a.gen and s.attempt is a
-            if mine:
-                s.attempt = None
             la = a.launch
             started = la is not None and la.outcome == shimlaunch.STARTED
-            valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended)
-            if started and valid:
-                if not self._attach(s, la, now):
+            s = None
+            try:
+                self._attempts.remove(a)
+                s = self.sessions.get(a.session_id)
+                mine = s is not None and s.gen == a.gen and s.attempt is a
+                if mine:
+                    s.attempt = None
+                valid = (mine and not stopping and a.withdrawn() is None and s.child is None and not s.ended)
+                if started and valid:
+                    self._attach(s, la, now)    # (kept or not: decided in the `finally`, from the registry)
+                elif not started and valid and (
+                        a.error is not None or (la is not None and la.outcome == shimlaunch.GO_FAILED)):
+                    e = a.error if a.error is not None else la.error
+                    log.warning("could not start session %s: %s", s.session_id, hostlog.facts(e))
+                    self._end(s, f"could not start: {type(e).__name__}: {e}", now, self._outbox)
+            finally:
+                # (Review rounds 1 and 2, R3 and R5) Cleanup eligibility is PUBLISHED for THIS attempt here, in the
+                # step that dropped it, whatever its handling raised: a started launch that is not stored on its
+                # session as an accepted, LIVE one (withdrawn, refused at acceptance, or its attachment raised) is
+                # un-stored if need be and made ABANDONED, parked, fenced STOPPING (memory only: the launch's own lock
+                # and the registry's, briefly). So no started, un-attached launch is ever off `_attempts` and not
+                # ABANDONED. An accepted one is never abandoned. If the off-lock close (`give_up`) never runs or
+                # raises, the sweep finds the launch, completes the close (`sweep`) and releases it on its proof.
+                if started and not (s is not None and s.launch is la
+                                    and self.groups.state(la.token) == node_groups.Groups.LIVE):
+                    if s is not None and s.launch is la:
+                        s.launch = s.child = s.group_token = s.group_key = None
+                    shimlaunch.abandon(self.groups, la)
                     give_up.append(la)
-            elif started:
-                give_up.append(la)      # (GO went, but the start was withdrawn: never attached, never accepted)
-            elif valid and (a.error is not None or (la is not None and la.outcome == shimlaunch.GO_FAILED)):
-                e = a.error if a.error is not None else la.error
-                log.warning("could not start session %s: %s", s.session_id, hostlog.facts(e))
-                self._end(s, f"could not start: {type(e).__name__}: {e}", now, self._outbox)
-        for la in give_up:
-            # (Review round 1, R3) cleanup eligibility is PUBLISHED here, in the critical section that dropped the
-            # attempt, before anything off the lock: ABANDONED, parked, fenced STOPPING (memory only: the launch's own
-            # lock and the registry's, briefly). If the off-lock close (`give_up`) never runs or raises, the sweep
-            # still finds the launch, completes the close (`sweep`) and releases it on its proof.
-            shimlaunch.abandon(self.groups, la)
         return give_up
 
     def _attach(self, s: Session, la: Any, now: float) -> bool:
