@@ -21313,3 +21313,156 @@ N1) was then shown to FAIL with its fix reverted by hand, which is that row's mu
   - `[i-z]`: 3143 passed, 5 failed (the `wait.sh` tests).
   - `[a-h]`: 3205 passed, 10 skipped, 3 failed (the three tests/test_hosted_spawn.py tests).
   - In all, 6348 passed, 10 skipped, the known 8 failed.
+
+## Ownership C3-2b-3b: the three facts and the off-lock proof phase (test-driven only)
+
+A supervised hosted session can now take turns and end. It is still reachable only through the session host's
+test-only seam (`SessionHost(supervision=...)`): no code under agent_comms/ passes it, and no config key selects it
+(tests/test_supervised_launch.py's static pins, and `test_9_the_view_is_reachable_only_through_the_seam`).
+
+### Part 0 (the leftovers of #129)
+
+- **a.** A refused or not-LIVE acceptance never reaches `_started`. This is pinned in
+  `test_accept_refused_or_raising`: no `_started` call, no transcript file, no saved entry. With it, the two missed
+  rows "C3-2b-3 B.4 a refused accept is stopping, never kept" and "C3-2b-3 B.4 an accept that raised asks is_live" are
+  caught again (applied by hand).
+- **b.** `_Attempt.proceed` says what is serialized:
+  - GO's authorization uses the gate's SAMPLE, which can age;
+  - a withdrawal is serialized at the attempt's lock;
+  - the attach asks the gate again;
+  - a failed start found past the cutoff leaves its message queued.
+- **c.** `test_board_wait_leaves_when_claude_is_gone` sets `WATCH_SECONDS` through `monkeypatch`. It is restored
+  before the test's asserts.
+- **d.** The fail-closed pin no longer clears its recorders after the attach, so the launch and the attach are
+  covered too.
+- **e.** N2: the launch phase hands the outbox to the runner's one handoff (`_emit([])`, under the lock, unless
+  stopping), so a failed start's `ended` goes out in the same pass
+  (`test_p0e_n2_a_failed_starts_ended_is_reported_in_the_same_pass`). N4: `Session.state` is "starting" only for a
+  pending start that was not withdrawn
+  (`test_p0e_n4_a_withdrawn_pending_start_is_not_starting_in_the_shutdowns_final_status`).
+
+### A. The narrow view
+
+A supervised session's `child` is a `SupervisedView` (session_host.py), built by the attach over the handle's stdio
+pipes (`ShimChild.piped_io`).
+
+- **What it offers:**
+  - the cached facts: `leader_code` (the CLI's exit as last pumped), `shim_status`, `proof` (None, "empty",
+    "refused", "lost" or "unknown") and `start_unknown`, plus `over` (exit known, or any proof result) and `poll()`
+    (the cached exit, from memory);
+  - the piped I/O: `write`, `read_lines`, `close_stdin`, `close` of its own pipe ends, `eof`, `bytes_read`.
+- **What it does not offer:** a pid (`pid` is None), `waitpid`, proof, marker reads, commands or a journal. Those stay
+  on the full handle, `s.launch.handle`, which only the proof phase touches.
+- **The one predicate** is `Session.supervised`: the child is a `SupervisedView`.
+- **Pinned** by `test_8_...`, with an instrumented runner lock (it records its owner). Across a whole life, nothing
+  reached while the calling thread holds that lock reads a marker, waits on the shim's status, syncs the journal, or
+  calls `shimlaunch.release` (which takes a launch's own lock across those).
+- **Stated:** `Launch.state_lock` is still taken under the runner lock by the attach (`accept`, `abandon`), on the
+  loop thread. The only holder of that lock across I/O is `release`, which runs on the same loop thread, off the
+  runner lock. So no runner-lock holder ever waits for it.
+
+### B. The proof phase
+
+It is the last step of `SessionRunner._launch_phase`, on the loop thread, skipped once stopping:
+
+| Step | Lock | What |
+| --- | --- | --- |
+| 1 | the runner lock | `proof_targets()`: every attached supervised launch, keyed by (session id, `gen`, launch), with whether its release is AUTHORIZED (`sup_done` "exit" or "refused") |
+| 2 | none | `prove()`: `observe(la)` (events pumped, `shim_poll`, `classify`: the marker read) and, for an authorized one only, `shimlaunch.release` |
+| 3 | the runner lock | `apply_proofs()`: each result applied only if the session is there, its `gen` matches and `s.launch is la` (a stale result is dropped); then `_emit([])` |
+| 4 | none | the released launches' full handles closed |
+
+A blocked proof read blocks only the loop thread, off the lock. The watchdog still takes the runner lock and sends a
+sibling's due KILL (`test_7_...`, under 1 s).
+
+**Stated limit:** the loop's own next pass, and so a sibling's reads and writes, waits for the blocked read. The
+sibling's turn is not failed or changed by the wait, but it is delayed by it.
+
+### C. The three facts, at each site
+
+| Fact (from the view, after the observation is applied) | Who applies it, and when | In this order |
+| --- | --- | --- |
+| LOST or UNKNOWN (asked first, also while the exit is unknown) | `apply_observation`, under the runner lock, once (`sup_done` "lost") | HELD (`restore_held`); main's final reads (`_final_reads`); a turn STILL unsettled failed once with `LOST_DETAIL` (a native result stands); nothing is ever released |
+| REFUSED | the same, once ("refused") | fenced (STOPPING); a message being written, or written into a stdin no process read, goes back first in the inbox; the release is authorized, and made by a later pass's step 2 |
+| the CLI's exit (or the group proved empty); START_UNKNOWN is this path | the same, once ("exit") | FIRST fenced (STOPPING: no admission gap); THEN main's final reads (output that arrived with the exit is delivered); THEN the turn settled once (`_went_by_itself`); the release is authorized |
+| the release result (RELEASED or ALREADY_RELEASED) | the same, for the matching launch | `_released`: main's end of the process (the attachment cleared, pipes and transcript closed); the session stays, and respawns for its next message |
+
+- **Bookkeeping versus proof.** `sup_done` is set once, by the apply step. A repeated observation or a retried
+  release never settles again, and the release is authorized only from the pass after the bookkeeping.
+- **The fence.** The registry entry lifts only through `shimlaunch.release`: proof, then the journal removal, then the
+  lift.
+- **No respawn before the release is applied.** `_over(s)` makes `_steps` and `_tick` take no further step (no read,
+  write, timer or stop) for a session whose CLI is over, while its launch stays attached.
+- **The sites that read the child:**
+  - `_reap` returns at once for a supervised session;
+  - `_release` (C1) refuses for it (`_never_c1`), and so does `_reserved_stop`;
+  - `_reserves` is False for it;
+  - `_steps`' HELD guard (`may_signal`) is not asked for it;
+  - `full_confirmed` stays False for it.
+
+### D. What still fails closed (C3-2b-4)
+
+A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only while `not s.child.over`.
+- **Where it refuses, before anything is changed:**
+  - close, `_end`, a cancel of the live turn, park, `_stop`, the kill scan;
+  - the turn timeout, the handshake limit, the own-turn wait, the no-progress budget, a refused handshake;
+  - `_cutoff_stop`, `_write`'s binding, withdrawal and broken-pipe stops, a steer's cut, a held end's cut;
+  - `stop_turns` and `stop_all`;
+  - the runner's `signal`, `kill`, `alive`/`_going` and `unproved`.
+- **How it refuses:** per session, after every sibling is served (`_tick`'s refusals, `_served_error`, the runner's
+  `_served`), raised once at the end of the pass.
+- **Once the CLI is over** there is nothing to stop. These routes skip the session; `unproved` counts it as unproved
+  from memory.
+- **Pins:**
+  - `test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_settles_and_is_killed_on_time` (N3
+    for real: the pass's self-stop through `_served`);
+  - `test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling`.
+
+### Pins (tests/test_supervised_facts.py; real shims, tests/stand_in_claude.py as `claude`, which gains `exit-after S` and `leave-member PATH`)
+
+1. `test_1_...`: two turns, an idle exit; the order is reserve, exit applied (fenced), release applied, then the
+   respawn's reserve; the record gone; the session preserved.
+2. `test_2_...`: a surviving member. The turn is settled once and the checkout fenced at once (a sibling start
+   refused); the release is KEPT while the member lives, then RELEASED.
+3. `test_3_...`: the result written with the exit is read by the exit's application and settles the turn natively,
+   once.
+4. `test_4_the_shim_killed_mid_turn_...` and `test_4_lost_after_the_turns_native_result_...`.
+5. `test_5_refused_...` (shim stopped until GO went, then `fail-boot`) and `test_5_start_unknown_...` (`pause.after-
+   release` with an exit: the exit path, never REFUSED's).
+6. `test_6_...`: an exit observation re-applied to a replaced launch and to a new incarnation changes nothing.
+7. `test_7_...`: a blocked proof read; the sibling's due KILL under 1 s.
+8. `test_8_...`: nothing under the runner lock; no number of the supervised process signalled or probed on any thread;
+   no `may_signal` or veto for its token.
+9. `test_9_...` and the existing static pins.
+
+### Mutation rows
+
+- **New (11; file keys `HSF`/`NSF`, run against tests/test_supervised_facts.py and test_supervised_launch.py):**
+  - A: "C3-2b-3b A the predicate is the narrow view", "... a session holds the view, never the full handle", "... the
+    view has no process identity";
+  - B: "C3-2b-3b B the proof is read with the runner lock let go", "... a result is applied only to its own session,
+    incarnation and launch", "... a release only once its bookkeeping is done";
+  - C: "C3-2b-3b C an exit fences first", "... the exit's final output is read before it is settled", "... LOST holds
+    the checkout", "... REFUSED is released as never started", "... the launch stays attached until its release is
+    applied".
+- **Part 0 (2):** "C3-2b-3b P0.e N2 ..." and "... N4 ...".
+- **Re-anchored (9),** because their text changed: "S1 the switch", "A3 the reap settles an armed hold whose decision
+  never ran", "A1 a stopping HELD session keeps main's steps", "R2 a HELD session takes no further step", "C1R6 R13
+  the sessions' watch selects every session with a handle", "C3-2b-3 S1 ...", "C3-2b-3 B.4 stored first ...",
+  "C3-2b-3 B.4 the start time ...", and "C3-2b-3 R2 the pass serves every other session before the refusal" (now on
+  the per-session catch in the host's pass, pinned by `test_d_a_supervised_refusal_inside_the_hosts_pass_...`).
+- **Not written, because each would be equivalent in every reachable test:**
+  - removing `sup_done`'s guard: settling again finds no live turn;
+  - asking the exit before LOST: both end HELD when the shim is lost after the exit;
+  - `_unfinished`'s "running only" condition: no test stops an over session before its release.
+
+### Not here: what C3-2b-4 and C3-2b-5 must add
+
+- **C3-2b-4:**
+  - stops by command (`request_term`/`request_kill`) at every site above that refuses; PENDING retried; CLOSED
+    classified in the proof phase;
+  - the shutdown's watch on proof;
+  - parked HANDED_OFF launches;
+  - a steering session's stops.
+- **C3-2b-5:** the switch (off), the e2e section, the node-death test.
+- **Still the owner's:** the trust boundary.
