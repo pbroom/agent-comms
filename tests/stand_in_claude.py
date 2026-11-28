@@ -16,6 +16,8 @@ What a turn does is in its text:
 - `exit-after S` anywhere in the text: S seconds after the turn's result, the process exits by itself (code 0).
 - `leave-member PATH` anywhere in the text: after the turn's result, a member of the process's group is started that
   lives until the file PATH exists (at most 60 seconds), with its stdio on /dev/null.
+- `exit-on PATH` anywhere in the text: after the turn's result, the process exits by itself (code 0) once the file
+  PATH exists (at most 60 seconds): an exit at the moment a test chooses.
 - `deny ...`: the result lists a refused Write (the turn itself succeeds, as Claude's does).
 - `big ...`: the reply is 40 KB.
 - a turn that asks for a result as data (its text has the frame's `<<<output-schema T>>>` line) and says `data-valid`,
@@ -527,6 +529,12 @@ def main() -> None:
             # (C3-2b-3b) the process exits by itself (code 0), this long after the turn's result: 0 is "the final
             # output arrives together with the exit"
             time.sleep(float(quit_after.group(1)))
+            sys.exit(0)
+        quit_on = re.search(r"\bexit-on (/\S+)", text)
+        if quit_on:
+            end = time.monotonic() + 60
+            while time.monotonic() < end and not os.path.exists(quit_on.group(1)):
+                time.sleep(0.01)
             sys.exit(0)
         later = re.match(r"(?:think \d+(?:\.\d+)? )?bg (\d+(?:\.\d+)?)(?: (\d+(?:\.\d+)?))?( take)?\b", cmd)
         if later:

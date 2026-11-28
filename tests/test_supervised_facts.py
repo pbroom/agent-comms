@@ -301,17 +301,22 @@ def test_7_a_blocked_proof_read_never_delays_a_siblings_due_kill(rsup, monkeypat
     """Pin 7: the proof phase's marker read is made to block (on the loop thread, off the runner lock). Meanwhile an
     ordinary sibling's grace runs out: the deadline watchdog takes the runner lock and sends its KILL in under a
     second, and its turn's result, written meanwhile, is settled natively by the next pass once the read is let go
-    (nothing about it is failed or changed by the wait). Stated limit: the loop's own next pass waits for the read."""
+    (nothing about it is failed or changed by the wait). Stated limit: the loop's own next pass waits for the read.
+    (Review round 1, decision 1) A marker is read only for a launch whose shim's end is applied (none can be proved
+    while it runs), so the read blocked here is that of a launch whose CLI exited and whose shim is gone."""
     from test_hosted_sessions import P2, msg, start
     from test_session_host import init, result
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
     sib = start(senv, "sibling", project=P2)["session_id"]
-    a = start(senv, f"hold {tmp_path / 'hold'}")["session_id"]
+    a = start(senv, f"one exit-on {tmp_path / 'quit'}")["session_id"]
     rsup.chosen.add(a)
     runner.pass_once()
     runner.pass_once()
     [child] = rsup.spawner.children
     assert host.sessions[a].supervised and host.sessions[sib].in_flight is not None
+    la = host.sessions[a].launch
+    (tmp_path / "quit").write_text("")
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its shim is gone"
     gate, inside = threading.Event(), threading.Event()
     real = shimchild.read_marker
     loop = []
@@ -343,7 +348,6 @@ def test_7_a_blocked_proof_read_never_delays_a_siblings_due_kill(rsup, monkeypat
         t.join(WAIT)
     assert errors == [], errors
     monkeypatch.undo()
-    (tmp_path / "hold").write_text("")
 
 
 def _run(fn, errors):
@@ -688,7 +692,8 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
     exits while a member of its group survives; B's marker read is made to block. The proof phase observes every
     launch WITHOUT blocking first (events, the shim's status), and applies and FENCES every terminal observation
     under the runner lock before any marker read: so while B's read is blocked, a start in A's checkout is REFUSED,
-    and the watchdog still sends the sibling its due KILL in under a second."""
+    and the watchdog still sends the sibling its due KILL in under a second. (Decision 1: a marker is read only for a
+    launch whose shim's end is applied, so B's blocked read is that of B's ended launch.)"""
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
     other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
@@ -702,11 +707,11 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
                        group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
                        probe=lambda pid, start: "gone", start_of=lambda pid: None)
     runner = SessionRunner(None, config, sup.log_dir, host=host)
-    go = tmp_path / "member-go"
+    go, quit_b = tmp_path / "member-go", tmp_path / "b-quit"
     host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
     host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
     host.open(OTHER, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
-    host.send(SIB, "b", message_id="1")
+    host.send(SIB, f"b exit-on {quit_b}", message_id="1")
     host.send(OTHER, "sibling", message_id="1")
 
     def step():
@@ -726,6 +731,8 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
         "A's turn written and answered"
     assert wait_for(lambda: (la_a.handle._pump(), la_a.handle.leader_code is not None)[1]), "A's CLI exited"
     assert host.groups.state(la_a.token) == LIVE and not host.groups.blocked(a.cwd), "not yet applied"
+    quit_b.write_text("")
+    assert wait_for(lambda: la_b.handle._pump() and la_b.handle._observe() is not None), "B's shim is gone"
     [child] = spawner.children
     child.exits_on_terminate = False
     gate, inside = threading.Event(), threading.Event()
@@ -759,6 +766,136 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
         t.join(WAIT)
         go.write_text("")
     assert errors == [], errors
+
+
+def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next_targets_proof_read(sup, tmp_path,
+                                                                                                   monkeypatch):
+    """R2's invariant, decision 1: no terminal observation made by ANY step is followed by a potentially blocking call
+    before it is applied and fenced under the runner lock. Targets in order A, then B. B's CLI has exited (its shim
+    gone); A's runs on. A's CLI exits, leaving a member of its group alive, AFTER the first sub-phase observed A still
+    running: the second sub-phase's own observation of A is what sees it. B's proof read (its marker) is made to block.
+    While it blocks, A is fenced (a start in A's checkout is refused) and the watchdog sends an ordinary sibling its
+    due KILL in under a second."""
+    import select
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
+    other.mkdir()
+    third.mkdir()
+    OTHER = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    go, quit_a = tmp_path / "member-go", tmp_path / "a-quit"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.open(OTHER, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SIB, "b", message_id="1")
+    host.send(OTHER, "sibling", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def tick_only():                        # (the pass's locked section alone: no proof phase observes anything)
+        with runner.lock:
+            runner._emit(host.tick())
+    assert wait_for(lambda: (step(), b.launch is not None and b.in_flight is None)[1])
+    host.send(SID, f"one leave-member {go} exit-on {quit_a}", message_id="1")
+    assert wait_for(lambda: (step(), a.launch is not None)[1])
+    la_a, la_b = a.launch, b.launch
+    assert wait_for(lambda: (tick_only(), a.in_flight is None and a.writing is None and not a.inbox)[1]), \
+        "A's turn written and answered"
+    host.send(SIB, "two exit-after 0", message_id="2")
+    assert wait_for(lambda: (tick_only(), b.in_flight is None and b.writing is None and not b.inbox)[1]), \
+        "B's second turn answered"
+    assert wait_for(lambda: la_b.handle._pump() and la_b.handle._observe() is not None), "B's shim is gone"
+    assert a.sup_seen is None and b.sup_seen is None and host.groups.state(la_a.token) == LIVE
+    [child] = spawner.children
+    child.exits_on_terminate = False
+    seen_first, real_observe_targets = [], host.observe_targets
+
+    def observe_targets(targets):
+        got = real_observe_targets(targets)
+        if not seen_first:                  # (the first sub-phase of the pass under test: A still running)
+            seen_first.extend(r[3].leader_code for r in got if r[2] is la_a)
+            quit_a.write_text("")
+            assert select.select([la_a.handle._evt], [], [], WAIT)[0], "A's exit event is there (not read)"
+        return got
+    host.observe_targets = observe_targets
+    gate, inside = threading.Event(), threading.Event()
+    real = shimchild.read_marker
+
+    def read_marker(path, *args, **kw):
+        if path == la_b.handle.marker:
+            inside.set()
+            assert gate.wait(WAIT)
+        return real(path, *args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    errors = []
+    t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
+    t.start()
+    try:
+        assert inside.wait(WAIT), "B's proof read is blocked"
+        assert seen_first == [None], "the first sub-phase saw A still running"
+        spawned = []
+        assert host.groups.start(a.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
+            "A's checkout is fenced while B's read is blocked"
+        assert host.groups.state(la_a.token) == STOPPING
+        with runner.lock:
+            host._stop(host.sessions[OTHER], runner.clock())
+        stopped = host.sessions[OTHER].stopping_since
+        assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert t.is_alive()
+    finally:
+        gate.set()
+        t.join(WAIT)
+        go.write_text("")
+        quit_a.write_text("")
+    assert errors == [], errors
+
+
+def test_r2_a_marker_is_read_only_once_the_shims_end_is_applied_and_fenced(world, monkeypatch):
+    """R2's invariant, decision 1, the other half: a proof read (the marker) is never the step after an unapplied
+    fact. While the shim runs, its marker is never read (nothing can be proved while it runs). The shim is then killed
+    through its handle INSIDE the second sub-phase, after the targets were taken: the observation that first sees its
+    end is applied (fenced: STOPPING) before the marker is read; the read that follows classifies it LOST (HELD)."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    reads, real = [], shimchild.read_marker
+
+    def read_marker(path, *args, **kw):
+        if path == la.handle.marker:
+            reads.append((w.s.child.shim_status, w.host.groups.state(la.token)))
+        return real(path, *args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    for _ in range(4):
+        w.step()
+    assert reads == [], "no marker read while the shim runs"
+    killed, real_prove = [], w.host.prove
+
+    def prove(targets):
+        if not killed and any(t[2] is la for t in targets):
+            la.handle._kill_shim()
+            assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+            killed.append(1)                # (the targets taken with its end unseen; the proof read not yet made)
+        return real_prove(targets)
+    w.host.prove = prove
+    assert w.until(lambda: w.host.groups.state(la.token) == HELD)
+    assert killed and reads, reads
+    assert all(status is not None and state != LIVE for status, state in reads), \
+        f"every marker read came after the shim's end was applied and fenced: {reads}"
 
 
 def test_r3_an_exit_then_lost_holds_the_checkout_and_leaves_the_settled_turn_alone(world, monkeypatch, tmp_path,

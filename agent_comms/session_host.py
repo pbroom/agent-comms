@@ -3424,8 +3424,11 @@ class SessionHost:
         """(C3-2b-3b, B.1; under the runner lock) What the proof phase observes: every attached supervised launch,
         keyed by (session id, session incarnation, launch), with whether its release is AUTHORIZED: only by COMPLETED
         bookkeeping (`sup_settled`) of an "exit" or a "refused" (`sup_seen`; never "lost"), applied by an earlier apply
-        step, of an earlier pass or of this one. Memory only."""
-        return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"))
+        step, of an earlier pass or of this one. (Review round 1, decision 1) And the facts already APPLIED to its view
+        (the CLI's exit, the shim's status, the proof result), so the second sub-phase can tell a fact it is the first
+        to see. Memory only."""
+        return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),
+                 (s.child.leader_code, s.child.shim_status, s.child.proof))
                 for s in self.sessions.values() if s.launch is not None and self._supervised(s)]
 
     def observe_targets(self, targets: list[tuple]) -> list[tuple]:
@@ -3434,7 +3437,7 @@ class SessionHost:
         marker, no journal), so that every terminal observation (an exit, an unknown status, a refusal) is applied and
         FENCED under the lock before any marker read or release, for this launch or any other, can stall the loop."""
         results = []
-        for sid, gen, la, _ in targets:
+        for sid, gen, la, *_ in targets:
             try:
                 results.append((sid, gen, la, observe_quickly(la), None))
             except Exception:
@@ -3442,23 +3445,40 @@ class SessionHost:
         return results
 
     def prove(self, targets: list[tuple]) -> list[tuple]:
-        """(C3-2b-3b, B.2; review round 1, R2) The proof phase's SECOND sub-phase, OFF the runner lock, once every
-        terminal observation of the first is applied and fenced: for each target, an observation of its full handle
-        (`observe`: the proof read, the marker) and, for an AUTHORIZED one whose observation still supports it (not
-        lost or unknown: R3), its release (`shimlaunch.release`: on proof, the journal record removed, then the
-        registry entry lifted). Reads and writes nothing of a session."""
+        """(C3-2b-3b, B.2; review round 1, R2 and decision 1) The proof phase's SECOND sub-phase, OFF the runner lock,
+        once every terminal observation of the first is applied and fenced. The runner calls it for ONE target at a
+        time and applies that target's result under the lock before it proves the next (`_launch_phase`). For each:
+        - FIRST the non-blocking observation (`observe_quickly`). If the shim still runs (there is no proof to read
+          while it runs), or this observation sees any fact not yet applied to the view (`known`: the CLI's exit, the
+          shim's end, a refusal or an unknown status first seen now), it is returned AS IT IS: no marker read, no
+          release, nothing that can block, before it is applied and fenced;
+        - only otherwise (the shim's end already applied, and so fenced, and its event pipe drained to EOF, with no
+          writer left: nothing new can arrive) the proof read (`observe`: the marker) and, for an AUTHORIZED one whose
+          observation still supports it (not lost or unknown: R3), its release (`shimlaunch.release`: on proof, the
+          journal record removed, then the registry entry lifted).
+        Reads and writes nothing of a session."""
         sup = self.supervision
         results = []
-        for sid, gen, la, authorized in targets:
+        for sid, gen, la, authorized, known in targets:
             try:
-                obs = observe(la)
-                rel = (shimlaunch.release(self.groups, sup.journal, sup.owners, la)
-                       if authorized and obs.proof not in ("lost", "unknown") else None)
+                obs, rel = observe_quickly(la), None
+                if obs.shim_status is not None and not self._new(obs, known):
+                    obs = observe(la)
+                    rel = (shimlaunch.release(self.groups, sup.journal, sup.owners, la)
+                           if authorized and obs.proof not in ("lost", "unknown") else None)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
             results.append((sid, gen, la, obs, rel))
         return results
+
+    @staticmethod
+    def _new(obs: Observation, known: tuple) -> bool:
+        """Whether a non-blocking observation sees a fact the view did not have when the targets were taken (facts are
+        monotonic: a fact once seen is never unseen)."""
+        code, status, proof = known
+        return ((obs.leader_code is not None and code is None) or (obs.shim_status is not None and status is None)
+                or (obs.proof is not None and proof is None))
 
     def apply_proofs(self, results: list[tuple]) -> list:
         """(C3-2b-3b, B.3; under the runner lock) Each result is applied ONLY to its own session, incarnation and launch
@@ -3514,6 +3534,11 @@ class SessionHost:
         v.start_unknown = v.start_unknown or obs.start_unknown
         seen = self._terminal(v)
         if seen is None:
+            if v.shim_status is not None:
+                # (Review round 1, decision 1) the shim's end is seen, its proof not yet read (the marker, read only
+                # once this is applied): the anchor is gone, so the checkout is fenced now (STOPPING; never HELD
+                # undone), before any proof read; what it was (LOST: HELD; or an exit) is applied when the proof says
+                self.groups.stopping(s.group_token)
             return False
         if seen == "lost":
             if s.sup_seen != "lost":

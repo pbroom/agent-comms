@@ -1103,13 +1103,19 @@ class SessionRunner:
         #    dropped): the facts in Sol's order (fence, settle, then release) and, for an applied release, main's end
         #    of the process; what that published goes out in this pass, through the one handoff;
         # 4. with the lock let go, the released launches' handles closed.
+        # (Review round 1, decision 1) ONE target at a time: its proof (2) and then its application (3), under the lock
+        # taken for it alone, BEFORE the next target is proven; the lock is never held across a proof. So a terminal
+        # fact that a target's own observation is the first to see (`prove` returns it without any blocking call) is
+        # applied and fenced before any later target's marker read or release can stall the loop.
         with hostlog.BOUNDARY, self.lock:
             targets = host.proof_targets()
-        results = host.prove(targets)
-        with hostlog.BOUNDARY, self.lock:
-            released = host.apply_proofs(results)
-            if not self.stopping.is_set():
-                self._emit([])
+        released = []
+        for target in targets:
+            results = host.prove([target])
+            with hostlog.BOUNDARY, self.lock:
+                released += host.apply_proofs(results)
+                if not self.stopping.is_set():
+                    self._emit([])
         for la in released:
             try:
                 la.handle.close()
