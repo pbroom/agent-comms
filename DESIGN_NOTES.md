@@ -21304,3 +21304,12 @@ N1) was then shown to FAIL with its fix reverted by hand, which is that row's mu
 - **N2.** A failed start's `ended` event is emitted one pass late: the attach's locked section does not emit the
   outbox.
 - **N4.** A withdrawn pending start still shows as "starting" in the shutdown's final status.
+
+**Runs** (AGENT_COMMS_MANAGED=1):
+- The targeted files, in parallel: 2552 passed, 1 failed (a `wait.sh` test).
+- The whole suite, SERIALLY, in two single-process chunks (the 10-minute foreground limit does not fit one 14-minute
+  process). The chunks are `tests/test_[a-h]*.py` and `tests/test_[i-z]*.py`; the second runs test_interactive_wake.py
+  before test_supervised_launch.py, as the failing order did.
+  - `[i-z]`: 3143 passed, 5 failed (the `wait.sh` tests).
+  - `[a-h]`: 3205 passed, 10 skipped, 3 failed (the three tests/test_hosted_spawn.py tests).
+  - In all, 6348 passed, 10 skipped, the known 8 failed.
