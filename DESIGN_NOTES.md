@@ -20927,3 +20927,185 @@ On 447b224 (the tree merged as #128), with AGENT_COMMS_MANAGED=1 in the environm
   tests/test_hosted_spawn.py that fail under AGENT_COMMS_MANAGED=1);
 - the full suite, `-n auto --dist worksteal`: 6263 passed, 10 skipped, 8 failed (those three, and the five `wait.sh`
   tests in tests/test_interactive_wake.py and test_interactive_wake_round1.py, which fail under the same variable).
+
+## Ownership C3-2b-3: the two-phase supervised start (test-driven only); the three facts are cut to the next PR
+
+The brief for C3-2b-3 asked for Part 0 (the review of #128), then B (the off-lock launch phase) and C (the off-lock
+proof phase and the three facts at every site that reads the child). It also said: if B and C together are clearly more
+than one reviewable PR, do B, with every read of a supervised child still failing closed, and stop. **This branch is
+Part 0 and B.** C is proposed below as C3-2b-3b.
+
+**Reachable from tests only.**
+- Supervision is selected by the session host's seam, `SessionHost(supervision=Supervision(...))`; a
+  `SessionRunner` passes its keywords through to its host. No call under agent_comms/ passes it, and
+  `[dispatch.sessions]` refuses a `supervisor` key: `test_no_code_under_agent_comms_passes_the_supervision_seam_and_no_config_key_selects_it`.
+- `Supervision.select(session)` chooses which sessions it supervises (all of them when None), so a test can keep an
+  unsupervised sibling beside a supervised one.
+- With the seam unused the existing suite passes unchanged.
+
+### Part 0 (the review of #128)
+
+| | Fix | Test |
+| --- | --- | --- |
+| a | `release` takes the no-record path only when `not committed and not journal.exists(launch_id)` (one lstat, in `release`, which no host lock is held around). On #128 an interrupt inside `_settle`, after a commit that left its file and before `committed` was set, made the sweep answer RELEASED with the record still on disk | `test_p0a_an_interrupt_in_settle_before_committed_is_set_keeps_the_record_path` |
+| b | In `release`'s "the shim still runs" branch, a CLI that has ENDED (`handle.leader_code`, already pumped by `shim_poll`: no extra I/O) has its entry marked STOPPING before KEPT, so the checkout is fenced as on main; a running CLI is left alone | `test_p0b_a_healthy_running_cli_is_left_alone_and_an_ended_one_is_fenced`; `test_a_cli_that_exits_while_a_member_...` now expects STOPPING; `test_part0_3_...` still expects LIVE for a running CLI |
+| c | `accept` unparks only when it answers True; refused or raised, the launch stays parked for its proof | `test_part0_1_a_started_launch_stays_parked_until_accept_answers[refused\|raised]` |
+| d | The re-park at the top of `_unwind` is removed, with its row ("C3-2b-1 r1 R4 an interrupt after the hand-over is parked again"). Nothing can unpark a launch before `_unwind`: `launch` parks it before its shim exists and never unparks it before it returns; a concurrent `release` answers KEPT for an ACTIVE launch; the sweep SKIPS a HANDED_OFF one; only the receiver calls `accept` | the existing every-step tests (`test_r1_an_interrupt_at_every_step_...`) |
+| e | The misplaced test docstring; "Runs (Part 0)" above | |
+
+### B. The two-phase start
+
+**The one predicate (A).** `Session.supervised` (through `SessionHost._supervised`) is True when the attached handle is
+a `ShimChild`. It is decided from the handle's kind alone, never from the configuration.
+
+**The attempt record** (`session_host._Attempt`). One per supervised start, for one session, its incarnation (`gen`)
+and the turn at the head of its inbox. The registry's PROVISIONAL entry fences the checkout, but cannot say which
+session and turn own the start; the record does.
+- Its argv, environment, cwd and log paths are computed when it is reserved, under the runner lock, so nothing of the
+  session is read off the lock.
+- `invalid` (why it was withdrawn) and `go_begun` are written only under the record's own `lock`, a host lock held for
+  a few memory operations.
+
+| State | Who moves it there, under which lock | `tick` | the watchdog | close / end | cancel of its turn | shutdown |
+| --- | --- | --- | --- | --- | --- | --- |
+| RESERVED | the pass (`_spawn` → `_reserve`), under the runner lock | no second start for the session, nothing written (`_write` returns); a later message waits in the inbox; the attempt holds the session's `max_live` slot; state "starting" | past the self-stop deadline: withdraws it (`withdraw_starts`) | `_end` withdraws it | `cancel` withdraws it when it was for that turn | `signal()`, `stop_all()` and the launch phase (once stopping) withdraw it |
+| LAUNCHING | the loop thread (`reserved_attempts`, under the lock), then `run_attempt` OFF the lock | as RESERVED | as RESERVED: under the runner lock, which the launching thread does not hold, so it waits for nothing | as RESERVED | as RESERVED | as RESERVED; the one-second join does not wait for this thread |
+| (the GO boundary) | `proceed`, on the launching thread, under the record's lock only | | | | | |
+| DONE | `run_attempt` (in a `finally`) | | | | | |
+| left the host | `attach_attempts`, under the runner lock | | | | | |
+
+**The GO boundary** (`shimlaunch.launch(..., proceed=)`, new).
+- It is asked once, after the admission and right before GO, under the record's lock.
+- Withdrawn before it: no byte of GO is written; the entry is made HELD and the writer closed; the launch comes back
+  WITHDRAWN, ABANDONED and parked; the shim publishes its never-started proof; the sweep releases it.
+- Not withdrawn: `go_begun` is set and GO is written. A withdrawal after that cannot stop GO, but the result is never
+  attached.
+- The launch is recorded on the attempt at that moment. So from the GO boundary on, the attempt and `Owners` both
+  have it, whatever follows.
+
+**Attach** (`attach_attempts`, then `_attach`, under the runner lock).
+- The re-check: the session is still there; it is the same incarnation; this is still its attempt; the attempt was not
+  withdrawn; the node is not stopping; the session has no process and has not ended.
+- Only then is the launch STORED on the session (`launch`, `child` = its handle, `group_token`, `group_key`), and only
+  then `accept()`ed (pinned: stored at the moment `accept` is called).
+- True, or `accept` raised and `is_live` is True: started. Main's bookkeeping follows (`_started`, factored out of
+  `_spawn` unchanged), with the start time the shim's from its journal record (no process probe).
+- Refused, or raised with `is_live` False: stopping. The launch is un-stored and given up.
+- STARTED but failing the re-check: never attached and never accepted; given up.
+- Nothing started (NOT_ADMITTED, REFUSED_AFTER_COMMIT, WITHDRAWN): the message waits in the inbox, as behind a start
+  the registry refused.
+- GO_FAILED, or the launch raised: the session ends as main ends one whose spawn failed.
+
+**Given up** (`SessionHost.give_up` → `shimlaunch.abandon`, new; OFF the lock). For a HANDED_OFF launch that is not
+LIVE: the entry is marked STOPPING (fenced), the launch becomes ABANDONED and is parked in `Owners`, and its writer is
+closed. The shim takes the closed writer as the node letting go: TERM, KILL after the grace, then the proof.
+`sweep_abandoned` releases it on that proof (`SessionHost.sweep`, off the lock, every launch phase). `abandon` refuses
+an accepted, LIVE launch.
+
+**Who owns a launch whose receiver is lost before storing it:** the attempt record, which holds the launch from the GO
+boundary on, and `Owners`.
+- Before GO: owned by `Owners` (parked by `launch`), released by the sweep.
+- From GO: owned by both, given up, released by the sweep.
+- Pinned: every withdrawn-after-GO case, and the shutdown-join case, find the launch in `Owners.parked()`, fenced
+  STOPPING with its record.
+
+**The runner's launch phase** (`SessionRunner._launch_phase`; the loop thread, after the pass's locked section; a no-op
+without the seam):
+1. under the lock: take the reserved attempts (withdrawn first if the node is stopping);
+2. with the lock let go: `run_attempt` each;
+3. under the lock: `attach_attempts(stopping=...)`;
+4. with the lock let go: `give_up`, then `sweep`.
+
+Nothing waits under the runner lock behind GO or a proof read:
+- the watchdog serves every sibling's deadlines;
+- a close, a cancel, a shutdown or the watchdog withdraws at any point;
+- the record's lock is never held across GO.
+
+**Fails closed until C3-2b-4** (`SupervisedRouteUnfinished`). Raised loudly, before anything of that session is
+changed, and after the step was done for every unsupervised sibling:
+- the host's reads in a pass (`_tick`, `_steps`, `_reap`), past `_host_error`, which would end and stop the session;
+- `_stop`, `_end`, `close`, a cancel of the live turn, `park`, `_reserved_stop`, `_kill_if_due` (and `kill_due` serves
+  the siblings first), `stop_turns`, `stop_all`, C1's `_release`;
+- the runner's `signal`, `kill`, `_going`/`alive` and `unproved`.
+
+The narrower answers instead of a refusal:
+- `full_confirmed` is False for a supervised process (its `poll()` reads a file);
+- `node-sessions.json` records a supervised process with no pid and no start time. The journal is its record, and the
+  legacy recovery (`stop_verified`) signals a recorded pid by number.
+
+**What the pins prove** (tests/test_supervised_launch.py; real shims, the stand-in CLI as `claude`, real signals only
+to the test's own children through their handles):
+- `test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_accepted`: the whole first start; stored
+  before accept; LIVE; unparked; `abandon` refuses it; the next pass fails closed and writes nothing.
+- `test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_nothing_more`.
+- `test_a_pending_start_holds_its_slot`.
+- `test_a_start_withdrawn_at_each_point_is_never_attached_and_ends_owned[point x action]`: 6 points (reserved,
+  started, committed, go, went, returned) × close, cancel, shutdown, and the session closed, forgotten and opened again
+  (a new incarnation).
+  - Before GO nothing starts (no launch, or WITHDRAWN with the never-started proof).
+  - From GO on: never attached, never accepted (`confirm_live` never called); given up, owned, fenced; the CLI stopped.
+  - Then everything is released by proof.
+- `test_accept_refused_or_raising[refused|raised-before-live|raised-after-live]`.
+- `test_a_siblings_due_kill_is_served_on_time_while_a_launch_is_blocked_in_go`: the real runner. Its loop thread is
+  blocked in GO (the shim SIGSTOPped through its handle; a 256 KiB argument, so the GO frame is larger than a pipe
+  holds). The sibling's due KILL is sent by `enforce_deadlines` in under a second, while GO is still blocked.
+- `test_shutdown_returns_from_its_join_while_a_launch_is_blocked_and_the_launch_ends_owned_and_fenced`.
+- `test_the_watchdog_cancels_a_pending_start`.
+- `test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reaches_a_supervised_process`:
+  - each route raises and changes nothing of that session;
+  - the unsupervised sibling still gets its TERM, its KILL and main's shutdown;
+  - no `os.kill`/`os.killpg` and no group listing is made;
+  - the shim's pid is never probed; its token is never asked `may_signal` nor vetoed;
+  - its state entry has no pid.
+
+**Mutation rows** (21, file keys `HSV`, `NSV` and `SLV`, each run against tests/test_supervised_launch.py), named
+"C3-2b-3 B.1 ...", "B.2 ...", "B.3 ...", "B.4 ...", "C3-2b-3 fail closed: ..." and "C3-2b-3 no shim pid in the legacy
+state file". Also:
+- 3 Part 0 rows, and 2 re-anchored Part 0 rows of C3-2b-2;
+- "T stop_all's final save in a finally (re-anchored; again: C3-2b-3)";
+- one row removed (Part 0.d).
+
+The script was not run here; the orchestrator runs it. Hand-applied and caught here:
+- a withdrawn start is never attached;
+- stored first, then accepted;
+- the host's shutdown leaves a supervised process out (the shim's pid was probed by number);
+- Part 0: 0.a (`not committed` alone) and 0.c (unpark whatever `accept` answers), each caught by its own test.
+
+Not written, because they would be equivalent under the layered guards:
+- removing one of two refusals on the same route (`close` → `_end`, `park` → `_stop`, the reading guard and `_reap`'s);
+- the attempt's incarnation check, which every way of replacing a session also covers by withdrawing first (an end
+  withdraws);
+- `stopping=` in the attach, since the shutdown withdraws first.
+
+### Proposed: C3-2b-3b, the three facts and the proof phase (still test-driven only)
+
+C builds on B unchanged:
+1. **A memory-only observation on `ShimChild`.** The CLI's exit as last pumped, the shim's status as last observed,
+   the last proof result. Locked callers get a view that cannot cause a marker read: for example, the session's
+   `child` becomes a narrow view whose `poll()` answers from memory, with `pid` None. The full handle stays reachable
+   only from the proof phase.
+2. **The proof phase**, a fifth step of `_launch_phase`, off the lock. It pumps events, reads `empty()`/`classify`, and
+   calls `shimlaunch.release` for the session's own launch. Under the lock, each result is applied only to the
+   matching incarnation (`s.launch is la`).
+3. **The three facts at every site B now fails closed** (`_reap`, `_went_by_itself` and the rest):
+   - CLI ended, group unproved: drain and settle the turn once; fenced (Part 0.b gives the STOPPING); handle and record
+     kept.
+   - LOST or UNKNOWN: the turn failed once with a stated reason; HELD.
+   - REFUSED: released as never started.
+   - START_UNKNOWN: a run that may have touched the checkout.
+4. Its pins: a CLI that exits while a member survives; the shim killed through its handle mid-turn; refused; START_UNKNOWN;
+   a turn settled once; a blocked proof read never delaying a sibling's KILL.
+
+**Then C3-2b-4** (stops and shutdown by command: `request_term`/`request_kill`, PENDING retried, CLOSED classified in
+the proof phase; the post-KILL watch on proof, including parked HANDED_OFF launches), and **C3-2b-5** (the switch, off,
+with the e2e section and the node-death test), as accepted.
+
+### Runs
+
+With AGENT_COMMS_MANAGED=1 in the environment:
+- tests/test_supervised_launch.py alone: 35 passed.
+- The targeted files (supervised launch, shim, journal, restore, static, mutation rows, groupshim, spawn discipline,
+  hostlog, ownership, node, session, hosted, steering, shutdown latch), in parallel: 2902 passed, 3 failed (the three
+  tests in tests/test_hosted_spawn.py that fail under that variable).
+- The full suite, `-n auto --dist worksteal`: 6323 passed, 10 skipped, 8 failed (those three, and the five `wait.sh`
+  tests).
