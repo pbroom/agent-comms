@@ -21119,6 +21119,9 @@ C builds on B unchanged:
    - START_UNKNOWN: a run that may have touched the checkout.
 4. Its pins: a CLI that exits while a member survives; the shim killed through its handle mid-turn; refused; START_UNKNOWN;
    a turn settled once; a blocked proof read never delaying a sibling's KILL.
+5. (Review round 3) N2: emit a failed start's `ended` in the same pass, from the attach's locked section. N4: show
+   a withdrawn pending start as no longer "starting" in the shutdown's final status. N3: pin the `_served` self-stop
+   call with a busy supervised session.
 
 **Then C3-2b-4** (stops and shutdown by command: `request_term`/`request_kill`, PENDING retried, CLOSED classified in
 the proof phase; the post-KILL watch on proof, including parked HANDED_OFF launches), and **C3-2b-5** (the switch, off,
@@ -21229,3 +21232,75 @@ the outcome assertion).
   - "C3-2b-3 R3 cleanup eligibility is published before the attempt is dropped (re-anchored: R5)".
   - "C3-2b-3 B.3 a withdrawn start is never attached" still matches exactly once: its text is now indented one level
     deeper and still contained.
+
+### Review round 3 (PR #129: Sol APPROVED e617e0e; the independent review said "OK to merge", with two shoulds and four nits; the gate's serial run failed once)
+
+**G1. The serial-suite failure was a thread an earlier test leaked, not a supervised route.**
+- **What happened.** `test_every_unfinished_route_fails_closed_...` recorded one `os.kill(22309, 0)` through its
+  process-wide patch of `os.kill`.
+- **The cause.** tests/test_interactive_wake.py's `test_board_wait_leaves_when_claude_is_gone` started
+  `waiter._watch({"CLAUDE_PID": str(os.getpid())}, ...)`: a daemon thread watching the pytest process's OWN pid.
+  That pid never goes, so the thread never ended, and it called `waiter._alive` (`os.kill(pid, 0)`) every
+  `WATCH_SECONDS` for the rest of the serial run. The file sorts before test_supervised_launch.py.
+- **Reproduced:** with that leak rebuilt in a temporary test run first (not committed), the new exact pin passes and
+  prints the calls it allowed: `Thread-1 (loop)`, `(<pytest pid>, 0)`, frames `waiter.py:140 → 135 → 122`. The
+  recorded call has exactly that shape.
+- **Ruled out by reading.** Every route the test drives refuses before any probe for the supervised session:
+  `tick`, `close`, `alive`, `unproved`, `park`, `signal`, `kill`, `stop_all`. The host is built with the test's own
+  `probe`, `group_alive` and `signal_group`, and its `group_absent` is derived from that `group_alive`. Nothing
+  calls `dispatch.probe_process`, `waiter._alive`, `ShimChild._kill_shim` or `abandon_before_go` there.
+- **The leak, fixed** in that test's own body: its live "Claude" is now a child of the test, killed and reaped
+  through its handle in a `finally`, and the test asserts the watcher's thread then ends.
+- **The pin, made exact.** It fails if:
+  - the test's own thread (which drives every route) makes any `os.kill`/`os.killpg` or group listing;
+  - ANY thread signals or probes one of the supervised process's numbers: the shim's pid from its handle and
+    journal record, the CLI's pid and process group from its STARTED event, and their negatives;
+  - the host's group probe or its group signaller is asked about those numbers;
+  - the supervised token is asked `may_signal` or vetoed.
+
+  A call from another thread about another pid is printed, not failed. Every recorded call keeps its thread name and
+  a short stack (file:line only), printed on failure.
+- **Rows resting on this test:** "C3-2b-3 fail closed: the host's shutdown leaves a supervised process out" (applied
+  by hand: caught, the shim's pid probed by the host, its caller printed); "C3-2b-3 fail closed: the shutdown TERM
+  never reaches a supervised process" (applied by hand: caught); "C3-2b-3 fail closed: the shutdown KILL serves the
+  siblings first" and "C3-2b-3 no shim pid in the legacy state file" (their assertions are unchanged).
+
+**S1. The process's binding is the reserve-time one.** `_Attempt.bind` is taken at the reserve, the binding its
+environment carries. The attach records it as `proc_bind` (`_started(..., proc_bind)`; main's `_spawn` passes the
+session's binding, unchanged), so main's `unbound` sees a re-grant or a revoke made in between.
+- Test: `test_s1_a_binding_changed_between_the_reserve_and_the_attach_makes_the_process_unbound[re-granted|revoked]`.
+- Row: "C3-2b-3 S1 the process's binding is the reserve-time one".
+
+**S2. The start gate, again at the GO boundary and at the attach.**
+- **What `may_start` takes** (`SessionRunner._may_start`): the clock, `latched_at`, and at the deadline only
+  `latch_lock`, a plain lock held for one assignment. No I/O, and no lock held across I/O.
+- **The GO boundary.** `_Attempt.proceed` asks the gate BEFORE it takes the attempt's lock, so the two locks never
+  nest. Answered False (or raising): withdrawn ("self-stop"), no byte of GO, outcome WITHDRAWN.
+- **The attach.** `attach_attempts`' re-check (`valid`) asks it too: a launch whose GO went before the deadline but
+  is attached after it is given up. One consequence: a failed start found past the gate no longer ends its session;
+  its message waits, as main's gate makes it wait.
+- Test: `test_s2_past_the_start_gate_nothing_is_started_or_attached[at-the-go-boundary|at-the-attach]`.
+- Rows: "C3-2b-3 S2 the GO boundary asks the start gate"; "C3-2b-3 S2 nothing is attached past the start gate".
+
+**N1.** `pass_once` keeps an ordinary exception from the launch phase until after the pass's reports, then raises
+it; a `SupervisedRouteUnfinished` joins `_refused`, as before. Without the seam the launch phase does nothing.
+- Test: `test_n1_a_launch_phase_that_raises_waits_for_the_passs_reports`: an ordinary session's message is
+  "delivered" at the hub after the very pass whose launch phase raised.
+- Row: "C3-2b-3 N1 the launch phase's exception waits for the pass's reports".
+
+**N3.** The pass's self-stop call goes through `_served`. It cannot be reached now (a supervised session is never
+written to, so never busy). It is pinned statically by
+`test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_the_pass`; **C3-2b-3b must pin it with a
+busy supervised session.**
+- Row: "C3-2b-3 N3 the pass's self-stop call keeps a refusal for the end of the pass".
+
+**Re-anchored:** "C3-2b-3 B.3 a withdrawn start is never attached (re-anchored: review round 3)"; "C3-2b-3 B.4 the start
+time is the shim's, from its record (re-anchored: review round 3)".
+
+**Failing first.** The S1 and S2 code was changed before their tests were written. Each new test (S1 ×2, S2 ×2,
+N1) was then shown to FAIL with its fix reverted by hand, which is that row's mutant; all five failed.
+
+**Deferred to C3-2b-3b (added to what it must add):**
+- **N2.** A failed start's `ended` event is emitted one pass late: the attach's locked section does not emit the
+  outbox.
+- **N4.** A withdrawn pending start still shows as "starting" in the shutdown's final status.
