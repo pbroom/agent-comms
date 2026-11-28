@@ -21473,9 +21473,15 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     deadline outcome: extend the R6 pin through deadline expiry and recovery, and make a persistent proof failure
     visible as held work. (A handshake message is stranded in that state too; see "Review round 3".)
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 and 2), each as its own small PR where it touches every
+- **To land before the switch is enabled** (review rounds 1 to 3), each as its own small PR where it touches every
   session:
-  - **a supervised steering pin** (review round 1, limit (iii) as ruled);
+  - **supervised steering** (offer, write, cut, held end) is refused at the offer until C3-2b-4 builds its stops;
+    C3-2b-4 or 2b-5 must build and pin it, or keep the refusal (review round 3, R8; this replaces review round 1's
+    "a supervised steering pin", limit (iii));
+  - **the proof-pending state has NO BOUND** if classification keeps raising (review round 3, N7; the same item as
+    Sol's round-3 should under C3-2b-4): the launch stays attached and fenced; `_steps` skips the session, so its
+    in-flight turn gets no deadline outcome; `stop_turns` refuses it; `stop_all` neither fails its turn nor lists it
+    as unfinished;
   - **the shared read path's unprocessed frames** (review round 2, R4), for ALL sessions: the shared read path drops
     the unprocessed frames of a batch when one frame's handling raises: retain unprocessed frames across a raise and
     make frame handling resumable;
@@ -21793,6 +21799,10 @@ release eligibility; no ordinary-session change; no supervised numeric path. Thr
   - in one case a message is queued after the end; in the other, a 4 MB turn is already part written (staged);
   - across the next tick and a further one: zero bytes reach the CLI's stdin, the launch stays fenced and attached,
     and nothing is released.
+- **Unbounded (review round 3, N7):** if classification keeps raising, this state has NO BOUND. The launch stays
+  attached and fenced; `_steps` skips the session, so its in-flight turn gets no deadline outcome; `stop_turns` refuses
+  it; `stop_all` neither fails its turn nor lists it as unfinished. It is listed to land before the switch, and it is
+  the same item as Sol's round-3 should under C3-2b-4.
 
 #### Rows (HSF)
 
@@ -21901,3 +21911,76 @@ then found R7, judged valid.
     38 s);
   - `tests/test_[i-z]*.py`, re-run: 3206 passed, 5 failed: the known `wait.sh` tests;
   - in all (with the re-run), 6411 passed, 10 skipped, the known 8 failed.
+
+#### Addendum: R8, N5, N6, N7 (the independent reviewer on 82dbe17: "OK to merge", one should, three nits)
+
+- **R8: supervised steering is refused at the offer.**
+  - *The finding:* now that a supervised session takes turns, a steer offered to it got a slot and its frame was
+    written through the view. Then three things went wrong:
+    - `_steer_deadlines` had no per-session catch, so a supervised refusal skipped every later session on the
+      watchdog;
+    - `_hold_cut` refused before it knew whether a cut was due;
+    - `_host_error` could publish a refused held end.
+  - *The fix, in three edits:*
+    1. `steer_offer` installs no slot for a supervised session. It answers as for a CLI that cannot steer (the path
+       `claude_steer = false` takes): no slot, nothing written. The hub then settles the steer at N's end through
+       `hosted_steer.settle`, as `unconfirmed` if it was listed or `not_delivered` if it never was, an outcome the
+       sender is told. The steer is never silently dropped, and the hub needs nothing new.
+    2. `_steer_deadlines` catches `SupervisedRouteUnfinished` per session and raises it once, after every other
+       session, as `kill_due` does.
+    3. `_hold_cut` asks `_unfinished` only after `if why is None: return`.
+  - *(c) is unreachable now.* A held end is made in one place only (`_hold`, when `_steer_end` returns HOLD), and that
+    needs a steer slot. With edit 1 no supervised session has one, so `_host_error` can no longer meet a supervised
+    held end. It is left as it is.
+  - *Ordinary sessions, with the seam unused:*
+    1. `_supervised(s)` is false for every session, so `steer_offer` reaches its slot as before;
+    2. `_unfinished` raises only for a supervised session, so the new catch never fires;
+    3. `_unfinished` is a no-op for an ordinary session, so moving it changes nothing.
+  - *Pins:*
+    - `test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_ordinary_sibling_steers` (the
+      supervised CLI is made to say it steers; in the same host and runner, the ordinary sibling's offer, frame and
+      held end are as on main);
+    - `test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session` (the
+      refusal driven through a constructed held end whose cut is due);
+    - `test_r8_a_held_end_with_no_cut_due_does_not_refuse`.
+- **N5: the view's pipe object is I/O only.** `ShimChild` now holds `PipedIO`: the shim's two pipe ends, with
+  dispatch.PipedChild's own write and line-read code over them (`__slots__`; no process object, no pid, no `terminate`
+  or `kill`). The view's "nothing of the shim's identity or commands" now holds by construction.
+  - *Pins:* `test_n5_the_views_io_is_io_only` (a real shim) and
+    `test_n5_nothing_under_agent_comms_reaches_a_popen_through_the_view` (static).
+  - *Test change:* the R6 pin now counts bytes at the view's `write`, since the pipe object's attributes can no
+    longer be replaced.
+- **N6: a settled LOST launch rests.** Once LOST is applied and its bookkeeping complete (`held_for_good`), the launch
+  is no longer a proof target, so its marker is not read again on every pass. It also no longer keeps the node on its
+  short cadence: its own over state, its waiting inbox and its `ended` stop counting. A message in its inbox waits, as
+  behind any held checkout.
+  - *Why nothing can change for it:* its shim's end is observed and its events drained, and an exit with no release
+    pair, or an unobserved status, never proves.
+  - *Why HELD is still never undone:* HELD is lifted only by a release. A release is never authorized for LOST, and
+    the proof phase now only stops looking.
+  - *Pin:* `test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active`.
+- **N7:** recorded in R6's text and in the list to land before the switch.
+- **Rows:**
+  - *New (HSF unless said):* "C3-2b-3b R8 no steer slot for a supervised session", "C3-2b-3b R8 the watchdog's steer
+    deadlines serve every other session before a refusal", "C3-2b-3b R8 a held end's cut refuses only once a cut is
+    due", "C3-2b-3b N5 the view's pipe object is I/O only" (a new key, SCV: shimchild.py, run against the facts and
+    launch tests), "C3-2b-3b N6 a settled LOST launch is no longer a proof target", and "C3-2b-3b N6 a settled LOST
+    launch does not keep the node active" (NSF).
+  - *Re-anchored (H), their text re-indented by edit 2:* "G the watchdog's boundary cuts a full hold" and "N the
+    watchdog publishes a due fence".
+  - *Applied by hand* (literal text, exactly each key's files, `-q -p no:cacheprovider -x`; for H, its FIRST files):
+    the eight above, R6's row (its pin changed), and "R2 decision 1 a shim's end is fenced before its proof is read".
+    All were caught.
+
+#### Runs after the addendum (on 7377db1's code; without `AGENT_COMMS_MANAGED=1`)
+
+- **The new tests:** 6 passed.
+- **tests/test_supervised_facts.py, tests/test_supervised_launch.py, `tests/test_shim_*.py` and
+  `tests/test_groupshim*.py`, in parallel:** 751 passed.
+- **The steering files (`tests/test_*steering*.py`, `tests/test_steering_*.py`), the session files and the node
+  files, in parallel:** 1496 passed.
+- **The whole suite, serially, in three single-process chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed;
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests;
+  - `tests/test_[i-z]*.py`: 3218 passed, 5 failed: the known `wait.sh` tests;
+  - in all, 6423 passed, 10 skipped, the known 8 failed.
