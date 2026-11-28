@@ -281,6 +281,7 @@ class SessionRunner:
                              f"{self.shutdown_bound:g} s to stop a session's process after the hub last heard from it, "
                              f"and the hub waits at most {SHUTDOWN_BOUND_MAX:g} s")
         self.pending: list[tuple[str, dict]] = []     # (session id, event) not yet taken by the hub, oldest first
+        self._refused: list = []                      # (C3-2b-3, R2) a pass's refusals, raised at its end (`_served`)
         self.checkpoints: dict[str, dict] = {}       # Claude steering: a held end's checkpoint, sent once (`_checkpoint`)
         # (Review round 2, ruling K) The checkpoint sender's own queue: at most one per session, posted by its own
         # thread (`_send_checkpoints`), never by the loop that drives ordinary reports. Dropped at shutdown.
@@ -968,6 +969,7 @@ class SessionRunner:
             # The queue and the stop flags held here may be out of date (the human may just have closed a session):
             # turns already running go on, nothing new is handed over until a fetch has succeeded again.
             self.fresh = False
+        self._refused = []      # (C3-2b-3, R2: this pass's refusals for supervised sessions, raised at its end)
         with hostlog.BOUNDARY, self.lock, self.host.one_drain_budget():   # (R5-04) one drain deadline for this whole hold of the lock
             if self.stopping.is_set():
                 return ok
@@ -990,11 +992,11 @@ class SessionRunner:
             if self.fresh:
                 self._hand_over(now)
             self._park_idle(now)
-            events = self.host.tick()
+            events = self._served(self.host.tick)
             self._emit(events)
             if self.fresh and any(e.kind == "turn_ended" for e in events):
                 self._hand_over(now)        # the message behind a turn that just ended is written in this same pass
-                self._emit(self.host.tick())
+                self._emit(self._served(self.host.tick))
             self._after_tick(now)
         self._launch_phase()
         if ok and (self.pending or any(self.reported.get(sid) != st for sid, st in self.status.items())):
@@ -1002,7 +1004,24 @@ class SessionRunner:
         if reach and not ok:
             self.fresh = False
             self.retry_at = self.clock() + RETRY_SECONDS
+        if self._refused:
+            # (C3-2b-3, review round 1, R2) Loud, once per pass, after the whole pass served every other session (its
+            # reads, writes, reaps and deadlines, the later launch phase, the reports): a supervised session's route
+            # that C3-2b-4 builds
+            first, self._refused = self._refused[0], []
+            raise first
         return ok
+
+    def _served(self, call: Callable[[], list]) -> list:
+        """(C3-2b-3, review round 1, R2) A host call of the loop's pass that may refuse a supervised session after it
+        served every other one (`tick`, a close, a cancel): its refusal is kept for the end of the pass
+        (`pass_once`), and what the host published meanwhile is taken as the call would have returned it (the outbox
+        keeps every event until this node takes it: ruling X)."""
+        try:
+            return call()
+        except SupervisedRouteUnfinished as e:
+            self._refused.append(e)
+            return self.host.take_outbox()
 
     def _launch_phase(self) -> None:
         """(Ownership C3-2b-3, B; only with the host's test-only supervision seam: otherwise main's pass, unchanged)
@@ -1027,6 +1046,11 @@ class SessionRunner:
         for a in todo:
             host.run_attempt(a)
         with hostlog.BOUNDARY, self.lock:
+            # (Review round 1, R1) ONE boundary, this runner lock: the shutdown publishes its decision under it
+            # (`signal()` and `stop_all()` withdraw every pending start under this lock, before they enumerate what to
+            # stop), and the attachment re-checks that decision (the attempt's withdrawal, and `stopping`, read here)
+            # in the same critical section in which it stores and accepts the launch. So a launch is either attached
+            # before the shutdown's enumeration, which then sees it, or refused here and given up.
             give_up = host.attach_attempts(stopping=self.stopping.is_set())
         host.give_up(give_up)
         try:
@@ -1082,7 +1106,7 @@ class SessionRunner:
             if view.get("stop"):
                 why = PARENT_ENDED if view.get("stop") == "parent" else "closed by the human"
                 if s is not None:
-                    self._emit(self.host.close(sid, why))
+                    self._emit(self._served(lambda: self.host.close(sid, why)))     # (R2: a supervised one refuses)
                 else:
                     self._ended_without_process(sid, why)
                 continue
@@ -1144,7 +1168,7 @@ class SessionRunner:
                     # returns is reported, in order: none is dropped (R2-04). One not held here that returned
                     # nothing emits nothing, as on main (R3-07: an empty emit would post the watchdog's ends ahead of
                     # the LOST detection below).
-                    cancelled = self.host.cancel(sid, str(n), CANCELLED)
+                    cancelled = self._served(lambda: self.host.cancel(sid, str(n), CANCELLED))
                     if n in held or cancelled:
                         self._emit(cancelled)
                     if n not in held and (n > self.handed.get(sid, 0) and m.get("state") == "queued"
@@ -1178,7 +1202,7 @@ class SessionRunner:
                 self.dropped.add(sid)
                 self.status.pop(sid, None)
                 self.reported.pop(sid, None)
-                self._emit(self.host.close(sid, "the hub no longer lists this session"))   # (its own: dropped below)
+                self._emit(self._served(lambda: self.host.close(sid, "the hub no longer lists this session")))
         for sid in [x for x in self.queue if x not in listed]:
             del self.queue[sid]
         self.ending &= set(listed)
@@ -1295,7 +1319,7 @@ class SessionRunner:
         """End a child here and tell the hub why: it is not opened, or is closed if it was open."""
         log.warning("child session %s: %s", sid, why)
         if sid in self.host.sessions:
-            self._emit(self.host.close(sid, why))
+            self._emit(self._served(lambda: self.host.close(sid, why)))     # (C3-2b-3, R2: a supervised one refuses)
         else:
             self._ended_without_process(sid, why)
 
@@ -1436,8 +1460,9 @@ class SessionRunner:
             # results are that child's turns, which need that parent's live process).
             top = self._full_above(s.session_id)
             own = self.parent_of.get(top) if top is not None else None
+            # (C3-2b-3, R2: never a supervised process: its stop is C3-2b-4's, and picking it would starve the asker)
             idle = [x for x in live if x.child is not None and not x.busy and not x.inbox and not x.ended
-                    and not self.host.holding(x) and x.session_id != own
+                    and not self.host._supervised(x) and not self.host.holding(x) and x.session_id != own
                     and not self._lends_full(x.session_id, waiting=False)]
             spared = [x for x in idle if not self._lends_full(x.session_id)]
             if spared or idle:
@@ -1471,16 +1496,25 @@ class SessionRunner:
                                 "detail": f"the node refused the message: {e}"[:300]})
             self.last_busy[sid] = now
 
+    def _park(self, sid: str) -> bool:
+        """`SessionHost.park`; (C3-2b-3, R2) a supervised process refuses (its stop is C3-2b-4's): kept for the end of
+        the pass, loudly, after every other session was served."""
+        try:
+            return self.host.park(sid)
+        except SupervisedRouteUnfinished as e:
+            self._refused.append(e)
+            return False
+
     def _park_idle(self, now: float) -> None:
         for sid, s in self.host.sessions.items():
             if (s.unbound and not s.ended and not s.busy and not s.inbox and not self._lends_full(sid)
-                    and self.host.park(sid)):
+                    and self._park(sid)):
                 log.info("session %s: its process was stopped to start again with its binding as it is now", sid)
         for sid, s in self.host.sessions.items():
             if s.busy or s.inbox or self._lends_full(sid):
                 self.last_busy[sid] = now
             elif s.child is not None and now - self.last_busy.setdefault(sid, now) >= self.idle_seconds:
-                if self.host.park(sid):
+                if self._park(sid):
                     log.info("session %s: idle for %g hours, its process was stopped", sid, self.idle_seconds / 3600)
 
     def _after_tick(self, now: float) -> None:
@@ -1831,7 +1865,11 @@ class SessionRunner:
         self.stopping.set()     # (R4-01: every held steer record is marked first: no steer byte after this)
         unfinished = []
         with hostlog.BOUNDARY, self.lock:
-            self.host.withdraw_starts("shutdown")       # (C3-2b-3, B.3: no pending supervised start attaches now)
+            # (C3-2b-3, B.3; review round 1, R1) the shutdown's decision, published under the runner lock BEFORE the
+            # enumeration below: no pending supervised start attaches from here on (`_launch_phase`); one attached
+            # before this lock was taken is a session with its process, seen below. (`stopping`, set above before the
+            # lock, is the early steer cutoff, unchanged.)
+            self.host.withdraw_starts("shutdown")
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
                     unfinished.append(s.session_id)     # (C3-2b-3: never `may_signal` or a number; refused below)

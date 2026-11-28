@@ -561,3 +561,158 @@ def test_no_code_under_agent_comms_passes_the_supervision_seam_and_no_config_key
         SessionsConfig.from_dict({"supervisor": False})
     with pytest.raises(ValueError, match="unknown setting"):
         SessionsConfig.from_dict({"supervisor": True})
+
+
+# ---------------------------------------------------------------- review round 1
+
+
+def _spy_confirm(groups):
+    confirmed = []
+    real = groups.confirm_live
+    groups.confirm_live = lambda token: (confirmed.append(token), real(token))[1]
+    return confirmed
+
+
+def test_r1_shutdown_between_the_launch_and_its_attachment_refuses_the_attachment(rsup):
+    """R1 (a pin: it passes on 16679a1 too, see the notes): the launch phase is held after the launch returned and
+    before its attachment (off the runner lock). The shutdown's first step (`signal`) runs meanwhile: under the runner
+    lock it publishes its decision (every pending start withdrawn) and only then enumerates what to stop, which holds
+    no supervised process. Released, the launch phase re-checks under that same lock: the launch is never stored and
+    never accepted; it is given up (owned through `Owners`, fenced, its writer closed). Nothing is attached after
+    the enumeration, so the enumeration and the outcome agree."""
+    from test_hosted_sessions import start
+    runner, host = rsup.runner, rsup.runner.host
+    confirmed = _spy_confirm(host.groups)
+    sid = start(rsup.senv, "a")["session_id"]
+    rsup.chosen.add(sid)
+    inside, go_on = threading.Event(), threading.Event()
+    rsup.at["handed"] = lambda la: (inside.set(), go_on.wait(WAIT))
+    errors = []
+    t = threading.Thread(target=lambda: _run(runner.pass_once, errors), daemon=True)
+    t.start()
+    assert inside.wait(WAIT)
+    began = time.monotonic()
+    runner.signal()                         # (no supervised process is attached: nothing to refuse)
+    assert time.monotonic() - began < 1.0, "the shutdown's step waited for nothing"
+    s = host.sessions[sid]
+    assert s.attempt.withdrawn() == "shutdown" and s.child is None
+    go_on.set()
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    [la] = rsup.seen
+    assert s.child is None and s.launch is None and confirmed == [], "never stored, never accepted"
+    assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED
+    assert host.groups.state(la.token) == STOPPING and host.groups.blocked(la.cwd)
+    assert wait_for(lambda: la.handle.shim_poll() is not None) and la.handle.shim_poll() == groupshim.EXIT_EMPTY
+    rsup.sweep_until_released(host.groups)
+
+
+def test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_it(rsup, monkeypatch):
+    """R1, the mirror (a pin): the attachment is held INSIDE its critical section, under the runner lock, right before
+    `accept()`. The shutdown's first step starts meanwhile: it sets `stopping` at once (the early steer cutoff, before
+    the lock, unchanged), then waits for the lock, so it cannot enumerate yet. Released, the launch is accepted
+    (LIVE); then the shutdown's enumeration runs and SEES it: refused loudly (its TERM is C3-2b-4's), the launch kept,
+    LIVE, its owner the session."""
+    from test_hosted_sessions import start
+    runner, host = rsup.runner, rsup.runner.host
+    sid = start(rsup.senv, "a")["session_id"]
+    rsup.chosen.add(sid)
+    inside, go_on = threading.Event(), threading.Event()
+    real_accept = shimlaunch.Launch.accept
+
+    def accept(self, groups, pause=None):
+        inside.set()
+        assert go_on.wait(WAIT)
+        return real_accept(self, groups, pause)
+    monkeypatch.setattr(shimlaunch.Launch, "accept", accept)
+    errors, shut = [], []
+    t = threading.Thread(target=lambda: _run(runner.pass_once, errors), daemon=True)
+    t.start()
+    assert inside.wait(WAIT)
+    st = threading.Thread(target=lambda: _run(runner.signal, shut), daemon=True)
+    st.start()
+    assert wait_for(runner.stopping.is_set), "the early steer cutoff is set before the lock"
+    time.sleep(0.2)
+    assert st.is_alive() and shut == [], "the enumeration waits for the attachment's critical section"
+    go_on.set()
+    t.join(WAIT)
+    st.join(WAIT)
+    assert errors == [] and not st.is_alive()
+    assert len(shut) == 1 and isinstance(shut[0], SupervisedRouteUnfinished) and sid in str(shut[0]), shut
+    s = host.sessions[sid]
+    assert s.supervised and host.groups.state(s.launch.token) == LIVE, "attached before the enumeration, seen by it"
+
+
+def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup):
+    """R2: one supervised session is attached (its reads are C3-2b-4's) beside an ordinary one in the same runner.
+    Every pass serves the ordinary session in full, in main's order (its process started, two turns written, read and
+    settled, then its close and its reap), and a second supervised session's launch phase still runs; each pass then
+    raises SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never read,
+    written, signalled or probed."""
+    from test_hosted_sessions import P2, P3, msg, send, show, start
+    from test_session_host import init, result
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    a = start(senv, "a")["session_id"]
+    rsup.chosen.add(a)
+    runner.pass_once()                      # (reserved, launched and attached at the end of this pass)
+    assert host.sessions[a].supervised
+    passes = []
+
+    def refused_pass():
+        with pytest.raises(SupervisedRouteUnfinished) as e:
+            runner.pass_once()
+        assert a in str(e.value)
+        passes.append(1)
+
+    def until(cond, n=12):
+        for _ in range(n):
+            if cond():
+                return True
+            refused_pass()
+        return cond()
+    o = start(senv, "one", project=P2)["session_id"]
+    assert until(lambda: rsup.spawner.children and rsup.spawner.children[0].turns() == ["one"])
+    child = rsup.spawner.children[0]
+    child.emit(init(o), result(o, text="ONE"))
+    assert until(lambda: msg(senv, o, 1)["state"] == "done")
+    send(senv, o, "two")
+    assert until(lambda: child.turns() == ["one", "two"])
+    child.emit(init(o), result(o, text="TWO"))
+    assert until(lambda: msg(senv, o, 2)["state"] == "done")
+    assert senv.human.post(f"/api/hosted-sessions/{o}/close").status_code == 200
+    assert until(lambda: show(senv, o)["state"] == "ended" and o not in host.sessions)
+    b = start(senv, "b", project=P3)["session_id"]
+    rsup.chosen.add(b)
+    assert until(lambda: b in host.sessions and host.sessions[b].supervised), "a later launch phase still ran"
+    s = host.sessions[a]
+    assert s.writing is None and s.in_flight is None and [m.id for m in s.inbox], "the supervised turn untouched"
+    assert passes and len(passes) < 40
+
+
+@pytest.mark.parametrize("how", ["never-runs", "raises"])
+def test_r3_a_give_up_that_never_finishes_leaves_a_launch_the_sweep_releases_on_proof(hsup, monkeypatch, how):
+    """R3: a STARTED launch is refused attachment (its start withdrawn after GO). Its cleanup eligibility is published
+    under the lock, in the same step that drops the attempt: ABANDONED, parked, fenced STOPPING. Then the off-lock part
+    of the give-up (its writer's close) never runs (the loop stopped) or raises. The plain abandoned-only sweep finds
+    the launch and KEEPS it (no proof while its shim runs); the host's sweep finishes the close first (a closed writer
+    is the shim's EOF), and the launch is released only once the shim has proved its group gone."""
+    host = hsup.host
+    reserve(hsup)
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    host.close(SID)
+    give_up = host.attach_attempts()
+    la = a.launch
+    assert give_up == [la] and a not in host._attempts
+    if how == "raises":
+        monkeypatch.setattr(shimlaunch, "let_go", lambda launch: 1 / 0, raising=False)
+        host.give_up(give_up)
+        monkeypatch.undo()
+    assert la.lifecycle == shimlaunch.Launch.ABANDONED and la in hsup.owners.parked()
+    assert host.groups.state(la.token) == STOPPING and host.groups.blocked(la.cwd)
+    assert la.handle._cmd is not None and la.handle.shim_poll() is None, "its writer still open, its shim running"
+    assert shimlaunch.sweep_abandoned(host.groups, hsup.journal, hsup.owners) == {la.launch_id: shimlaunch.KEPT}
+    assert hsup.ids() == [la.launch_id]
+    assert wait_for(lambda: (host.sweep(), hsup.owners.parked() == [])[1]), la.lifecycle
+    assert la.handle.shim_poll() == groupshim.EXIT_EMPTY, "released only on its proof"
+    assert hsup.ids() == [] and host.groups.entries == {}

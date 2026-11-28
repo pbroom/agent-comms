@@ -1079,6 +1079,32 @@ def test_p0a_an_interrupt_in_settle_before_committed_is_set_keeps_the_record_pat
     assert env.ids() == [] and env.owners.parked() == []
 
 
+def test_r4_a_failed_commits_record_removed_before_its_release_is_still_released_with_its_fence(env, monkeypatch):
+    """(C3-2b-3, review round 1, R4) Why `_settle`'s `committed = True` for a commit that raised with its file left
+    is not equivalent to `release`'s `journal.exists`: the file can be gone by the time of the release (removed by
+    a same-user process, or by a person) while the HELD entry `_settle` installed is still there. With the fact
+    set, the release takes the record's path: on the shim's never-started proof it removes the (already absent)
+    record and LIFTS the entry. Without it, `exists` alone answered "no record": RELEASED with the HELD entry left
+    behind for good (the checkout fenced, its owner let go)."""
+    env.journal.make()
+    real, got = shimjournal._fullsync, []
+
+    def sync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(5, "injected EIO")
+        real(fd)
+    monkeypatch.setattr(shimjournal, "_fullsync", sync)
+    with pytest.raises(OSError):
+        env.launch(env.kit.argv(wait_abort=True), pause=lambda name, la: got.append(la))
+    monkeypatch.undo()
+    launch = got[0]
+    assert env.groups.state(launch.token) == HELD
+    os.unlink(os.path.join(env.journal.directory, f"{launch.launch_id}.json"))     # (removed by someone else)
+    assert shim_exit(launch.handle) == groupshim.EXIT_NOGO
+    assert env.release(launch) == RELEASED
+    assert env.groups.entries == {} and not env.groups.blocked(env.cwd), "the fence lifted with the release"
+
+
 def test_p0b_a_healthy_running_cli_is_left_alone_and_an_ended_one_is_fenced(env):
     """(C3-2b-3, Part 0.b) In `release`'s "the shim still runs" branch: a CLI still running is left exactly as it is
     (LIVE, nothing fenced); a CLI that has ENDED (its LEADER_EXIT already pumped: no extra I/O) while a member of its

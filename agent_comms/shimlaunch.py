@@ -300,7 +300,10 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
     # (b): a record is (or may be) durable. FIRST the fence (in memory, under the registry lock: an existing entry,
     # PROVISIONAL, LIVE or STOPPING, becomes HELD; with none, one is installed), THEN the writer closed (the shim
     # cleans up on EOF: never started, or its CLI stopped); the owner stays parked for the proof (`release`)
-    out.committed = True    # (Part 0.2: a record is, or may be, at its path: `release` takes the record's path)
+    # (Part 0.2: a record is, or may be, at its path: `release` takes the record's path.) Not equivalent to `release`'s
+    # `journal.exists` (C3-2b-3 review round 1, R4): if the file is gone by the release (removed by someone else),
+    # only this fact sends the release through the proof, which lifts the HELD entry installed below
+    out.committed = True
     groups.restore_held(out.token, [out.key], out.cwd)
     if handle is not None:
         handle.close_commands()
@@ -390,12 +393,14 @@ def release_if_abandoned(groups: node_groups.Groups, journal: Journal, owners: O
 def abandon(groups: node_groups.Groups, launch: Launch) -> bool:
     """(C3-2b-3) The receiver gives up a STARTED launch it will never keep: it was withdrawn after GO went (a close, a
     cancel, a shutdown or the watchdog came while GO was in flight, or before the receiver could store it), or its
-    `accept()` was refused, or raised before the LIVE commit. Under the launch's own lock, a HANDED_OFF launch whose
+    `accept()` was refused, or raised before the LIVE commit. Under the launch's own lock (and the registry's, briefly),
+    a HANDED_OFF launch whose
     entry is not LIVE: its entry is marked STOPPING (fenced; a HELD one stays HELD), it becomes ABANDONED and stays
-    parked in its `Owners` (parked again if need be), so `sweep_abandoned` releases it on its proof; then its writer
-    is closed, which the shim takes as the node letting go: TERM, KILL after the grace, repeated, then the proof.
-    False, nothing changed, for any other launch (an accepted, LIVE one is stopped by its receiver's normal paths).
-    Never raises for the close. Call it with no host lock held (it takes the registry's lock and closes a pipe)."""
+    parked in its `Owners` (parked again if need be), so `sweep_abandoned` takes it. MEMORY ONLY (review round 1, R3):
+    the receiver calls it in the same critical section in which it lets go of its own record of the start (the
+    session host: under its runner lock), so cleanup eligibility is published before that record goes; the writer's
+    close is `let_go`, off that lock. False, nothing changed, for any other launch (an accepted, LIVE one is stopped by
+    its receiver's normal paths)."""
     with hostlog.BOUNDARY, launch.state_lock:
         if launch.lifecycle != Launch.HANDED_OFF or groups.state(launch.token) == node_groups.Groups.LIVE:
             return False
@@ -405,12 +410,20 @@ def abandon(groups: node_groups.Groups, launch: Launch) -> bool:
             launch.lifecycle = Launch.ABANDONED
             if launch.owners is not None:
                 launch.owners.park(launch)
+    return True
+
+
+def let_go(launch: Launch) -> None:
+    """(C3-2b-3, review round 1, R3) Close an ABANDONED launch's writer, which the shim takes as the node letting go:
+    TERM, KILL after the grace, repeated, then the proof. Idempotent (a writer closed already is left as it is), never
+    raises. Off every host lock. Every ABANDONED launch's writer is closed (or is to be: `launch` closes its own on
+    each ABANDONED exit), so the host's sweep may call this for every parked ABANDONED launch before it sweeps: a
+    give-up whose close never ran is completed there."""
     try:
         if launch.handle is not None:
             launch.handle.close_commands()
     except Exception:
         pass        # (the pipe is gone already: the shim has had its EOF, or has exited)
-    return True
 
 
 def sweep_abandoned(groups: node_groups.Groups, journal: Journal, owners: Owners) -> dict[str, str]:

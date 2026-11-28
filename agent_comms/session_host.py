@@ -1508,25 +1508,36 @@ class SessionHost:
                     self._hold_deadline(s, now, out)
             # Every exit first: a leader that went by itself leaving members of its group is registered as stopping
             # (`_reap`) before this pass starts any process, so nothing it starts goes beside such a group.
+            # (C3-2b-3, review round 1, R2) Fail closed PER supervised session: an attached supervised process is
+            # neither read, written, signalled nor probed in this pass (its reads and stops are C3-2b-4's); every
+            # other session's pass runs in full, in main's order; the refusal is raised once, at the end of the pass
+            refused: list[str] = []
             for s in list(self.sessions.values()):
                 if s.child is not None and s.stopping_since is None:
+                    if self._supervised(s):
+                        refused.append(s.session_id)
+                        continue
                     try:
-                        self._unfinished(s, "reading")      # (C3-2b-3: before anything of it is read)
                         self._read(s, now, out)
                         self._reap(s, now, out)
-                    except SupervisedRouteUnfinished:
-                        raise       # (C3-2b-3: refused loudly; not a host error that would end and stop it)
+                    except SupervisedRouteUnfinished as e:
+                        refused.append(str(e))      # (not a host error that would end and stop it)
                     except Exception as e:
                         log.exception("session %s failed", s.session_id)
                         self._host_error(s, e, now, out)    # (rule 2: no drain; rule 5: a held end at once)
             for s in list(self.sessions.values()):
+                if s.child is not None and self._supervised(s):
+                    continue        # (R2: said once below; nothing of it is touched)
                 try:
                     self._pass(s, now, out)
-                except SupervisedRouteUnfinished:
-                    raise
+                except SupervisedRouteUnfinished as e:
+                    refused.append(str(e))
                 except Exception as e:
                     log.exception("session %s failed", s.session_id)
                     self._host_error(s, e, now, out)
+            if refused:
+                raise SupervisedRouteUnfinished(f"{', '.join(dict.fromkeys(refused))}: the reads of a supervised "
+                                                f"process are not built yet (C3-2b-4); every other session was served")
 
     def _hold_deadline(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Ruling B: the bounded publication's deadline, independent of any read (an error here is logged; the held
@@ -3174,6 +3185,12 @@ class SessionHost:
                 e = a.error if a.error is not None else la.error
                 log.warning("could not start session %s: %s", s.session_id, hostlog.facts(e))
                 self._end(s, f"could not start: {type(e).__name__}: {e}", now, self._outbox)
+        for la in give_up:
+            # (Review round 1, R3) cleanup eligibility is PUBLISHED here, in the critical section that dropped the
+            # attempt, before anything off the lock: ABANDONED, parked, fenced STOPPING (memory only: the launch's own
+            # lock and the registry's, briefly). If the off-lock close (`give_up`) never runs or raises, the sweep
+            # still finds the launch, completes the close (`sweep`) and releases it on its proof.
+            shimlaunch.abandon(self.groups, la)
         return give_up
 
     def _attach(self, s: Session, la: Any, now: float) -> bool:
@@ -3196,21 +3213,27 @@ class SessionHost:
         return True
 
     def give_up(self, launches: list) -> None:
-        """(C3-2b-3, B.3 and B.4) OFF the runner lock: each STARTED launch that will never be kept (`attach_attempts`)
-        is given up (`shimlaunch.abandon`): fenced STOPPING, ABANDONED and parked, its writer closed (the shim stops
-        its CLI on EOF and proves the group gone), released by the sweep on that proof."""
+        """(C3-2b-3, B.3 and B.4) OFF the runner lock: each STARTED launch that will never be kept, already published
+        ABANDONED, parked and fenced STOPPING under the lock (`attach_attempts`, review round 1 R3), has its writer
+        closed (`shimlaunch.let_go`: the shim stops its CLI on EOF and proves the group gone); the sweep releases it on
+        that proof. A close that raises here is completed by the next `sweep`."""
         for la in launches:
             try:
-                shimlaunch.abandon(self.groups, la)
+                shimlaunch.let_go(la)
             except Exception:
-                log.exception("a supervised start that was given up could not be let go; it stays owned")
+                log.exception("a supervised start that was given up could not be let go yet; the sweep completes it")
 
     def sweep(self) -> dict:
-        """(C3-2b-3) OFF the runner lock, on the loop thread: `shimlaunch.sweep_abandoned` (proof reads, journal
-        removals): every ABANDONED launch released on its proof, nothing else."""
+        """(C3-2b-3) OFF the runner lock, on the loop thread: first every parked ABANDONED launch has its writer closed
+        (`shimlaunch.let_go`, idempotent: review round 1, R3, a give-up whose close never ran or raised is completed
+        here), then `shimlaunch.sweep_abandoned` (proof reads, journal removals): every ABANDONED launch released on its
+        proof, nothing else."""
         if self.supervision is None:
             return {}
         sup = self.supervision
+        for la in sup.owners.parked():
+            if la.lifecycle == shimlaunch.Launch.ABANDONED:
+                shimlaunch.let_go(la)
         return shimlaunch.sweep_abandoned(self.groups, sup.journal, sup.owners)
 
     def _tee(self, s: Session, line: bytes) -> None:

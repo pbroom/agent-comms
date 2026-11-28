@@ -43,7 +43,7 @@ def test_the_next_prs_rows_exist():
     # (C3-2b-3) Part 0's rows: a, b twice; and B's (the two-phase start), each run against its own tests
     assert len([r for r in NEXT if "C3-2b-3 P0." in r[1]]) == 3, sorted(names)
     mine_b = [r for r in NEXT if r[1].startswith("C3-2b-3 ") and "P0." not in r[1]]
-    assert len(mine_b) == 21, sorted(r[1] for r in mine_b)
+    assert len(mine_b) == 26, sorted(r[1] for r in mine_b)     # (21 in B; review round 1: R1 one, R2 two, R3 two)
     for key in ("HSV", "NSV", "SLV"):
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 
