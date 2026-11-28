@@ -154,14 +154,14 @@ def test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_ac
     """B.1 to B.4, the whole first start: the pass reserves (nothing launched, nothing recorded, no entry; the session
     is "starting"); the launch happens apart from the pass (its record durable, its entry PROVISIONAL, parked in
     Owners); the attach STORES it on the session first and only then accepts it: LIVE, the session's own (unparked),
-    its handle is the session's process (and `abandon` refuses it: an accepted launch is its receiver's to stop). The
-    next pass fails closed (its reads are C3-2b-4's) and changes nothing."""
+    the session's process is its narrow view (and `abandon` refuses it: an accepted launch is its receiver's to stop).
+    (C3-2b-3b) The next pass writes the message to it, through the view."""
     host = hsup.host
     stored_at_accept = []
     real_accept = shimlaunch.Launch.accept
 
     def accept(self, groups, pause=None):
-        stored_at_accept.append(host.sessions[SID].launch is self and host.sessions[SID].child is self.handle)
+        stored_at_accept.append(host.sessions[SID].launch is self and host.sessions[SID].supervised)
         return real_accept(self, groups, pause)
     monkeypatch.setattr(shimlaunch.Launch, "accept", accept)
     s = reserve(hsup)
@@ -175,16 +175,16 @@ def test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_ac
     assert hsup.ids() == [la.launch_id] and host.groups.state(la.token) == PROVISIONAL
     assert hsup.owners.parked() == [la], "owned from the return until it is accepted"
     assert host.attach_attempts() == []
-    assert s.child is la.handle and s.launch is la and s.supervised and s.attempt is None
+    assert isinstance(s.child, session_host.SupervisedView) and s.child.pid is None
+    assert s.launch is la and s.supervised and s.attempt is None
     assert (s.group_token, s.group_key) == (la.token, la.key)
     assert host.groups.state(la.token) == LIVE and hsup.owners.parked() == []
     assert stored_at_accept == [True], "stored where every stop and shutdown path finds it, THEN accepted"
     assert s.proc_start == la.record.shim_start and s.proc_start is not None
     assert shimlaunch.abandon(host.groups, la) is False and host.groups.state(la.token) == LIVE
     assert la.handle._cmd is not None, "nothing was let go"
-    with pytest.raises(SupervisedRouteUnfinished):
-        host.tick()
-    assert [m.id for m in s.inbox] == ["1"] and s.writing is None and s.in_flight is None, "nothing written"
+    events = host.tick()
+    assert [(e.kind, e.message_id) for e in events] == [("delivered", "1")] and s.in_flight is not None, events
 
 
 def test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_nothing_more(hsup):
@@ -199,7 +199,7 @@ def test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_n
     assert len(host._attempts) == 1 and [m.id for m in s.inbox] == ["1", "2"] and s.child is None
     [a] = host.reserved_attempts()
     host.run_attempt(a)
-    assert host.attach_attempts() == [] and s.child is a.launch.handle
+    assert host.attach_attempts() == [] and s.launch is a.launch and s.supervised
     assert [m.id for m in s.inbox] == ["1", "2"] and len(hsup.ids()) == 1 and len(hsup.seen) == 1
 
 
@@ -320,7 +320,8 @@ def test_accept_refused_or_raising(hsup, monkeypatch, how):
     give_up = host.attach_attempts()
     monkeypatch.undo()
     if how == "raised-after-live":
-        assert give_up == [] and s.child is la.handle and host.groups.state(la.token) == LIVE and len(started) == 1
+        assert give_up == [] and s.launch is la and s.supervised and host.groups.state(la.token) == LIVE
+        assert len(started) == 1
         return
     assert give_up == [la] and s.child is None and s.launch is None and s.group_token is None
     assert started == [], "never main's started bookkeeping for a refused or not-LIVE acceptance"
@@ -414,7 +415,7 @@ def test_a_siblings_due_kill_is_served_on_time_while_a_launch_is_blocked_in_go(r
     t.join(WAIT)
     assert not t.is_alive() and errors == [], errors
     s = runner.host.sessions[sid]
-    assert s.child is la.handle and runner.host.groups.state(la.token) == LIVE
+    assert s.launch is la and s.supervised and runner.host.groups.state(la.token) == LIVE
 
 
 def test_shutdown_returns_from_its_join_while_a_launch_is_blocked_and_the_launch_ends_owned_and_fenced(rsup):
@@ -541,16 +542,15 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     host.groups.may_signal = lambda token: (record("may", token), real_may(token))[1]
     host.groups.veto = lambda token: (record("veto", token), real_veto(token))[1]
     runner = SessionRunner(None, config, sup.log_dir, host=host)
-    before = (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token))
-    routes = {"tick": host.tick, "close": lambda: host.close(SID), "runner.alive": runner.alive,
-              "runner.unproved": lambda: runner.unproved(0.1)}
+    assert [(e.kind, e.message_id) for e in host.tick() if e.session_id == SID] == [("delivered", "1")], \
+        "(C3-2b-3b) its reads and writes are built: its turn is written through its view"
+    before = (list(s.inbox), s.in_flight, s.ended, s.stopping_since, host.groups.state(la.token))
+    routes = {"close": lambda: host.close(SID), "cancel of its live turn": lambda: host.cancel(SID, "1", "x"),
+              "runner.alive": runner.alive, "runner.unproved": lambda: runner.unproved(0.1)}
     for name, route in routes.items():
         with pytest.raises(SupervisedRouteUnfinished):
             route()
-        assert (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token)) == before, name
-    host.cancel(SID, "1", "cancelled")      # (the queued message: no stop is needed for it)
-    with pytest.raises(SupervisedRouteUnfinished):
-        host.park(SID)
+        assert (list(s.inbox), s.in_flight, s.ended, s.stopping_since, host.groups.state(la.token)) == before, name
     with pytest.raises(SupervisedRouteUnfinished):
         runner.signal()                     # (the sibling's TERM first, then the refusal)
     assert sib_child.terminated == 1
@@ -560,7 +560,7 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     with pytest.raises(SupervisedRouteUnfinished):
         host.stop_all()
     assert host.sessions[SIB].child is None, "the sibling was shut down as on main"
-    assert s.child is la.handle and host.groups.state(la.token) == LIVE, "the supervised one untouched"
+    assert s.launch is la and s.supervised and host.groups.state(la.token) == LIVE, "the supervised one untouched"
     monkeypatch.undo()
     mine = {k: [c for c in v if c[1]] for k, v in calls.items() if k in ("kill", "killpg", "absent", "members")}
     assert all(not v for v in mine.values()), f"a signal or a group listing from the test's own thread: {mine}"
@@ -676,19 +676,24 @@ def test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_
     assert s.supervised and host.groups.state(s.launch.token) == LIVE, "attached before the enumeration, seen by it"
 
 
-def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup):
-    """R2: one supervised session is attached (its reads are C3-2b-4's) beside an ordinary one in the same runner.
-    Every pass serves the ordinary session in full, in main's order (its process started, two turns written, read and
-    settled, then its close and its reap), and a second supervised session's launch phase still runs; each pass then
-    raises SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never read,
-    written, signalled or probed."""
+def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup, tmp_path):
+    """R2 (C3-2b-3b: its reads are built now; what refuses is its STOP while its CLI runs): a supervised session is
+    busy with a long turn, and the human closes it at the hub: every pass refuses that close for it alone. Every pass
+    serves the ordinary sibling in full, in main's order (its process started, two turns written, read and settled,
+    then its close and its reap), and a second supervised session's launch phase still runs; each pass then raises
+    SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never failed, signalled
+    or probed."""
     from test_hosted_sessions import P2, P3, msg, send, show, start
     from test_session_host import init, result
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
-    a = start(senv, "a")["session_id"]
+    hold = tmp_path / "hold-a"
+    a = start(senv, f"hold {hold}")["session_id"]
     rsup.chosen.add(a)
     runner.pass_once()                      # (reserved, launched and attached at the end of this pass)
     assert host.sessions[a].supervised
+    runner.pass_once()                      # (its turn written through its view)
+    assert host.sessions[a].in_flight is not None
+    assert senv.human.post(f"/api/hosted-sessions/{a}/close").status_code == 200
     passes = []
 
     def refused_pass():
@@ -718,8 +723,9 @@ def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refus
     rsup.chosen.add(b)
     assert until(lambda: b in host.sessions and host.sessions[b].supervised), "a later launch phase still ran"
     s = host.sessions[a]
-    assert s.writing is None and s.in_flight is None and [m.id for m in s.inbox], "the supervised turn untouched"
+    assert s.in_flight is not None and not s.ended, "the supervised turn is neither failed nor its session ended"
     assert passes and len(passes) < 40
+    hold.write_text("")                     # (its turn ends by itself; the test's cleanup lets its shim go)
 
 
 @pytest.mark.parametrize("how", ["never-runs", "raises"])

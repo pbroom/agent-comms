@@ -921,6 +921,7 @@ class SessionRunner:
                     or any(s.busy or (s.inbox and not self._held_inbox(sid, s) and not self._start_blocked(s)) or s.ended
                            or (s.child is not None and s.stopping_since is not None)
                            or s.attempt is not None     # (C3-2b-3: a pending supervised start)
+                           or (s.supervised and s.child.over)   # (C3-2b-3b: awaiting its release)
                            for sid, s in self.host.sessions.items()))
 
     def stopping_checkouts(self) -> set[str]:
@@ -1076,6 +1077,31 @@ class SessionRunner:
             host.sweep()
         except Exception:
             log.exception("hosted sessions: the sweep of abandoned supervised starts failed; the next pass retries")
+        if self.stopping.is_set():
+            return
+        # (C3-2b-3b, B) THE PROOF PHASE, on this loop thread:
+        # 1. under the runner lock, what to observe, each keyed by (session id, incarnation, launch), with whether its
+        #    release is authorized (its terminal bookkeeping done by an earlier apply);
+        # 2. with the lock LET GO: each handle's events pumped, its shim's status observed, its proof read, and the
+        #    authorized releases made (the journal record removed, then the registry entry lifted): no marker read,
+        #    `waitpid` or journal sync is ever made under the runner lock, so a blocked one delays no deadline the
+        #    watchdog serves (a sibling's due KILL);
+        # 3. under the lock again, each result applied only to its own session, incarnation and launch (a stale one is
+        #    dropped): the facts in Sol's order (fence, settle, then release) and, for an applied release, main's end
+        #    of the process; what that published goes out in this pass, through the one handoff;
+        # 4. with the lock let go, the released launches' handles closed.
+        with hostlog.BOUNDARY, self.lock:
+            targets = host.proof_targets()
+        results = host.prove(targets)
+        with hostlog.BOUNDARY, self.lock:
+            released = host.apply_proofs(results)
+            if not self.stopping.is_set():
+                self._emit([])
+        for la in released:
+            try:
+                la.handle.close()
+            except Exception:
+                log.exception("hosted sessions: a released supervised process's pipes could not be closed")
 
     def _held(self, s) -> set[int]:
         ids = [m.id for m in s.inbox] + [m.id for m in (s.writing, s.in_flight) if m is not None]
@@ -1891,7 +1917,8 @@ class SessionRunner:
             self.host.withdraw_starts("shutdown")
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
-                    unfinished.append(s.session_id)     # (C3-2b-3: never `may_signal` or a number; refused below)
+                    if not s.child.over:    # (C3-2b-3b: one whose CLI is over has nothing to stop)
+                        unfinished.append(s.session_id)     # (C3-2b-3: never `may_signal` or a number; refused below)
                     continue
                 if s.child is not None and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
                     try:
@@ -1902,6 +1929,8 @@ class SessionRunner:
 
     def _going(self, s) -> bool:
         if s.child is not None and self.host._supervised(s):
+            if s.child.over:
+                return False        # (C3-2b-3b: its CLI is over, by its applied facts: memory only, no probe)
             _refuse([s.session_id], "the shutdown's look at it")   # (C3-2b-3: never a numeric probe)
         return s.child is not None and (s.child.poll() is None or self.host.group_alive(s.child.pid))
 
@@ -1921,7 +1950,8 @@ class SessionRunner:
         with hostlog.BOUNDARY, self.lock:
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
-                    unfinished.append(s.session_id)     # (C3-2b-3: never a probe, `may_signal`, a veto or a number)
+                    if not s.child.over:    # (C3-2b-3b: one whose CLI is over has nothing to stop)
+                        unfinished.append(s.session_id)     # (C3-2b-3: never a probe, `may_signal`, a veto or a number)
                     continue
                 if self._going(s) and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
                     self.host.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)
@@ -1945,9 +1975,10 @@ class SessionRunner:
                 return True
             try:
                 unfinished = [s.session_id for s in self.host.sessions.values()
-                              if s.child is not None and self.host._supervised(s)]
+                              if s.child is not None and self.host._supervised(s) and not s.child.over]
                 _refuse(unfinished, "the post-KILL watch of its proof")     # (C3-2b-3: never C1's numeric proof)
-                return any(s.child is not None and not self.host._proved_gone(s.child)
+                # (C3-2b-3b) one whose CLI is over is still unproved until its release is applied (memory only)
+                return any(s.child is not None and (self.host._supervised(s) or not self.host._proved_gone(s.child))
                            for s in self.host.sessions.values())
             finally:
                 self.lock.release()

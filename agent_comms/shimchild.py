@@ -583,6 +583,13 @@ class ShimChild:
 
     # -------- today's I/O contract (dispatch.PipedChild's code, over the shim's stdio pipes; `piped` only)
 
+    @property
+    def piped_io(self) -> PipedChild | None:
+        """(C3-2b-3b, A) The CLI's stdio pipes alone (dispatch.PipedChild: write, read lines, close its own ends), for the
+        session host's narrow view; None for a dispatched run's shape. Nothing of the shim's identity, status, proof or
+        commands is reachable from it."""
+        return self._io
+
     def _piped(self) -> PipedChild:
         if self._io is None:
             raise BrokenPipeError(errno.EPIPE, "this CLI's stdio is not piped to the node")

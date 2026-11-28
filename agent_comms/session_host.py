@@ -245,6 +245,84 @@ class _Attempt:
             return True
 
 
+class SupervisedView:
+    """(Ownership C3-2b-3b, A) What a session holds as its `child` for a supervised process: the ONLY thing code under
+    the runner lock can reach of it. It offers:
+    - the CACHED lifecycle facts, written only by the proof phase's apply step (`SessionHost.apply_observation`, under
+      the runner lock) from an observation made OFF the lock: the CLI's exit as last pumped (`leader_code`), the
+      shim's status as last observed (`shim_status`), the last proof result (`proof`: None yet, "empty", "refused",
+      "lost" or "unknown") and whether its start was unobserved (`start_unknown`);
+    - the piped-child I/O the session loop needs (`write`, `read_lines`, `close_stdin`, `close` of its own pipe ends,
+      `eof`, `bytes_read`), over the shim's stdio pipes, which the CLI inherits (non-blocking, as main's).
+    It has NO process identity (`pid` is None), no `waitpid`, no proof (`empty()`, `classify`, a marker read), no
+    command API and no journal: those stay on the full handle, reachable only through `Session.launch`, from the proof
+    phase, off the lock. `poll()` answers the cached exit (memory only)."""
+    pid = None
+
+    def __init__(self, io: Any):
+        self._io = io
+        self.leader_code: int | None = None
+        self.shim_status: Any = None
+        self.proof: str | None = None
+        self.start_unknown = False
+
+    @property
+    def over(self) -> bool:
+        """The CLI's exit is known, or the launch has a proof result (empty, refused, lost, unknown): it will take no
+        further turn, and nothing more is written to it."""
+        return self.leader_code is not None or self.proof is not None
+
+    def poll(self) -> int | None:
+        return self.leader_code
+
+    def write(self, data: bytes) -> int:
+        if self._io is None:
+            raise BrokenPipeError(32, "this supervised process's stdio is not piped to the node")
+        return self._io.write(data)
+
+    def read_lines(self) -> list[bytes]:
+        return [] if self._io is None else self._io.read_lines()
+
+    def close_stdin(self) -> None:
+        if self._io is not None:
+            self._io.close_stdin()
+
+    def close(self) -> None:
+        if self._io is not None:
+            self._io.close()
+
+    @property
+    def eof(self) -> bool:
+        return self._io is None or self._io.eof
+
+    @property
+    def bytes_read(self) -> int:
+        return 0 if self._io is None else self._io.bytes_read
+
+
+@dataclass(frozen=True)
+class Observation:
+    """(C3-2b-3b, B) One off-lock observation of a supervised launch's full handle (`observe`), applied under the lock
+    to the session's view only when the session, its incarnation and its launch still match."""
+    leader_code: int | None
+    shim_status: Any
+    proof: str | None
+    start_unknown: bool
+
+
+def observe(la: Any) -> Observation:
+    """(C3-2b-3b, B.2) OFF the runner lock (the proof phase): pump the handle's events, observe the shim's status (its
+    own `waitpid`), read the proof (the marker): file I/O and a wait-status read, never under the lock. The proof result
+    is `shimlaunch.classify`'s, kept only once the shim is over: None while it runs."""
+    h = la.handle
+    code = h.poll()                     # (events pumped; with the release pair, the marker's exit code)
+    kind = shimlaunch.classify(h)
+    proof = {shimlaunch.PROVED: "empty", shimlaunch.REFUSED: "refused", shimlaunch.LOST: "lost",
+             shimlaunch.UNKNOWN: "unknown"}.get(kind)
+    return Observation(leader_code=code if code is not None else h.leader_code, shim_status=h.shim_poll(),
+                       proof=proof, start_unknown=bool(h.start_unknown))
+
+
 def group_alive(pgid: int) -> bool:
     """Whether any process is left in this process group (signal 0: nothing is sent). A group this user may not
     signal is not one of ours; macOS also answers EPERM for the instant in which a killed group holds only
@@ -541,13 +619,19 @@ class Session:
     # and the supervised launch whose handle is `child` once one is attached (`shimlaunch.Launch`)
     attempt: Any = None
     launch: Any = None
+    # (C3-2b-3b, C) The attached supervised process's TERMINAL BOOKKEEPING, apart from its proof: None until a fact
+    # is applied; then "exit" (its CLI's exit: fenced, drained, settled), "refused" (never started) or "lost" (the
+    # anchor gone without a proof, or an unknown status: HELD). Set ONCE, by the apply step under the runner lock, so a
+    # repeated observation or a retried release never settles twice; the release is authorized only for "exit" and
+    # "refused", and only from then on
+    sup_done: str | None = None
 
     @property
     def supervised(self) -> bool:
-        """(C3-2b-3, A) THE predicate: this session's attached process is a supervised one. Decided from the attached
-        handle's KIND alone (never from the configuration, which may change between a spawn and a stop): every site
-        asks this, through `SessionHost._supervised`."""
-        return isinstance(self.child, ShimChild)
+        """(C3-2b-3, A; C3-2b-3b, A) THE predicate: this session's attached process is a supervised one. Decided from
+        the attached child's KIND alone, the narrow view (never from the configuration, which may change between a
+        spawn and a stop): every site asks this, through `SessionHost._supervised`."""
+        return isinstance(self.child, SupervisedView)
 
     @property
     def unbound(self) -> bool:
@@ -1531,15 +1615,13 @@ class SessionHost:
                     self._hold_deadline(s, now, out)
             # Every exit first: a leader that went by itself leaving members of its group is registered as stopping
             # (`_reap`) before this pass starts any process, so nothing it starts goes beside such a group.
-            # (C3-2b-3, review round 1, R2) Fail closed PER supervised session: an attached supervised process is
-            # neither read, written, signalled nor probed in this pass (its reads and stops are C3-2b-4's); every
-            # other session's pass runs in full, in main's order; the refusal is raised once, at the end of the pass
+            # (C3-2b-3, review round 1, R2; C3-2b-3b) Fail closed PER supervised session: a supervised process is read
+            # and written as any (through its narrow view), and its facts are applied by the proof phase; a route it
+            # would need that is not built yet (a stop of a running CLI: C3-2b-4's) refuses for that session alone;
+            # every other session's pass runs in full, in main's order; the refusals are raised once, at the end
             refused: list[str] = []
             for s in list(self.sessions.values()):
-                if s.child is not None and s.stopping_since is None:
-                    if self._supervised(s):
-                        refused.append(s.session_id)
-                        continue
+                if s.child is not None and s.stopping_since is None and not self._over(s):
                     try:
                         self._read(s, now, out)
                         self._reap(s, now, out)
@@ -1547,20 +1629,17 @@ class SessionHost:
                         refused.append(str(e))      # (not a host error that would end and stop it)
                     except Exception as e:
                         log.exception("session %s failed", s.session_id)
-                        self._host_error(s, e, now, out)    # (rule 2: no drain; rule 5: a held end at once)
+                        self._served_error(s, e, now, out, refused)     # (rule 2: no drain; rule 5: a held end at once)
             for s in list(self.sessions.values()):
-                if s.child is not None and self._supervised(s):
-                    continue        # (R2: said once below; nothing of it is touched)
                 try:
                     self._pass(s, now, out)
                 except SupervisedRouteUnfinished as e:
                     refused.append(str(e))
                 except Exception as e:
                     log.exception("session %s failed", s.session_id)
-                    self._host_error(s, e, now, out)
+                    self._served_error(s, e, now, out, refused)
             if refused:
-                raise SupervisedRouteUnfinished(f"{', '.join(dict.fromkeys(refused))}: the reads of a supervised "
-                                                f"process are not built yet (C3-2b-4); every other session was served")
+                raise SupervisedRouteUnfinished(f"{'; '.join(dict.fromkeys(refused))} (every other session was served)")
 
     def _hold_deadline(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Ruling B: the bounded publication's deadline, independent of any read (an error here is logged; the held
@@ -1603,11 +1682,15 @@ class SessionHost:
         self._mark(s, now, gates)
 
     def _steps(self, s: Session, now: float, out: list[HostEvent]) -> tuple[bool, bool] | None:
+        if self._over(s):
+            # (C3-2b-3b, C) its CLI is over and its facts applied (fenced, drained, settled): no further step (no read,
+            # write, timer or stop) until its release result is applied; the launch stays attached: no respawn
+            return None
         if s.child is not None:
-            self._unfinished(s, "reading")      # (C3-2b-3)
             self._read(s, now, out)
             self._reap(s, now, out)
-            if s.child is not None and s.stopping_since is None and not self.groups.may_signal(s.group_token):
+            if (s.child is not None and s.stopping_since is None and not self._supervised(s)
+                    and not self.groups.may_signal(s.group_token)):     # (C3-2b-3b: never asked of a supervised one)
                 # (C1, R2; review round 2, A1: a stopping one keeps main's stop: its clock, its bounded publication,
                 # its reap and its lines) HELD (its group not proved gone where main let it go: `_release`): proof-only; nothing
                 # more is done with it (no write, no stop, no signal) until a later pass proves it gone.
@@ -1789,6 +1872,7 @@ class SessionHost:
             # If the provider says its session cannot be resumed, that is put on record FIRST (the flag, the state
             # file, the provider id's record): a host that restarts right after the failure was reported must not
             # try the same resume again.
+            self._unfinished(s, "a refused handshake's stop")      # (C3-2b-3b: before anything is recorded or failed)
             self._correct_start_mode(s)
             self._save_state()
             self._fail_start(s, ev.detail or "the agent process refused to start the session", out)
@@ -1835,7 +1919,11 @@ class SessionHost:
         fails as below), and its group is then stopped the way the stop path stops one (SIGTERM, SIGKILL after the
         grace): the handle is kept until the group is gone, and so is its entry in the node's registry (node_groups):
         nothing this node starts goes into that directory meanwhile, a session's process or a dispatched run."""
-        self._unfinished(s, "reaping")      # (C3-2b-3: its `poll()` reads a file; the three facts are C3-2b-4's)
+        if self._supervised(s):
+            # (C3-2b-3b, C) a supervised process's facts (its exit, LOST or UNKNOWN, REFUSED) are applied by the proof
+            # phase's apply step (`apply_observation`), from an observation made off the runner lock; nothing of C1's
+            # pid-based reap (its probe, its proof, its survivor stop) is ever taken for it
+            return
         code = s.child.poll()
         if code is None:
             return
@@ -1927,7 +2015,7 @@ class SessionHost:
         durable entry goes at the next save. Not proved: everything is kept, HELD at once."""
         if child is None:
             return True
-        self._unfinished(s, "C1's release")    # (C3-2b-3: C1's pid-based proof never touches a supervised process)
+        self._never_c1(s, "C1's release")    # (C3-2b-3: C1's pid-based proof never touches a supervised process)
         token = s.group_token
 
         def forget() -> None:
@@ -2028,6 +2116,7 @@ class SessionHost:
             return
         if s.interrupted_at is not None:
             if now - s.interrupted_at >= self.kill_grace:     # the provider's own interrupt did not end the turn
+                self._unfinished(s, "the turn timeout's stop")     # (C3-2b-3b: before the turn is failed)
                 live = self.live_attempt(s)
                 if live:
                     now = self._drain_before_stop(s, now, out)      # (R3-05)
@@ -2051,6 +2140,7 @@ class SessionHost:
                 log.warning("session %s: %s", s.session_id, session_access.SEAL_UNVERIFIED)
                 self._end(s, session_access.SEAL_UNVERIFIED, now, out)
                 return
+            self._unfinished(s, "the handshake limit's stop")      # (C3-2b-3b: before the message is failed)
             self._fail_start(s, f"the agent process was not ready after {self.handshake_seconds:g} seconds", out)
             self._stop(s, now)
             return
@@ -2062,6 +2152,7 @@ class SessionHost:
                 s.outbuf += b
             s.interrupted_at = now
             return
+        self._unfinished(s, "the turn timeout's stop")     # (C3-2b-3b: before the turn is failed)
         live = self.live_attempt(s)
         if live:
             now = self._drain_before_stop(s, now, out)      # a native end behind buffered output is N's own (R3-05)
@@ -2140,6 +2231,7 @@ class SessionHost:
         if s.held_since is None:
             s.held_since = now
         if now - s.held_since >= self.timeout_minutes * 60:
+            self._unfinished(s, "the own-turn wait's stop")     # (C3-2b-3b: before the message is failed)
             s.writing, s.held_since = s.inbox.popleft(), None
             self._fail(s, f"the agent was busy with a turn of its own for {self.timeout_minutes:g} minutes; the "
                           "message was not written", out)
@@ -2269,6 +2361,7 @@ class SessionHost:
         time is unbounded only by host-side waits, as on main."""
         if msg.counted is None or msg.counted < self.timeout_minutes * 60:
             return False
+        self._unfinished(s, "the no-progress budget's stop")    # (C3-2b-3b: before anything is unstaged or failed)
         if s.writing is msg:
             self._unstage(s, now, out)      # exactly its own bytes leave the buffer: it is first in the inbox again
         if not msg.recovered:
@@ -2314,6 +2407,8 @@ class SessionHost:
         bookkeeping, its stop's clock and its STOPPING mark, with no signal, so the shutdown's final reads decide as
         on main (a stopping process's late turn events are dropped, `_take_lines`). A HELD one gets nothing (R2)."""
         self._unfinished(s, "stopping")     # (C3-2b-3: a command, C3-2b-4's; never `may_signal` or a number)
+        if self._supervised(s):
+            return      # (C3-2b-3b: its CLI is over, so there is nothing to stop: its release comes by proof alone)
         if s.child is not None and not self.groups.may_signal(s.group_token):
             if shutdown and s.stopping_since is None and self.groups.state(s.group_token) != self.groups.HELD:
                 s.stopping_since = now
@@ -2656,6 +2751,7 @@ class SessionHost:
             if slot is not None:
                 s.steer = None
             return
+        self._unfinished(s, "a steer's cut")    # (C3-2b-3b: before anything is cut or decided)
         hook = self.steer_cut_hook
         if hook is not None:
             hook(s)
@@ -2902,6 +2998,7 @@ class SessionHost:
             return
         if self.steer_stopped or (slot is not None and slot.stopping):
             return
+        self._unfinished(s, "a held end's cut")     # (C3-2b-3b: before anything is decided)
         with hostlog.BOUNDARY, self._steer_stop_lock:
             # (Review round 4, ruling T) the latch check that matters is this one, under the cutoff lock, with the
             # expiry's own state change: a latch that came after the check above changes nothing here
@@ -2975,6 +3072,8 @@ class SessionHost:
         session it is false with the switch on too."""
         if not (self.claude_steer() and getattr(s.provider, "steering_on", False) is True):
             return False
+        if self._supervised(s):
+            return False        # (C3-2b-3b: the reserved stop is C1's numeric kind; a supervised stop is C3-2b-4's)
         if s.group_key is None:
             # (Review round 1, A3) a live process without its cached registry key: an invariant violation, never
             # reached in production (`_spawn` caches it with every process); main's path (claimed, owned, main's
@@ -2994,6 +3093,7 @@ class SessionHost:
         under the cutoff lock as on every other of main's routes (ruling T: after the latch the bulk stop owns it; the
         decision's log lines deferred), for any other session exactly main's two calls. False return: it did nothing
         (the registry was busy, or the claim was lost to the latch)."""
+        self._unfinished(s, "a turn's stop")    # (C3-2b-3b: before the turn is failed)
         if self._reserves(s, cause):
             return self._reserved_stop(s, now, lambda: self._fail(s, why, out))
         if self._steering(s):
@@ -3026,7 +3126,7 @@ class SessionHost:
         child = s.child
         if child is None:
             return False
-        self._unfinished(s, "its reserved stop")    # (C3-2b-3: before its probe)
+        self._never_c1(s, "its reserved stop")    # (C3-2b-3: before its probe; C3-2b-3b: `_reserves` never picks it)
         token, fresh = s.group_token, s.group_token is None
         if fresh:
             token = ("session", s.session_id, next(self._group_seq))
@@ -3122,10 +3222,32 @@ class SessionHost:
     def _unfinished(self, s: Session, route: str) -> None:
         """(C3-2b-3) Fail closed: a route a supervised session would need that C3-2b-4 builds (its stop by command,
         the reads of its child) is refused LOUDLY, before anything is changed, and never falls through to a numeric
-        signal or a numeric probe."""
-        if self._supervised(s):
+        signal or a numeric probe. (C3-2b-3b) Its reads are built now: what still refuses is a STOP of a supervised
+        process whose CLI is still running (no exit, no proof result applied to its view); once its CLI is over there
+        is nothing to stop, and its release comes by proof alone."""
+        if self._supervised(s) and not s.child.over:
             raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} of a supervised process is not built "
                                             f"yet (C3-2b-4)")
+
+    def _over(self, s: Session) -> bool:
+        """(C3-2b-3b, C) A supervised process whose CLI is over (its exit, or a proof result, applied to its view): it
+        takes no further step (nothing read, written, timed or stopped) until its release result is applied. The
+        launch stays attached meanwhile, so nothing respawns for the session."""
+        return s.child is not None and self._supervised(s) and s.child.over
+
+    def _served_error(self, s: Session, e: Exception, now: float, out: list[HostEvent], refused: list) -> None:
+        """(C3-2b-3b) `_host_error` for one session of the pass; a supervised one's refusal there (its end would need a
+        stop of a running CLI) is kept with the pass's refusals, so no other session is skipped."""
+        try:
+            self._host_error(s, e, now, out)
+        except SupervisedRouteUnfinished as r:
+            refused.append(str(r))
+
+    def _never_c1(self, s: Session, route: str) -> None:
+        """(C3-2b-3b) A route of C1's pid-based kind (its proof, `group_alive`, `may_signal`, the numeric veto) is never
+        taken for a supervised process, whatever its state: refused loudly."""
+        if self._supervised(s):
+            raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} is never taken for a supervised process")
 
     def _reserve(self, s: Session, argv: list[str]) -> None:
         """(C3-2b-3, B.1; under the runner lock, from `_spawn`) ONE start attempt for this session, its incarnation
@@ -3233,8 +3355,12 @@ class SessionHost:
         True (LIVE), or `accept()` raised and the launch `is_live`: started, main's bookkeeping (`_started`), its start
         time the shim's from its journal record. A refused `accept()` (its entry fenced meanwhile), or one that raised
         before the LIVE commit: stopping; un-stored, and given up by the caller (`give_up`: STOPPING, the writer
-        closed, parked until the release on its proof). False then."""
-        s.launch, s.child, s.group_token, s.group_key = la, la.handle, la.token, la.key
+        closed, parked until the release on its proof). False then. (C3-2b-3b, A) The session's `child` is the narrow
+        view (`SupervisedView`) over the handle's stdio pipes; the full handle stays on `s.launch`."""
+        assert isinstance(la.handle, ShimChild)
+        view = SupervisedView(la.handle.piped_io)
+        s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
+        s.sup_done = None
         try:
             ok = la.accept(self.groups)
         except Exception:
@@ -3244,7 +3370,7 @@ class SessionHost:
             s.launch = s.child = s.group_token = s.group_key = None
             log.warning("session %s: its supervised start was refused at acceptance: it is stopped", s.session_id)
             return False
-        self._started(s, la.handle, getattr(la.record, "shim_start", None), now, bind)    # (S1: the reserve's binding)
+        self._started(s, view, getattr(la.record, "shim_start", None), now, bind)    # (S1: the reserve's binding)
         return True
 
     def give_up(self, launches: list) -> None:
@@ -3270,6 +3396,142 @@ class SessionHost:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
                 shimlaunch.let_go(la)
         return shimlaunch.sweep_abandoned(self.groups, sup.journal, sup.owners)
+
+    # ------------------------------------------------------------ (C3-2b-3b) the proof phase and the three facts
+
+    def proof_targets(self) -> list[tuple]:
+        """(C3-2b-3b, B.1; under the runner lock) What the proof phase observes: every attached supervised launch,
+        keyed by (session id, session incarnation, launch), with whether its release is AUTHORIZED: only once its
+        terminal bookkeeping is done (`sup_done` "exit" or "refused", set by an earlier apply step). Memory only."""
+        return [(s.session_id, s.gen, s.launch, s.sup_done in ("exit", "refused"))
+                for s in self.sessions.values() if s.launch is not None and self._supervised(s)]
+
+    def prove(self, targets: list[tuple]) -> list[tuple]:
+        """(C3-2b-3b, B.2) OFF the runner lock, on the loop thread: for each target, an observation of its full handle
+        (`observe`: events pumped, the shim's status, the proof read) and, for an AUTHORIZED one only, its release
+        (`shimlaunch.release`: on proof, the journal record removed, then the registry entry lifted). Reads and writes
+        nothing of a session. (session id, incarnation, launch, observation, release result or None) each."""
+        sup = self.supervision
+        results = []
+        for sid, gen, la, authorized in targets:
+            try:
+                obs = observe(la)
+                rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la) if authorized else None
+            except Exception:
+                log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
+                continue
+            results.append((sid, gen, la, obs, rel))
+        return results
+
+    def apply_proofs(self, results: list[tuple]) -> list:
+        """(C3-2b-3b, B.3; under the runner lock) Each result is applied ONLY to its own session, incarnation and launch
+        (the session still there, `gen` the same, `s.launch is la`); a stale one is dropped. Returns the launches whose
+        release was applied, for their full handles' pipes to be closed off the lock."""
+        now, released = self.clock(), []
+        for sid, gen, la, obs, rel in results:
+            s = self.sessions.get(sid)
+            if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):
+                continue        # (stale: an old incarnation, or a replaced launch)
+            if self.apply_observation(s, obs, rel, now):
+                released.append(la)
+        return released
+
+    LOST_DETAIL = ("the supervisor of the session's process was lost (its exit could not be proved): the turn is "
+                   "failed, and its checkout is held for a person to check")
+    REFUSED_DETAIL = "the agent's process never started"
+
+    def apply_observation(self, s: Session, obs: Observation, rel: str | None, now: float) -> bool:
+        """(C3-2b-3b, C; under the runner lock, for the matching incarnation only) The three facts, in Sol's order:
+        FENCE, SETTLE, THEN RELEASE. The view's cached facts are updated from the observation first. Then, once only
+        (`sup_done`, the terminal bookkeeping, apart from the proof):
+        - LOST or UNKNOWN (asked first, also while the CLI's exit is unknown): HELD at once (the checkout fenced,
+          proof-only); what the CLI wrote and is there is read through main's final-read path; a turn STILL unsettled
+          is failed once with LOST_DETAIL (one that produced its native result stands); nothing is ever released;
+        - REFUSED (the shim exited before any fork: nothing was ever started): fenced; a message being written, or
+          written into a stdin no process read, goes back first in the inbox, as for a start that did not happen; its
+          release is authorized;
+        - the CLI's EXIT known (or the group proved empty): FIRST the checkout fenced (STOPPING: no admission beside
+          an unproved group from this moment), THEN main's final reads (`_read`, the steer drain, the start-mode
+          correction) so output that arrived with the exit is delivered, THEN the turn settled once exactly as main
+          does (`_went_by_itself`); START_UNKNOWN is this path (it may have run); its release is authorized.
+        The launch stays attached (no respawn) until its release result is applied: then (True) main's end of the
+        process (`_released`), and the session stays, to respawn for a later message."""
+        if rel in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
+            self._released(s)
+            return True
+        v = s.child
+        if obs.leader_code is not None:
+            v.leader_code = obs.leader_code
+        v.shim_status, v.proof = obs.shim_status, obs.proof
+        v.start_unknown = v.start_unknown or obs.start_unknown
+        if s.sup_done is not None:
+            return False
+        out = self._outbox
+        if v.proof in ("lost", "unknown"):
+            self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only, first)
+            s.sup_done = "lost"
+            self._final_reads(s, now, out)
+            if s.in_flight is not None or s.writing is not None:
+                s.outbuf.clear()
+                self._fail(s, self.LOST_DETAIL, out)
+            log.warning("session %s: the supervisor of its process was lost: its checkout stays held (nothing is "
+                        "released)", s.session_id)
+        elif v.proof == "refused":
+            self.groups.stopping(s.group_token)
+            s.sup_done = "refused"
+            for m in (s.in_flight, s.writing):
+                if m is not None:
+                    s.inbox.appendleft(m)       # (never read by any process: waits, as behind a start not made)
+            s.in_flight = s.writing = None
+            s.outbuf.clear()
+            s.busy_since = None
+        elif v.leader_code is not None or v.proof == "empty":
+            self.groups.stopping(s.group_token)     # (FIRST: the fence)
+            s.sup_done = "exit"
+            self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
+            self._went_by_itself(s, v.leader_code, s.ready, s.checking, out)   # (THEN: settled, once)
+        else:
+            return False
+        self._save_state()
+        return False
+
+    def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
+        live steer attempt's drain, the start-mode correction."""
+        self._read(s, now, out)
+        self._drain_before_stop(s, now, out)
+        if not s.ready:
+            self._correct_start_mode(s)
+
+    def _released(self, s: Session) -> None:
+        """(C3-2b-3b, C; under the runner lock) The matching release result is applied: the group is proved gone, its
+        journal record removed and its registry entry lifted (`shimlaunch.release`). Main's end of the process (the
+        reap's, once its group is gone): the attachment cleared, the view's pipe ends closed, the transcript closed;
+        the turn was settled at the exit's application. The session stays, and may respawn for its next message."""
+        if s.held is not None and (s.held.fenced_at is not None or s.stopping_since is not None):
+            if s.held.decided is None:
+                self._finalize_hold(s, "the process was stopped", self._outbox)
+            else:
+                self._publish_hold(s, self._outbox, s.held.decided)
+        view = s.child
+        s.sealed_by = s.confirmed_by = None
+        s.stopping_since, s.killed, s.interrupted_at, s.parked = None, False, None, False
+        s.outbuf.clear()
+        if s.steer is not None and s.steer.outcome is not None:
+            s.steer = None
+        try:
+            view.close()
+        finally:
+            s.child, s.launch, s.proc_start, s.ready = None, None, None, False
+            s.group_token = s.group_key = None
+            s.sup_done = None
+            if s.transcript_fd is not None:
+                os.close(s.transcript_fd)
+                s.transcript_fd = None
+            self._release_steer(s)
+            self._forget_restart(s)
+            s.held_since = None
+            self._save_state()
 
     def _tee(self, s: Session, line: bytes) -> None:
         if s.transcript_fd is None:
@@ -3316,6 +3578,7 @@ class SessionHost:
             # the session has now (or with one it no longer has), also one that came into the inbox during the
             # process's handshake. The process is stopped (not while its provider runs a turn of its own) and the
             # message stays in the inbox for the next one, which gets the binding as it is then.
+            self._unfinished(s, "a binding change's restart")      # (C3-2b-3b: before anything is decided)
             if self._correlated(s):
                 if not self._barrier(s, now, out):      # with its deadline (main's path below has none)
                     log.info("session %s: its process is restarted to take its binding as it is now", s.session_id)
@@ -3354,6 +3617,7 @@ class SessionHost:
             # passes): the rest never goes to the process started with the old one. As for the turn gate below: the
             # half-written line is not completed, the process is stopped, and the message fails as never delivered
             # (BINDING_CHANGED), for its sender to send again; it is not replayed, since part of it reached a process.
+            self._unfinished(s, "a binding change's stop")     # (C3-2b-3b: before the turn is failed)
             log.warning("session %s: its binding changed while a turn was being written", s.session_id)
             s.outbuf.clear()
             self._fail(s, BINDING_CHANGED, out)
@@ -3365,6 +3629,7 @@ class SessionHost:
             # line must not be completed later, nor left for the process to act on: the process is stopped and the
             # message fails as never delivered. The session stays, with no process; it starts another for its next
             # message, when it may take one again.
+            self._unfinished(s, "a withdrawn turn's stop")     # (C3-2b-3b: before the turn is failed)
             log.warning("session %s: a turn was withdrawn while it was being written", s.session_id)
             s.outbuf.clear()
             self._fail(s, TURN_WITHDRAWN, out)
@@ -3388,6 +3653,9 @@ class SessionHost:
                 n = e
         if isinstance(n, OSError):
             detail = f"could not write to the process: {type(n).__name__}"
+            # (C3-2b-3b) a supervised CLI that no longer reads: its stop is C3-2b-4's; nothing is changed (the buffer
+            # stays), and once its exit is applied (the proof phase) the turn is settled there, once
+            self._unfinished(s, "a broken pipe's stop")
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):
                 # (Enabling PR, rulings S1 and S2) The steer frame's own write failed (a Claude attempt, steering on):
                 # the reserved stop. Its preparation changes nothing: the buffer is read across (a native end behind
@@ -3448,6 +3716,8 @@ class SessionHost:
         s = self._session(session_id)
         if (s.child is None or s.ended or s.busy or s.inbox or s.stopping_since is not None or self.holding(s)):
             return False
+        if self._over(s):
+            return False        # (C3-2b-3b: its CLI is over: nothing to stop; it goes when its release is applied)
         self._unfinished(s, "parking")      # (C3-2b-3)
         self._stop(s, self.clock())
         return True
@@ -3546,7 +3816,9 @@ class SessionHost:
         self.withdraw_starts("shutdown")    # (C3-2b-3, B.3: no pending supervised start attaches after this)
         # (C3-2b-3) A supervised process is left out of main's shutdown below (its stop is a command: C3-2b-4's) and
         # refused loudly once every other session has been shut down and the state saved
-        unfinished = [s.session_id for s in self.sessions.values() if s.child is not None and self._supervised(s)]
+        # (C3-2b-3b) one whose CLI is over has nothing to stop: it stays attached, its record held, until its proof
+        unfinished = [s.session_id for s in self.sessions.values()
+                      if s.child is not None and self._supervised(s) and not s.child.over]
         live = [s for s in self.sessions.values() if s.child is not None and not self._supervised(s)]
         self._at_once = self._defer_save = True     # a held end is published here, at main's point (shutdown simplified)
         try:

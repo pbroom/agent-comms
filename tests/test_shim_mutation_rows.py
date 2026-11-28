@@ -51,6 +51,9 @@ def test_c3_2b3b_rows_exist():
     """(C3-2b-3b) This PR's rows: Part 0 (N2, N4); the view, the proof phase and the three facts are added below them."""
     names = [r[1] for r in check.ROWS if r[1].startswith("C3-2b-3b ")]
     assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
+    assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
+    for key in ("HSF", "NSF"):
+        assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
     for key in ("HSV", "NSV", "SLV"):
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 
