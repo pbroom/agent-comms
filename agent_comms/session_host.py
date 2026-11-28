@@ -3613,6 +3613,12 @@ class SessionHost:
                 if s.in_flight is not None or s.writing is not None:
                     s.outbuf.clear()
                     self._fail(s, self.LOST_DETAIL, out)
+                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):
+                    # (Review round 3, R7) lost during its handshake (never ready, nothing in flight or being written):
+                    # the message that made it start fails once with the loss, as main's `_went_by_itself` fails it for
+                    # a process that goes before it is ready (`_fail_start`); a later message stays in the inbox
+                    s.outbuf.clear()
+                    self._fail_start(s, self.LOST_DETAIL, out)
             else:
                 self._went_by_itself(s, s.child.leader_code, s.ready, s.checking, out)   # (THEN: settled, once)
         s.sup_settled = True

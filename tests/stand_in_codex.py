@@ -9,7 +9,8 @@ scripts/session-host-e2e.py install it as an executable named `codex` (the adapt
 
 Threads are kept in files, so another process can resume them: in STAND_IN_CODEX_HOME, else in `stand-in-codex/`
 beside the executable (never the user's home). `argv.jsonl` there gets each start's arguments and `requests.jsonl`
-each `thread/start` and `thread/resume` as received.
+each `thread/start` and `thread/resume` as received. While a file `hold-thread-start` exists there, `thread/start`
+is answered only once it is gone (at most 60 seconds): a process held in its handshake, never ready.
 
 Every turn also writes what a sub-agent's thread would (another `threadId`: its own turn, a `final_answer` of its
 own, its own `turn/completed`) and a `commentary` message, which the adapter must not take for the turn's reply.
@@ -145,6 +146,9 @@ class Server:
         if method in ("thread/start", "thread/resume"):
             self.record("requests.jsonl", {"method": method, "params": params})
         if method == "thread/start":
+            end = time.monotonic() + 60
+            while (self.store / "hold-thread-start").exists() and time.monotonic() < end:
+                time.sleep(0.01)
             tid = str(uuid.uuid4())
             self.threads[tid] = {"turns": 0, "first": None}
             self.places[tid] = (params.get("sandbox"), params.get("cwd") or os.getcwd())

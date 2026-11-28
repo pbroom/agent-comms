@@ -243,6 +243,9 @@ def test_5_refused_never_started_is_released_and_its_message_waits(sup, tmp_path
     (gate / "fail-boot").unlink()           # (only now: a respawn may boot)
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sup.ids()
     assert [m.id for m in w.s.inbox] == ["1"] and w.reported("turn_ended") == [], "it waits, as for no start"
+    # (Review round 3, R7) never stranded: the starting message, requeued, is retried by a new start, and answered
+    assert w.until(lambda: w.reported("turn_ended", 1)), "retried by a new start"
+    assert w.reported("turn_ended", 1)[0]["ok"] and w.s.launch is not la
 
 
 def test_5_start_unknown_is_a_run_that_may_have_touched_the_checkout(sup, tmp_path):
@@ -1126,6 +1129,64 @@ def test_r5_every_known_exit_is_fenced_before_any_bookkeeping_starts(sup, tmp_pa
     finally:
         go_a.write_text("")
         go_b.write_text("")
+
+
+def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, tmp_path):
+    """R7: a supervised Codex session whose process is held in its handshake (the stand-in answers `thread/start` only
+    once a file is gone): never ready, the message that made it start still in the inbox, nothing in flight or being
+    written, and a second message queued behind it. The shim is killed through its handle (LOST). Exactly ONE failure
+    report, for the starting message, with the LOST reason (main's `_fail_start`, as for a process that goes before it
+    is ready); the second message stays in the inbox, not failed (it waits, as behind any held checkout); the checkout
+    is HELD; nothing is released; no second report on later passes."""
+    import test_providers_codex as cx
+    from agent_comms.dispatch import DispatchConfig
+    from test_session_host import install_codex_stand_in
+    exe = install_codex_stand_in(tmp_path / "bin")
+    hold = tmp_path / "bin" / "stand-in-codex" / "hold-thread-start"
+    hold.parent.mkdir(parents=True, exist_ok=True)
+    hold.write_text("")
+    work = tmp_path / "checkout"
+    work.mkdir()
+    config = DispatchConfig.from_dict({
+        "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c", cx.APPROVE,
+                                  "{prompt}"]},
+        "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": 1, "sessions": {"codex": True}})
+    sup.supervision.select = lambda s: s.session_id == SID
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="codex", runtime="codex-cli", project=PROJECT)
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends():
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        assert s.supervised
+        for _ in range(5):
+            step()
+        assert not s.ready and s.in_flight is None and s.writing is None and [m.id for m in s.inbox] == ["1", "2"], \
+            "held in its handshake: the starting message still in the inbox"
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+        assert wait_for(lambda: (step(), host.groups.state(la.token) == HELD)[1]), "LOST: HELD"
+        for _ in range(4):
+            step()
+        got = ends()
+        assert len(got) == 1 and got[0]["message"] == 1 and not got[0]["ok"], got
+        assert got[0]["detail"] == SessionHost.LOST_DETAIL[:300], got
+        assert [m.id for m in s.inbox] == ["2"], "the later message waits, not failed"
+        assert host.groups.state(la.token) == HELD and s.launch is la, "held, attached"
+        assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in sup.ids(), "nothing released"
+    finally:
+        hold.unlink()
 
 
 @pytest.mark.parametrize("how", ["fresh", "staged"])
