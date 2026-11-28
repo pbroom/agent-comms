@@ -45,6 +45,12 @@ def test_the_next_prs_rows_exist():
     mine_b = [r for r in NEXT if r[1].startswith("C3-2b-3 ") and "P0." not in r[1]]
     # (21 in B; review round 1: R1 one, R2 two, R3 two; review round 2: R5 one; round 3: S1, S2 two, N1, N3)
     assert len(mine_b) == 32, sorted(r[1] for r in mine_b)
+
+
+def test_c3_2b3b_rows_exist():
+    """(C3-2b-3b) This PR's rows: Part 0 (N2, N4); the view, the proof phase and the three facts are added below them."""
+    names = [r[1] for r in check.ROWS if r[1].startswith("C3-2b-3b ")]
+    assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
     for key in ("HSV", "NSV", "SLV"):
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 

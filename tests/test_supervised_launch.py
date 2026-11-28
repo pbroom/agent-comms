@@ -297,12 +297,18 @@ def test_a_start_withdrawn_at_each_point_is_never_attached_and_ends_owned(hsup, 
 def test_accept_refused_or_raising(hsup, monkeypatch, how):
     """B.4: the launch is STORED, then accepted. Refused (its entry was fenced meanwhile) or raised before the LIVE
     commit (`is_live` False): stopping: un-stored, given up (STOPPING, writer closed, owned), the message waits, the
-    sweep releases it on its proof. Raised after the LIVE commit (`is_live` True): started, attached as normal."""
+    sweep releases it on its proof. Raised after the LIVE commit (`is_live` True): started, attached as normal.
+    (C3-2b-3b Part 0.a) A refused or not-LIVE acceptance NEVER reaches main's "started" bookkeeping (`_started`: the
+    session's process fields, the saved state file, the transcript), even though the attach's `finally` would un-store
+    and give up a not-LIVE launch whatever `_attach` decided."""
     host = hsup.host
     s = reserve(hsup)
     [a] = host.reserved_attempts()
     host.run_attempt(a)
     la = a.launch
+    started = []
+    real_started = host._started
+    host._started = lambda *args: (started.append(args), real_started(*args))[1]
     real_accept = shimlaunch.Launch.accept
     if how == "refused":
         host.groups.stopping(la.token)
@@ -314,9 +320,13 @@ def test_accept_refused_or_raising(hsup, monkeypatch, how):
     give_up = host.attach_attempts()
     monkeypatch.undo()
     if how == "raised-after-live":
-        assert give_up == [] and s.child is la.handle and host.groups.state(la.token) == LIVE
+        assert give_up == [] and s.child is la.handle and host.groups.state(la.token) == LIVE and len(started) == 1
         return
     assert give_up == [la] and s.child is None and s.launch is None and s.group_token is None
+    assert started == [], "never main's started bookkeeping for a refused or not-LIVE acceptance"
+    assert s.transcript_fd is None and s.proc_start is None and not host.transcript_path(SID).exists()
+    state = host._state_path()
+    assert not state.exists() or SID not in json.loads(state.read_text()), "never saved as a running process"
     assert [m.id for m in s.inbox] == ["1"], "the message waits"
     host.give_up(give_up)
     assert la in hsup.owners.parked() and host.groups.state(la.token) == STOPPING
@@ -522,8 +532,6 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     # (it leads its own), and their negations (`kill(-pgid, ...)` signals a group)
     ours = {n for n in (la.handle.pid, la.record.shim_pid, la.handle.cli_pid) if n is not None}
     ours |= {-n for n in ours}
-    calls["probe"].clear()
-    calls["signal_group"].clear()
     real_kill, real_killpg = os.kill, os.killpg
     monkeypatch.setattr(os, "kill", lambda pid, sig: (record("kill", pid, sig), real_kill(pid, sig))[1])
     monkeypatch.setattr(os, "killpg", lambda pid, sig: (record("killpg", pid, sig), real_killpg(pid, sig))[1])
@@ -865,3 +873,35 @@ def test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_t
     src = (ROOT / "agent_comms" / "node_sessions.py").read_text()
     assert "self._emit(self._served(lambda: self.host.stop_turns(self._self_stop_detail())))" in src
     assert "self._emit(self.host.stop_turns(" not in src
+
+
+# ---------------------------------------------------------------- C3-2b-3b, Part 0
+
+
+def test_p0e_n2_a_failed_starts_ended_is_reported_in_the_same_pass(rsup, monkeypatch):
+    """N2: the launch raises (a failed start): the attach ends the session as main ends one whose spawn failed, and
+    its `ended` reaches the hub in THAT same pass, through the runner's one handoff (`_emit`) and its reports."""
+    from test_hosted_sessions import show, start
+    runner, senv = rsup.runner, rsup.senv
+    sid = start(senv, "a")["session_id"]
+    rsup.chosen.add(sid)
+    monkeypatch.setattr(shimlaunch, "launch", lambda **kw: 1 / 0)
+    runner.pass_once()
+    assert runner.host.sessions[sid].ended
+    assert show(senv, sid)["state"] == "ended", show(senv, sid)["state"]
+
+
+def test_p0e_n4_a_withdrawn_pending_start_is_not_starting_in_the_shutdowns_final_status(rsup):
+    """N4: the shutdown withdraws a start whose launch is blocked in GO; the final status it reports for that session
+    is not "starting" (it has no process, and none will be attached)."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.shutdown()
+    try:
+        assert runner.status[sid][0] != "starting", runner.status[sid]
+        assert runner.host.sessions[sid].state == "idle"
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+        t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors

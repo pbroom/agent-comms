@@ -224,7 +224,13 @@ class _Attempt:
         """The GO boundary (shimlaunch.launch's `proceed`), on the launching thread, off the runner lock. (Review round
         3, S2) The start gate is asked again here, BEFORE this record's lock is taken (so the two never nest): past
         the node's self-stop deadline nothing starts, as on main, where the gate and the spawn are one critical
-        section. Answered False (or raising): the start is withdrawn ("self-stop") and no byte of GO is written."""
+        section. Answered False (or raising): the start is withdrawn ("self-stop") and no byte of GO is written.
+        (C3-2b-3b Part 0.b, Sol) Exactly what is serialized: GO's authorization uses the gate's SAMPLE, taken before this
+        record's lock, so it can age before the lock is taken (the deadline may pass in between); a WITHDRAWAL, by
+        contrast, is serialized at this lock (a close, a cancel, a shutdown or the watchdog either comes first and no
+        GO is written, or GO had begun); and the attach asks the gate again (`attach_attempts`), so a launch whose GO
+        went just before the deadline is given up rather than attached. A failed start found past the cutoff there
+        does not end its session: its message stays queued, as main's gate leaves it."""
         try:
             allowed = self.gate is None or bool(self.gate())
         except Exception:
@@ -590,8 +596,10 @@ class Session:
             return "ended"
         if self.waiting:
             return "waiting"
-        if self.attempt is not None and self.child is None:
-            return "starting"       # (C3-2b-3) a supervised start is pending: as a process that is starting
+        if self.attempt is not None and self.child is None and self.attempt.withdrawn() is None:
+            # (C3-2b-3) a supervised start is pending: as a process that is starting; (C3-2b-3b Part 0.e, N4) not one
+            # that was withdrawn (a shutdown's final status says what main says of a session with no process)
+            return "starting"
         if self.busy:
             return "running" if self.ready else "starting"
         if self.child is not None and self.stopping_since is None and (

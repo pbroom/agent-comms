@@ -1066,6 +1066,11 @@ class SessionRunner:
             # in the same critical section in which it stores and accepts the launch. So a launch is either attached
             # before the shutdown's enumeration, which then sees it, or refused here and given up.
             give_up = host.attach_attempts(stopping=self.stopping.is_set())
+            if not self.stopping.is_set():
+                # (C3-2b-3b Part 0.e, N2) what the attach published (a failed start's `ended`) goes to the report
+                # queue in this same pass, through the runner's one handoff (`_emit`: the outbox acknowledged by
+                # identity), and out with this pass's reports. Once stopping, the shutdown's own final handoff takes it.
+                self._emit([])
         host.give_up(give_up)
         try:
             host.sweep()

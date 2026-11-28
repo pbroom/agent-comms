@@ -480,6 +480,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSV', 'C3-2b-3 S2 nothing is attached past the start gate', 'not s.ended\n                         and (self.may_start is None or self.may_start()))', 'not s.ended)'),
     ('NSV', "C3-2b-3 N1 the launch phase's exception waits for the pass's reports", '        launch_error = None\n        try:\n            self._launch_phase()', '        launch_error = None\n        self._launch_phase()\n        try:\n            pass'),
     ('NSV', "C3-2b-3 N3 the pass's self-stop call keeps a refusal for the end of the pass", 'self._emit(self._served(lambda: self.host.stop_turns(self._self_stop_detail())))', 'self._emit(self.host.stop_turns(self._self_stop_detail()))'),
+    # (Ownership C3-2b-3b, Part 0)
+    ('NSV', "C3-2b-3b P0.e N2 a failed start's ended goes out in the same pass", "handoff takes it.\n                self._emit([])", "handoff takes it.\n                pass"),
+    ('HSV', 'C3-2b-3b P0.e N4 a withdrawn pending start is not starting', 'self.child is None and self.attempt.withdrawn() is None:', 'self.child is None:'),
     ('SLV', 'C3-2b-3 B.3 a launch given up is fenced', '            groups.stopping(launch.token)\n        finally:\n            launch.lifecycle = Launch.ABANDONED', '            pass\n        finally:\n            launch.lifecycle = Launch.ABANDONED'),
     ('SLV', "C3-2b-3 B.3 a launch given up has its writer closed", '            launch.handle.close_commands()\n    except Exception:\n        pass        # (the pipe is gone already', '            pass\n    except Exception:\n        pass        # (the pipe is gone already'),
     ('SLV', 'C3-2b-3 B.3 an accepted launch is never given up', '        if launch.lifecycle != Launch.HANDED_OFF or groups.state(launch.token) == node_groups.Groups.LIVE:', '        if launch.lifecycle != Launch.HANDED_OFF:'),
