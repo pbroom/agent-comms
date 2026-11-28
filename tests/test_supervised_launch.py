@@ -22,6 +22,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import pytest
@@ -482,18 +483,29 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
         sup, tmp_path, monkeypatch):
     """Until C3-2b-4, every route an attached supervised process would need next (its reads, its stops, the shutdown's
     steps and watch) raises SupervisedRouteUnfinished, LOUDLY and before anything of that session is changed. An
-    unsupervised sibling is still served by the same calls (its TERM and KILL at shutdown). And across the launch,
-    the attach and every one of those routes: no `os.kill`/`os.killpg` is made by this process, no group probe or
-    group listing is asked for, and the supervised token is never asked `may_signal` nor vetoed."""
+    unsupervised sibling is still served by the same calls (its TERM and KILL at shutdown). And across every one of
+    those routes: the test's own thread (which drives them all) makes no `os.kill`/`os.killpg` and asks for no group
+    listing at all; NO thread signals or probes any number of the supervised process (the shim's pid, the CLI's pid
+    and process group, as its handle and journal record know them); the host's own group probe is never asked about
+    them; and the supervised token is never asked `may_signal` nor vetoed. (Review round 3, G1: exact, not
+    process-wide. A call from an unrelated thread about an unrelated pid, such as a watcher an earlier test left
+    running, does not fail it. Every recorded call keeps its thread and a short stack, printed on failure.)"""
+    me = threading.get_ident()
     calls: dict = {"kill": [], "killpg": [], "probe": [], "absent": [], "members": [], "may": [], "veto": [],
                    "signal_group": []}
+
+    def record(kind, *args):
+        t = threading.current_thread()
+        stack = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_stack(limit=10)[:-2]]
+        calls[kind].append((args, t.ident == me, t.name, stack))
+        return args[0] if args else None
     config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
     sup.supervision.select = lambda s: s.session_id == SID
     spawner = FakeSpawner(child=FakeSessionChild)
     host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
-                       group_alive=lambda pid: (calls["probe"].append(pid), False)[1],
-                       signal_group=lambda pid, sig: calls["signal_group"].append((pid, sig)),
-                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+                       group_alive=lambda pid: (record("probe", pid), False)[1],
+                       signal_group=lambda pid, sig: record("signal_group", pid, sig),
+                       probe=lambda pid, start: (record("probe", pid), "gone")[1], start_of=lambda pid: None)
     for sid in (SID, SIB):
         host.open(sid, agent="claude", runtime="claude-code", project=PROJECT)
         host.send(sid, "hello", message_id="1")
@@ -505,15 +517,21 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     assert host.attach_attempts() == []
     la, s = a.launch, host.sessions[SID]
     assert s.supervised and not host.sessions[SIB].supervised
+    assert wait_for(lambda: (la.handle._pump(), la.handle.cli_pid)[1]), "the CLI's pid, from its STARTED event"
+    # the supervised process's numbers: the shim's pid (its handle, its journal record), the CLI's pid and its group
+    # (it leads its own), and their negations (`kill(-pgid, ...)` signals a group)
+    ours = {n for n in (la.handle.pid, la.record.shim_pid, la.handle.cli_pid) if n is not None}
+    ours |= {-n for n in ours}
+    calls["probe"].clear()
+    calls["signal_group"].clear()
     real_kill, real_killpg = os.kill, os.killpg
-    monkeypatch.setattr(os, "kill", lambda pid, sig: (calls["kill"].append((pid, sig)), real_kill(pid, sig))[1])
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: (calls["killpg"].append((pid, sig)),
-                                                        real_killpg(pid, sig))[1])
-    monkeypatch.setattr(node_groups, "group_absent", lambda pgid: calls["absent"].append(pgid) or False)
-    monkeypatch.setattr(node_groups, "group_members", lambda pgid: calls["members"].append(pgid) or None)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (record("kill", pid, sig), real_kill(pid, sig))[1])
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (record("killpg", pid, sig), real_killpg(pid, sig))[1])
+    monkeypatch.setattr(node_groups, "group_absent", lambda pgid: record("absent", pgid) and False)
+    monkeypatch.setattr(node_groups, "group_members", lambda pgid: record("members", pgid) and None)
     real_may, real_veto = host.groups.may_signal, host.groups.veto
-    host.groups.may_signal = lambda token: (calls["may"].append(token), real_may(token))[1]
-    host.groups.veto = lambda token: (calls["veto"].append(token), real_veto(token))[1]
+    host.groups.may_signal = lambda token: (record("may", token), real_may(token))[1]
+    host.groups.veto = lambda token: (record("veto", token), real_veto(token))[1]
     runner = SessionRunner(None, config, sup.log_dir, host=host)
     before = (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token))
     routes = {"tick": host.tick, "close": lambda: host.close(SID), "runner.alive": runner.alive,
@@ -535,10 +553,17 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
         host.stop_all()
     assert host.sessions[SIB].child is None, "the sibling was shut down as on main"
     assert s.child is la.handle and host.groups.state(la.token) == LIVE, "the supervised one untouched"
-    assert calls["kill"] == [] and calls["killpg"] == [] and calls["absent"] == [] and calls["members"] == []
-    assert la.handle.pid not in calls["probe"] and la.token not in calls["may"] and la.token not in calls["veto"]
-    assert all(pid != la.handle.pid for pid, _ in calls["signal_group"])
     monkeypatch.undo()
+    mine = {k: [c for c in v if c[1]] for k, v in calls.items() if k in ("kill", "killpg", "absent", "members")}
+    assert all(not v for v in mine.values()), f"a signal or a group listing from the test's own thread: {mine}"
+    numbered = {k: [c for c in v if c[0] and c[0][0] in ours] for k, v in calls.items()
+                if k in ("kill", "killpg", "absent", "members", "probe", "signal_group")}
+    assert all(not v for v in numbered.values()), f"a supervised number signalled or probed: {numbered}"
+    for kind in ("may", "veto"):
+        assert all(c[0][0] != la.token for c in calls[kind]), (kind, calls[kind])
+    others = [c for k in ("kill", "killpg") for c in calls[k] if not c[1]]
+    if others:      # (allowed: another thread, another pid; said, so a leak stays visible)
+        print("signals from other threads (not this test's, not its numbers):", others)
     state = json.loads((Path(sup.log_dir) / session_host.STATE_FILE).read_text())
     assert state[SID]["pid"] is None and state[SID]["proc_start"] is None, \
         "no shim pid in node-sessions.json: the legacy recovery signals a recorded pid by number"
