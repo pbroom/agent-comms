@@ -913,15 +913,19 @@ class SessionRunner:
         a message that only waits for its session's parent (a full child whose parent has no live process that
         confirmed full access): that can last hours, nothing here can end the wait, and the parent's own next turn
         is work enough to bring the short cadence back for it. Nor one the hub holds back, listed without its text (an
-        agent's message to its child while a dispatched run uses the checkout): the hub's next answer brings it."""
+        agent's message to its child while a dispatched run uses the checkout): the hub's next answer brings it.
+        (C3-2b-3b, review round 3, N6) Nor a supervised session whose LOST is applied and settled (`SessionHost.
+        held_for_good`): HELD for a person, its proof never waited for; nothing here can end it, and what waits in its
+        inbox waits as behind any held checkout."""
         return bool(self.pending or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
                                         and not self._start_blocked(self.host.sessions.get(sid))
                                         for sid, q in self.queue.items())
                     or any(self.reported.get(sid) != st for sid, st in self.status.items())
-                    or any(s.busy or (s.inbox and not self._held_inbox(sid, s) and not self._start_blocked(s)) or s.ended
+                    or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (
+                           s.busy or (s.inbox and not self._held_inbox(sid, s) and not self._start_blocked(s)) or s.ended
                            or (s.child is not None and s.stopping_since is not None)
                            or s.attempt is not None     # (C3-2b-3: a pending supervised start)
-                           or (s.supervised and s.child.over)   # (C3-2b-3b: awaiting its release)
+                           or (s.supervised and s.child.over))   # (C3-2b-3b: awaiting its release)
                            for sid, s in self.host.sessions.items()))
 
     def stopping_checkouts(self) -> set[str]:

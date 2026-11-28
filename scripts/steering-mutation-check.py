@@ -26,7 +26,9 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          # (Ownership C3-2b-3) the two-phase supervised start, run against its own tests
          "HSV": "agent_comms/session_host.py", "NSV": "agent_comms/node_sessions.py", "SLV": "agent_comms/shimlaunch.py",
          # (Ownership C3-2b-3b) the view, the proof phase and the three facts, run against their own tests
-         "HSF": "agent_comms/session_host.py", "NSF": "agent_comms/node_sessions.py"}
+         "HSF": "agent_comms/session_host.py", "NSF": "agent_comms/node_sessions.py",
+         # (Ownership C3-2b-3b, review round 3, N5) the handle's I/O-only pipe object, run against the view's tests
+         "SCV": "agent_comms/shimchild.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
     ('A', "F S's init: no origin", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and scalar is None'),
     ('A', "F S's init: no scalar", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and quiet'),
@@ -36,7 +38,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('A', 'F echo shape: the scalar is the first', '        ok = bool(listed) and listed[0] == scalar\n', '        ok = True\n'),
     ('A', 'F echo shape: strings only', 'isinstance(listed, list) and all(isinstance(u, str) for u in listed))) and (', 'isinstance(listed, list))) and ('),
     ('H', 'G expiry not masked by an omission', '            self._expire(now)\n            return self.expired', '            self._expire(now)\n            return self.revoked == "contact"'),
-    ('H', "G the watchdog's boundary cuts a full hold", '                elif s.held is not None:\n                    # (Review round 2, ruling G)', '                elif False:\n                    # (Review round 2, ruling G)'),
+    ('H', "G the watchdog's boundary cuts a full hold (re-anchored: C3-2b-3b review round 3, R8)", '                    elif s.held is not None:\n                        # (Review round 2, ruling G)', '                    elif False:\n                        # (Review round 2, ruling G)'),
     ('H', 'H the adjudicator publishes outside the lock', '                retired = self._retire_hold(s, {"outcome": "next_turn", "why": "own_turn", "result": {', '                retired = self._publish_hold(s, out, {"outcome": "next_turn", "why": "own_turn", "result": {'),
     ('H', 'H stop_all saves after every SIGTERM', "        self._at_once = self._defer_save = True     # a held end is published here, at main's point (shutdown simplified)\n        try:\n            for s in live:", '        self._at_once = True\n        try:\n            for s in live:'),
     ('H', "H the retirement inside _steer_end's lock", '            done = getattr(s.provider, "steer_done", None)\n            if done is not None:\n                done()      # (Claude: the attempt is retired before any further frame is read; ruling H: atomically)\n        if slot.mark is None or s.child is None:', '        if slot.mark is None or s.child is None:'),
@@ -80,7 +82,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('H', 'M the incarnation tag', '        return [e for e, g in zip(self, self._gens) if g is None or g == self._gen(e)]', '        return [e for e, g in zip(self, self._gens)]'),
     ('H', 'M the held end before its log line', '        out.append(dataclasses.replace(held.end, steer=dict(steer)))\n        out.extend(held.after)      # (ruling M', '        log.info("session %s: the steer into message %s: %s (%s)", s.session_id, held.end.message_id,\n                 steer["outcome"], steer["why"])\n        out.append(dataclasses.replace(held.end, steer=dict(steer)))\n        out.extend(held.after)      # (ruling M'),
     ('H', 'N stop_turns per session', '                    try:        # (ruling N) one session\'s fault never skips the others\n                        self._fail(s, detail[:300], out)\n                        self._stop(s, now)\n                    except Exception:\n                        log.exception("session %s: could not stop its turn", s.session_id)', '                    self._fail(s, detail[:300], out)\n                    self._stop(s, now)'),
-    ('H', 'N the watchdog publishes a due fence', '                    if s.held is not None:\n                        self._hold_deadline(s, self.clock(), out)', '                    if False:\n                        self._hold_deadline(s, self.clock(), out)'),
+    ('H', 'N the watchdog publishes a due fence (re-anchored: C3-2b-3b review round 3, R8)', '                        if s.held is not None:\n                            self._hold_deadline(s, self.clock(), out)', '                        if False:\n                            self._hold_deadline(s, self.clock(), out)'),
     ('NS', "O held's change resends the modes", '              or (("held" in features) != ("held" in self.hub_features))):', '              ):'),
     ('HS', "O next_turn only with N's answered end", '                and ev.get("answered") is not True):\n            # (Review round 3, ruling O)', '                and False):\n            # (Review round 3, ruling O)'),
     ('NS', 'P the sender before the driving thread', '        self.start_checkpoint_sender()      # (round 3, ruling P) before the driving thread: no inline window\n', ''),
@@ -502,6 +504,13 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', "C3-2b-3b R1 one session's apply that raises skips no other and keeps its fence (re-anchored: review round 2)", '            try:\n                if self.finish_observation(s, rel, now):\n                    released.append(la)\n            except Exception:', '            try:\n                if self.finish_observation(s, rel, now):\n                    released.append(la)\n            except ZeroDivisionError:'),
     # (Ownership C3-2b-3b, review round 2)
     ('HSF', 'C3-2b-3b R5 every observation of a batch is fenced before any bookkeeping starts', '                self.apply_observation(s, obs, rel, now)\n            except Exception:', '                self.apply_observation(s, obs, rel, now)\n                self.finish_observation(s, rel, now)\n            except Exception:'),
+    # (Ownership C3-2b-3b, review round 3 addendum: R8, N5, N6)
+    ('HSF', 'C3-2b-3b R8 no steer slot for a supervised session', '        if self._supervised(s):\n            # (C3-2b-3b, review round 3, R8) no steer slot', '        if False:\n            # (C3-2b-3b, review round 3, R8) no steer slot'),
+    ('HSF', "C3-2b-3b R8 the watchdog's steer deadlines serve every other session before a refusal", '                except SupervisedRouteUnfinished as e:\n                    refused = e     # (C3-2b-3b, review round 3, R8', '                except SupervisedRouteUnfinished as e:\n                    raise\n                    refused = e     # (C3-2b-3b, review round 3, R8'),
+    ('HSF', "C3-2b-3b R8 a held end's cut refuses only once a cut is due", '        if self.steer_stopped or (slot is not None and slot.stopping):\n            return\n        with hostlog.BOUNDARY, self._steer_stop_lock:', '        if self.steer_stopped or (slot is not None and slot.stopping):\n            return\n        self._unfinished(s, "a held end\'s cut")\n        with hostlog.BOUNDARY, self._steer_stop_lock:'),
+    ('SCV', "C3-2b-3b N5 the view's pipe object is I/O only", '        self._io = PipedIO(proc.stdin, proc.stdout) if proc.stdin is not None else None', '        self._io = PipedChild(proc) if proc.stdin is not None else None'),
+    ('HSF', 'C3-2b-3b N6 a settled LOST launch is no longer a proof target', '                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]', '                if s.launch is not None and self._supervised(s)]'),
+    ('NSF', 'C3-2b-3b N6 a settled LOST launch does not keep the node active', '                    or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (', '                    or any(True and ('),
     # (Ownership C3-2b-3b, review round 3)
     ('HSF', 'C3-2b-3b R7 a handshake message is failed once when the supervisor is lost', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif False:'),
     ('HSF', "C3-2b-3b R6 a shim's observed end stops every write while its proof is pending", '        return self.leader_code is not None or self.proof is not None or self.shim_status is not None', '        return self.leader_code is not None or self.proof is not None'),
@@ -553,7 +562,8 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         "HSV": ["tests/test_supervised_launch.py"], "NSV": ["tests/test_supervised_launch.py"],
         "SLV": ["tests/test_supervised_launch.py"],
         "HSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
-        "NSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]}
+        "NSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
+        "SCV": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",
          "tests/test_ownership_c1.py", "tests/test_hostlog.py", "tests/test_shutdown_latch.py"]
 REST = ["tests/test_claude_correlation.py", "tests/test_codex_steering.py", "tests/test_steering_off_tripwire.py", "tests/test_session_restart.py",

@@ -1346,6 +1346,11 @@ class SessionHost:
             return
         if "steer" not in providers.modes(s.provider) or not isinstance(text, str):
             return
+        if self._supervised(s):
+            # (C3-2b-3b, review round 3, R8) no steer slot for a supervised session until C3-2b-4 builds a supervised
+            # steer's stops (its cut, a held end's cut): answered as for a CLI that cannot steer (no slot, nothing
+            # written; the hub settles the steer at N's end, `unconfirmed` or `not_delivered`, as for such a CLI)
+            return
         hook = self.steer_install_hook
         if hook is not None:
             hook("before", s)
@@ -1442,20 +1447,26 @@ class SessionHost:
         return mine.current() if into is not None else self._take_outbox()
 
     def _steer_deadlines(self, now: float, out: list[HostEvent], watchdog: bool = False) -> None:
+        refused = None
         with self.one_drain_budget():      # one drain deadline for every cut in this call
             for s in list(self.sessions.values()):
-                slot = s.steer
-                if (slot is not None and slot.mark is not None and slot.sent > 0 and s.child is not None
-                        and s.stopping_since is None and not self._steer_stopped(slot)
-                        and not (watchdog and slot.holds) and not self._steer_gate(s, slot, now)):
-                    self._steer_cut(s, self.clock(), out)
-                elif s.held is not None:
-                    # (Review round 2, ruling G) the same boundary cuts a fully written hold whose contact ran out
-                    # or whose authority is gone, also while the loop is blocked on hub I/O; and (round 3, ruling
-                    # N) publishes a fenced one whose deadline passed, into the outbox, with no loop tick needed
-                    self._hold_cut(s, self.clock(), out, drain=not watchdog)
-                    if s.held is not None:
-                        self._hold_deadline(s, self.clock(), out)
+                try:
+                    slot = s.steer
+                    if (slot is not None and slot.mark is not None and slot.sent > 0 and s.child is not None
+                            and s.stopping_since is None and not self._steer_stopped(slot)
+                            and not (watchdog and slot.holds) and not self._steer_gate(s, slot, now)):
+                        self._steer_cut(s, self.clock(), out)
+                    elif s.held is not None:
+                        # (Review round 2, ruling G) the same boundary cuts a fully written hold whose contact ran out
+                        # or whose authority is gone, also while the loop is blocked on hub I/O; and (round 3, ruling
+                        # N) publishes a fenced one whose deadline passed, into the outbox, with no loop tick needed
+                        self._hold_cut(s, self.clock(), out, drain=not watchdog)
+                        if s.held is not None:
+                            self._hold_deadline(s, self.clock(), out)
+                except SupervisedRouteUnfinished as e:
+                    refused = e     # (C3-2b-3b, review round 3, R8: every other session first, then the refusal)
+        if refused is not None:
+            raise refused
 
     def live_attempt(self, s: Session) -> bool:
         """The session holds a live steer attempt: N's outcome open, its process up and not stopping."""
@@ -3022,7 +3033,6 @@ class SessionHost:
             return
         if self.steer_stopped or (slot is not None and slot.stopping):
             return
-        self._unfinished(s, "a held end's cut")     # (C3-2b-3b: before anything is decided)
         with hostlog.BOUNDARY, self._steer_stop_lock:
             # (Review round 4, ruling T) the latch check that matters is this one, under the cutoff lock, with the
             # expiry's own state change: a latch that came after the check above changes nothing here
@@ -3036,6 +3046,7 @@ class SessionHost:
                 why = "the steer's contact with the hub ran out"
         if why is None:
             return
+        self._unfinished(s, "a held end's cut")     # (C3-2b-3b: before anything is decided; R8: only once a cut is due)
         if drain:       # (ruling W: never on the watchdog's thread; S is then decided from what was read so far)
             now = self._drain_before_stop(s, now, out)
         if s.held is held:
@@ -3432,7 +3443,17 @@ class SessionHost:
         to see. Memory only."""
         return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),
                  (s.child.leader_code, s.child.shim_status, s.child.proof))
-                for s in self.sessions.values() if s.launch is not None and self._supervised(s)]
+                for s in self.sessions.values()
+                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]
+
+    def held_for_good(self, s: Session) -> bool:
+        """(C3-2b-3b, review round 3, N6) A supervised launch whose LOST (or UNKNOWN) observation is applied and whose
+        bookkeeping is complete: its checkout HELD for a person, its proof never waited for (none can come: the shim's
+        end is observed and its events drained, and an exit with no release pair, or an unobserved status, never
+        proves). Nothing here can change it: it is no longer a proof target (no marker read on every pass), and it does
+        not keep the node on its short cadence. HELD stays: it is lifted only by a release, which is never authorized
+        for it, and this only stops looking."""
+        return self._supervised(s) and s.sup_seen == "lost" and s.sup_settled
 
     def observe_targets(self, targets: list[tuple]) -> list[tuple]:
         """(C3-2b-3b, review round 1, R2) The proof phase's FIRST sub-phase, OFF the runner lock: every target observed

@@ -12,6 +12,7 @@ its handle's test-only `_kill_shim`). Every wait is bounded; every shim is let g
 fixtures' `finally` (test_supervised_launch's `Sup.cleanup`)."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -1131,6 +1132,185 @@ def test_r5_every_known_exit_is_fenced_before_any_bookkeeping_starts(sup, tmp_pa
         go_b.write_text("")
 
 
+def _steering_world(sup, tmp_path, monkeypatch):
+    """(Review round 3 addendum, R8) One host, one runner: a SUPERVISED session (SIB, a real shim, its stand-in CLI in
+    a held turn, message "1" in flight) FIRST in the dict, and an ORDINARY Claude session (SID, a fake process,
+    verified) after it, with a steer offered into its turn "1", written whole, and N's end HELD, as on main."""
+    from types import SimpleNamespace
+    from agent_comms.providers import claude
+    from test_claude_correlation import V, owned, uuid_of, vinit
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({V}))
+    monkeypatch.setattr(SessionHost, "claude_steer", lambda self: True, raising=False)
+    monkeypatch.setattr(claude.ClaudeSession, "steering_on", True, raising=False)
+    other = tmp_path / "ordinary-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SIB
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    runner.hub_features, runner.features_known = {"steer", "held"}, True     # (a hub that names the pair)
+    host.steer_authority = lambda s: True
+    hold = tmp_path / "hold"
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    sv, od = host.sessions[SIB], host.sessions[SID]
+    host.send(SIB, f"one hold {hold}", message_id="1")
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    assert wait_for(lambda: (step(), sv.in_flight is not None and sv.supervised)[1]), "the supervised turn in flight"
+    host.send(SID, "zero", message_id="0")
+    assert ("delivered", "0") in [(e.kind, e.message_id) for e in host.tick()]
+    child = spawner.children[-1]
+    m0 = uuid_of(child)
+    child.emit(vinit(m0), owned(m0))
+    host.tick()
+    host.send(SID, "a long turn", message_id="1")
+    assert ("delivered", "1") in [(e.kind, e.message_id) for e in host.tick()]
+    n = uuid_of(child)
+    child.emit(vinit(n))
+    host.tick()
+    assert "steer" in host.modes(SID), "the ordinary verified incarnation steers"
+    S_ = "5e7e7e7e-0000-4000-8000-000000000005"
+    assert host.steer_offer(SID, "1", S_, "change of plan", authorized=True) is None and od.steer is not None
+    host.tick()
+    line = json.loads(child.stdin.split(b"\n")[-2])
+    assert line == {"type": "user", "message": {"role": "user", "content": "change of plan"}, "uuid": S_}, \
+        "the ordinary steer's frame written, as on main"
+    child.emit(owned(n, text="N"))
+    host.tick()
+    assert od.held is not None, "the ordinary N's end held (the steer's evidence), as on main"
+    return SimpleNamespace(host=host, runner=runner, sv=sv, od=od, child=child, hold=hold, step=step)
+
+
+def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_ordinary_sibling_steers(
+        sup, tmp_path, monkeypatch):
+    """R8.1: a steer offered into a supervised session's turn in flight installs NO slot, whatever its CLI says it
+    can do (the CLI here is made to say it steers): it is answered as for a CLI that cannot steer (no slot, nothing
+    written; the hub settles the steer at N's end as `unconfirmed` or `not_delivered`, never silently). In the same
+    host and runner the ordinary sibling's steer is offered, written and its evidence taken as on main."""
+    from agent_comms import providers
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        real_modes = providers.modes
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p is w.sv.provider else real_modes(p))
+        assert "steer" in w.host.modes(SIB), "its CLI says it steers"
+        S2 = "5e7e7e7e-0000-4000-8000-0000000000b2"
+        assert w.host.steer_offer(SIB, "1", S2, "change of plan", authorized=True) is None
+        assert w.sv.steer is None and S2 not in w.sv.steered, "no slot for a supervised session"
+        w.step()
+        assert w.sv.steer is None and w.sv.held is None
+        assert w.od.steer is not None and w.od.held is not None, "the ordinary sibling's steer as on main"
+    finally:
+        w.hold.write_text("")
+
+
+def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
+        sup, tmp_path, monkeypatch):
+    """R8.2: the watchdog's boundary (`steer_deadlines`) meets a supervised session FIRST in the dict whose route
+    refuses (a held end whose cut is due, constructed: R8.1 leaves no steer route to one; a running CLI's stop is
+    C3-2b-4's). The ordinary sibling after it, whose held end's cut is due, is still served in the same call (its
+    cut made, its process stopped); the refusal is raised once, after every other session, as `kill_due` does."""
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        now = w.host.clock()
+        w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), now, lost=True)
+        w.od.held.lost = True                   # (its cut due: the process could not show S settled)
+        out = []
+        with pytest.raises(SupervisedRouteUnfinished) as e:
+            w.host.steer_deadlines(into=out, watchdog=True)
+        assert SIB in str(e.value) and SID not in str(e.value)
+        assert w.od.stopping_since is not None, "the ordinary sibling's due cut was served in the same call"
+        assert w.sv.stopping_since is None and w.sv.launch is not None, "nothing of the supervised one changed"
+    finally:
+        w.sv.held = None
+        w.hold.write_text("")
+
+
+def test_r8_a_held_end_with_no_cut_due_does_not_refuse(sup, tmp_path, monkeypatch):
+    """R8.3: `_hold_cut` decides whether a cut is due BEFORE it asks whether the route is built: a supervised session
+    holding an end with NO cut due (not lost, no steer whose contact ran out) does not refuse."""
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), w.host.clock(), lost=False)
+        out = []
+        w.host._hold_cut(w.sv, w.host.clock(), out)
+        assert out == [] and w.sv.stopping_since is None and w.sv.held is not None
+    finally:
+        w.sv.held = None
+        w.hold.write_text("")
+
+
+def test_n5_the_views_io_is_io_only(world):
+    """N5: the narrow view's pipe object (`ShimChild.piped_io`, the view's `_io`) holds the CLI's two pipe ends and the
+    I/O methods the view needs, and nothing else: no process object, no pid, no signal method (a numeric `killpg`)."""
+    w = world
+    w.send("one")
+    attached(w)
+    io = w.s.child._io
+    assert io is w.s.launch.handle.piped_io
+    for name in ("proc", "pid", "terminate", "kill", "poll", "_signal"):
+        assert not hasattr(io, name), name
+    for name in ("write", "read_lines", "close_stdin", "close", "eof", "bytes_read"):
+        assert hasattr(io, name), name
+    assert w.until(lambda: w.reported("turn_ended", 1)), "the turn went through it"
+
+
+def test_n5_nothing_under_agent_comms_reaches_a_popen_through_the_view():
+    """N5, statically: the view touches its `_io` only through the I/O methods; `piped_io` is read only by the view's
+    construction; and the class behind it declares only the pipe ends and the read state (`__slots__`), and no
+    attribute of a process."""
+    import ast
+    root = Path(__file__).resolve().parents[1] / "agent_comms"
+    tree = ast.parse((root / "session_host.py").read_text())
+    [view] = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "SupervisedView"]
+    used = {n.attr for n in ast.walk(view) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute)
+            and n.value.attr == "_io" and isinstance(n.value.value, ast.Name) and n.value.value.id == "self"}
+    assert used <= {"write", "read_lines", "close_stdin", "close", "eof", "bytes_read"}, used
+    readers = []
+    for path in sorted(root.rglob("*.py")):
+        for n in ast.walk(ast.parse(path.read_text())):
+            if isinstance(n, ast.Attribute) and n.attr == "piped_io":
+                readers.append(path.name)
+    assert readers == ["session_host.py"], readers
+    assert set(shimchild.PipedIO.__slots__) == {"_stdin", "_stdout", "_buf", "eof", "bytes_read"}
+    assert not any(hasattr(shimchild.PipedIO, a) for a in ("proc", "pid", "terminate", "kill", "poll"))
+
+
+def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(world, monkeypatch):
+    """N6: once a LOST is applied and its bookkeeping complete (the shim killed through its handle after the turn's
+    native result), the launch's proof is never waited for: it is no longer a proof target, so its marker is not read
+    again on every pass; and it does not keep the node on its short cadence, also with a message waiting in its inbox
+    (it waits, as behind any held checkout). HELD stays."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    assert w.host.groups.state(la.token) == HELD
+    reads, real = [], shimchild.read_marker
+    monkeypatch.setattr(shimchild, "read_marker",
+                        lambda path, *a, **k: (reads.append(path) if path == la.handle.marker else None,
+                                               real(path, *a, **k))[1])
+    w.send("two")
+    for _ in range(4):
+        w.step()
+    assert reads == [], f"its marker read again on {len(reads)} passes"
+    assert [t for t in w.host.proof_targets() if t[2] is la] == []
+    w.runner.pending.clear()                # (no hub here: what a hub would have taken)
+    assert not w.runner.active(), "a LOST launch does not keep the node on its short cadence"
+    assert [m.id for m in w.s.inbox] == ["2"] and w.host.groups.state(la.token) == HELD and w.s.launch is la
+
+
 def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, tmp_path):
     """R7: a supervised Codex session whose process is held in its handshake (the stand-in answers `thread/start` only
     once a file is gone): never ready, the message that made it start still in the inbox, nothing in flight or being
@@ -1200,9 +1380,9 @@ def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monk
     w.send("one")
     la = attached(w)
     assert w.until(lambda: w.reported("turn_ended", 1))
-    io = w.s.child._io
-    written, real_write = [], io.write
-    io.write = lambda data: (lambda n: (written.append(n if isinstance(n, int) else 0), n)[1])(real_write(data))
+    view = w.s.child                        # (every write to the CLI goes through the view; its pipe object is I/O-only)
+    written, real_write = [], view.write
+    view.write = lambda data: (lambda n: (written.append(n if isinstance(n, int) else 0), n)[1])(real_write(data))
     if how == "staged":
         w.send("two " + "x" * (4 << 20))
         assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), \

@@ -26,7 +26,8 @@ hold in place of the CLI's `Popen` once the wiring PRs wire it in. NOT used by a
   shim's pipe mid-write. A closed or broken pipe raises `BrokenPipeError`; a full one `BlockingIOError` (both
   `OSError`, the shape today's callers handle for a failed signal).
 - The I/O contract (`write`, `read_lines`, `close_stdin`, `close`, `eof`, `bytes_read`) is dispatch.PipedChild's own
-  code, over the shim's stdin and stdout pipes, which the CLI inherits as its stdio (a hosted session's shape,
+  code (`PipedIO`, holding only the two pipe ends: review round 3, N5), over the shim's stdin and stdout pipes, which
+  the CLI inherits as its stdio (a hosted session's shape,
   `spawn_piped`). `piped=False` gives a dispatched run's shape instead (`spawn_process`: stdin /dev/null, stdout and
   stderr to one new log), with no I/O methods.
 - `pid` is the SHIM's pid (the node's own unreaped child, so pinned until this handle reaps it: `shim_poll()`, and
@@ -56,6 +57,78 @@ from typing import Callable
 
 from . import groupshim, hostlog
 from .dispatch import PipedChild
+
+class PipedIO:
+    """(C3-2b-3b, review round 3, N5) The CLI's stdio pipes and NOTHING ELSE: the shim's stdin and stdout pipe ends
+    (non-blocking), with dispatch.PipedChild's own write and line-read code over them (its MAX_LINE and READ_BUDGET).
+    It holds no process object, no pid and no signal method (`terminate`, `kill`), so nothing that reaches it (the
+    session host's narrow view) can reach a number to signal: the property holds by construction."""
+    __slots__ = ("_stdin", "_stdout", "_buf", "eof", "bytes_read")
+    MAX_LINE = PipedChild.MAX_LINE
+    READ_BUDGET = PipedChild.READ_BUDGET
+
+    def __init__(self, stdin, stdout):
+        self._stdin, self._stdout = stdin, stdout
+        self._buf = b""
+        self.eof = False
+        self.bytes_read = 0     # every stdout byte taken so far: a read that completes no line still makes progress
+        for f in (stdin, stdout):
+            os.set_blocking(f.fileno(), False)
+
+    def write(self, data: bytes) -> int:
+        """Bytes the pipe took now (0: full, try again later). OSError: the CLI no longer reads (e.g. it exited)."""
+        if self._stdin is None or self._stdin.closed:
+            raise BrokenPipeError("stdin is closed")
+        try:
+            return os.write(self._stdin.fileno(), data)
+        except BlockingIOError:
+            return 0
+
+    def read_lines(self) -> list[bytes]:
+        """The complete stdout lines available now, without their newline; at end of output, also the unterminated
+        rest (dispatch.PipedChild.read_lines, over this pipe)."""
+        out: list[bytes] = []
+        taken = 0
+        while not self.eof and taken < self.READ_BUDGET:
+            try:
+                chunk = os.read(self._stdout.fileno(), 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.eof = True
+                break
+            taken += len(chunk)
+            self.bytes_read += len(chunk)
+            self._buf += chunk
+            if b"\n" in chunk:
+                *lines, self._buf = self._buf.split(b"\n")
+                out.extend(lines)
+            elif len(self._buf) > self.MAX_LINE:
+                out.append(self._buf)
+                self._buf = b""
+        if self.eof and self._buf:
+            out.append(self._buf)
+            self._buf = b""
+        return out
+
+    def close_stdin(self) -> None:
+        try:
+            if self._stdin is not None:
+                self._stdin.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Release both pipe ends."""
+        self.close_stdin()
+        try:
+            if self._stdout is not None:
+                self._stdout.close()
+        except OSError:
+            pass
+
 
 boot_id = groupshim.boot_id
 MARKER_MAX = groupshim.MARKER_MAX   # bytes a marker may have (4096; the shim's are about 250): larger is no proof
@@ -220,7 +293,7 @@ class ShimChild:
         self.boot, self.marker = boot, marker
         self._proof: dict | None = None     # the release pair, once both halves held (it cannot change after)
         # (piped: its stdin/stdout pipes, non-blocking: today's I/O contract; else no I/O, as spawn_process's child)
-        self._io = PipedChild(proc) if proc.stdin is not None else None
+        self._io = PipedIO(proc.stdin, proc.stdout) if proc.stdin is not None else None
         self._wlock = threading.Lock()  # pins the command endpoint through each write, and its close
         self._rlock = threading.Lock()  # the same for the event endpoint: each read, and its close
         self._cmd: int | None = cmd_w
@@ -584,13 +657,13 @@ class ShimChild:
     # -------- today's I/O contract (dispatch.PipedChild's code, over the shim's stdio pipes; `piped` only)
 
     @property
-    def piped_io(self) -> PipedChild | None:
-        """(C3-2b-3b, A) The CLI's stdio pipes alone (dispatch.PipedChild: write, read lines, close its own ends), for the
-        session host's narrow view; None for a dispatched run's shape. Nothing of the shim's identity, status, proof or
-        commands is reachable from it."""
+    def piped_io(self) -> PipedIO | None:
+        """(C3-2b-3b, A; review round 3, N5) The CLI's stdio pipes alone (`PipedIO`: write, read lines, close its own
+        ends; no process object, no pid, no signal method), for the session host's narrow view; None for a dispatched
+        run's shape. Nothing of the shim's identity, status, proof or commands is reachable from it."""
         return self._io
 
-    def _piped(self) -> PipedChild:
+    def _piped(self) -> PipedIO:
         if self._io is None:
             raise BrokenPipeError(errno.EPIPE, "this CLI's stdio is not piped to the node")
         return self._io
