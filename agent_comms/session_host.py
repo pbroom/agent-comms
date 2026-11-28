@@ -268,9 +268,12 @@ class SupervisedView:
 
     @property
     def over(self) -> bool:
-        """The CLI's exit is known, or the launch has a proof result (empty, refused, lost, unknown): it will take no
-        further turn, and nothing more is written to it."""
-        return self.leader_code is not None or self.proof is not None
+        """The CLI's exit is known, or the launch has a proof result (empty, refused, lost, unknown), or (review round
+        2, R6) the shim's own end was observed, even with the CLI's exit unknown and before (or without) any proof
+        result: the CLI is no longer supervised, so it takes no further turn, and nothing more is written to it (no
+        fresh turn, no continuation of a staged write) until its proof result is applied; the launch stays fenced and
+        attached meanwhile."""
+        return self.leader_code is not None or self.proof is not None or self.shim_status is not None
 
     def poll(self) -> int | None:
         return self.leader_code
@@ -3484,15 +3487,27 @@ class SessionHost:
         """(C3-2b-3b, B.3; under the runner lock) Each result is applied ONLY to its own session, incarnation and launch
         (the session still there, `gen` the same, `s.launch is la`); a stale one is dropped. (Review round 1, R1) One
         session's application that raises is said and skips no other: its fence, applied at its observation, stays,
-        and its unfinished bookkeeping is finished by a later pass. Returns the launches whose release was applied,
-        for their full handles' pipes to be closed off the lock."""
-        now, released = self.clock(), []
+        and its unfinished bookkeeping is finished by a later pass. (Review round 2, R5) In TWO steps: FIRST every
+        matching observation is applied and FENCED, for ALL the results (`apply_observation`: memory and the registry
+        only); ONLY THEN each one's bookkeeping (final reads, which may read a file, and settlement) and an applied
+        release (`finish_observation`). So one session's stalled bookkeeping never leaves another's known exit
+        unfenced. Returns the launches whose release was applied, for their full handles' pipes to be closed off the
+        lock."""
+        now, released, matched = self.clock(), [], []
         for sid, gen, la, obs, rel in results:
             s = self.sessions.get(sid)
             if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):
                 continue        # (stale: an old incarnation, or a replaced launch)
+            matched.append((sid, s, la, obs, rel))
+        for sid, s, la, obs, rel in matched:
             try:
-                if self.apply_observation(s, obs, rel, now):
+                self.apply_observation(s, obs, rel, now)
+            except Exception:
+                log.exception("session %s: applying what its supervised process did raised; the next pass applies it "
+                              "again", sid)
+        for sid, s, la, obs, rel in matched:
+            try:
+                if self.finish_observation(s, rel, now):
                     released.append(la)
             except Exception:
                 log.exception("session %s: applying what its supervised process did raised; its fence stays and the "
@@ -3506,7 +3521,8 @@ class SessionHost:
     def apply_observation(self, s: Session, obs: Observation, rel: str | None, now: float) -> bool:
         """(C3-2b-3b, C; review round 1, R1 to R3; under the runner lock, for the matching incarnation only) The three
         facts, in Sol's order: FENCE, SETTLE, THEN RELEASE. The view's cached facts are updated first (monotonically:
-        a fact once seen is never unseen). Then two steps, kept apart:
+        a fact once seen is never unseen). Then two steps, kept apart (review round 2, R5: step 1 here, for every
+        result of the batch first; step 2 and the release in `finish_observation`, after them all):
         1. the OWNERSHIP transition, at the observation (`sup_seen`), whatever the turn's state:
            - LOST or UNKNOWN (asked first, also while the CLI's exit is unknown, and also after an exit: R3): HELD at
              once (fenced, proof-only), said once (facts only); no release is authorized from then on;
@@ -3519,11 +3535,10 @@ class SessionHost:
            (`_went_by_itself`) for an exit, or a turn STILL unsettled failed once with LOST_DETAIL for a loss (a native
            result stands), or, for a refusal, a message being written or written into a stdin no process read put
            back first in the inbox. An exit or a refusal's release is authorized only once this is complete.
-        The launch stays attached (no respawn) until its release result is applied: then (True) main's end of the
-        process (`_released`), and the session stays, to respawn for a later message."""
+        The launch stays attached (no respawn) until its release result is applied: then (`finish_observation`, True)
+        main's end of the process (`_released`), and the session stays, to respawn for a later message."""
         if rel in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
-            self._released(s)
-            return True
+            return False        # (nothing to fence: the release, on proof, is applied by `finish_observation`)
         v = s.child
         if obs.leader_code is not None:
             v.leader_code = obs.leader_code
@@ -3549,6 +3564,17 @@ class SessionHost:
         elif s.sup_seen is None:
             self.groups.stopping(s.group_token)     # (FIRST: the fence, at the observation)
             s.sup_seen = seen
+        return False
+
+    def finish_observation(self, s: Session, rel: str | None, now: float) -> bool:
+        """(Review round 2, R5; under the runner lock, after `apply_observation` of EVERY result of the batch) An
+        applied release (True: main's end of the process, `_released`), or else the terminal bookkeeping of an applied
+        observation, once and only what is unfinished (`_settle`)."""
+        if rel in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
+            self._released(s)
+            return True
+        if s.sup_seen is None:
+            return False
         if not s.sup_settled:
             self._settle(s, now)
         return False

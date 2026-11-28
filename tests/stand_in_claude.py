@@ -12,7 +12,8 @@ What a turn does is in its text:
   request is answered, before the `init`); then the turn is REST.
 - `fail ...`: the result is an error; so is a turn whose text has the word `fail-own` anywhere (a steer, which the
   hub's frame puts after its own words, that fails as its own turn).
-- `crash ...`: the process exits (code 3) at once, before anything of the turn is written.
+- `crash ...`: the process exits (code 3) at once, before anything of the turn is written (with `leave-member PATH`
+  in the text, after starting that member: an exit before it was ever ready, its group left behind).
 - `exit-after S` anywhere in the text: S seconds after the turn's result, the process exits by itself (code 0).
 - `leave-member PATH` anywhere in the text: after the turn's result, a member of the process's group is started that
   lives until the file PATH exists (at most 60 seconds), with its stdio on /dev/null.
@@ -104,6 +105,15 @@ import time
 # and names `data-valid`, `data-invalid`, `data-two` or `data-none` in its text: the reply ends as the frame asks
 # (or deliberately does not), with the review data.
 REVIEW_DATA = {"verdict": "changes", "findings": [{"file": "src/pager.py", "line": 3, "note": "off by one"}]}
+
+
+def leave_member(path: str) -> None:
+    """(C3-2b-3b) A member of this process's group (the default: no new session or group) that outlives it, until the
+    file exists (at most 60 s); its stdio is /dev/null, so it holds none of the CLI's pipes."""
+    subprocess.Popen([sys.executable, "-c", "import os, sys, time\nend = time.monotonic() + 60\n"
+                      "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
+                      path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True)
 
 
 def data_reply(text: str):
@@ -416,6 +426,9 @@ def main() -> None:
                     stdin.lifecycle(early, "queued")
         text = message["message"]["content"]
         if text.startswith("crash"):
+            member = re.search(r"\bleave-member (/\S+)", text)
+            if member:
+                leave_member(member.group(1))
             sys.exit(3)
         gate = re.match(r"wait-init (/\S+) (.*)", text, re.S)
         if gate:
@@ -517,13 +530,7 @@ def main() -> None:
             emit(notification(sid))
         member = re.search(r"\bleave-member (/\S+)", text)
         if member:
-            # (C3-2b-3b) a member of this process's group (the default: no new session or group) that outlives it,
-            # until the file exists (at most 60 s); its stdio is /dev/null, so it holds none of the CLI's pipes
-            import subprocess
-            subprocess.Popen([sys.executable, "-c", "import os, sys, time\nend = time.monotonic() + 60\n"
-                              "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
-                              member.group(1)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True)
+            leave_member(member.group(1))
         quit_after = re.search(r"\bexit-after (\d+(?:\.\d+)?)\b", text)
         if quit_after:
             # (C3-2b-3b) the process exits by itself (code 0), this long after the turn's result: 0 is "the final

@@ -989,3 +989,168 @@ def test_d_a_session_whose_cli_is_over_is_closed_without_a_stop(world, tmp_path)
     go.write_text("")
     assert w.until(lambda: w.s.launch is None)
     assert la.lifecycle == shimlaunch.Launch.RELEASED
+
+
+# ---------------------------------------------------------------- review round 2
+
+
+@pytest.mark.parametrize("by", ["final-reads", "pass-read"])
+def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_once_and_releases_only_after(
+        world, monkeypatch, by):
+    """R4 (a pin; the shared read path is main's and unchanged): the CLI writes its turn's `init` (the `ready` frame)
+    and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
+    fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
+    ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
+    read before the exit is applied (there the host error's end would need a stop of a running CLI: refused once, as
+    D fails closed). On the supervised path that is, either way: exactly ONE failed turn with its stated reason;
+    nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
+    is complete AND the proof is read; only then the release."""
+    import errno
+    w = world
+    w.send("one exit-after 0")
+    la = attached(w)
+    calls, _ = releases_spy(monkeypatch, w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: (la.handle._pump(), la.handle.leader_code is not None)[1]), "its CLI exited"
+    assert not w.s.ready, "its init and result are still in the pipe, unread"
+    fault, real_save = {"n": 0, "at": None}, w.host._save_state
+
+    def save_state():
+        if w.s.ready and fault["n"] == 0:     # (the `ready` frame's save, its batch already out of the pipe)
+            fault["n"] = 1
+            fault["at"] = (w.host.groups.state(la.token), la.launch_id in w.sup.ids(), list(calls),
+                           len(w.reported("turn_ended", 1)), w.s.sup_settled)
+            raise OSError(errno.ENOSPC, "injected: no space left on the device")
+        return real_save()
+    w.host._save_state = save_state
+    refusals = []
+
+    def step():
+        try:
+            tick_only()
+        except SupervisedRouteUnfinished:
+            refusals.append(1)
+        w.runner._launch_phase()
+    if by == "final-reads":
+        assert w.until(lambda: w.s.sup_seen is not None, tick=False), "the exit applied before any pass reads"
+    assert wait_for(lambda: (step(), w.s.launch is not la)[1])
+    assert fault["n"] == 1, fault
+    if by == "final-reads":
+        assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)
+    else:
+        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [1], (fault, refusals)
+    ends = w.reported("turn_ended")
+    assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
+    assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
+
+
+def test_r5_every_known_exit_is_fenced_before_any_bookkeeping_starts(sup, tmp_path):
+    """R5: two supervised sessions (A first, B after it, each in its own checkout) whose CLIs both exit before they
+    were ever ready, each leaving a member of its group alive; one apply takes both observations. A's bookkeeping
+    stalls in its final reads (`_correct_start_mode` reading A's stderr log, main's existing read under the runner
+    lock). While it stalls, B's checkout ALREADY refuses admission: every observation is applied and fenced, for all
+    targets, before any target's bookkeeping starts."""
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    go_a, go_b = tmp_path / "member-a", tmp_path / "member-b"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, f"crash leave-member {go_a}", message_id="1")
+    host.send(SIB, f"crash leave-member {go_b}", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def tick_only():
+        with runner.lock:
+            runner._emit(host.tick())
+
+    def step():
+        tick_only()
+        runner._launch_phase()
+    try:
+        assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None)[1]), "both started"
+        la_a, la_b = a.launch, b.launch
+        assert wait_for(lambda: (tick_only(), la_a.handle._pump(), la_b.handle._pump(),
+                                 la_a.handle.leader_code is not None and la_b.handle.leader_code is not None)[-1]), \
+            "both CLIs exited, neither yet applied"
+        assert a.sup_seen is None and b.sup_seen is None and not a.ready
+        assert host.groups.state(la_b.token) == LIVE
+        gate, inside, real_correct = threading.Event(), threading.Event(), host._correct_start_mode
+
+        def correct_start_mode(s):
+            if s is a:
+                inside.set()
+                assert gate.wait(WAIT)
+            return real_correct(s)
+        host._correct_start_mode = correct_start_mode
+        errors = []
+        t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
+        t.start()
+        try:
+            assert inside.wait(WAIT), "A's bookkeeping stalls in its stderr read"
+            spawned = []
+            assert host.groups.start(b.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
+                "B's checkout refuses admission while A's bookkeeping stalls"
+            assert host.groups.state(la_b.token) == STOPPING and host.groups.state(la_a.token) == STOPPING
+            assert t.is_alive()
+        finally:
+            gate.set()
+            t.join(WAIT)
+        assert errors == [], errors
+    finally:
+        go_a.write_text("")
+        go_b.write_text("")
+
+
+@pytest.mark.parametrize("how", ["fresh", "staged"])
+def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monkeypatch, how):
+    """R6: the shim is killed through its handle before any LEADER_EXIT, while its stand-in CLI still reads stdin; the
+    proof's classification is made to fail, so no proof result is ever applied. The shim's observed end alone stops
+    every write to the session: a FRESH turn (a message queued after it) and the CONTINUATION of a turn already being
+    written (a staged write). Across the next tick and a further one: zero bytes reach the CLI's stdin; the launch
+    stays fenced and attached; nothing is released."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    io = w.s.child._io
+    written, real_write = [], io.write
+    io.write = lambda data: (lambda n: (written.append(n if isinstance(n, int) else 0), n)[1])(real_write(data))
+    if how == "staged":
+        w.send("two " + "x" * (4 << 20))
+        assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), \
+            "a turn part written, the rest staged"
+    real_observe = session_host.observe
+
+    def observe(launch):
+        if launch is la:
+            raise RuntimeError("injected: the proof's classification failed")
+        return real_observe(launch)
+    monkeypatch.setattr(session_host, "observe", observe)
+    la.handle._kill_shim()
+    assert wait_for(lambda: la.handle._observe() is not None), "the shim is over (no LEADER_EXIT)"
+    assert la.handle.leader_code is None
+    assert w.until(lambda: w.s.child.shim_status is not None), "its end applied to the view"
+    try:
+        del written[:]
+        if how == "fresh":
+            w.send("two")
+        w.step()
+        w.step()
+        assert sum(written) == 0, f"bytes written to the CLI's stdin after its shim's end: {sum(written)}"
+        assert w.s.child.proof is None, "no proof result applied (its classification fails)"
+        assert w.s.launch is la and w.host.groups.state(la.token) == STOPPING, "fenced and attached"
+        assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in w.sup.ids(), "nothing released"
+        if how == "fresh":
+            assert [m.id for m in w.s.inbox] == ["2"], "the fresh turn waits"
+    finally:
+        w.s.child.close()

@@ -52,8 +52,8 @@ def test_c3_2b3b_rows_exist():
     names = [r[1] for r in check.ROWS if r[1].startswith("C3-2b-3b ")]
     assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
     assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
-    # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2)
-    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 14, names
+    # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 16, names
     for key in ("HSF", "NSF"):
         assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
     for key in ("HSV", "NSV", "SLV"):
