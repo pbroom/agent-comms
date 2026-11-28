@@ -21807,6 +21807,32 @@ release eligibility; no ordinary-session change; no supervised numeric path. Thr
   - the rows that read the widened `over`: "C the launch stays attached until its release is applied" and "D a stop
     is refused only while the supervised CLI runs".
 
+#### Addendum: the two rows the mutation run missed on 2e72957
+
+Both rows are HSF, which runs tests/test_supervised_facts.py and tests/test_supervised_launch.py. The key and its
+files were right, and the hand-applied text was the row's own. In both cases the catch I had seen by hand was a
+matter of TIMING, and decision 1 is what made it so.
+
+- **M4, "C3-2b-3b B a release only once its bookkeeping is done":**
+  - *Why it was missed:* since decision 1, a marker is read, and a release made, only once the shim's end is
+    applied. The mutant shows only when the shim's end is observed in the same pass as the still-unsettled exit.
+  - *Shown by repeated runs at the row's text:* the R1 tests caught it in some runs and not in others. The script's
+    run of 2e72957 had none catch it.
+  - *The fix:* `test_r1_an_exits_bookkeeping_..._before_any_release[final-read|settle]` now writes the turn and reaps
+    the CLI's and the shim's end (through its handle) BEFORE the first observation. So only the unfinished
+    bookkeeping holds the release back.
+  - *Under the mutant:* `assert len(ends) == 1 ...` fails with `ends == []` (released before the turn was ever
+    settled), in every run.
+- **M5, "C3-2b-3b C the launch stays attached until its release is applied":**
+  - *Why it was missed:* pin 1 caught it only when its message landed between the exit being applied and the
+    release. Since decision 1, a lone exit is often released in that same pass. The R6 pins catch it on dd13dbd, but
+    they are newer than 2e72957.
+  - *The fix:* pin 2 now sends a message while the release is pending (a member alive), and asserts that it waits
+    (not written, no respawn, nothing failed), then that the session respawns for it once the release is applied.
+  - *Under the mutant:* `assert [m.id for m in w.s.inbox] == ["2"] ...` fails with `[]`, in every run.
+- **From now on,** a row re-applied by hand uses the row's literal text and exactly its key's files, with the
+  script's own options (`-q -p no:cacheprovider -x`).
+
 #### Runs (on dd13dbd's code; without `AGENT_COMMS_MANAGED=1`)
 
 - **The round-2 tests:** 5 passed.

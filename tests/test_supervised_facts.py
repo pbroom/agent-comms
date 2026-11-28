@@ -155,7 +155,9 @@ def test_2_a_cli_that_exits_while_a_member_survives_is_fenced_at_once_settled_on
     """Pin 2: the CLI ends its turn, leaves a member of its group alive and exits. The turn is settled once (its
     native result). From the exit's application the checkout is FENCED: a sibling start in that window is refused,
     nothing spawned. The handle and the record are kept, and the release is KEPT while the member lives; once the
-    member is gone the shim proves the group empty and the release is applied."""
+    member is gone the shim proves the group empty and the release is applied. (Addendum to review round 2, M5) A
+    message sent in that window is neither written nor answered by a respawn: the launch stays attached and the
+    session takes no step until the release is applied; then it respawns, through a new launch, for that message."""
     w = world
     go = tmp_path / "member-go"
     w.send(f"one leave-member {go} exit-after 0.2")
@@ -164,14 +166,20 @@ def test_2_a_cli_that_exits_while_a_member_survives_is_fenced_at_once_settled_on
     spawned = []
     assert w.host.groups.start(w.s.cwd, ("run", "sibling"), lambda: spawned.append(1)) == (False, None)
     assert spawned == [] and w.host.groups.blocked(w.s.cwd)
+    w.send("two")
     for _ in range(5):
         w.step()
     assert w.s.launch is la and la.launch_id in w.sup.ids() and la.handle.shim_poll() is None, "kept: no proof"
+    assert [m.id for m in w.s.inbox] == ["2"] and w.s.writing is None and w.s.in_flight is None, \
+        "the message waits: nothing written while the release is pending"
+    assert w.reported("turn_ended", 2) == [] and w.s.attempt is None, "no respawn, nothing failed"
     go.write_text("")
-    assert w.until(lambda: w.s.launch is None)
-    assert la.lifecycle == shimlaunch.Launch.RELEASED and w.sup.ids() == [] and w.host.groups.entries == {}
+    assert w.until(lambda: w.s.launch is not la)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
     ends = w.reported("turn_ended", 1)
     assert len(ends) == 1 and ends[0]["ok"], ends
+    assert w.until(lambda: w.reported("turn_ended", 2)), "it respawned for the message once the release was applied"
+    assert w.reported("turn_ended", 2)[0]["ok"] and w.s.launch is not la
 
 
 # ---------------------------------------------------------------- 4: LOST
@@ -575,11 +583,20 @@ def test_r1_an_exits_bookkeeping_that_raises_keeps_the_fence_and_is_finished_onc
     bookkeeping is made to raise once (the final read, or the turn's settlement). At that fault the checkout is fenced,
     the record there, no release attempted, the turn not settled; after it the fence is kept. A later apply finishes
     ONLY the unfinished work: the turn is settled exactly once; only then is the release authorized, and made on the
-    proof."""
+    proof. (Addendum to review round 2, M4) The shim's end is reaped (through its handle) BEFORE the first observation,
+    so the exit and the shim's end are applied together and the proof is there to be read from that same pass on:
+    only the unfinished bookkeeping keeps the release back, whatever the timing."""
     w = world
     w.send("crash")
     la = attached(w)
     calls, _ = releases_spy(monkeypatch, w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its CLI and its shim are gone"
+    assert w.s.sup_seen is None
     reads = []
     real_reads = w.host._final_reads
     w.host._final_reads = lambda s, now, out: (reads.append(1), real_reads(s, now, out))[1]
