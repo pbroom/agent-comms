@@ -20921,4 +20921,9 @@ switched on.
 
 ### Runs (Part 0)
 
-In the hand-back.
+On 447b224 (the tree merged as #128), with AGENT_COMMS_MANAGED=1 in the environment:
+- the targeted files (shim, journal, restore, static, mutation rows, groupshim, spawn discipline, hostlog, ownership,
+  node, session, hosted, steering, shutdown latch), in parallel: 2842 passed, 3 failed (the three tests in
+  tests/test_hosted_spawn.py that fail under AGENT_COMMS_MANAGED=1);
+- the full suite, `-n auto --dist worksteal`: 6263 passed, 10 skipped, 8 failed (those three, and the five `wait.sh`
+  tests in tests/test_interactive_wake.py and test_interactive_wake_round1.py, which fail under the same variable).

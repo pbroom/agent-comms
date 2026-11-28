@@ -100,8 +100,9 @@ class Launch:
         its NORMAL stop and shutdown paths, as any LIVE group (the exception is usually the node's own shutdown); False,
         it is fenced (HELD), and is stopped and released on its proof like a launch whose `accept` answered False.
 
-        (C3-2b-2, Part 0.1) A STARTED launch stays parked in its `Owners` from `launch`'s return until here: `accept`
-        unparks it whatever it answers (True, False, or raised), since the receiver stored it before calling.
+        (C3-2b-2, Part 0.1; C3-2b-3, Part 0.c) A STARTED launch stays parked in its `Owners` from `launch`'s return
+        until `accept` answers TRUE, which unparks it (the receiver stored it before calling, and owns it now). A
+        refused `accept`, or one that raised, leaves it parked for its proof: `release` unparks it.
 
         `pause(step, launch)`: TEST-ONLY, at "accepting" (before `confirm_live`) and "accepted" (its result
         recorded)."""
@@ -112,13 +113,12 @@ class Launch:
                 _pause(pause, "accepting", self)
                 done = groups.confirm_live(self.token)
                 _pause(pause, "accepted", self)
-                return done
             except BaseException:
                 groups.hold_if_provisional(self.token)
                 raise
-            finally:
-                if self.owners is not None:
-                    self.owners.unpark(self)    # (Part 0.1: the receiver, which stored it first, owns it now)
+            if done is True and self.owners is not None:
+                self.owners.unpark(self)        # (Part 0.c: accepted only; else parked until its proof's release)
+            return done
 
     def is_live(self, groups: node_groups.Groups) -> bool:
         """(Review round 3, R7) Whether this launch's entry is LIVE in the registry (a query under its lock): what the
@@ -260,8 +260,10 @@ def _unwind(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
             e: BaseException) -> None:
     """`launch`'s one handler: settle the launch in state (a) or (b) (see `launch`), then the caller raises. The
     launch stays ACTIVE (no sweep acts on it) while it is settled, and becomes ABANDONED (eligible for cleanup) after,
-    even if this is cut short (R6): it never reached its receiver, so a HANDED_OFF one becomes ABANDONED too."""
-    owners.park(out)        # (again: an interrupt may have come after `launch` unparked it)
+    even if this is cut short (R6): it never reached its receiver, so a HANDED_OFF one becomes ABANDONED too. (C3-2b-3,
+    Part 0.d) It is still parked here: `launch` parks it before its shim can exist and never unparks it before it
+    returns (Part 0.1); a concurrent `release` answers KEPT for an ACTIVE launch, the sweep SKIPS a HANDED_OFF one,
+    and only its receiver, which does not have it yet, calls `accept`. So no re-park is needed."""
     out.outcome, out.error = FAILED, e
     try:
         _settle(groups, journal, owners, out, step)
@@ -304,11 +306,13 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
     FIRST (`journal.remove`, inside the proof: a removal that fails is no proof, and the caller asks again), THEN the
     in-memory reservation is lifted. `lost()`, an UNKNOWN shim status, or no evidence yet (the shim still running, a
     member of its group still alive): nothing is released, the registry entry is HELD (fenced, proof-only), and the
-    caller keeps asking. (C3-2b-2, Part 0.3) While the shim still RUNS there can be no evidence: KEPT, and the
-    registry is not touched at all (a healthy LIVE group is never fenced here). A launch that never committed
-    (`committed` False, Part 0.2: NOT_ADMITTED, or one that failed before its commit created anything, whose
-    abandoned shim was not yet reaped) is released once its shim, if any, is reaped by its handle: no record is
-    removed and no registry entry is touched. The released owner is unparked.
+    caller keeps asking. (C3-2b-2, Part 0.3) While the shim still RUNS there can be no evidence: KEPT, and a CLI
+    still running is left exactly as it is (a healthy LIVE group is never fenced here); (C3-2b-3, Part 0.b) a CLI
+    that has ended while its shim runs (a member of its group alive) is marked STOPPING, fenced as on main. A launch
+    that never committed (`committed` False AND nothing at its record's path, Part 0.2 and C3-2b-3 Part 0.a:
+    NOT_ADMITTED, or one that failed before its commit created anything, whose abandoned shim was not yet reaped) is
+    released once its shim, if any, is reaped by its handle: no record is removed and no registry entry is touched.
+    The released owner is unparked.
 
     `pause(step, launch)`: TEST-ONLY, at "record-removed" (the record gone, the reservation still installed)."""
     with hostlog.BOUNDARY, launch.state_lock:
@@ -317,9 +321,11 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
         if launch.lifecycle == Launch.ACTIVE:
             return KEPT
         handle = launch.handle
-        if not launch.committed:
-            # (Part 0.2) No record was ever made durable (nothing was committed, and nothing a failed commit left):
-            # there is no record to remove and no entry was ever installed; released once its shim, if any, is reaped
+        if not launch.committed and not journal.exists(launch.launch_id):
+            # (Part 0.2; C3-2b-3, Part 0.a) No record was ever made durable: nothing was committed (`committed`) AND
+            # nothing is at the record's path (one lstat: a commit that left its file and was cut before `committed`
+            # was set takes the record's path below). No record to remove and no entry was ever installed; released
+            # once its shim, if any, is reaped
             if handle is not None and handle.shim_poll() is None:
                 return KEPT
             launch.lifecycle = Launch.RELEASED
@@ -327,9 +333,12 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
             return RELEASED
         if handle is not None and handle.shim_poll() is None:
             # (C3-2b-2, Part 0.3) The shim runs: no evidence can exist (both `empty()` and `refused()` need its own
-            # terminal status), so nothing is asked of the release rule, and the registry is NOT touched: a healthy
-            # LIVE group is never fenced or made HELD here. (Whoever must fence a checkout whose CLI ended while its
-            # group is unproved does it itself: the session host's reap.)
+            # terminal status), so nothing is asked of the release rule, and the registry is never made HELD here: a
+            # healthy LIVE group is left exactly as it is. (C3-2b-3, Part 0.b) But a CLI that has ENDED (its
+            # LEADER_EXIT already pumped by `shim_poll`: no extra I/O) while its group is unproved is fenced as main
+            # fences a leader that went leaving members: the entry is marked STOPPING (a HELD one stays HELD).
+            if handle.leader_code is not None:
+                groups.stopping(launch.token)
             return KEPT
 
         def proof() -> bool:

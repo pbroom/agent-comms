@@ -646,16 +646,18 @@ def test_nothing_is_released_on_lost_or_unknown(env, how):
 
 
 def test_a_cli_that_exits_while_a_member_of_its_group_survives_is_not_released_until_the_member_is_gone(env):
+    """The CLI exited; a member of its group lives, so the shim waits (it runs): no evidence, KEPT. (C3-2b-3, Part
+    0.b) The CLI has ended (its LEADER_EXIT, already pumped), so `release` marks the entry STOPPING before it answers:
+    the checkout is fenced as main fences a leader that went leaving members, and stays so (never HELD: no proof was
+    refused). Released once the member is gone and the shim proved it."""
     member_go = env.kit.path("member-go")
-    """The CLI exited; a member of its group lives, so the shim waits (it runs): no evidence, KEPT, and (C3-2b-2 Part
-    0.3) the registry is not touched by `release` (fencing that checkout is the session host's own step, its reap);
-    released once the member is gone and the shim proved it."""
     launch = env.launch(env.kit.argv(member={"until": member_go}))
     assert launch.accept(env.groups)
     assert wait_for(lambda: launch.handle.poll() is not None), "the CLI exited"
     for _ in range(3):
         assert env.release(launch) == KEPT, "a member survives: no proof"
-        assert env.groups.state(launch.token) == LIVE and env.ids() == [launch.launch_id]
+        assert env.groups.state(launch.token) == STOPPING and env.fenced() and env.ids() == [launch.launch_id]
+        assert launch.token not in env.groups.held, "fenced, not proof-only"
     Path(member_go).write_text("")
     assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
     assert env.release(launch) == RELEASED and env.ids() == [] and env.groups.entries == {}
@@ -931,8 +933,9 @@ def test_a_launch_into_a_blocked_checkout_starts_nothing(env):
 def test_part0_1_a_started_launch_stays_parked_until_accept_answers(env, outcome):
     """(Part 0.1) Between `launch()` returning STARTED and the receiver storing it, the launch had no owner: it was
     unparked before its return. Now it stays parked in `Owners` (findable: a shutdown can stop and await it) while
-    HANDED_OFF, and the abandoned-only sweep still SKIPS it and changes nothing. `accept()` unparks it, whatever it
-    answers (True; False, the entry fenced meanwhile; or raised): from then on the receiver owns it."""
+    HANDED_OFF, and the abandoned-only sweep still SKIPS it and changes nothing. (C3-2b-3, Part 0.c) Only an
+    `accept()` that answers True unparks it; a refused one (the entry fenced meanwhile) or one that raised leaves it
+    parked for its proof, and the release on that proof unparks it."""
     launch = env.launch(env.kit.argv(wait_abort=True))
     assert launch.outcome == shimlaunch.STARTED and launch.lifecycle == shimlaunch.Launch.HANDED_OFF
     assert env.owners.parked() == [launch], "findable from the return until the receiver accepts it"
@@ -950,8 +953,12 @@ def test_part0_1_a_started_launch_stays_parked_until_accept_answers(env, outcome
         with pytest.raises(Crash):
             launch.accept(env.groups, pause=pause)
         assert not launch.is_live(env.groups)
-    assert env.owners.parked() == [], "the receiver owns it now"
+    if outcome == "accepted":
+        assert env.owners.parked() == [], "accepted: the receiver owns it now"
+    else:
+        assert env.owners.parked() == [launch], "(Part 0.c) not accepted: still parked for its proof"
     stop_and_release(env, launch)
+    assert env.owners.parked() == [], "the release on its proof unparked it"
 
 
 def test_part0_1_a_parked_handed_off_launch_released_by_its_receiver_is_unparked(env):
@@ -1032,3 +1039,57 @@ def test_part0_4_a_command_never_raises_before_go(kit, word, error):
         del c.close_commands            # (the kit's cleanup uses the real one)
     assert got == shimlaunch.CLOSED
     assert shim_exit(c) == groupshim.EXIT_NOGO, c.events
+
+
+# ---------------------------------------------------------------- C3-2b-3, Part 0: the review of #128
+
+
+def test_p0a_an_interrupt_in_settle_before_committed_is_set_keeps_the_record_path(env, monkeypatch):
+    """(C3-2b-3, Part 0.a) The commit fails after it created its file (its file sync), and an interrupt lands inside
+    `_settle` before `committed` is set (here: in its own `journal.exists` look). `committed` stays False, so on
+    #128 the sweep took the no-record path and answered RELEASED while the record stayed on disk. Now the no-record
+    path also needs `not journal.exists(...)`: the release goes through the proof, removes the record and answers
+    RELEASED only then."""
+    env.journal.make()
+    real_sync, real_exists, got, cut = shimjournal._fullsync, env.journal.exists, [], []
+
+    def sync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(5, "injected EIO")
+        real_sync(fd)
+
+    def exists(launch_id):
+        if not cut:
+            cut.append(launch_id)
+            raise Crash()               # (the interrupt inside `_settle`, before `committed` is set)
+        return real_exists(launch_id)
+    monkeypatch.setattr(shimjournal, "_fullsync", sync)
+    monkeypatch.setattr(env.journal, "exists", exists)
+    with pytest.raises(Crash):
+        env.launch(env.kit.argv(wait_abort=True), pause=lambda name, la: got.append(la))
+    monkeypatch.setattr(shimjournal, "_fullsync", real_sync)
+    launch = got[0]
+    assert cut == [launch.launch_id] and not launch.committed and env.ids() == [launch.launch_id]
+    assert launch in env.owners.parked() and launch.lifecycle == shimlaunch.Launch.ABANDONED
+    launch.handle.close_commands()      # (the settle never closed the writer; the test stands in for its cleanup)
+    assert shim_exit(launch.handle) == groupshim.EXIT_NOGO
+    answers = shimlaunch.sweep_abandoned(env.groups, env.journal, env.owners)
+    assert answers == {launch.launch_id: RELEASED}, answers
+    assert released_means_gone(env, launch, RELEASED), "RELEASED only once the record is gone"
+    assert env.ids() == [] and env.owners.parked() == []
+
+
+def test_p0b_a_healthy_running_cli_is_left_alone_and_an_ended_one_is_fenced(env):
+    """(C3-2b-3, Part 0.b) In `release`'s "the shim still runs" branch: a CLI still running is left exactly as it is
+    (LIVE, nothing fenced); a CLI that has ENDED (its LEADER_EXIT already pumped: no extra I/O) while a member of its
+    group survives is marked STOPPING before KEPT, so the checkout is fenced as on main."""
+    member_go, go_on = env.kit.path("member-go"), env.kit.path("go-on")
+    launch = env.launch(env.kit.argv(until=go_on, member={"until": member_go}))
+    assert launch.accept(env.groups) and wait_event(launch.handle, "STARTED")
+    assert env.release(launch) == KEPT and env.groups.state(launch.token) == LIVE and not env.fenced()
+    Path(go_on).write_text("")
+    assert wait_for(lambda: launch.handle.poll() is not None), "the CLI exited; its member lives"
+    assert env.release(launch) == KEPT and env.groups.state(launch.token) == STOPPING and env.fenced()
+    Path(member_go).write_text("")
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+    assert env.release(launch) == RELEASED and env.groups.entries == {}
