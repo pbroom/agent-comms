@@ -198,9 +198,12 @@ one marked repeat, never silently lost) are unchanged.
 
 1. **hosted_results.py `deliver` (510; was 480-498): one shared savepoint for every parent.** An exception for parent
    A, in its eligibility check (`_free`, 423) or while making its turn (`_deliver`, 588), rolled back every parent's
-   turn made before A in that pass and skipped every parent after it. **Fixed:** each parent's lookup, eligibility
-   check and reservation run in a savepoint of its own (`hosted_results_parent`); a failure undoes that parent's
-   writes only and is recorded for it alone (`_failed`, 544, itself in its own savepoint and never raising).
+   turn made before A in that pass and skipped every parent after it. **Fixed:** everything about one parent (its
+   backoff lookup, its record, its eligibility check, its reservation, the clearing of its earlier failures) runs in
+   a savepoint and handler of its own (`hosted_results_parent`); a failure undoes that parent's writes only and is
+   recorded for it alone (`_failed`, itself in its own savepoint and never raising). (Review round 1, finding 2: the
+   backoff's two lookups first sat outside it, where a parent-local read failure, or an outbox value that is not an
+   object, could undo a sibling already reserved.)
 2. **hosted_results.py `due` (487; was 465-477): one try around every parent.** A's check raising returned False for
    the whole node, so the listing's write transaction might not be taken and B's due turn waited. **Fixed:** each
    parent in its own try; one whose check raises counts as due (so `deliver` runs and records its failure), and never
@@ -237,10 +240,15 @@ listing's construction, the commit) still fail every parent together, and lose n
 On the parent's outbox (`host.outbox.<parent>`, written in the listing's transaction, so it survives a restart):
 `failures: {count, kind (the exception's type, never its text), at, next_at}`. The next try waits
 `RETRY_BASE_SECONDS` (5) doubled per failure, at most `RETRY_MAX_SECONDS` (600); until then `due` and `deliver` pass
-the parent over (no hot polling). After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the
-parent's waiting results are kept `undelivered` with the reason (`EXHAUSTED`: the count and the exception type), shown
-to the human with the child's reply (`board session show`), and the count starts again for any later result. A turn
-made after failures clears the count. A parent that is merely busy (a turn in flight, a message queued, a dispatched
+the parent over (no hot polling). Every writer of the outbox keeps the record (`_box`; review round 1, finding 1: a
+child's new result during the cooldown used to write the outbox back without it, resetting the count and the wait).
+After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the delivery to that parent STOPS: the
+terminal state (`count` 10, `exhausted_at`, no next try) is recorded first, alone in its savepoint; then, in a
+savepoint of their own (`_keep_undelivered`), the parent's waiting results are kept `undelivered` with the reason
+(`EXHAUSTED`: the count and the exception type), shown to the human with the child's reply (`board session show`). If
+those rows cannot be written (finding 3: the very write that kept failing), they stay `pending` with their text,
+visible, `waiting_because` says delivery stopped, and the parent is passed over all the same. A new result for the
+parent clears the terminal state: the count starts again. A turn made after failures clears the count. A parent that is merely busy (a turn in flight, a message queued, a dispatched
 run in its checkout: `_free` says no) is never counted: waiting costs no attempt, and the carrier attempts
 (MAX_ATTEMPTS) are only ever spent by turns that were made. What a person sees meanwhile: each waiting result's
 `waiting_because` says the hub failed to make its turn N times in a row (last exception type), when it tries again,
@@ -265,7 +273,15 @@ this branch's run (D1's `report_id` feature name aside).
 - `test_the_backoff_doubles_to_its_cap_survives_a_restart_and_ends_in_results_kept_for_the_human`: every wait, no try
   before its time, a restart keeps count and wait, B made during A's cooldown is delivered at once, the tenth failure
   keeps A's result undelivered with the reason and shows it.
-- `test_a_new_result_after_exhaustion_is_tried_again_and_success_clears_the_count`.
+- `test_success_after_a_failure_clears_the_count`;
+  `test_a_new_result_after_exhaustion_starts_the_count_again_and_is_delivered`.
+- Review round 1: `test_a_new_result_during_the_cooldown_keeps_the_backoff_and_the_first_result_still_reaches_the_cap`
+  (finding 1); `test_a_parent_local_lookup_failure_after_another_parent_reserved_never_undoes_that_reservation`
+  (`[cooldown lookup]`, `[after success]`) and `test_an_outbox_that_is_not_an_object_never_breaks_a_delivery`
+  (finding 2); `test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_with_no_hot_retries`
+  (finding 3); and, in tests/test_delivery_d3_part0.py,
+  `test_a_malformed_report_without_an_id_gets_the_legacy_validation_answer` (finding 4: the route's dependency reads
+  the body's bytes only, parsed for a report with an id).
 - `test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free`.
 - `test_a_parent_that_closes_before_confirmation_keeps_its_results_and_the_other_parent_is_untouched`.
 - `test_an_ambiguous_consumption_gives_exactly_one_marked_repeat_while_another_parent_fails`.
@@ -273,7 +289,12 @@ this branch's run (D1's `report_id` feature name aside).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
-Twelve, each re-applied by hand and caught: `D3 a failed parent undoes its own writes`, `D3 a failed parent never ends
+Twelve, then twenty after review round 1 (finding 1: `D3 every outbox writer keeps the backoff`, `D3 a new result
+starts an exhausted count again`; finding 2: `D3 the cooldown lookup is inside the parent's savepoint`, `D3 clearing
+the failures is inside the parent's savepoint`, `D3 an outbox that is not an object has no failures`; finding 3: `D3
+exhaustion is terminal`, `D3 an exhausted parent is passed over`, `D3 the terminal state is recorded apart from the
+rows`, `D3 a person sees that delivery to the parent stopped`; and the AD row `D3 P1 the body is parsed only for a
+report with an id`), each re-applied by hand and caught. The first twelve: `D3 a failed parent undoes its own writes`, `D3 a failed parent never ends
 the pass for the parents after it`, `D3 a failure is recorded for its parent`, `D3 a backing-off parent is passed
 over`, `D3 due passes over a backing-off parent`, `D3 due counts a parent whose check raises as due`, `D3 the backoff
 doubles to a cap`, `D3 the failures are bounded and the results kept for the human`, `D3 a made turn clears the count`,
