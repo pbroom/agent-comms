@@ -16,11 +16,18 @@ sha256(json [node, id])>`, so a different node, or a node presenting an id after
 never reads another node's receipt.
 
 **R2. The receipt.** Written by `_commit_receipt` in the same transaction as the effects, as the last write of the
-report: `{node, session_id, report_id, digest, outcome, answer, at}`. The digest is sha256 over canonical JSON
-(sorted keys) of everything the report carries but its id: `events` as they arrived (from the API, each event's
-`model_dump()`, defaults filled), `state`, `pid`, `resume`, `seq`, `provider_id`, `access`, `worktree`, `ceiling`,
-`checkout`, `modes`. The receipt holds no message or reply text (the answer is the node view, which never has the
-reply). If anything in the transaction raises (applying, or writing the receipt), nothing commits, the receipt
+report: `{node, session_id, report_id, digest, outcome, answer, at}`. The digest (as changed by D3, P1) is
+`v2:<sha256>` of the canonical JSON of the request object AS THE NODE SENT IT: the parsed body with only its top-level
+`report_id` removed, before the hub's model fills in a default or coerces anything (the route reads the parsed body
+with an async dependency, which Starlette caches, and passes it only with a report id). The canonicalization is
+frozen (`_report_digest`: keys sorted, no whitespace, non-ASCII kept): key order and whitespace do not matter;
+every value, and whether a key is there at all, does (`"provider_id": null` differs from no `provider_id`). It is
+stable across hub releases because nothing of the hub's model enters it: a release that adds an event field with a
+default still replays a byte-identical retry (D1's digest, of each event's `model_dump()`, would have turned that
+retry into a 409). A receipt without a version is D1's and is compared by D1's rule, frozen (`_digest_d1`: D1's event
+fields and defaults and its top-level fields, None when not sent; a request with a field D1 did not know never
+matches, as D1 refused it). D1's rule cannot tell an explicit null from an omitted field; that is inherent in what it
+stored. The receipt holds no message or reply text (the answer is the node view, which never has the reply). If anything in the transaction raises (applying, or writing the receipt), nothing commits, the receipt
 neither: there is no acknowledgement for effects that are not committed, and the repeat is applied as new.
 
 **R3. Repeats.** Same id, same digest: the stored receipt answers, and the transaction ends with no write (no event,
@@ -45,15 +52,19 @@ denials again: verified, the golden recording below shows it.)
   dated by the call's send time; a replay must not renew it, so it carries nothing it could read that way, and no
   old session state a node could act on as current.
 
-A replayed call writes no row at all: api.py skips `note_contact` (the node loop's contact time) for it, as it does
-for a checkpoint; legacy reports and newly accepted reports with an id still record it, as on main (review round 1,
-finding 1). The hub's shutdown bound (`may_still_run`) counts from the node loop's last recorded contact, so **D2's
-node must not count a replayed answer as contact for its own self-stop clock** either; otherwise the hub's bound
-could end before the node actually stops.
+A replayed call records the node loop's contact (api.py's `note_contact`, throttled to every
+`LOOP_CONTACT_EVERY` seconds as for any successful call) and writes nothing else: no session timestamp, no event,
+nothing of the session in its answer. (D3, P2, Sol's ruling, superseding review round 1's finding 1, which had the
+replay skip it.) Why: today's node renews its own self-stop clock on every 2xx (`node_sessions._call`), and the hub
+frees an ended session's checkout at the loop's last recorded contact plus the node's shutdown bound
+(`may_still_run`, `holds_slot`); a replay the node counts as contact but the hub does not could free a checkout while
+the process may still run. Recording it errs the safe way.
 
 Every taken report with an id also answers (and its receipt keeps) `ignored`: each `turn_ended` in it that settled
 nothing, by its place in the report, with `why`: `settled` (its message was already settled, e.g. the hub failed the
-turn as node_lost; the turn is never reopened and its reply and result are not taken), `unknown` (no such message),
+turn as node_lost; the turn is never reopened and its reply and result are not taken; D3, P4: for a message that
+carries children's results to a parent, `settled` means its terminal reply was ignored, while a late answered end
+still confirms the carried results, `hosted_results.confirmed_late`), `unknown` (no such message),
 or `ended` (the session had ended before it: on arrival, or earlier in the same report). So `applied` never stands for
 a turn end the hub dropped, and D2 can tell such an end from one that was taken. A replay's `receipt` carries the same
 list. (Review round 1, finding 3; main answers 200 for the same report and drops the end the same way.)
@@ -61,18 +72,28 @@ list. (Review round 1, finding 3; main answers 200 for the same report and drops
 **R5. Retention and bounds** (as changed by review round 1, finding 2). `REPORT_RECEIPT_SECONDS` = 48 hours, and
 every receipt is replayable for all of it. The node retries for 24 hours from its first send and the hub commits after
 that send, so every retry reaches the hub within 24 hours of the commit. `REPORT_RECEIPTS_MAX` = 20,000 live receipts
-per session (about seven a minute, sustained for 48 hours). No live receipt is ever evicted:
-- before a report with a NEW id is applied (`_receipt_room`, in its transaction, right after the receipt lookup):
-  the session's receipts past the retention are deleted, and if 20,000 live ones remain the report is refused with
-  **429 `report_receipts_full`** (`ReceiptsFull`), nothing of it applied. A node takes any status but 400, 404 and 422
-  as "try again later", which is right here: room comes back as receipts expire.
+per session (about seven a minute, sustained for 48 hours). The quota is per session, not per node (D3, P4): a node
+with many sessions holds up to 20,000 live receipts for each. No live receipt is ever evicted:
+- before a report with a NEW id is applied (`_receipt_room`, in its transaction, right after the receipt lookup, so
+  an exact repeat is still `replayed` and a changed payload still 409 at capacity): at most `REPORT_PRUNE_BATCH`
+  (64) of the session's expired receipts are deleted, and if a live receipt exists at offset 19,999 (one indexed
+  existence check, D3 P4, instead of deleting every expired one and counting) the report is refused with
+  **429 `report_receipts_full`** (`ReceiptsFull`), nothing of it applied.
+- **429 and 409 are per-session requirements for D2 (D3, P3).** Today's node does NOT take a 429 as "try again
+  later" for that session: any status other than 400, 404 or 422 makes it end its whole report pass, forget the
+  hub's features and back off (node_sessions.py: `_post_pending` near 846 ends the pass, `_call` near 442 forgets
+  the features, the session loop's pass near 1026 sets `retry_at`). So with today's loop, one
+  session's full quota, or a 409 that never clears, would hold up every session on that node. D2's sender must handle
+  429 (wait for that session only, room comes back as receipts expire) and 409 (a changed payload under an id: never
+  retried as it is, the session's report dropped or re-issued under a new id) per session, never as a failure of the
+  hub.
 - in `hosted._prune` (at every session start): every receipt past the retention whatever its session (key range and
   the `updated_at` column, no JSON read); an ended session due for pruning (`KEEP_ENDED_SECONDS`) is kept while it
   holds a live receipt, since a report into an ended session writes its receipt without touching the session record.
   It is pruned once its receipts have expired, and the same pass's sweep takes them.
 
-So a receipt is replayable for its whole 48 hours, then goes at the session's next report with an id or the next
-start, and a session holds at most 20,000 live ones (about 400 bytes each, so 8 MB at worst). A node can keep an
+So a receipt is replayable for its whole 48 hours, then goes at one of the session's next reports with an id (a
+batch at a time) or the next start, and a session holds at most 20,000 live ones (about 400 bytes each, so 8 MB at worst). A node can keep an
 ended session's record alive only by reporting into it with new ids, bounded the same way. A repeat after its
 receipt expired: if the session record is still there, it is a new report and is taken as main takes it (events
 only move forward; an older `seq` is `stale`), which is outside the node's retry window; if the record is gone,

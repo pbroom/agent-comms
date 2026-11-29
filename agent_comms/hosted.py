@@ -108,6 +108,7 @@ NODE_REPORT_FEATURES = ("answered", "restart", "report_id", "held", "steer")  # 
 REPORT_PREFIX = "host.report."     # <session id>.<key of (node, report id)>: one report's receipt
 REPORT_RECEIPT_SECONDS = 2 * 86400  # how long a receipt is kept, and replayable: twice the node's 24 hours of retries
 REPORT_RECEIPTS_MAX = 20_000       # live receipts per session at most; a new id past it is refused, none is evicted
+REPORT_PRUNE_BATCH = 64            # expired receipts of the session deleted at one report with a new id, at most
 HUMAN_WAIT_MAX = 30                # ... and one of the human's CLI
 WAIT_POLL_SECONDS = 0.25           # how often a waiting call re-reads the database
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -1628,7 +1629,9 @@ def _report_answer(answer: dict, report_id: str, outcome: str, ignored: list) ->
 def _ignored_end(c, r: dict, i: int, ev: dict, why: str | None = None) -> dict | None:
     """(Delivery D1; review round 1, finding 3) A turn's end in a report that settles nothing, so its reply and (for a
     child) its result are not taken: its message was settled already (`settled`: e.g. the hub failed the turn as
-    node_lost, and it is never reopened), there is no such message (`unknown`), or the session had ended (`ended`).
+    node_lost, and it is never reopened; for a message that CARRIES results to a parent, the terminal reply is
+    ignored but a late answered end still confirms the carried results, `hosted_results.confirmed_late`, D3 P4),
+    there is no such message (`unknown`), or the session had ended (`ended`).
     Said in the answer and the receipt, so that `applied` never stands for a turn end the hub dropped. Read just
     before the event is applied, so an earlier event of the same report counts."""
     if ev["kind"] != "turn_ended":
@@ -1651,8 +1654,10 @@ def _replayed(report_id: str, receipt: dict) -> dict:
 
 class ReceiptsFull(BoardError):
     """(Delivery D1, R5; review round 1, finding 2) The session already holds REPORT_RECEIPTS_MAX live receipts: a
-    report with a NEW id is refused before anything of it is applied (429, its own code: a node takes any status but
-    400, 404 and 422 as "try again later"). No live receipt is ever evicted to make room."""
+    report with a NEW id is refused before anything of it is applied (429, its own code). No live receipt is ever
+    evicted to make room. (D3, P3) Today's node takes any status but 400, 404 and 422 as a failed call that ends its
+    whole report pass, forgets the hub's features and backs off: D2's node must handle 429 (and 409) per session, so
+    one session's full quota or lasting conflict holds up no other session on the node."""
     status, code = 429, "report_receipts_full"
 
 
@@ -1661,11 +1666,14 @@ def _receipt_room(c, session_id: str, now: float) -> None:
     REPORT_RECEIPTS_MAX live ones remain, the report is refused (ReceiptsFull; the transaction, this deletion
     included, is rolled back)."""
     lo, hi = _range(f"{REPORT_PREFIX}{session_id}.")
-    c.execute("DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?",
-              (lo, hi, now - REPORT_RECEIPT_SECONDS))
-    (count,) = c.execute("SELECT COUNT(*) FROM board_state WHERE key >= ? AND key < ?", (lo, hi)).fetchone()
-    if count >= REPORT_RECEIPTS_MAX:
-        raise ReceiptsFull(f"session {session_id} holds {count} report receipts younger than "
+    cutoff = now - REPORT_RECEIPT_SECONDS
+    # (D3, P4) bounded work per report: at most a batch of expired receipts goes here (the start's sweep takes the
+    # rest), and the quota is one existence check at offset MAX-1 among the LIVE receipts, not a count of them all
+    c.execute("""DELETE FROM board_state WHERE key IN (SELECT key FROM board_state WHERE key >= ? AND key < ?
+                 AND updated_at < ? LIMIT ?)""", (lo, hi, cutoff, REPORT_PRUNE_BATCH))
+    if c.execute("SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND updated_at >= ? LIMIT 1 OFFSET ?",
+                 (lo, hi, cutoff, REPORT_RECEIPTS_MAX - 1)).fetchone() is not None:
+        raise ReceiptsFull(f"session {session_id} holds {REPORT_RECEIPTS_MAX} report receipts younger than "
                            f"{REPORT_RECEIPT_SECONDS // 3600} hours: a report with a new id waits until some expire")
 
 

@@ -88,6 +88,39 @@ def test_a_replay_records_contact_so_an_ended_sessions_checkout_stays_held_throu
     assert not hosted.holds_slot(denv.board.conn, r, heard + bound + 0.5), "and bounded by it"
 
 
+# ------------------------------------------------------------ P4: the quota check
+
+
+def test_at_capacity_a_replay_is_replayed_and_a_changed_payload_is_409_not_429(denv, monkeypatch):
+    """(P4, Sol's item 5) The cheaper quota check comes after the receipt lookup: with the session's quota full, an
+    exact repeat is still `replayed` and a changed payload under a known id is still 409; only a new id gets 429."""
+    monkeypatch.setattr(hosted, "REPORT_RECEIPTS_MAX", 2)
+    sid = opened(denv)
+    ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
+    ok(post(denv, sid, **END_1, seq=13, report_id=RID2))
+    assert ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))["outcome"] == "replayed"
+    assert post(denv, sid, **APPROVAL, seq=14, report_id=RID).status_code == 409
+    assert post(denv, sid, **APPROVAL, seq=15, report_id=str(uuid.UUID(int=9))).status_code == 429
+
+
+def test_the_quota_counts_live_receipts_only_and_a_report_deletes_a_bounded_batch_of_expired_ones(denv, monkeypatch):
+    """(P4) Five receipts expire; with a quota of 3 and a batch of 1, the next report with a new id deletes one
+    expired receipt (four expired remain, more than the quota) and is taken: expired receipts never count. Once three
+    live ones exist, a new id is refused."""
+    sid = opened(denv)
+    for i in range(5):
+        ok(post(denv, sid, events=[], state="idle", pid=100, seq=30 + i, report_id=str(uuid.UUID(int=100 + i))))
+    denv.clock.advance(hosted.REPORT_RECEIPT_SECONDS + 10)
+    monkeypatch.setattr(hosted, "REPORT_RECEIPTS_MAX", 3)
+    monkeypatch.setattr(hosted, "REPORT_PRUNE_BATCH", 1)
+    assert ok(post(denv, sid, events=[], state="idle", pid=100, seq=40,
+                   report_id=str(uuid.UUID(int=200))))["outcome"] == "applied"
+    assert len(receipts(denv)) == 5 - 1 + 1, "one deleted (the batch), one added"
+    ok(post(denv, sid, events=[], state="idle", pid=100, seq=41, report_id=str(uuid.UUID(int=201))))
+    ok(post(denv, sid, events=[], state="idle", pid=100, seq=42, report_id=str(uuid.UUID(int=202))))
+    assert post(denv, sid, events=[], state="idle", pid=100, seq=43, report_id=str(uuid.UUID(int=203))).status_code == 429
+
+
 # ------------------------------------------------------------ P1: the digest is of what the node sent
 
 
