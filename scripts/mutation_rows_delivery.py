@@ -92,7 +92,10 @@ ROWS = [
     ('HD', 'D1 a checkpoint carries no report id',
      '    if held is not None and report_id is not None:',
      '    if False:'),
+    ('AD', 'D1 API without a report id the route makes main\'s call',
+     'extra = {} if body.report_id is None else {"report_id": body.report_id}',
+     'extra = {"report_id": body.report_id}'),
     ('AD', 'D1 API the route passes the report id',
-     'held=body.held, report_id=body.report_id)',
+     'held=body.held, **extra)',
      'held=body.held)'),
 ]

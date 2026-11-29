@@ -114,6 +114,25 @@ def test_the_listing_names_report_id_and_that_is_the_one_change_in_the_schema_fr
     assert hosted.NODE_REPORT_FEATURES == ("answered", "restart", "report_id", "held", "steer")
 
 
+def test_without_a_report_id_the_route_makes_mains_call_exactly(denv, monkeypatch):
+    """The route passes `report_id` only when the node sent one: without it, hosted.report is called with main's
+    arguments and nothing else (a wrapper with main's exact signature, as tests of a rolled-back hub install, still
+    takes the call)."""
+    calls = []
+    real = hosted.report
+
+    def mains(board, p, session_id, events=None, state=None, pid=None, resume=None, seq=None, provider_id=None,
+              access=None, worktree=None, ceiling=None, checkout=None, modes=None, held=None):
+        calls.append(session_id)
+        return real(board, p, session_id, events, state, pid, resume, seq, provider_id=provider_id, access=access,
+                    worktree=worktree, ceiling=ceiling, checkout=checkout, modes=modes, held=held)
+
+    sid = opened(denv)
+    monkeypatch.setattr(hosted, "report", mains)
+    ok(post(denv, sid, **APPROVAL, seq=12))
+    assert calls == [sid]
+
+
 def test_the_node_on_this_branch_never_sends_a_report_id(denv):
     """D1 is hub-side only: the node's loop, under a hub that names `report_id`, sends none in any report."""
     bodies = []

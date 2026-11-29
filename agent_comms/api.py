@@ -942,10 +942,12 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     @app.post("/api/nodes/sessions/{session_id}")
     def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P):
         from . import hosted
+        # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
+        extra = {} if body.report_id is None else {"report_id": body.report_id}
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
-                            checkout=body.checkout, modes=body.modes, held=body.held, report_id=body.report_id)
+                            checkout=body.checkout, modes=body.modes, held=body.held, **extra)
         if body.held is None:
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
             # ruling K): its own sender's call never counts as the node's contact.

@@ -66,8 +66,11 @@ within the window). Each receipt is about 400 bytes.
 **R6. Compatibility.** The hub names `report_id` in the listing's `features` (`NODE_REPORT_FEATURES`, right after
 `restart`, so `held` and `steer` stay last as the existing golden tests read them). A node from main ignores a feature
 name it does not know (it reads named members only), and this branch's node sends no report id
-(`test_the_node_on_this_branch_never_sends_a_report_id`). A request without an id takes main's path: the code only
-branches on `report_id is not None`, and `tests/fixtures/report_legacy_main.json` (recorded by
+(`test_the_node_on_this_branch_never_sends_a_report_id`). A request without an id takes main's path: the route
+passes `report_id` to `hosted.report` only when the node sent one, so without it the call is main's exactly (found by
+the suite: test_claude_steering's rolled-back-hub wrapper has main's signature; pinned by
+`test_without_a_report_id_the_route_makes_mains_call_exactly`); `hosted.report` only branches on
+`report_id is not None`; and `tests/fixtures/report_legacy_main.json` (recorded by
 `tests/golden_report_legacy.py` against an untouched origin/main checkout, 33cc09a, with main's own `agent_comms`
 imported: the recording asserted it) equals this branch's run, answers and every `host.*` row (value, writer, time).
 An old hub given a `report_id` refuses the whole report with 422 (main's body model forbids unknown fields), which is
@@ -122,7 +125,7 @@ that, from all three listings. No assertion of the existing tests changed.
 
 ### Mutation rows (scripts/mutation_rows_delivery.py; loaded at the top of the script's `main()`)
 
-Twenty rows, keys HD (hosted.py) and AD (api.py), each run against tests/test_delivery_d1.py only. Each was
+Twenty-one rows, keys HD (hosted.py) and AD (api.py), each run against tests/test_delivery_d1.py only. Each was
 re-applied by hand (its literal text, exactly its file, `-q -p no:cacheprovider -x`) and caught; the failing pins are
 listed in the hand-back of this PR. The script itself was not run (the scoped shell cannot run it).
 
