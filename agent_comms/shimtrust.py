@@ -10,19 +10,22 @@ later exec loads.
   target), or holds any runtime FILE (each package file the shim loads, at its resolved target; the interpreter the
   shim will run, by the path it is started by, with its directory resolved, and at that path's resolved target), is
   refused (`SharesCheckout`), naming the component (`runtime_components`; review round 1, R1).
-- B2, a small FIXED set of runtime paths, each judged at its resolved target: the shim's source file
-  (`<package root>/agent_comms/groupshim.py`), the package directory (`<package root>/agent_comms`) and the
-  interpreter's resolved target. Any of them group- or world-writable is refused (`WritableRuntime`); missing, or not
-  a regular file (a directory for the package), is refused too (`UnresolvableRuntime`). Ownership is NOT judged: a
-  root-owned system interpreter, or a venv's `python` symlink to an interpreter owned by someone else, passes. The
-  directories ABOVE these objects are not judged (the symlink's own directory included): see DESIGN_NOTES.
+- B2, a small FIXED set of six runtime paths, each judged at its resolved target: the four package source files the
+  shim loads (`groupshim.py`, `__init__.py`, `node_groups.py`, `hostlog.py` under `<package root>/agent_comms`), the
+  package directory and the interpreter's resolved target. Any of them group- or world-writable is refused
+  (`WritableRuntime`), and so is one of the four package files with more than one hard link (`linked-elsewhere`,
+  review round 5, V3); missing, or not a regular file (a directory for the package), is refused too
+  (`UnresolvableRuntime`). Ownership is NOT judged: a root-owned system interpreter, or a venv's `python` symlink to
+  an interpreter owned by someone else, passes. The directories ABOVE these objects are not judged (the symlink's
+  own directory included): see DESIGN_NOTES.
 
-Containment (`within`) is exact: on resolved real paths (`os.path.realpath`), by path COMPONENTS (`/a/bc` is not
-inside `/a/b`), and also by identity, so another spelling of the same directory is caught (a case variant on a
-case-insensitive volume, or the Data volume's firmlinked path): some existing ancestor of the inner path (itself
-included) is the same file (`st_dev`, `st_ino`) as the outer one.
+Containment (`within`) is exact: on real paths resolved as the kernel resolves them (`os.path.realpath` alone: each
+symlink before the `..` that follows it; review round 5, V1), by path COMPONENTS (`/a/bc` is not inside `/a/b`), and
+also by identity, so another spelling of the same directory is caught (a case variant on a case-insensitive volume,
+or the Data volume's firmlinked path): some existing ancestor of the inner path (itself included) is the same file
+(`st_dev`, `st_ino`) as the outer one.
 
-Pure functions over paths (`stat` injectable). No lock, no logging, no import of the package: `shimlaunch.launch`
+Functions over paths (`stat` injectable; `os.path.realpath` makes its own `lstat` calls, which are not). No lock, no logging, no import of the package: `shimlaunch.launch`
 calls `require` once, first, with no host lock held. The refusal is an exception whose `reason` and `what` are FACTS
 (fixed short codes, never a path), and whose text carries no path either.
 """
@@ -50,6 +53,7 @@ HOLDS_SHIM_SOURCE = "checkout-holds-shim-source"
 HOLDS_PACKAGE_FILE = "checkout-holds-package-file"
 HOLDS_INTERPRETER = "checkout-holds-interpreter"
 WRITABLE = "group-or-world-writable"
+LINKED = "linked-elsewhere"         # (review round 5, V3) a package source file with more than one hard link
 UNRESOLVABLE = "unresolvable"
 WRONG_KIND = "wrong-kind"
 
@@ -84,14 +88,17 @@ class UnresolvableRuntime(Untrusted):
 
 
 def resolved(path: str) -> str:
-    """The resolved real path (every symlink followed)."""
-    return os.path.realpath(os.path.abspath(path))
+    """The resolved real path, AS THE KERNEL RESOLVES IT (review round 5, V1): `os.path.realpath` alone, which follows
+    each symlink before applying the `..` after it, as `chdir` and `os.stat` do. Never `abspath` first: that collapses
+    `..` as text, before the symlink it follows. A relative path is resolved against this process's working
+    directory."""
+    return os.path.realpath(path)
 
 
 def named(path: str) -> str:
-    """The path as named, its directory resolved but not its last component: where a symlink itself sits."""
-    p = os.path.abspath(path)
-    return os.path.join(resolved(os.path.dirname(p)), os.path.basename(p))
+    """The path as named, its directory resolved (as the kernel does) but not its last component: where a symlink
+    itself sits. On the path as given (review round 5, V1)."""
+    return os.path.join(resolved(os.path.dirname(path)), os.path.basename(path))
 
 
 def within(inner: str, outer: str, *, stat: StatFn = os.stat) -> bool:
@@ -163,7 +170,10 @@ def runtime_paths(package_root: str, interpreter: str) -> list[tuple[str, str, C
 def writable_runtime(package_root: str, interpreter: str, *,
                      stat: StatFn = os.stat) -> tuple[str, str] | None:
     """B2: (reason, what) for the first path of the fixed set that is missing, of the wrong kind, or group- or
-    world-writable; else None. The owner is not judged."""
+    world-writable, or (review round 5, V3) one of the four package source files with more than one hard link (a
+    write through another name, in a checkout say, would change it); else None. The owner is not judged; nor is the
+    interpreter's link count (`/usr/bin/python3` has many) or a directory's."""
+    single_linked = {SHIM_FILE} | {f"package file {name}" for name in SHIM_PACKAGE_FILES}
     for what, path, kind in runtime_paths(package_root, interpreter):
         try:
             st = stat(path)
@@ -173,6 +183,8 @@ def writable_runtime(package_root: str, interpreter: str, *,
             return WRONG_KIND, what
         if stat_mod.S_IMODE(st.st_mode) & 0o022:
             return WRITABLE, what
+        if what in single_linked and st.st_nlink != 1:
+            return LINKED, what
     return None
 
 
@@ -183,7 +195,7 @@ def check(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.st
         return SharesCheckout(*found)
     found = writable_runtime(package_root, interpreter, stat=stat)
     if found is not None:
-        cls = WritableRuntime if found[0] == WRITABLE else UnresolvableRuntime
+        cls = WritableRuntime if found[0] in (WRITABLE, LINKED) else UnresolvableRuntime
         return cls(*found)
     return None
 

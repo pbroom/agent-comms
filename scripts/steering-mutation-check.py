@@ -598,7 +598,13 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SCT', 'TRUST B5 R5 every package submodule is required as source, not only the shim', "for f in %r if f != '__init__.py')", "for f in %r if f == 'groupshim.py')"),
     ('SCT', 'TRUST B5 R5 the package itself is checked, first', "    ok = source_at(p, '__init__.py') and all(", '    ok = all('),
     ('TR', 'TRUST B2 R5 a missing source among the four package files is refused', 'for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]', 'for name in () if name != SHIM_SOURCE]'),
-    ('SCT', 'TRUST B5 S2 the loader must be exactly the source loader', 'type(s.loader) is m.SourceFileLoader and ', '')]
+    ('SCT', 'TRUST B5 S2 the loader must be exactly the source loader', 'type(s.loader) is m.SourceFileLoader and ', ''),
+    # (Review round 5, the independent review) V1: paths resolved as the kernel resolves them; V2: no package-shaped
+    # module (one row for the pair of clauses, which imply each other); V3: one link per package source file
+    ('TR', 'TRUST B1 V1 the checkout is resolved as the kernel resolves it', '    return os.path.realpath(path)\n', '    return os.path.realpath(os.path.abspath(path))\n'),
+    ('TR', 'TRUST B1 V1 the interpreter by name is resolved as the kernel resolves it', '    return os.path.join(resolved(os.path.dirname(path)), os.path.basename(path))', '    p = os.path.abspath(path)\n    return os.path.join(resolved(os.path.dirname(p)), os.path.basename(p))'),
+    ('SCT', 'TRUST B5 V2 a module is not package-shaped, and its unresolved name is the expected one', '"            and os.path.basename(s.origin) == file "\n         "and (s.submodule_search_locations is None) is (file != \'__init__.py\'))\\n"', '"            )\\n"'),
+    ('TR', 'TRUST B2 V3 a package source file with another hard link is refused', '        if what in single_linked and st.st_nlink != 1:', '        if False:')]
 # (Ownership C3-1) The shim's rows run only its own tests: nothing else imports groupshim or shimchild yet.
 ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # (Ownership C3-2b-1) the journal, the restore and the helpers have their own tests; the handle's host locks

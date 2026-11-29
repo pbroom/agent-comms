@@ -70,9 +70,10 @@ def test_the_trust_boundary_rows_exist():
     command (B5; review round 2, R3: no bytecode cache; review round 3, R5: two replace the shim-origin row; review
     round 4, S2: the exact-loader clause); each file key runs exactly the one test file that pins them."""
     names = [r[1] for r in TRUST]
-    assert len(names) == len(set(names)) == 30, names
+    # (review round 5, the independent review: V1 two, V2 one, V3 one)
+    assert len(names) == len(set(names)) == 34, names
     assert sorted({r[0] for r in TRUST}) == ["SCT", "SLT", "TR"]
-    assert [len([r for r in TRUST if r[0] == k]) for k in ("TR", "SLT", "SCT")] == [19, 2, 9]
+    assert [len([r for r in TRUST if r[0] == k]) for k in ("TR", "SLT", "SCT")] == [22, 2, 10]
     assert len([n for n in names if n.startswith("TRUST B1 R1 ")]) == 9, names
     for key in ("TR", "SLT", "SCT"):
         assert check.ONLY[key] == ["tests/test_shim_trust.py"] and (ROOT / check.ONLY[key][0]).exists()

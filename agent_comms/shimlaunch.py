@@ -178,8 +178,10 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
     0. (The trust boundary's cheap checks, DESIGN_NOTES "The supervisor's trust boundary") `shimtrust.require`, before
-       anything else: a checkout that holds or is inside the package root the shim imports from, or holds the
-       interpreter it runs, or a group- or world-writable shim file, package or interpreter, RAISES
+       anything else: a checkout that holds or is inside the package root (or the package directory) the shim
+       imports from, or holds one of its four package files or the interpreter it runs; a group- or world-writable
+       package file, package directory or interpreter; a missing package source; or a package file with another hard
+       link, RAISES
        `shimtrust.Untrusted` (its `reason` and `what` are facts) with nothing done: no shim, no record, no entry.
     1. A first look (`groups.blocked`): a fenced checkout (or closed admission) gets NOT_ADMITTED, nothing done.
     2. The owner (the returned `Launch`) is parked in `owners`; then `ShimChild.start` hands it the handle the moment

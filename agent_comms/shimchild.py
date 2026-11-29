@@ -139,11 +139,19 @@ MARKER_MAX = groupshim.MARKER_MAX   # bytes a marker may have (4096; the shim's 
 # library module at the package root is never what the shim imports (the shim imports nothing outside the standard
 # library and `agent_comms`). What remains is the owner's (DESIGN_NOTES C3-2b-1): the node's code, virtualenv and
 # interpreter are writable by the same user as the supervised CLI.
-_PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(groupshim.__file__)))
+# (Review round 5, V1) No `abspath`: it would collapse a `..` in the path as text, before the symlink it follows; the
+# root is the directory the node's import named, spelled as it was (only made absolute if it was not).
+_GS = groupshim.__file__
+_PACKAGE_ROOT = os.path.dirname(os.path.dirname(_GS if os.path.isabs(_GS) else os.path.join(os.getcwd(), _GS)))
 # (The trust boundary, B5; review round 3, R5) The SOURCE check, in the bootstrap, before ANY package code runs. For
 # each of the four package modules the shim loads (`shimtrust.SHIM_PACKAGE_FILES`, the one list, which B1 and B2
 # examine node-side too): its spec is found, its loader is exactly `SourceFileLoader` (never sourceless, extension,
-# frozen, zip or namespace), and its resolved origin is that file under the package root given. The order: the
+# frozen, zip or namespace), its resolved origin is that file under the package root given, and (review round 5, V2)
+# its UNRESOLVED origin's name is that file's and it is a package exactly when the package is expected: a directory
+# `agent_comms/groupshim/` whose `__init__.py` links to the real `groupshim.py` would otherwise pass, and its own
+# `from . import node_groups` would run a fifth, unchecked module. (Those two clauses imply each other for a
+# source-loader spec from the path finder: a package's origin is always `<dir>/__init__.py`, a module's `<name>.py`;
+# one row covers the pair.) The order: the
 # package itself first, by a top-level `find_spec` (which imports nothing); then each submodule by
 # `PathFinder.find_spec` against the VERIFIED package's own search path (which does not import its parent, so
 # `__init__.py` has not run yet either). Anything else, or the check raising, exits EXIT_ORIGIN before any package
@@ -161,7 +169,9 @@ _BOOT = ("import sys; sys.implementation.cache_tag = None\n"
          "import importlib.machinery as m\n"
          "def source_at(s, file):\n"
          "    return (s is not None and type(s.loader) is m.SourceFileLoader and s.origin is not None and "
-         "os.path.realpath(s.origin) == os.path.realpath(os.path.join(sys.path[-1], 'agent_comms', file)))\n"
+         "os.path.realpath(s.origin) == os.path.realpath(os.path.join(sys.path[-1], 'agent_comms', file))\n"
+         "            and os.path.basename(s.origin) == file "
+         "and (s.submodule_search_locations is None) is (file != '__init__.py'))\n"
          "try:\n"
          "    p = u.find_spec('agent_comms')\n"
          "    ok = source_at(p, '__init__.py') and all(source_at(m.PathFinder.find_spec('agent_comms.' + f[:-3], "

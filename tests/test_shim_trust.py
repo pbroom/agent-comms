@@ -26,7 +26,7 @@ if sys.platform != "darwin":
 
 from agent_comms import groupshim, hostlog, shimchild, shimlaunch, shimtrust   # noqa: E402
 
-from test_groupshim import ROOT, shim_exit, wait_for   # noqa: E402
+from test_groupshim import ROOT, read_json, shim_exit, wait_for   # noqa: E402
 from test_session_host import SID as HSID, henv, open_session   # noqa: E402,F401 (the fixture)
 from test_shim_launch import Env, kit  # noqa: E402,F401 (the fixture)
 from test_shim_static import _imports, _modules   # noqa: E402
@@ -85,9 +85,11 @@ def with_stat(changes: dict):
         st = os.stat(path)
         if path not in changes:
             return st
-        uid, mode = changes[path]
+        uid, mode, *nlink = changes[path]          # (review round 5, V3: an optional link count)
         t = list(st)
         t[stat.ST_MODE], t[stat.ST_UID] = mode, uid
+        if nlink:
+            t[stat.ST_NLINK] = nlink[0]
         return os.stat_result(t)
     fake.asked = asked
     return fake
@@ -333,17 +335,22 @@ def test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink
     assert shimtrust.check(str(work), PACKAGE_ROOT, sys.executable) is None, "this checkout's own runtime passes"
 
 
+SIX = [shimtrust.SHIM_FILE, shimtrust.PACKAGE_DIR, shimtrust.INTERPRETER_TARGET, "package file __init__.py",
+       "package file node_groups.py", "package file hostlog.py"]
+
+
 @pytest.mark.parametrize("bits", [0o020, 0o002], ids=["group-writable", "world-writable"])
-@pytest.mark.parametrize("which", [shimtrust.SHIM_FILE, shimtrust.PACKAGE_DIR, shimtrust.INTERPRETER_TARGET])
+@pytest.mark.parametrize("which", SIX)
 def test_evidence_4_each_fixed_path_group_or_world_writable_is_refused(tmp_path, which, bits):
-    """Evidence 4. Each path of the fixed set, with a group- or world-write bit (and owned by root, so the owner is no
-    excuse either way), is refused, naming which (the interpreter reached through a symlink: judged at its target)."""
+    """Evidence 4. Each path of the fixed set (all six since review round 3; review round 5, nit b), with a group- or
+    world-write bit (and owned by root, so the owner is no excuse either way), is refused, naming which (the
+    interpreter reached through a symlink: judged at its target)."""
     root, target = fake_runtime(tmp_path)
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
     os.symlink(target, venv_bin / "python")
     path = {shimtrust.SHIM_FILE: root / "agent_comms" / "groupshim.py", shimtrust.PACKAGE_DIR: root / "agent_comms",
-            shimtrust.INTERPRETER_TARGET: target}[which]
+            shimtrust.INTERPRETER_TARGET: target}.get(which) or root / "agent_comms" / which.split()[-1]
     kind = stat.S_IFDIR if which == shimtrust.PACKAGE_DIR else stat.S_IFREG
     fake = with_stat({shimtrust.resolved(str(path)): (0, kind | 0o755 | bits)})
     work = tmp_path / "work"
@@ -555,8 +562,12 @@ R5_CASES = ["node_groups:bare-pyc", "hostlog:bare-pyc", "node_groups:pyc-symlink
             # (Review round 4, S2) a file with an extension-module suffix that is a SYMLINK to the expected source: it
             # resolves to the expected file, but the finder picks ExtensionFileLoader from the suffix (extension
             # suffixes are tried before source): only the exact-loader clause refuses it
-            "node_groups:ext-symlink", "groupshim:ext-symlink", "unchanged"]
-SOURCE_PRESENT = ("extension", "ext-symlink")     # (the node side passes these: every file it examines is sound)
+            "node_groups:ext-symlink", "groupshim:ext-symlink",
+            # (Review round 5, V2) a PACKAGE-SHAPED `agent_comms.groupshim`: a directory whose `__init__.py` is a
+            # symlink to the real `groupshim.py`, with a fifth module (`node_groups.py`, marks and exits 42) beside it;
+            # planted in the runtime, or the directory in the checkout and linked from the runtime
+            "groupshim:package-shaped", "groupshim:package-shaped-link", "unchanged"]
+SOURCE_PRESENT = ("extension", "ext-symlink", "package-shaped", "package-shaped-link")     # (the node side passes these)
 
 
 def r5_runtime(tmp_path: Path, case: str):
@@ -584,6 +595,14 @@ def r5_runtime(tmp_path: Path, case: str):
             (pkg / (name + importlib.machinery.EXTENSION_SUFFIXES[0])).write_text("")
         elif how == "ext-symlink":
             os.symlink(src, pkg / (name + importlib.machinery.EXTENSION_SUFFIXES[0]))
+        elif how in ("package-shaped", "package-shaped-link"):
+            d = pkg / name if how == "package-shaped" else work / f"{name}-dir"
+            d.mkdir()
+            os.symlink(src, d / "__init__.py")
+            (d / "node_groups.py").write_text(f"import os\nopen({str(mark)!r}, 'a').write('fifth module ')\n"
+                                              "os._exit(42)\n")
+            if how == "package-shaped-link":
+                os.symlink(d, pkg / name)
         else:
             src.unlink()
             (pkg / name).mkdir()
@@ -636,6 +655,124 @@ def test_r5_the_node_side_refuses_a_missing_package_source_before_anything(env, 
     assert (e.value.reason, e.value.what) == (shimtrust.UNRESOLVABLE, f"package file {name}.py")
     assert spawns.calls == [] and not Path(started).exists() and nothing_left(env)
     assert not mark.exists() and not init_ran.exists()
+
+
+# ---------------------------------------------------------------- review round 5 (independent review): V1, V3
+
+
+V1_CASES = {
+    "dotdot-after-link-into-the-package": ("checkout-holds-package-root", "package root"),
+    "inverse-dotdot-inside-the-root-leading-elsewhere": None,
+    "dotdot-after-a-symlinked-checkout": None,
+    "relative": ("checkout-holds-package-root", "package root"),
+    "trailing-slash": ("checkout-holds-package-root", "package root"),
+    "doubled-slash": ("checkout-inside-package-root", "package root"),
+}
+
+
+@pytest.mark.parametrize("case", list(V1_CASES))
+def test_v1_the_checkout_is_resolved_as_the_kernel_resolves_it(env, monkeypatch, tmp_path, case):
+    """(Review round 5, V1) B1 resolves the checkout as `chdir` and `os.stat` do: each symlink BEFORE the `..` after
+    it (`os.path.realpath`, never `abspath` first). Real trees, a copy of the package as the runtime, real launches:
+    - `work/lnk/..` with `lnk` -> `<root>/agent_comms` IS the package root: refused, nothing created (on 08d59d6 it
+      was STARTED, and the CLI ran in the package root);
+    - `<root>/lnk/..` with `lnk` -> a directory elsewhere, and `ck/..` with the checkout `ck` a symlink to a
+      directory elsewhere: the CLI really runs elsewhere, so they are NOT refused; the launch starts and the CLI's own
+      `os.getcwd()` is that elsewhere (on 08d59d6 both were refused: text collapsed them into the root's tree);
+    - a relative checkout (resolved against the node's working directory), a trailing slash and a doubled slash:
+      refused as the paths they name."""
+    root = tmp_path / "rt" / "root"
+    shutil.copytree(Path(ROOT) / "agent_comms", root / "agent_comms", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    work, elsewhere = tmp_path / "work", tmp_path / "elsewhere"
+    work.mkdir()
+    (elsewhere / "sub").mkdir(parents=True)
+    runs_in = None
+    if case == "dotdot-after-link-into-the-package":
+        os.symlink(root / "agent_comms", work / "lnk")
+        cwd = str(work / "lnk") + "/.."
+    elif case == "inverse-dotdot-inside-the-root-leading-elsewhere":
+        os.symlink(elsewhere / "sub", root / "lnk")
+        cwd, runs_in = str(root / "lnk") + "/..", elsewhere
+    elif case == "dotdot-after-a-symlinked-checkout":
+        os.symlink(elsewhere / "sub", tmp_path / "ck")
+        cwd, runs_in = str(tmp_path / "ck") + "/..", elsewhere
+    elif case == "relative":
+        monkeypatch.chdir(tmp_path / "rt")
+        cwd = "root"
+    elif case == "trailing-slash":
+        cwd = str(root) + "/"
+    else:
+        cwd = str(root) + "//agent_comms"
+    spawns = Spawns(monkeypatch)
+    rep = env.kit.path("report")
+    if V1_CASES[case] is None:
+        la = env.launch(env.kit.argv(exit=0, report=rep), cwd=cwd)
+        assert la.outcome == shimlaunch.STARTED and la.accept(env.groups) is True, (la.outcome, la.error)
+        assert wait_for(lambda: read_json(rep)), "the CLI ran"
+        assert read_json(rep)["cwd"] == os.path.realpath(runs_in), read_json(rep)["cwd"]
+        assert shim_exit(la.handle) == groupshim.EXIT_EMPTY and env.release(la) == shimlaunch.RELEASED
+        return
+    with pytest.raises(shimtrust.SharesCheckout) as e:
+        env.launch(env.kit.argv(exit=0, report=rep), cwd=cwd)
+    assert (e.value.reason, e.value.what) == V1_CASES[case]
+    assert spawns.calls == [] and not os.path.exists(rep) and nothing_left(env)
+
+
+def test_v1_the_interpreter_by_name_is_resolved_as_the_kernel_resolves_it(tmp_path):
+    """(Review round 5, V1) `named` resolves the interpreter's directory as the kernel does: `outside/lnk/../python`,
+    with `lnk` -> `work/sub`, names `work/python` (a working symlink to this interpreter): the checkout `work` holds
+    the interpreter by name. (On 08d59d6 the text-collapsed `outside/python` named nothing: refused only as a missing
+    interpreter, for the wrong reason.)"""
+    work, outside = tmp_path / "work", tmp_path / "outside"
+    (work / "sub").mkdir(parents=True)
+    outside.mkdir()
+    os.symlink(shimtrust.resolved(sys.executable), work / "python")
+    os.symlink(work / "sub", outside / "lnk")
+    python = str(outside / "lnk") + "/../python"
+    assert os.path.realpath(python) == os.path.realpath(sys.executable), "the kernel's spelling names the interpreter"
+    refusal = shimtrust.check(str(work), PACKAGE_ROOT, python)
+    assert isinstance(refusal, shimtrust.SharesCheckout), refusal
+    assert (refusal.reason, refusal.what) == (shimtrust.HOLDS_INTERPRETER, shimtrust.INTERPRETER)
+
+
+def test_v3_a_hard_link_to_a_package_file_inside_the_checkout_is_refused_before_anything(env, monkeypatch, tmp_path):
+    """(Review round 5, V3) `os.link(<root>/agent_comms/groupshim.py, work/groupshim.py)`: no path of the runtime is
+    in the checkout, but an in-place write through the checkout's name would change the shim's source. B2 refuses any
+    of the four package source files with more than one link: `WritableRuntime` (`linked-elsewhere`, `shim source`),
+    before anything exists."""
+    root = tmp_path / "rt" / "root"
+    shutil.copytree(Path(ROOT) / "agent_comms", root / "agent_comms", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    work = tmp_path / "work"
+    work.mkdir()
+    os.link(root / "agent_comms" / "groupshim.py", work / "groupshim.py")
+    spawns = Spawns(monkeypatch)
+    with pytest.raises(shimtrust.WritableRuntime) as e:
+        env.launch(env.kit.argv(exit=0), cwd=str(work))
+    assert (e.value.reason, e.value.what) == (shimtrust.LINKED, shimtrust.SHIM_FILE)
+    assert spawns.calls == [] and nothing_left(env)
+
+
+@pytest.mark.parametrize("which,nlink,refused", [
+    ("package file node_groups.py", 2, True), ("package file node_groups.py", 1, False),
+    (shimtrust.SHIM_FILE, 2, True), (shimtrust.INTERPRETER_TARGET, 78, False), (shimtrust.PACKAGE_DIR, 5, False)])
+def test_v3_the_link_count_is_judged_for_the_four_package_files_only(tmp_path, which, nlink, refused):
+    """Through the injectable `stat`: a package source file with 2 links is refused; with 1 it passes; the
+    interpreter's target with 78 links (as `/usr/bin/python3` has many) and the package directory pass."""
+    root, target = fake_runtime(tmp_path)
+    path = {shimtrust.SHIM_FILE: root / "agent_comms" / "groupshim.py", shimtrust.PACKAGE_DIR: root / "agent_comms",
+            shimtrust.INTERPRETER_TARGET: target}.get(which) or root / "agent_comms" / which.split()[-1]
+    kind = stat.S_IFDIR if which == shimtrust.PACKAGE_DIR else stat.S_IFREG
+    fake = with_stat({shimtrust.resolved(str(path)): (0, kind | 0o755, nlink)})
+    work = tmp_path / "work"
+    work.mkdir()
+    refusal = shimtrust.check(str(work), str(root), str(target), stat=fake)
+    if refused:
+        assert isinstance(refusal, shimtrust.WritableRuntime) and (refusal.reason, refusal.what) == (
+            shimtrust.LINKED, which), refusal
+    else:
+        assert refusal is None, refusal
 
 
 def test_r3_the_start_cost_of_loading_from_source_is_bounded():
