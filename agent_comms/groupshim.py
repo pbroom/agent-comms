@@ -1399,7 +1399,8 @@ def _main(args: dict, sink: Diag) -> int:
     # restore_signals resets SIGPIPE and SIGXFSZ, which Python then ignores again in the shim). The shim itself keeps
     # SIGCHLD at its default: a SIGCHLD ignored IN THIS PROCESS would have the kernel reap the CLI behind its back, and
     # nothing would anchor. (Measured on macOS: an ignore merely inherited across exec still leaves zombies, and the
-    # shim sets none itself, so this reset is defence in depth; its mutation row is equivalent, DESIGN_NOTES C3-1.)
+    # shim sets none itself, so this reset is defence in depth; its mutation row is retired, and tests/test_groupshim.py
+    # pins the kernel behaviour that makes it redundant: `test_c3_1_an_ignored_sigchld_inherited_across_exec_...`.)
     ignored = frozenset(s for s in signal.Signals if s not in (signal.SIGKILL, signal.SIGSTOP, signal.SIGPIPE,
                                                                signal.SIGXFSZ)
                         and signal.getsignal(s) == signal.SIG_IGN)

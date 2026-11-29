@@ -22260,6 +22260,20 @@ every launch (exit 8, so GO's pipe is broken) before the path pin is reached.
   a supervised CLI runs normally its checkout follows the same sharing rule as any direct start; once fenced it stays
   blocked until a verified release, and a group that cannot be proved gone stays held.
 
+### Addendum: the SIGCHLD row, retired
+
+The orchestrator's script run on this PR's first head missed ONE of 146 supervisor rows, an older one also missed on
+main: "C3-1 the shim keeps SIGCHLD at its default" (GS). The cause is the one C3-1 measured. The C6 node stand-in
+does pass SIGCHLD down ignored (its shimmed CLI reads it as ignored, re-ignored by the shim from what it inherited),
+and the zombie anchor is kept with or without the reset, because macOS auto-reaps only for a process that set the
+ignore itself, and an ignore inherited across exec does not. Nothing in agent_comms can set it ignored in the shim
+(tests/test_shim_static.py). So the reset is redundant, and no test can fail for the stated reason. Applied by hand,
+the row's mutant passes all of tests/test_groupshim.py (123). The row is retired; the reset stays as defence in
+depth; and the kernel behaviour that makes it redundant is pinned:
+`test_c3_1_an_ignored_sigchld_inherited_across_exec_keeps_the_zombie_so_the_shims_reset_is_belt_and_braces`. In its
+two probes, the inherited ignore keeps the exited child's zombie (exit 5) and an ignore set in-process loses it
+(ECHILD).
+
 ### Runs
 
 - **The orchestrator's check of the real layout on this Mac** (read-only, with this module): the installed runtime

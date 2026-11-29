@@ -352,7 +352,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('GS', 'C3-1 the CLI leads its own session', '        os.setsid()\n        os.write(hs_w, b"S")', '        os.write(hs_w, b"S")'),
     ('GS', "C3-1 a direct child's SIGPIPE and SIGXFSZ", '        for s in (signal.SIGPIPE, signal.SIGXFSZ):      # what', '        for s in ():      # what'),
     ('GS', "C3-1 the node's ignored signals, ignored for the CLI", '        for s in ignored:                               # ignored', '        for s in ():                               # ignored'),
-    ('GS', 'C3-1 the shim keeps SIGCHLD at its default', '    if signal.SIGCHLD in ignored:\n        signal.signal(signal.SIGCHLD, signal.SIG_DFL)', '    if False:\n        signal.signal(signal.SIGCHLD, signal.SIG_DFL)'),
+    # (Retired, the trust-boundary PR's addendum) 'C3-1 the shim keeps SIGCHLD at its default': equivalent on macOS.
+    # The shim's SIGCHLD can only be inherited ignored, and an ignore inherited across exec never auto-reaps;
+    # tests/test_groupshim.py's `test_c3_1_an_ignored_sigchld_inherited_across_exec_...` pins that kernel behaviour.
     ('SC', "C3-1 the events are drained before the shim's exit is said", '        for _ in range(1024):\n            if self._pump():', '        for _ in range(0):\n            if self._pump():'),
     ('SC', 'C3-1 lost only once the shim has exited', '        if self._drained_exit() is None:\n            return False', '        if self._drained_exit() is None and False:\n            return False'),
     ('SC', 'C3-1 a stop before GO is never-start', '            if not self._went:\n                self._close_cmd()', '            if False:\n                self._close_cmd()'),

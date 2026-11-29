@@ -885,8 +885,9 @@ def test_c6_signal_dispositions_are_what_a_direct_spawn_gives_and_an_ignored_sig
     """A node stand-in that ignores SIGHUP, SIGUSR2 and SIGCHLD. Its directly spawned CLI and its shimmed one see the
     same dispositions: as Python reads them (every signal Python does not itself set), and in the kernel's ignored
     mask of /bin/sleep (SIGPIPE and SIGXFSZ at their default, as Popen's restore_signals leaves them; SIGHUP ignored,
-    as inherited). And the shim still anchors: it resets SIGCHLD for itself, so its CLI's zombie is kept (not
-    auto-reaped) until the group is empty, and both markers are published. (C3-2a) But a node that ignores SIGCHLD
+    as inherited). And the shim still anchors: its CLI's zombie is kept (not auto-reaped) until the group is empty,
+    and both markers are published. (That holds because an ignore INHERITED across exec does not auto-reap on macOS,
+    `test_c3_1_an_ignored_sigchld_inherited_across_exec_...` below; the shim's own reset is defence in depth.) (C3-2a) But a node that ignores SIGCHLD
     has the KERNEL reap its own children, the shims, and Popen then reports exit 0 for a status nobody observed: its
     handles refuse the release pair (`empty()` False), though both markers are authentic."""
     member_go = kit.path("member-go")
@@ -913,6 +914,51 @@ def test_c6_signal_dispositions_are_what_a_direct_spawn_gives_and_an_ignored_sig
     assert out["zombie"][0] == SZOMB and out["zombie"][1] == out["shim_pid"], out
     assert out["m1"] and out["m2"]
     assert out["shim_status"] == ["unknown", "unknown"] and out["empty"] == [False, False], out
+
+
+SIGCHLD_PROBE = r'''
+import json, os, signal, sys, time
+if sys.argv[1] == "own":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+pid = os.fork()
+if pid == 0:
+    os._exit(5)
+child, end = None, time.monotonic() + 10
+while child is None and time.monotonic() < end:
+    try:
+        got, status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        child = "auto-reaped"
+        break
+    if got == pid:
+        child = "kept, exit %d" % os.waitstatus_to_exitcode(status)
+    time.sleep(0.01)
+print(json.dumps({"ignored": ignored, "child": child}))
+'''
+
+
+def test_c3_1_an_ignored_sigchld_inherited_across_exec_keeps_the_zombie_so_the_shims_reset_is_belt_and_braces(
+        tmp_path):
+    """(The SIGCHLD row, retired.) Why the shim's own reset of SIGCHLD changes nothing a test can see on macOS: the
+    shim's SIGCHLD can only be INHERITED ignored (nothing in agent_comms sets it ignored: tests/test_shim_static.py),
+    and the kernel auto-reaps a process's children only when that process set the ignore ITSELF; an ignore inherited
+    across exec still keeps the zombie. Measured here, in two probes of this test's own: one inherits SIGCHLD ignored
+    across `execv` (as the shim does from a node that ignores it), one sets it itself. Both read it as ignored; only the
+    second loses its exited child's zombie (ECHILD). If a macOS release ever made an inherited ignore auto-reap, this
+    test fails, and the reset (kept, as defence in depth) becomes the line that keeps the anchor."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(SIGCHLD_PROBE)
+    setter = ("import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+              "os.execv(sys.executable, [sys.executable, sys.argv[1], 'inherited'])")
+    runs = {"inherited": [PY, "-c", setter, str(probe)], "own": [PY, str(probe), "own"]}
+    got = {}
+    for name, argv in runs.items():
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, close_fds=True)
+        assert r.returncode == 0, (name, r.stderr)
+        got[name] = json.loads(r.stdout)
+    assert got["inherited"] == {"ignored": True, "child": "kept, exit 5"}, got
+    assert got["own"] == {"ignored": True, "child": "auto-reaped"}, got
 
 
 # ---------------------------------------------------------------- C7: the handle's unit matrix
