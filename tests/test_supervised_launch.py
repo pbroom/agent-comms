@@ -111,11 +111,32 @@ class Sup:
                     h._kill_shim()
             wait_for(lambda: h.shim_poll() is not None, 10)
             h.close()
+        # (Review round 4) every session host the test built: the transcripts of sessions it still holds (a raw
+        # descriptor each, closed by the host only when a process is released or reaped, never by the collector)
+        for host in getattr(self, "hosts", ()):
+            for s in list(host.sessions.values()):
+                if s.transcript_fd is not None:
+                    try:
+                        os.close(s.transcript_fd)
+                    except OSError:
+                        pass
+                    s.transcript_fd = None
+
+    def record_hosts(self, monkeypatch) -> None:
+        """(Review round 4) Record every SessionHost built during the test, for `cleanup`."""
+        self.hosts = []
+        real_init = SessionHost.__init__
+
+        def init(host, *a, **k):
+            real_init(host, *a, **k)
+            self.hosts.append(host)
+        monkeypatch.setattr(SessionHost, "__init__", init)
 
 
 @pytest.fixture
-def sup(tmp_path):
+def sup(tmp_path, monkeypatch):
     s = Sup(tmp_path)
+    s.record_hosts(monkeypatch)
     try:
         yield s
     finally:
@@ -154,14 +175,14 @@ def test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_ac
     """B.1 to B.4, the whole first start: the pass reserves (nothing launched, nothing recorded, no entry; the session
     is "starting"); the launch happens apart from the pass (its record durable, its entry PROVISIONAL, parked in
     Owners); the attach STORES it on the session first and only then accepts it: LIVE, the session's own (unparked),
-    its handle is the session's process (and `abandon` refuses it: an accepted launch is its receiver's to stop). The
-    next pass fails closed (its reads are C3-2b-4's) and changes nothing."""
+    the session's process is its narrow view (and `abandon` refuses it: an accepted launch is its receiver's to stop).
+    (C3-2b-3b) The next pass writes the message to it, through the view."""
     host = hsup.host
     stored_at_accept = []
     real_accept = shimlaunch.Launch.accept
 
     def accept(self, groups, pause=None):
-        stored_at_accept.append(host.sessions[SID].launch is self and host.sessions[SID].child is self.handle)
+        stored_at_accept.append(host.sessions[SID].launch is self and host.sessions[SID].supervised)
         return real_accept(self, groups, pause)
     monkeypatch.setattr(shimlaunch.Launch, "accept", accept)
     s = reserve(hsup)
@@ -175,16 +196,16 @@ def test_a_supervised_start_is_reserved_launched_off_the_lock_then_stored_and_ac
     assert hsup.ids() == [la.launch_id] and host.groups.state(la.token) == PROVISIONAL
     assert hsup.owners.parked() == [la], "owned from the return until it is accepted"
     assert host.attach_attempts() == []
-    assert s.child is la.handle and s.launch is la and s.supervised and s.attempt is None
+    assert isinstance(s.child, session_host.SupervisedView) and s.child.pid is None
+    assert s.launch is la and s.supervised and s.attempt is None
     assert (s.group_token, s.group_key) == (la.token, la.key)
     assert host.groups.state(la.token) == LIVE and hsup.owners.parked() == []
     assert stored_at_accept == [True], "stored where every stop and shutdown path finds it, THEN accepted"
     assert s.proc_start == la.record.shim_start and s.proc_start is not None
     assert shimlaunch.abandon(host.groups, la) is False and host.groups.state(la.token) == LIVE
     assert la.handle._cmd is not None, "nothing was let go"
-    with pytest.raises(SupervisedRouteUnfinished):
-        host.tick()
-    assert [m.id for m in s.inbox] == ["1"] and s.writing is None and s.in_flight is None, "nothing written"
+    events = host.tick()
+    assert [(e.kind, e.message_id) for e in events] == [("delivered", "1")] and s.in_flight is not None, events
 
 
 def test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_nothing_more(hsup):
@@ -199,7 +220,7 @@ def test_a_second_message_during_a_pending_start_waits_in_the_inbox_and_starts_n
     assert len(host._attempts) == 1 and [m.id for m in s.inbox] == ["1", "2"] and s.child is None
     [a] = host.reserved_attempts()
     host.run_attempt(a)
-    assert host.attach_attempts() == [] and s.child is a.launch.handle
+    assert host.attach_attempts() == [] and s.launch is a.launch and s.supervised
     assert [m.id for m in s.inbox] == ["1", "2"] and len(hsup.ids()) == 1 and len(hsup.seen) == 1
 
 
@@ -297,12 +318,18 @@ def test_a_start_withdrawn_at_each_point_is_never_attached_and_ends_owned(hsup, 
 def test_accept_refused_or_raising(hsup, monkeypatch, how):
     """B.4: the launch is STORED, then accepted. Refused (its entry was fenced meanwhile) or raised before the LIVE
     commit (`is_live` False): stopping: un-stored, given up (STOPPING, writer closed, owned), the message waits, the
-    sweep releases it on its proof. Raised after the LIVE commit (`is_live` True): started, attached as normal."""
+    sweep releases it on its proof. Raised after the LIVE commit (`is_live` True): started, attached as normal.
+    (C3-2b-3b Part 0.a) A refused or not-LIVE acceptance NEVER reaches main's "started" bookkeeping (`_started`: the
+    session's process fields, the saved state file, the transcript), even though the attach's `finally` would un-store
+    and give up a not-LIVE launch whatever `_attach` decided."""
     host = hsup.host
     s = reserve(hsup)
     [a] = host.reserved_attempts()
     host.run_attempt(a)
     la = a.launch
+    started = []
+    real_started = host._started
+    host._started = lambda *args: (started.append(args), real_started(*args))[1]
     real_accept = shimlaunch.Launch.accept
     if how == "refused":
         host.groups.stopping(la.token)
@@ -314,9 +341,14 @@ def test_accept_refused_or_raising(hsup, monkeypatch, how):
     give_up = host.attach_attempts()
     monkeypatch.undo()
     if how == "raised-after-live":
-        assert give_up == [] and s.child is la.handle and host.groups.state(la.token) == LIVE
+        assert give_up == [] and s.launch is la and s.supervised and host.groups.state(la.token) == LIVE
+        assert len(started) == 1
         return
     assert give_up == [la] and s.child is None and s.launch is None and s.group_token is None
+    assert started == [], "never main's started bookkeeping for a refused or not-LIVE acceptance"
+    assert s.transcript_fd is None and s.proc_start is None and not host.transcript_path(SID).exists()
+    state = host._state_path()
+    assert not state.exists() or SID not in json.loads(state.read_text()), "never saved as a running process"
     assert [m.id for m in s.inbox] == ["1"], "the message waits"
     host.give_up(give_up)
     assert la in hsup.owners.parked() and host.groups.state(la.token) == STOPPING
@@ -328,7 +360,7 @@ def test_accept_refused_or_raising(hsup, monkeypatch, how):
 
 
 @pytest.fixture
-def rsup(tmp_path):
+def rsup(tmp_path, monkeypatch):
     """A real SessionRunner against the test hub; sessions named in `chosen` are supervised, the rest get the test's
     fake processes (fake pids, never asked of the OS: a fake group probe and signaller)."""
     from test_hosted_sessions import node_config, session_env
@@ -336,6 +368,7 @@ def rsup(tmp_path):
     chosen: set = set()
     (tmp_path / "sup").mkdir(exist_ok=True)
     sup = Sup(tmp_path / "sup", select=lambda s: s.session_id in chosen)
+    sup.record_hosts(monkeypatch)
     sup.chosen, sup.senv = chosen, senv
     config = node_config(senv, runners={"claude-code": install_stand_in(tmp_path / "bin", pad=256 * 1024)},
                          kill_grace_seconds=1)
@@ -404,7 +437,7 @@ def test_a_siblings_due_kill_is_served_on_time_while_a_launch_is_blocked_in_go(r
     t.join(WAIT)
     assert not t.is_alive() and errors == [], errors
     s = runner.host.sessions[sid]
-    assert s.child is la.handle and runner.host.groups.state(la.token) == LIVE
+    assert s.launch is la and s.supervised and runner.host.groups.state(la.token) == LIVE
 
 
 def test_shutdown_returns_from_its_join_while_a_launch_is_blocked_and_the_launch_ends_owned_and_fenced(rsup):
@@ -522,8 +555,6 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     # (it leads its own), and their negations (`kill(-pgid, ...)` signals a group)
     ours = {n for n in (la.handle.pid, la.record.shim_pid, la.handle.cli_pid) if n is not None}
     ours |= {-n for n in ours}
-    calls["probe"].clear()
-    calls["signal_group"].clear()
     real_kill, real_killpg = os.kill, os.killpg
     monkeypatch.setattr(os, "kill", lambda pid, sig: (record("kill", pid, sig), real_kill(pid, sig))[1])
     monkeypatch.setattr(os, "killpg", lambda pid, sig: (record("killpg", pid, sig), real_killpg(pid, sig))[1])
@@ -533,16 +564,15 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     host.groups.may_signal = lambda token: (record("may", token), real_may(token))[1]
     host.groups.veto = lambda token: (record("veto", token), real_veto(token))[1]
     runner = SessionRunner(None, config, sup.log_dir, host=host)
-    before = (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token))
-    routes = {"tick": host.tick, "close": lambda: host.close(SID), "runner.alive": runner.alive,
-              "runner.unproved": lambda: runner.unproved(0.1)}
+    assert [(e.kind, e.message_id) for e in host.tick() if e.session_id == SID] == [("delivered", "1")], \
+        "(C3-2b-3b) its reads and writes are built: its turn is written through its view"
+    before = (list(s.inbox), s.in_flight, s.ended, s.stopping_since, host.groups.state(la.token))
+    routes = {"close": lambda: host.close(SID), "cancel of its live turn": lambda: host.cancel(SID, "1", "x"),
+              "runner.alive": runner.alive, "runner.unproved": lambda: runner.unproved(0.1)}
     for name, route in routes.items():
         with pytest.raises(SupervisedRouteUnfinished):
             route()
-        assert (list(s.inbox), s.ended, s.stopping_since, host.groups.state(la.token)) == before, name
-    host.cancel(SID, "1", "cancelled")      # (the queued message: no stop is needed for it)
-    with pytest.raises(SupervisedRouteUnfinished):
-        host.park(SID)
+        assert (list(s.inbox), s.in_flight, s.ended, s.stopping_since, host.groups.state(la.token)) == before, name
     with pytest.raises(SupervisedRouteUnfinished):
         runner.signal()                     # (the sibling's TERM first, then the refusal)
     assert sib_child.terminated == 1
@@ -552,7 +582,7 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     with pytest.raises(SupervisedRouteUnfinished):
         host.stop_all()
     assert host.sessions[SIB].child is None, "the sibling was shut down as on main"
-    assert s.child is la.handle and host.groups.state(la.token) == LIVE, "the supervised one untouched"
+    assert s.launch is la and s.supervised and host.groups.state(la.token) == LIVE, "the supervised one untouched"
     monkeypatch.undo()
     mine = {k: [c for c in v if c[1]] for k, v in calls.items() if k in ("kill", "killpg", "absent", "members")}
     assert all(not v for v in mine.values()), f"a signal or a group listing from the test's own thread: {mine}"
@@ -567,6 +597,23 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     state = json.loads((Path(sup.log_dir) / session_host.STATE_FILE).read_text())
     assert state[SID]["pid"] is None and state[SID]["proc_start"] is None, \
         "no shim pid in node-sessions.json: the legacy recovery signals a recorded pid by number"
+
+
+def test_the_state_file_records_no_number_for_a_supervised_process_even_if_its_view_carried_one(hsup):
+    """(Addendum to C3-2b-3b review round 1, M3) The legacy state file is pid-free for a supervised session through two
+    nets: the narrow view has no process identity (`SupervisedView.pid` None: row "C3-2b-3b A the view has no process
+    identity"), and `_save_state` records no pid for a supervised session whatever its child says. Since C3-2b-3b the
+    first makes the second unobservable in a whole life, so the second is pinned here on its own: a view made to carry
+    the shim's number is still saved with none (the legacy recovery signals a recorded pid by number)."""
+    host = hsup.host
+    s = reserve(hsup)
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    assert host.attach_attempts() == [] and s.supervised
+    s.child.pid = a.launch.handle.pid        # (this view only: a number it must never carry into the file)
+    host._save_state()
+    state = json.loads((Path(hsup.log_dir) / session_host.STATE_FILE).read_text())
+    assert state[SID]["pid"] is None and state[SID]["proc_start"] is None, state[SID]
 
 
 # ---------------------------------------------------------------- the seam is test-only
@@ -668,19 +715,24 @@ def test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_
     assert s.supervised and host.groups.state(s.launch.token) == LIVE, "attached before the enumeration, seen by it"
 
 
-def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup):
-    """R2: one supervised session is attached (its reads are C3-2b-4's) beside an ordinary one in the same runner.
-    Every pass serves the ordinary session in full, in main's order (its process started, two turns written, read and
-    settled, then its close and its reap), and a second supervised session's launch phase still runs; each pass then
-    raises SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never read,
-    written, signalled or probed."""
+def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup, tmp_path):
+    """R2 (C3-2b-3b: its reads are built now; what refuses is its STOP while its CLI runs): a supervised session is
+    busy with a long turn, and the human closes it at the hub: every pass refuses that close for it alone. Every pass
+    serves the ordinary sibling in full, in main's order (its process started, two turns written, read and settled,
+    then its close and its reap), and a second supervised session's launch phase still runs; each pass then raises
+    SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never failed, signalled
+    or probed."""
     from test_hosted_sessions import P2, P3, msg, send, show, start
     from test_session_host import init, result
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
-    a = start(senv, "a")["session_id"]
+    hold = tmp_path / "hold-a"
+    a = start(senv, f"hold {hold}")["session_id"]
     rsup.chosen.add(a)
     runner.pass_once()                      # (reserved, launched and attached at the end of this pass)
     assert host.sessions[a].supervised
+    runner.pass_once()                      # (its turn written through its view)
+    assert host.sessions[a].in_flight is not None
+    assert senv.human.post(f"/api/hosted-sessions/{a}/close").status_code == 200
     passes = []
 
     def refused_pass():
@@ -710,8 +762,9 @@ def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refus
     rsup.chosen.add(b)
     assert until(lambda: b in host.sessions and host.sessions[b].supervised), "a later launch phase still ran"
     s = host.sessions[a]
-    assert s.writing is None and s.in_flight is None and [m.id for m in s.inbox], "the supervised turn untouched"
+    assert s.in_flight is not None and not s.ended, "the supervised turn is neither failed nor its session ended"
     assert passes and len(passes) < 40
+    hold.write_text("")                     # (its turn ends by itself; the test's cleanup lets its shim go)
 
 
 @pytest.mark.parametrize("how", ["never-runs", "raises"])
@@ -865,3 +918,42 @@ def test_n3_the_passs_self_stop_call_keeps_a_supervised_refusal_for_the_end_of_t
     src = (ROOT / "agent_comms" / "node_sessions.py").read_text()
     assert "self._emit(self._served(lambda: self.host.stop_turns(self._self_stop_detail())))" in src
     assert "self._emit(self.host.stop_turns(" not in src
+
+
+# ---------------------------------------------------------------- C3-2b-3b, Part 0
+
+
+def test_p0e_n2_a_failed_starts_ended_is_reported_in_the_same_pass(rsup, monkeypatch):
+    """N2: the launch raises (a failed start): the attach ends the session as main ends one whose spawn failed, and
+    its `ended` reaches the hub in THAT same pass, through the runner's one handoff (`_emit`) and its reports. (Addendum
+    to C3-2b-3b review round 1, M1) It is handed off AT THE ATTACH: already out of the host's outbox when the sweep and
+    the proof phase begin (either may block on a proof read), not only by the proof phase's later handoff."""
+    from test_hosted_sessions import show, start
+    runner, senv = rsup.runner, rsup.senv
+    sid = start(senv, "a")["session_id"]
+    rsup.chosen.add(sid)
+    monkeypatch.setattr(shimlaunch, "launch", lambda **kw: 1 / 0)
+    at_sweep, real_sweep = [], runner.host.sweep
+    runner.host.sweep = lambda: (at_sweep.append((runner.host.outbox_head(),
+                                                  [e["kind"] for s_, e in runner.pending if s_ == sid])),
+                                 real_sweep())[1]
+    runner.pass_once()
+    assert runner.host.sessions[sid].ended
+    assert at_sweep and at_sweep[0][0] is None and "ended" in at_sweep[0][1], at_sweep
+    assert show(senv, sid)["state"] == "ended", show(senv, sid)["state"]
+
+
+def test_p0e_n4_a_withdrawn_pending_start_is_not_starting_in_the_shutdowns_final_status(rsup):
+    """N4: the shutdown withdraws a start whose launch is blocked in GO; the final status it reports for that session
+    is not "starting" (it has no process, and none will be attached)."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.shutdown()
+    try:
+        assert runner.status[sid][0] != "starting", runner.status[sid]
+        assert runner.host.sessions[sid].state == "idle"
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+        t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors

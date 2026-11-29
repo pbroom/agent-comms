@@ -45,6 +45,19 @@ def test_the_next_prs_rows_exist():
     mine_b = [r for r in NEXT if r[1].startswith("C3-2b-3 ") and "P0." not in r[1]]
     # (21 in B; review round 1: R1 one, R2 two, R3 two; review round 2: R5 one; round 3: S1, S2 two, N1, N3)
     assert len(mine_b) == 32, sorted(r[1] for r in mine_b)
+
+
+def test_c3_2b3b_rows_exist():
+    """(C3-2b-3b) This PR's rows: Part 0 (N2, N4); the view, the proof phase and the three facts are added below them."""
+    names = [r[1] for r in check.ROWS if r[1].startswith("C3-2b-3b ")]
+    assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
+    assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
+    # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6;
+    # review round 3: R7; its addendum: R8 three)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 20, names
+    assert len([n for n in names if n.startswith(("C3-2b-3b N5 ", "C3-2b-3b N6 "))]) == 3, names
+    for key in ("HSF", "NSF", "SCV"):
+        assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
     for key in ("HSV", "NSV", "SLV"):
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 

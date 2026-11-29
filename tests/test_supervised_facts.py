@@ -1,0 +1,1571 @@
+"""Ownership C3-2b-3b: the three facts and the off-lock proof phase, driven only by tests through the session host's
+test-only seam (`SessionHost(supervision=...)`). DESIGN_NOTES "Ownership C3-2b-3b".
+
+A supervised session's `child` is a NARROW VIEW (`SupervisedView`): cached lifecycle facts and the piped I/O; its
+full handle stays on `s.launch`, reached only by the proof phase, off the runner lock (`SessionRunner._launch_phase`:
+targets under the lock, `prove` off it, `apply_proofs` under it again, keyed by session, incarnation and launch). The
+facts are applied in Sol's order: FENCE, SETTLE, THEN RELEASE.
+
+REAL processes and REAL signals (macOS): the shims are this test's own children (through `shimlaunch.launch`); the CLI
+is tests/stand_in_claude.py installed as `claude`. Nothing is signalled but through its own handle (a shim killed by
+its handle's test-only `_kill_shim`). Every wait is bounded; every shim is let go and reaped through its handle in the
+fixtures' `finally` (test_supervised_launch's `Sup.cleanup`)."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("the shim is macOS-only (kqueue, libproc)", allow_module_level=True)
+
+from agent_comms import groupshim, node_groups, session_host, shimchild, shimjournal, shimlaunch   # noqa: E402
+from agent_comms.node_sessions import SessionRunner   # noqa: E402
+from agent_comms.session_host import SessionHost, SupervisedRouteUnfinished, SupervisedView   # noqa: E402
+
+from conftest import PROJECT   # noqa: E402
+from test_supervised_launch import (SID, SIB, WAIT, Sup, blocked_in_go, host_config, hsup,  # noqa
+                                    install_stand_in, rsup, sup, wait_for)
+
+HELD, LIVE, STOPPING = node_groups.Groups.HELD, node_groups.Groups.LIVE, node_groups.Groups.STOPPING
+
+
+class World:
+    """A real SessionHost through the seam, wrapped by a real SessionRunner (no hub: its report queue, `pending`,
+    keeps what it would report). `step()` is one pass as the loop makes it: the host's tick under the runner lock, then
+    the launch phase and the proof phase (`_launch_phase`), off it."""
+
+    def __init__(self, sup: Sup, tmp: Path, gate: str | None = None):
+        self.sup = sup
+        sup.supervision.test_gate = gate
+        self.config = host_config(tmp, install_stand_in(tmp / "bin"))
+        self.host = SessionHost(self.config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+        self.runner = SessionRunner(None, self.config, sup.log_dir, host=self.host)
+        self.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        self.n = 0
+
+    @property
+    def s(self):
+        return self.host.sessions[SID]
+
+    def send(self, text: str) -> str:
+        self.n += 1
+        return self.host.send(SID, text, message_id=str(self.n))
+
+    def step(self, tick: bool = True) -> None:
+        if tick:
+            with self.runner.lock:
+                self.runner._emit(self.host.tick())
+        self.runner._launch_phase()
+
+    def until(self, cond, tick: bool = True, timeout: float = WAIT) -> bool:
+        deadline = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() >= deadline:
+                return False
+            self.step(tick)
+            time.sleep(0.02)
+        return True
+
+    def reported(self, kind: str, n: int | None = None) -> list[dict]:
+        return [e for sid, e in self.runner.pending if sid == SID and e["kind"] == kind
+                and (n is None or e.get("message") == n)]
+
+
+@pytest.fixture
+def world(sup, tmp_path):
+    return World(sup, tmp_path)
+
+
+def attached(w: World):
+    """The first start, through the launch phase: the session's process is its narrow view."""
+    assert w.until(lambda: w.s.launch is not None)
+    assert isinstance(w.s.child, SupervisedView) and w.s.child.pid is None
+    return w.s.launch
+
+
+# ---------------------------------------------------------------- 1, 3: whole lives; final output with the exit
+
+
+def test_1_two_turns_then_an_exit_by_itself_is_released_on_proof_and_the_session_respawns_after(world):
+    """Pin 1: two full turns through a supervised session, then its CLI exits by itself (idle). The exit is applied
+    under the lock: the checkout FENCED at once, the launch kept ATTACHED (no respawn); the release is authorized only
+    then, and made off the lock on the shim's proof (the record removed, then the entry lifted); applying it clears the
+    attachment. The session is preserved and respawns for a later message only after that, through a NEW launch."""
+    w = world
+    order = []
+    real_reserve, real_released, real_apply = w.host._reserve, w.host._released, w.host.apply_observation
+    w.host._reserve = lambda s, argv: (order.append(("reserve", s.launch, s.child)), real_reserve(s, argv))[1]
+    w.host._released = lambda s: (order.append(("released", s.launch)), real_released(s))[1]
+
+    def apply(s, obs, rel, now):
+        got = real_apply(s, obs, rel, now)
+        if s.sup_seen == "exit" and not any(o[0] == "exit" for o in order):
+            order.append(("exit", s.launch, w.host.groups.blocked(s.cwd), s.child.over))
+        return got
+    w.host.apply_observation = apply
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    w.send("two exit-after 0.4")
+    assert w.until(lambda: w.reported("turn_ended", 2))
+    assert [e["ok"] for e in w.reported("turn_ended")] == [True, True]
+    assert w.until(lambda: any(o[0] == "exit" for o in order))
+    w.send("three")                         # (sent once the exit is applied: it waits, the process still attached)
+    assert w.until(lambda: w.s.launch is not None and w.s.launch is not la)
+    kinds = [o[0] for o in order]
+    assert kinds == ["reserve", "exit", "released", "reserve"], order
+    assert order[1][1] is la and order[1][2] and order[1][3], "fenced from the moment the exit is applied"
+    assert order[3][1] is None and order[3][2] is None, "the respawn reserved only after the release was applied"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.handle.shim_poll() == groupshim.EXIT_EMPTY
+    assert la.launch_id not in w.sup.ids(), "the record gone"
+    assert not w.s.ended and len(w.reported("turn_ended")) == 2, "the session preserved; nothing failed"
+    assert w.until(lambda: w.reported("turn_ended", 3)), "it respawned for the later message"
+    assert w.s.launch is not None and w.s.launch is not la and w.reported("turn_ended", 3)[0]["ok"]
+
+
+def test_3_final_output_arriving_with_the_exit_is_delivered(world):
+    """Pin 3: the CLI writes its turn's result and exits at once. The pass's own read is kept away (no tick) until
+    the exit is known on the full handle, so that output is read by the exit's application, through main's final-read
+    path: the turn is settled ONCE, with its native result, never failed as an exit."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    w.send("two exit-after 0")
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    assert w.until(lambda: w.s.in_flight is not None and w.s.in_flight.id == "2")
+    assert wait_for(lambda: (la.handle._pump(), la.handle.leader_code)[1] is not None), "its exit is known"
+    assert w.until(lambda: w.s.sup_settled or w.s.launch is not la, tick=False)
+    ends = w.reported("turn_ended", 2)
+    assert len(ends) == 1 and ends[0]["ok"] and "TWO" in ends[0]["text"], ends
+    assert w.until(lambda: w.s.launch is None)
+
+
+# ---------------------------------------------------------------- 2: a member survives the CLI
+
+
+def test_2_a_cli_that_exits_while_a_member_survives_is_fenced_at_once_settled_once_released_when_it_goes(world,
+                                                                                                         tmp_path):
+    """Pin 2: the CLI ends its turn, leaves a member of its group alive and exits. The turn is settled once (its
+    native result). From the exit's application the checkout is FENCED: a sibling start in that window is refused,
+    nothing spawned. The handle and the record are kept, and the release is KEPT while the member lives; once the
+    member is gone the shim proves the group empty and the release is applied. (Addendum to review round 2, M5) A
+    message sent in that window is neither written nor answered by a respawn: the launch stays attached and the
+    session takes no step until the release is applied; then it respawns, through a new launch, for that message."""
+    w = world
+    go = tmp_path / "member-go"
+    w.send(f"one leave-member {go} exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.sup_seen == "exit")
+    spawned = []
+    assert w.host.groups.start(w.s.cwd, ("run", "sibling"), lambda: spawned.append(1)) == (False, None)
+    assert spawned == [] and w.host.groups.blocked(w.s.cwd)
+    w.send("two")
+    for _ in range(5):
+        w.step()
+    assert w.s.launch is la and la.launch_id in w.sup.ids() and la.handle.shim_poll() is None, "kept: no proof"
+    assert [m.id for m in w.s.inbox] == ["2"] and w.s.writing is None and w.s.in_flight is None, \
+        "the message waits: nothing written while the release is pending"
+    assert w.reported("turn_ended", 2) == [] and w.s.attempt is None, "no respawn, nothing failed"
+    go.write_text("")
+    assert w.until(lambda: w.s.launch is not la)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and ends[0]["ok"], ends
+    assert w.until(lambda: w.reported("turn_ended", 2)), "it respawned for the message once the release was applied"
+    assert w.reported("turn_ended", 2)[0]["ok"] and w.s.launch is not la
+
+
+# ---------------------------------------------------------------- 4: LOST
+
+
+def test_4_the_shim_killed_mid_turn_fails_the_turn_once_and_holds_the_checkout(world, tmp_path):
+    """Pin 4: the shim is killed through its own handle while the turn runs (LOST: the anchor gone without a proof).
+    The turn is failed ONCE with the stated reason; the checkout is HELD; nothing is released, however many passes
+    observe it again (the bookkeeping is apart from the proof)."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.in_flight is not None)
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    for _ in range(5):
+        w.step()
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and not ends[0]["ok"] and ends[0]["detail"] == SessionHost.LOST_DETAIL[:300], ends
+    assert w.host.groups.state(la.token) == HELD and w.host.groups.blocked(w.s.cwd)
+    assert w.s.launch is la and la.launch_id in w.sup.ids() and la.lifecycle != shimlaunch.Launch.RELEASED
+    hold.write_text("")                     # (the orphaned CLI ends its turn by itself; it is no child of this test)
+
+
+def test_4_lost_after_the_turns_native_result_fails_nothing(world):
+    """Pin 4: LOST arriving AFTER the turn's native result: the result stands; nothing is failed; HELD."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and ends[0]["ok"], ends
+    assert w.host.groups.state(la.token) == HELD and la.launch_id in w.sup.ids()
+
+
+# ---------------------------------------------------------------- 5: REFUSED; START_UNKNOWN
+
+
+def test_5_refused_never_started_is_released_and_its_message_waits(sup, tmp_path):
+    """Pin 5: the shim exits 2 before any fork (its boot identity unreadable: test gate `fail-boot`), after GO was
+    written into its pipe (the shim held stopped, through its own handle, until GO went). REFUSED: never started; the
+    message goes back to wait (never failed, never written to a process), and the launch is released on that
+    evidence (the record removed, the entry lifted)."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "fail-boot").write_text("")
+    w = World(sup, tmp_path, gate=str(gate))
+    sup.at["started"] = lambda la: la.handle._kill_shim(signal.SIGSTOP)
+    sup.at["went"] = lambda la: la.handle._kill_shim(signal.SIGCONT)
+    w.send("one")
+    w.step(tick=True)                       # (the reserve, and the launch)
+    la = w.s.launch or (sup.seen[0] if sup.seen else None)
+    assert la is not None and la.outcome == shimlaunch.STARTED, la and la.outcome
+    assert w.until(lambda: w.s.sup_seen == "refused" or w.s.launch is not la, tick=False), \
+        (w.s.launch, w.s.sup_seen, la.handle.shim_poll(), la.handle.events, getattr(w.s.child, "proof", None))
+    assert la.handle.refused()
+    assert w.until(lambda: w.s.launch is not la, tick=False)
+    (gate / "fail-boot").unlink()           # (only now: a respawn may boot)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sup.ids()
+    assert [m.id for m in w.s.inbox] == ["1"] and w.reported("turn_ended") == [], "it waits, as for no start"
+    # (Review round 3, R7) never stranded: the starting message, requeued, is retried by a new start, and answered
+    assert w.until(lambda: w.reported("turn_ended", 1)), "retried by a new start"
+    assert w.reported("turn_ended", 1)[0]["ok"] and w.s.launch is not la
+
+
+def test_5_start_unknown_is_a_run_that_may_have_touched_the_checkout(sup, tmp_path):
+    """Pin 5: the child exits after RELEASE and before its exec (test gate `pause.after-release` with an exit):
+    START_UNKNOWN. It is the EXIT path (fenced, settled, released on the proof), never REFUSED's "never started"."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "pause.after-release").write_text('{"exit": 0}')
+    w = World(sup, tmp_path, gate=str(gate))
+    w.send("one")
+    w.step(tick=True)
+    la = sup.seen[0]
+    assert la.outcome == shimlaunch.STARTED
+    applied = []
+    real = w.host.apply_observation
+    w.host.apply_observation = lambda s, obs, rel, now: (applied.append((s.sup_seen, obs)), real(s, obs, rel, now),
+                                                          applied.append((s.sup_seen, None)))[1]
+    assert w.until(lambda: w.s.launch is not la, tick=False), (la.handle.events, applied)
+    (gate / "pause.after-release").unlink()     # (only now: a respawn may exec)
+    assert la.handle.start_unknown
+    done = [d for d, obs in applied if obs is None and d is not None]
+    assert done and done[0] == "exit", f"the exit path, never REFUSED's: {applied}"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sup.ids()
+
+
+# ---------------------------------------------------------------- 6: stale results
+
+
+def test_6_a_stale_result_is_never_applied(world, monkeypatch):
+    """Pin 6: a result is applied only to its own session, incarnation and launch. The exit observation of the first
+    launch, applied again after the session respawned (a REPLACED launch), and again after the session was closed,
+    forgotten and opened anew (an OLD incarnation), changes nothing."""
+    w = world
+    kept = []
+    real = w.host.apply_proofs
+    w.host.apply_proofs = lambda results: (kept.extend(results), real(results))[1]
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.launch is not la)
+    old = [r for r in kept if r[2] is la and r[3].leader_code is not None]
+    assert old, "an exit observation of the first launch"
+    w.send("two")
+    assert w.until(lambda: w.s.launch is not None)
+    la2 = w.s.launch
+    assert w.until(lambda: w.reported("turn_ended", 2))
+    before = (w.s.launch, w.s.sup_seen, w.s.child.leader_code, w.host.groups.state(la2.token))
+    with w.runner.lock:
+        assert real(old) == []
+    assert (w.s.launch, w.s.sup_seen, w.s.child.leader_code, w.host.groups.state(la2.token)) == before
+    la2.handle.close_commands()             # (its CLI stopped through the shim's own EOF route: the test's cleanup)
+    assert w.until(lambda: w.s.launch is None)
+    w.host.close(SID)
+    w.host.forget(SID)
+    w.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    with w.runner.lock:
+        assert real(old) == [] and real([r for r in kept if r[2] is la2]) == []
+    assert w.s.child is None and w.s.launch is None and w.s.sup_seen is None and not w.s.sup_settled
+
+
+# ---------------------------------------------------------------- 7: a blocked proof read delays no sibling's KILL
+
+
+def test_7_a_blocked_proof_read_never_delays_a_siblings_due_kill(rsup, monkeypatch, tmp_path):
+    """Pin 7: the proof phase's marker read is made to block (on the loop thread, off the runner lock). Meanwhile an
+    ordinary sibling's grace runs out: the deadline watchdog takes the runner lock and sends its KILL in under a
+    second, and its turn's result, written meanwhile, is settled natively by the next pass once the read is let go
+    (nothing about it is failed or changed by the wait). Stated limit: the loop's own next pass waits for the read.
+    (Review round 1, decision 1) A marker is read only for a launch whose shim's end is applied (none can be proved
+    while it runs), so the read blocked here is that of a launch whose CLI exited and whose shim is gone."""
+    from test_hosted_sessions import P2, msg, start
+    from test_session_host import init, result
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    sib = start(senv, "sibling", project=P2)["session_id"]
+    a = start(senv, f"one exit-on {tmp_path / 'quit'}")["session_id"]
+    rsup.chosen.add(a)
+    runner.pass_once()
+    runner.pass_once()
+    [child] = rsup.spawner.children
+    assert host.sessions[a].supervised and host.sessions[sib].in_flight is not None
+    la = host.sessions[a].launch
+    (tmp_path / "quit").write_text("")
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its shim is gone"
+    gate, inside = threading.Event(), threading.Event()
+    real = shimchild.read_marker
+    loop = []
+
+    def read_marker(*args, **kw):
+        if threading.current_thread() is loop[0]:
+            inside.set()
+            assert gate.wait(WAIT)
+        return real(*args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    errors = []
+    t = threading.Thread(target=lambda: _run(runner.pass_once, errors), daemon=True)
+    loop.append(t)
+    t.start()
+    try:
+        assert inside.wait(WAIT), "the proof read is blocked, on the loop thread"
+        child.exits_on_terminate = False
+        child.emit(init(sib), result(sib, text="SIBLING"))      # (its result, written while the loop is blocked)
+        with runner.lock:                   # (taken at once: the loop thread holds no lock while it reads)
+            runner.host._stop(host.sessions[sib], runner.clock())
+        stopped = host.sessions[sib].stopping_since
+        assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert t.is_alive(), "the read was still blocked when the KILL went"
+    finally:
+        gate.set()
+        t.join(WAIT)
+    assert errors == [], errors
+    monkeypatch.undo()
+
+
+def _run(fn, errors):
+    try:
+        fn()
+    except BaseException as e:      # (reported by the test)
+        errors.append(e)
+
+
+# ---------------------------------------------------------------- 8: nothing under the runner lock; no numbers
+
+
+class OwnedLock:
+    """The runner lock, instrumented: the same native lock, with its owner recorded."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.owner = None
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if got:
+            self.owner = threading.get_ident()
+        return got
+
+    def release(self):
+        self.owner = None
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def mine(self) -> bool:
+        return self.owner == threading.get_ident()
+
+
+def test_8_no_marker_read_waitpid_or_journal_sync_under_the_runner_lock_and_no_number_on_any_thread(world, monkeypatch,
+                                                                                                   tmp_path):
+    """Pin 8 (A's pin): across a supervised session's whole life (the reserve, the launch, two turns, its exit, the
+    release on proof), nothing reached while the runner lock is held by the calling thread reads a marker, waits on
+    the shim's status (`waitpid`), syncs the journal, or takes a launch's own lock (held across those, by `release`).
+    And no thread signals or probes a number of the supervised process (`os.kill`, `os.killpg`, the group listing),
+    and its token is never asked `may_signal` nor vetoed."""
+    w = world
+    lock = OwnedLock()
+    w.runner.lock = lock
+    under, numbers = [], []
+
+    def watch(name, real):
+        def inner(*args, **kw):
+            if lock.mine():
+                under.append((name, [f"{os.path.basename(f.filename)}:{f.lineno}"
+                                     for f in traceback.extract_stack(limit=8)[:-1]]))
+            return real(*args, **kw)
+        return inner
+    monkeypatch.setattr(shimchild, "read_marker", watch("read_marker", shimchild.read_marker))
+    monkeypatch.setattr(shimchild.ShimChild, "_observe", watch("waitpid", shimchild.ShimChild._observe))
+    monkeypatch.setattr(shimjournal, "_sync_dir", watch("journal sync", shimjournal._sync_dir))
+    monkeypatch.setattr(shimjournal, "_fullsync", watch("journal fullsync", shimjournal._fullsync))
+    real_release = shimlaunch.release
+    monkeypatch.setattr(shimlaunch, "release", watch("release (a launch's own lock)", real_release))
+    real_kill, real_killpg = os.kill, os.killpg
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (numbers.append(("kill", pid, sig)), real_kill(pid, sig))[1])
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (numbers.append(("killpg", pid, sig)),
+                                                        real_killpg(pid, sig))[1])
+    monkeypatch.setattr(node_groups, "group_members", lambda pgid: numbers.append(("members", pgid)) or None)
+    tokens = []
+    real_may, real_veto = w.host.groups.may_signal, w.host.groups.veto
+    w.host.groups.may_signal = lambda token: (tokens.append(("may", token)), real_may(token))[1]
+    w.host.groups.veto = lambda token: (tokens.append(("veto", token)), real_veto(token))[1]
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    w.send("two exit-after 0.2")
+    assert w.until(lambda: w.s.launch is None)
+    monkeypatch.undo()
+    assert under == [], f"reached under the runner lock: {under}"
+    ours = {n for n in (la.handle.pid, la.record.shim_pid, la.handle.cli_pid) if n is not None}
+    ours |= {-n for n in ours}
+    assert [c for c in numbers if c[1] in ours] == [], numbers
+    assert [c for c in tokens if c[1] == la.token] == [], tokens
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+
+
+# ---------------------------------------------------------------- D: still failing closed while its CLI runs
+
+
+def test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_settles_and_is_killed_on_time(
+        rsup, tmp_path):
+    """D, and N3 for real: a supervised session is BUSY; the node goes past its self-stop deadline. The pass's
+    self-stop (`stop_turns`, through `_served`) fails and stops the ordinary sibling's turn, refuses the supervised one
+    (its turn neither failed nor its process signalled) and keeps the refusal for the end of the pass, which raises it
+    once; the deadline watchdog then sends the sibling its due KILL on time, its own refusal for the supervised
+    session said after the sibling was served."""
+    from test_hosted_sessions import P2, start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sib = start(senv, "sibling", project=P2)["session_id"]
+    a = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(a)
+    runner.pass_once()
+    runner.pass_once()
+    [child] = rsup.spawner.children
+    child.exits_on_terminate = False
+    sa, ss = host.sessions[a], host.sessions[sib]
+    assert sa.supervised and sa.in_flight is not None and ss.in_flight is not None
+    real = runner._silent
+    runner._silent = lambda now=None: True
+    try:
+        with pytest.raises(SupervisedRouteUnfinished) as e:
+            runner.pass_once()
+        assert a in str(e.value)
+        assert ss.in_flight is None and child.terminated == 1, "the sibling's turn failed and its process stopped"
+        assert sa.in_flight is not None and not sa.ended, "the supervised turn neither failed nor stopped"
+        stopped = ss.stopping_since
+        assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()          # (its stop_turns refuses the supervised one, after the sibling: logged)
+        assert child.killed == 1 and time.monotonic() - began < 1.0
+    finally:
+        runner._silent = real
+        hold.write_text("")
+
+
+def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_path):
+    """D, at the host's own pass: an idle supervised session's binding changes, so its next message would need its
+    process restarted (a stop of a running CLI: C3-2b-4's). That route refuses for it ALONE, inside its pass; the
+    ordinary sibling after it in the same pass still gets its turn written; the pass raises once, at its end, naming
+    the supervised session; nothing of the supervised one changed."""
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SID
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT)
+    host.send(SID, "first", message_id="1")
+    host.tick()
+    runner._launch_phase()
+    s = host.sessions[SID]
+    assert s.supervised
+    host.tick()
+    assert wait_for(lambda: (host.tick(), runner._launch_phase(), s.in_flight is None)[2]), "its first turn ended"
+    s.bind = "3" * 64                       # (a re-grant: its process now runs with a binding it no longer has)
+    host.send(SID, "second", message_id="2")
+    host.send(SIB, "hello", message_id="1")
+    with pytest.raises(SupervisedRouteUnfinished) as e:
+        host.tick()
+    assert SID in str(e.value) and SIB not in str(e.value)
+    [child] = spawner.children
+    assert child.turns() == ["hello"], "the sibling after it was served in the same pass"
+    assert [m.id for m in s.inbox] == ["2"] and s.stopping_since is None and s.launch is not None
+
+
+# ---------------------------------------------------------------- 9: production cannot select it
+
+
+def open_fds() -> int:
+    """The process's open descriptors, after a collection (what an unreachable object would have closed is closed)."""
+    import gc
+    gc.collect()
+    return len(os.listdir("/dev/fd"))
+
+
+def _life(w, text="two exit-after 0.2"):
+    """One whole supervised life through the seam: start, two turns, the exit, the release on proof."""
+    n = w.n
+    w.send("one")
+    la = attached(w) if w.s.launch is None else w.s.launch
+    assert w.until(lambda: w.reported("turn_ended", n + 1))
+    w.send(text)
+    assert w.until(lambda: w.reported("turn_ended", n + 2))
+    assert w.until(lambda: w.s.launch is None)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+    return la
+
+
+def test_fds_i_a_whole_supervised_life_leaves_no_descriptor_open(world):
+    """(Review round 4) A whole supervised life through the seam (start, two turns, exit, release on proof) leaves
+    no descriptor open in the node: the count after a second life equals the count after the first."""
+    w = world
+    _life(w)
+    first = open_fds()
+    _life(w)
+    second = open_fds()
+    assert second == first, (first, second)
+
+
+def test_fds_ii_a_refused_start_leaves_no_descriptor_open(sup, tmp_path):
+    """(Review round 4) A refused start (the shim exits 2 before any fork), released on that evidence, leaves no
+    descriptor open: the count after a second refused start equals the count after the first."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    w = World(sup, tmp_path, gate=str(gate))
+    _life(w)
+    counts = []
+    for n in range(2):
+        (gate / "fail-boot").write_text("")
+        sup.at["started"] = lambda la: la.handle._kill_shim(signal.SIGSTOP)
+        sup.at["went"] = lambda la: la.handle._kill_shim(signal.SIGCONT)
+        w.send(f"refused {n}")
+        w.step(tick=True)
+        la = w.s.launch
+        assert la is not None and w.until(lambda: w.s.launch is not la, tick=False)
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.handle.refused()
+        (gate / "fail-boot").unlink()
+        sup.at.clear()
+        assert w.until(lambda: not w.s.inbox and w.s.in_flight is None), "the message retried and answered"
+        assert w.until(lambda: (w.s.launch is not None) and w.s.child is not None)
+        _settle_idle(w)
+        counts.append(open_fds())
+    assert counts[1] == counts[0], counts
+
+
+def _settle_idle(w):
+    """End the session's current process the ordinary way (it exits by itself, released on proof), so a count is taken
+    with no process attached."""
+    w.send("bye exit-after 0.2")
+    assert w.until(lambda: w.s.launch is None)
+
+
+def test_fds_iii_a_start_withdrawn_after_go_and_swept_leaves_no_descriptor_open(hsup):
+    """(Review round 4) A start withdrawn after GO went, given up and released by the sweep on its proof, leaves no
+    descriptor open: the count after a second such start equals the count after the first."""
+    host = hsup.host
+    counts = []
+    for n in range(2):
+        host.send(SID, f"go {n}", message_id=str(10 + n))
+        host.tick()
+        hsup.at["went"] = lambda la: host.close(SID)
+        [a] = host.reserved_attempts()
+        host.run_attempt(a)
+        give_up = host.attach_attempts()
+        host.give_up(give_up)
+        la = a.launch
+        assert give_up == [la] and la.lifecycle == shimlaunch.Launch.ABANDONED
+        assert wait_for(lambda: la.handle.shim_poll() is not None)
+        assert wait_for(lambda: (host.sweep(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), "the host's sweep"
+        hsup.at.clear()
+        host.forget(SID)
+        host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        counts.append(open_fds())      # (the test still holds `a` and `la`: the product must close them itself)
+    assert counts[1] == counts[0], counts
+
+
+def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
+    """(Review round 4) A LOST launch, settled (HELD for a person), keeps its handle attached, so its descriptors stay
+    open: exactly FOUR per launch (DESIGN_NOTES): the command pipe's write end, the CLI's stdin and stdout pipe ends
+    (the view's I/O), and the session's transcript. The event pipe is closed (drained to its EOF); the marker, the
+    journal and the logs hold none open. Passes after it open nothing more."""
+    w = world
+    _life(w)
+    before = open_fds()
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", w.n))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    held = open_fds()
+    for _ in range(4):
+        w.step()
+    assert open_fds() == held, "nothing more opened by later passes"
+    assert held - before == 4, (before, held)
+    assert la.handle._evt is None and la.handle._cmd is not None and w.s.transcript_fd is not None
+    assert w.s.child._io is la.handle.piped_io
+
+
+def test_9_the_view_is_reachable_only_through_the_seam():
+    """Pin 9 (beside test_supervised_launch's static pins, kept): nothing under agent_comms/ constructs the view but
+    the session host's attach, and nothing passes the seam."""
+    import ast
+    root = Path(__file__).resolve().parents[1] / "agent_comms"
+    made = []
+    for path in sorted(root.rglob("*.py")):
+        for n in ast.walk(ast.parse(path.read_text())):
+            if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "SupervisedView":
+                made.append(path.name)
+            if isinstance(n, ast.Call) and any(k.arg == "supervision" for k in n.keywords):
+                made.append(("supervision=", path.name))
+    assert made == ["session_host.py"], made
+
+
+# ---------------------------------------------------------------- review round 1
+
+
+def releases_spy(monkeypatch, w: World, la_of=lambda: None):
+    """Every `shimlaunch.release` the proof phase makes: (the launch, the turn reports seen then, a mark set by the
+    test), in order."""
+    calls, mark = [], {"after": None}
+    real = shimlaunch.release
+
+    def release(groups, journal, owners, la, *a, **k):
+        calls.append((la, len(w.reported("turn_ended")), mark["after"]))
+        return real(groups, journal, owners, la, *a, **k)
+    monkeypatch.setattr(shimlaunch, "release", release)
+    return calls, mark
+
+
+def once(fn, snapshot=None):
+    """`fn` made to raise ONCE (an injected fault), then itself. `snapshot()`, if given, is taken AT the fault (what
+    the session, the registry and the journal say then), into `state["at"]`."""
+    state = {"n": 0, "at": None}
+
+    def inner(*a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            if snapshot is not None:
+                state["at"] = snapshot()
+            raise RuntimeError("injected: the bookkeeping step raised once")
+        return fn(*a, **k)
+    inner.state = state
+    return inner
+
+
+def step_ignoring(w: World) -> None:
+    try:
+        w.step()
+    except RuntimeError:
+        pass
+
+
+@pytest.mark.parametrize("where", ["final-read", "settle"])
+def test_r1_an_exits_bookkeeping_that_raises_keeps_the_fence_and_is_finished_once_before_any_release(world,
+                                                                                                    monkeypatch,
+                                                                                                    where):
+    """R1: the CLI exits mid-turn (code 3, before its turn's result). The exit is applied: FENCED at once. Its
+    bookkeeping is made to raise once (the final read, or the turn's settlement). At that fault the checkout is fenced,
+    the record there, no release attempted, the turn not settled; after it the fence is kept. A later apply finishes
+    ONLY the unfinished work: the turn is settled exactly once; only then is the release authorized, and made on the
+    proof. (Addendum to review round 2, M4) The shim's end is reaped (through its handle) BEFORE the first observation,
+    so the exit and the shim's end are applied together and the proof is there to be read from that same pass on:
+    only the unfinished bookkeeping keeps the release back, whatever the timing."""
+    w = world
+    w.send("crash")
+    la = attached(w)
+    calls, _ = releases_spy(monkeypatch, w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its CLI and its shim are gone"
+    assert w.s.sup_seen is None
+    reads = []
+    real_reads = w.host._final_reads
+    w.host._final_reads = lambda s, now, out: (reads.append(1), real_reads(s, now, out))[1]
+    name = "_final_reads" if where == "final-read" else "_went_by_itself"
+    hurt = once(getattr(w.host, name), lambda: (w.host.groups.state(la.token), w.host.groups.blocked(w.s.cwd),
+                                                la.launch_id in w.sup.ids(), list(calls),
+                                                len(w.reported("turn_ended", 1)), w.s.sup_settled))
+    setattr(w.host, name, hurt)
+    assert wait_for(lambda: (step_ignoring(w), hurt.state["n"] >= 1)[1]), "the exit's bookkeeping was reached"
+    assert hurt.state["at"] == (STOPPING, True, True, [], 0, False), hurt.state["at"]
+    assert w.host.groups.blocked(w.s.cwd) or w.s.launch is not la, "the fence kept after the fault"
+    assert w.until(lambda: w.s.launch is not la)
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and not ends[0]["ok"] and "code 3" in ends[0]["detail"], ends
+    assert calls and all(seen == 1 for _, seen, _ in calls), "every release came after the turn was settled once"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
+    if where == "settle":
+        assert len(reads) == 1, "the final reads were made once: a later pass finished only the settlement"
+
+
+def test_r1_lost_bookkeeping_that_raises_keeps_the_checkout_held_and_fails_the_turn_once_next_pass(world,
+                                                                                                  monkeypatch,
+                                                                                                  tmp_path):
+    """R1, LOST: the shim is killed through its handle mid-turn; the loss is applied (HELD at once) and its
+    bookkeeping raises once before the turn is failed. HELD stays; the next pass fails the turn ONCE with the stated
+    reason; nothing is ever released."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    calls, _ = releases_spy(monkeypatch, w)
+    assert w.until(lambda: w.s.in_flight is not None)
+    hurt = once(w.host._final_reads, lambda: (w.host.groups.state(la.token), len(w.reported("turn_ended", 1))))
+    w.host._final_reads = hurt
+    la.handle._kill_shim()
+    assert wait_for(lambda: (step_ignoring(w), hurt.state["n"] >= 1)[1])
+    assert hurt.state["at"] == (HELD, 0), hurt.state["at"]
+    assert w.host.groups.state(la.token) == HELD
+    for _ in range(4):
+        step_ignoring(w)
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and ends[0]["detail"] == SessionHost.LOST_DETAIL[:300], ends
+    assert w.host.groups.state(la.token) == HELD and calls == [] and la.launch_id in w.sup.ids()
+    hold.write_text("")
+
+
+def test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_same_apply(sup, tmp_path):
+    """R1, across sessions: two supervised sessions (A first, B after it, each in its own checkout) both exit mid-turn
+    before one proof pass observes them. A's settlement raises once. In that SAME apply, B's exit is still fenced and
+    settled (one session's fault skips no other); A's fence is kept, and a later pass settles A once and releases it."""
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, "crash", message_id="1")
+    host.send(SIB, "crash", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def tick_only():
+        with runner.lock:
+            runner._emit(host.tick())
+
+    def step():
+        tick_only()
+        try:
+            runner._launch_phase()
+        except RuntimeError:
+            pass
+    assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None)[1]), "both started"
+    la_a, la_b = a.launch, b.launch
+    assert wait_for(lambda: (tick_only(), la_a.handle._pump(), la_b.handle._pump(),
+                             la_a.handle.leader_code is not None and la_b.handle.leader_code is not None)[-1]), \
+        "both CLIs exited, neither yet applied"
+    assert a.sup_seen is None and b.sup_seen is None
+    fault = {"n": 0}
+    real_went = host._went_by_itself
+
+    def went(s, *args):
+        if s is a and fault["n"] == 0:
+            fault["n"] = 1
+            raise RuntimeError("injected: A's settlement raised once")
+        return real_went(s, *args)
+    host._went_by_itself = went
+    at, real_apply = [], host.apply_proofs
+
+    def apply(results):
+        before = fault["n"]
+        try:
+            return real_apply(results)
+        finally:
+            if fault["n"] > before:         # (the apply in which A's fault happened)
+                at.append((host.groups.state(la_a.token), a.sup_settled, host.groups.state(la_b.token),
+                           b.sup_seen, b.sup_settled))
+    host.apply_proofs = apply
+    assert wait_for(lambda: (step(), fault["n"] == 1)[1]), "A's settlement was reached"
+    assert at == [(STOPPING, False, STOPPING, "exit", True)], at
+    assert wait_for(lambda: (step(), a.launch is not la_a and b.launch is not la_b)[1]), "both released on proof"
+    for sid in (SID, SIB):
+        ends = [e for s_, e in runner.pending if s_ == sid and e["kind"] == "turn_ended" and e.get("message") == 1]
+        assert len(ends) == 1 and not ends[0]["ok"] and "code 3" in ends[0]["detail"], (sid, ends)
+    assert la_a.lifecycle == la_b.lifecycle == shimlaunch.Launch.RELEASED
+
+
+def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(sup, tmp_path, monkeypatch):
+    """R2: two supervised sessions (A, B, each in its own checkout) and an ordinary sibling. A's CLI ends its turn and
+    exits while a member of its group survives; B's marker read is made to block. The proof phase observes every
+    launch WITHOUT blocking first (events, the shim's status), and applies and FENCES every terminal observation
+    under the runner lock before any marker read: so while B's read is blocked, a start in A's checkout is REFUSED,
+    and the watchdog still sends the sibling its due KILL in under a second. (Decision 1: a marker is read only for a
+    launch whose shim's end is applied, so B's blocked read is that of B's ended launch.)"""
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
+    other.mkdir()
+    third.mkdir()
+    OTHER = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    go, quit_b = tmp_path / "member-go", tmp_path / "b-quit"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.open(OTHER, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SIB, f"b exit-on {quit_b}", message_id="1")
+    host.send(OTHER, "sibling", message_id="1")
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    assert wait_for(lambda: (step(), host.sessions[SIB].launch is not None and host.sessions[SIB].in_flight is None)[1])
+    host.send(SID, f"one leave-member {go} exit-after 0.2", message_id="1")
+    assert wait_for(lambda: (step(), host.sessions[SID].launch is not None)[1])
+    a, b = host.sessions[SID], host.sessions[SIB]
+    la_a, la_b = a.launch, b.launch
+
+    def tick_only():                        # (the pass's locked section alone: no proof phase observes A yet)
+        with runner.lock:
+            runner._emit(host.tick())
+    assert wait_for(lambda: (tick_only(), a.in_flight is None and a.writing is None and not a.inbox)[1]), \
+        "A's turn written and answered"
+    assert wait_for(lambda: (la_a.handle._pump(), la_a.handle.leader_code is not None)[1]), "A's CLI exited"
+    assert host.groups.state(la_a.token) == LIVE and not host.groups.blocked(a.cwd), "not yet applied"
+    quit_b.write_text("")
+    assert wait_for(lambda: la_b.handle._pump() and la_b.handle._observe() is not None), "B's shim is gone"
+    [child] = spawner.children
+    child.exits_on_terminate = False
+    gate, inside = threading.Event(), threading.Event()
+    real = shimchild.read_marker
+
+    def read_marker(path, *args, **kw):
+        if path == la_b.handle.marker:
+            inside.set()
+            assert gate.wait(WAIT)
+        return real(path, *args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    errors = []
+    t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
+    t.start()
+    try:
+        assert inside.wait(WAIT), "B's proof read is blocked"
+        spawned = []
+        assert host.groups.start(a.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
+            "A's checkout is fenced while B's read is blocked"
+        assert host.groups.state(la_a.token) == STOPPING
+        with runner.lock:
+            host._stop(host.sessions[OTHER], runner.clock())
+        stopped = host.sessions[OTHER].stopping_since
+        assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert t.is_alive()
+    finally:
+        gate.set()
+        t.join(WAIT)
+        go.write_text("")
+    assert errors == [], errors
+
+
+@pytest.fixture(params=["low-fds", "high-fds"])
+def fds(request):
+    """(Review round 4) "high-fds": about 1100 descriptors held for the whole test, so every descriptor it opens (the
+    shims' pipes among them) is numbered above FD_SETSIZE (1024), as in a whole-suite run whose earlier tests left
+    that many open. Nothing the test waits on may depend on a descriptor's number (`select.select` refuses one past
+    FD_SETSIZE: `poll` does not)."""
+    held = []
+    if request.param == "high-fds":
+        r, w = os.pipe()
+        held = [r, w]
+        while held[-1] < 1100:
+            held.append(os.dup(w))
+    try:
+        yield request.param
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next_targets_proof_read(sup, tmp_path,
+                                                                                                   monkeypatch, fds):
+    """R2's invariant, decision 1: no terminal observation made by ANY step is followed by a potentially blocking call
+    before it is applied and fenced under the runner lock. Targets in order A, then B. B's CLI has exited (its shim
+    gone); A's runs on. A's CLI exits, leaving a member of its group alive, AFTER the first sub-phase observed A still
+    running: the second sub-phase's own observation of A is what sees it. B's proof read (its marker) is made to block.
+    While it blocks, A is fenced (a start in A's checkout is refused) and the watchdog sends an ordinary sibling its
+    due KILL in under a second. (Review round 4) Run with the shims' descriptors numbered low and above FD_SETSIZE."""
+    import select
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
+    other.mkdir()
+    third.mkdir()
+    OTHER = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    go, quit_a = tmp_path / "member-go", tmp_path / "a-quit"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.open(OTHER, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SIB, "b", message_id="1")
+    host.send(OTHER, "sibling", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def tick_only():                        # (the pass's locked section alone: no proof phase observes anything)
+        with runner.lock:
+            runner._emit(host.tick())
+    assert wait_for(lambda: (step(), b.launch is not None and b.in_flight is None)[1])
+    host.send(SID, f"one leave-member {go} exit-on {quit_a}", message_id="1")
+    assert wait_for(lambda: (step(), a.launch is not None)[1])
+    la_a, la_b = a.launch, b.launch
+    assert wait_for(lambda: (tick_only(), a.in_flight is None and a.writing is None and not a.inbox)[1]), \
+        "A's turn written and answered"
+    host.send(SIB, "two exit-after 0", message_id="2")
+    assert wait_for(lambda: (tick_only(), b.in_flight is None and b.writing is None and not b.inbox)[1]), \
+        "B's second turn answered"
+    assert wait_for(lambda: la_b.handle._pump() and la_b.handle._observe() is not None), "B's shim is gone"
+    assert a.sup_seen is None and b.sup_seen is None and host.groups.state(la_a.token) == LIVE
+    [child] = spawner.children
+    child.exits_on_terminate = False
+    seen_first, real_observe_targets, sub1 = [], host.observe_targets, []
+
+    def observe_targets(targets):
+        got = real_observe_targets(targets)
+        sub1.append([(("A" if r[2] is la_a else "B" if r[2] is la_b else "?"), r[3]) for r in got])
+        if not seen_first:                  # (the first sub-phase of the pass under test: A still running)
+            seen_first.extend(r[3].leader_code for r in got if r[2] is la_a)
+            quit_a.write_text("")
+            ready = select.poll()           # (poll, not select: a descriptor past FD_SETSIZE is waited on all the same)
+            ready.register(la_a.handle._evt, select.POLLIN)
+            assert ready.poll(WAIT * 1000), "A's exit event is there (not read)"
+        return got
+    host.observe_targets = observe_targets
+    proved, full, real_prove, real_observe = [], [], host.prove, session_host.observe
+
+    def prove(targets):
+        got = real_prove(targets)
+        proved.append([(("A" if t[2] is la_a else "B" if t[2] is la_b else "?"), t[3], t[4]) for t in targets]
+                      + [("->", ("A" if r[2] is la_a else "B" if r[2] is la_b else "?"), r[3], r[4]) for r in got])
+        return got
+    host.prove = prove
+
+    def observe(launch):
+        full.append("A" if launch is la_a else "B" if launch is la_b else "?")
+        return real_observe(launch)
+    monkeypatch.setattr(session_host, "observe", observe)
+    gate, inside = threading.Event(), threading.Event()
+    real = shimchild.read_marker
+
+    def read_marker(path, *args, **kw):
+        if path == la_b.handle.marker:
+            inside.set()
+            assert gate.wait(WAIT)
+        return real(path, *args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    errors = []
+
+    def why():
+        """What the pass under test did, when B's proof read was not reached."""
+        return {"errors": [repr(e) for e in errors], "thread alive": t.is_alive(), "first sub-phase": sub1,
+                "prove calls (targets, then results)": proved, "full observations (marker path)": full,
+                "A": (a.sup_seen, a.sup_read, a.sup_settled, a.child and (a.child.leader_code, a.child.shim_status,
+                                                                         a.child.proof)),
+                "B": (b.sup_seen, b.sup_read, b.sup_settled, b.child and (b.child.leader_code, b.child.shim_status,
+                                                                         b.child.proof), b.launch is la_b),
+                "registry": (host.groups.state(la_a.token), host.groups.state(la_b.token)),
+                "B handle": (la_b.handle._status, la_b.handle._evt is None, la_b.handle.leader_code),
+                "read_marker patched": shimchild.read_marker is read_marker}
+    t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
+    t.start()
+    try:
+        assert inside.wait(WAIT), ("B's proof read is blocked", why())
+        assert seen_first == [None], "the first sub-phase saw A still running"
+        spawned = []
+        assert host.groups.start(a.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
+            "A's checkout is fenced while B's read is blocked"
+        assert host.groups.state(la_a.token) == STOPPING
+        with runner.lock:
+            host._stop(host.sessions[OTHER], runner.clock())
+        stopped = host.sessions[OTHER].stopping_since
+        assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert t.is_alive()
+    finally:
+        gate.set()
+        t.join(WAIT)
+        go.write_text("")
+        quit_a.write_text("")
+    assert errors == [], errors
+
+
+def test_r2_a_marker_is_read_only_once_the_shims_end_is_applied_and_fenced(world, monkeypatch):
+    """R2's invariant, decision 1, the other half: a proof read (the marker) is never the step after an unapplied
+    fact. While the shim runs, its marker is never read (nothing can be proved while it runs). The shim is then killed
+    through its handle INSIDE the second sub-phase, after the targets were taken: the observation that first sees its
+    end is applied (fenced: STOPPING) before the marker is read; the read that follows classifies it LOST (HELD)."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    reads, real = [], shimchild.read_marker
+
+    def read_marker(path, *args, **kw):
+        if path == la.handle.marker:
+            reads.append((w.s.child.shim_status, w.host.groups.state(la.token)))
+        return real(path, *args, **kw)
+    monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    for _ in range(4):
+        w.step()
+    assert reads == [], "no marker read while the shim runs"
+    killed, real_prove = [], w.host.prove
+
+    def prove(targets):
+        if not killed and any(t[2] is la for t in targets):
+            la.handle._kill_shim()
+            assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+            killed.append(1)                # (the targets taken with its end unseen; the proof read not yet made)
+        return real_prove(targets)
+    w.host.prove = prove
+    assert w.until(lambda: w.host.groups.state(la.token) == HELD)
+    assert killed and reads, reads
+    assert all(status is not None and state != LIVE for status, state in reads), \
+        f"every marker read came after the shim's end was applied and fenced: {reads}"
+
+
+def test_r3_an_exit_then_lost_holds_the_checkout_and_leaves_the_settled_turn_alone(world, monkeypatch, tmp_path,
+                                                                                  caplog):
+    """R3, and the settlement guard: the CLI ends its turn (its native result) and exits while a member of its group
+    survives (STOPPING; the turn settled; the release authorized but KEPT, no proof). Then the shim is killed through
+    its handle. The ownership transition is applied on its own: the checkout becomes HELD, the loss is said once (facts
+    only), no release is attempted from then on (the proof no longer supports it), and the settled turn is not
+    touched: its result delivered once, the bookkeeping made exactly once."""
+    from agent_comms import hostlog
+    import logging
+    w = world
+    go = tmp_path / "member-go"
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    reads, settles = [], []
+    real_reads, real_settle = w.host._final_reads, w.host._settle
+    w.host._final_reads = lambda s, now, out: (reads.append(s.launch), real_reads(s, now, out))[1]
+    w.host._settle = lambda s, now: (settles.append(s.launch), real_settle(s, now))[1]
+    calls, mark = releases_spy(monkeypatch, w)
+    w.send(f"one leave-member {go} exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.child is not None and w.s.child.over and w.reported("turn_ended", 1))
+    assert w.host.groups.state(la.token) == STOPPING
+    for _ in range(2):
+        w.step()
+    la.handle._kill_shim()
+    assert w.until(lambda: w.host.groups.state(la.token) == HELD)
+    mark["after"] = "held"                  # (the loss applied: from here the proof no longer supports a release)
+    for _ in range(4):
+        w.step()
+    hostlog.flush(10)
+    try:
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["ok"], ends
+        assert [c for c in calls if c[2] == "held"] == [], "no release attempted once the loss is applied"
+        assert reads.count(la) == 1 and settles.count(la) == 1, "the turn's bookkeeping made exactly once"
+        lost = [r for r in caplog.records if SID in r.getMessage() and "was lost" in r.getMessage()]
+        assert len(lost) == 1, [r.getMessage() for r in caplog.records]
+        assert w.host.groups.state(la.token) == HELD and la.launch_id in w.sup.ids()
+        assert la.lifecycle != shimlaunch.Launch.RELEASED
+    finally:
+        go.write_text("")
+
+
+def test_r3_a_loss_first_seen_by_the_proof_read_is_never_released_on_its_old_authorization(world, monkeypatch,
+                                                                                            tmp_path):
+    """R3, the authorization withdrawn at the proof read itself: the CLI ends its turn and exits while a member of its
+    group survives (STOPPING; settled; the release AUTHORIZED, kept for want of a proof). The shim is killed through its
+    handle INSIDE the proof phase's second sub-phase: after the targets were taken (authorized) and before the proof
+    read. That read sees LOST: no release is attempted on the authorization taken before it; the loss is applied
+    (HELD), and the settled turn is untouched."""
+    w = world
+    go = tmp_path / "member-go"
+    calls, mark = releases_spy(monkeypatch, w)
+    w.send(f"one leave-member {go} exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.child is not None and w.s.child.over and w.s.sup_settled)
+    assert w.host.groups.state(la.token) == STOPPING
+    real_prove = w.host.prove
+
+    def prove(targets):
+        if mark["after"] is None and any(t[2] is la and t[3] for t in targets):
+            la.handle._kill_shim()
+            assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+            mark["after"] = "killed"        # (the targets taken authorized; the proof read not yet made)
+        return real_prove(targets)
+    w.host.prove = prove
+    try:
+        assert w.until(lambda: w.host.groups.state(la.token) == HELD)
+        for _ in range(3):
+            w.step()
+        assert mark["after"] == "killed"
+        assert [c for c in calls if c[2] == "killed"] == [], "no release on an authorization the proof no longer supports"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["ok"], ends
+        assert w.s.sup_seen == "lost" and la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in w.sup.ids()
+    finally:
+        go.write_text("")
+
+
+def test_d_a_session_whose_cli_is_over_is_closed_without_a_stop(world, tmp_path):
+    """D, its boundary: once the supervised CLI is over (its exit applied, its release not yet), closing the session
+    needs no stop: it ends (no refusal), and its release comes by proof alone, after which the session has no process."""
+    w = world
+    go = tmp_path / "member-go"
+    w.send(f"one leave-member {go} exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.child is not None and w.s.child.over)
+    w.host.close(SID)
+    assert w.s.ended and w.s.launch is la, "ended; the launch kept until its proof"
+    go.write_text("")
+    assert w.until(lambda: w.s.launch is None)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+
+
+# ---------------------------------------------------------------- review round 2
+
+
+@pytest.mark.parametrize("by", ["final-reads", "pass-read"])
+def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_once_and_releases_only_after(
+        world, monkeypatch, by):
+    """R4 (a pin; the shared read path is main's and unchanged): the CLI writes its turn's `init` (the `ready` frame)
+    and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
+    fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
+    ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
+    read before the exit is applied (there the host error's end would need a stop of a running CLI: refused once, as
+    D fails closed). On the supervised path that is, either way: exactly ONE failed turn with its stated reason;
+    nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
+    is complete AND the proof is read; only then the release."""
+    import errno
+    w = world
+    w.send("one exit-after 0")
+    la = attached(w)
+    calls, _ = releases_spy(monkeypatch, w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: (la.handle._pump(), la.handle.leader_code is not None)[1]), "its CLI exited"
+    assert not w.s.ready, "its init and result are still in the pipe, unread"
+    fault, real_save = {"n": 0, "at": None}, w.host._save_state
+
+    def save_state():
+        if w.s.ready and fault["n"] == 0:     # (the `ready` frame's save, its batch already out of the pipe)
+            fault["n"] = 1
+            fault["at"] = (w.host.groups.state(la.token), la.launch_id in w.sup.ids(), list(calls),
+                           len(w.reported("turn_ended", 1)), w.s.sup_settled)
+            raise OSError(errno.ENOSPC, "injected: no space left on the device")
+        return real_save()
+    w.host._save_state = save_state
+    refusals = []
+
+    def step():
+        try:
+            tick_only()
+        except SupervisedRouteUnfinished:
+            refusals.append(1)
+        w.runner._launch_phase()
+    if by == "final-reads":
+        assert w.until(lambda: w.s.sup_seen is not None, tick=False), "the exit applied before any pass reads"
+    assert wait_for(lambda: (step(), w.s.launch is not la)[1])
+    assert fault["n"] == 1, fault
+    if by == "final-reads":
+        assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)
+    else:
+        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [1], (fault, refusals)
+    ends = w.reported("turn_ended")
+    assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
+    assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
+
+
+def test_r5_every_known_exit_is_fenced_before_any_bookkeeping_starts(sup, tmp_path):
+    """R5: two supervised sessions (A first, B after it, each in its own checkout) whose CLIs both exit before they
+    were ever ready, each leaving a member of its group alive; one apply takes both observations. A's bookkeeping
+    stalls in its final reads (`_correct_start_mode` reading A's stderr log, main's existing read under the runner
+    lock). While it stalls, B's checkout ALREADY refuses admission: every observation is applied and fenced, for all
+    targets, before any target's bookkeeping starts."""
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    go_a, go_b = tmp_path / "member-a", tmp_path / "member-b"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, f"crash leave-member {go_a}", message_id="1")
+    host.send(SIB, f"crash leave-member {go_b}", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def tick_only():
+        with runner.lock:
+            runner._emit(host.tick())
+
+    def step():
+        tick_only()
+        runner._launch_phase()
+    try:
+        assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None)[1]), "both started"
+        la_a, la_b = a.launch, b.launch
+        assert wait_for(lambda: (tick_only(), la_a.handle._pump(), la_b.handle._pump(),
+                                 la_a.handle.leader_code is not None and la_b.handle.leader_code is not None)[-1]), \
+            "both CLIs exited, neither yet applied"
+        assert a.sup_seen is None and b.sup_seen is None and not a.ready
+        assert host.groups.state(la_b.token) == LIVE
+        gate, inside, real_correct = threading.Event(), threading.Event(), host._correct_start_mode
+
+        def correct_start_mode(s):
+            if s is a:
+                inside.set()
+                assert gate.wait(WAIT)
+            return real_correct(s)
+        host._correct_start_mode = correct_start_mode
+        errors = []
+        t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
+        t.start()
+        try:
+            assert inside.wait(WAIT), "A's bookkeeping stalls in its stderr read"
+            spawned = []
+            assert host.groups.start(b.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
+                "B's checkout refuses admission while A's bookkeeping stalls"
+            assert host.groups.state(la_b.token) == STOPPING and host.groups.state(la_a.token) == STOPPING
+            assert t.is_alive()
+        finally:
+            gate.set()
+            t.join(WAIT)
+        assert errors == [], errors
+    finally:
+        go_a.write_text("")
+        go_b.write_text("")
+
+
+def _steering_world(sup, tmp_path, monkeypatch):
+    """(Review round 3 addendum, R8) One host, one runner: a SUPERVISED session (SIB, a real shim, its stand-in CLI in
+    a held turn, message "1" in flight) FIRST in the dict, and an ORDINARY Claude session (SID, a fake process,
+    verified) after it, with a steer offered into its turn "1", written whole, and N's end HELD, as on main."""
+    from types import SimpleNamespace
+    from agent_comms.providers import claude
+    from test_claude_correlation import V, owned, uuid_of, vinit
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({V}))
+    monkeypatch.setattr(SessionHost, "claude_steer", lambda self: True, raising=False)
+    monkeypatch.setattr(claude.ClaudeSession, "steering_on", True, raising=False)
+    other = tmp_path / "ordinary-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SIB
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    runner.hub_features, runner.features_known = {"steer", "held"}, True     # (a hub that names the pair)
+    host.steer_authority = lambda s: True
+    hold = tmp_path / "hold"
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    sv, od = host.sessions[SIB], host.sessions[SID]
+    host.send(SIB, f"one hold {hold}", message_id="1")
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    assert wait_for(lambda: (step(), sv.in_flight is not None and sv.supervised)[1]), "the supervised turn in flight"
+    host.send(SID, "zero", message_id="0")
+    assert ("delivered", "0") in [(e.kind, e.message_id) for e in host.tick()]
+    child = spawner.children[-1]
+    m0 = uuid_of(child)
+    child.emit(vinit(m0), owned(m0))
+    host.tick()
+    host.send(SID, "a long turn", message_id="1")
+    assert ("delivered", "1") in [(e.kind, e.message_id) for e in host.tick()]
+    n = uuid_of(child)
+    child.emit(vinit(n))
+    host.tick()
+    assert "steer" in host.modes(SID), "the ordinary verified incarnation steers"
+    S_ = "5e7e7e7e-0000-4000-8000-000000000005"
+    assert host.steer_offer(SID, "1", S_, "change of plan", authorized=True) is None and od.steer is not None
+    host.tick()
+    line = json.loads(child.stdin.split(b"\n")[-2])
+    assert line == {"type": "user", "message": {"role": "user", "content": "change of plan"}, "uuid": S_}, \
+        "the ordinary steer's frame written, as on main"
+    child.emit(owned(n, text="N"))
+    host.tick()
+    assert od.held is not None, "the ordinary N's end held (the steer's evidence), as on main"
+    return SimpleNamespace(host=host, runner=runner, sv=sv, od=od, child=child, hold=hold, step=step)
+
+
+def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_ordinary_sibling_steers(
+        sup, tmp_path, monkeypatch):
+    """R8.1: a steer offered into a supervised session's turn in flight installs NO slot, whatever its CLI says it
+    can do (the CLI here is made to say it steers): it is answered as for a CLI that cannot steer (no slot, nothing
+    written; the hub settles the steer at N's end as `unconfirmed` or `not_delivered`, never silently). In the same
+    host and runner the ordinary sibling's steer is offered, written and its evidence taken as on main."""
+    from agent_comms import providers
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        real_modes = providers.modes
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p is w.sv.provider else real_modes(p))
+        assert "steer" in w.host.modes(SIB), "its CLI says it steers"
+        S2 = "5e7e7e7e-0000-4000-8000-0000000000b2"
+        assert w.host.steer_offer(SIB, "1", S2, "change of plan", authorized=True) is None
+        assert w.sv.steer is None and S2 not in w.sv.steered, "no slot for a supervised session"
+        w.step()
+        assert w.sv.steer is None and w.sv.held is None
+        assert w.od.steer is not None and w.od.held is not None, "the ordinary sibling's steer as on main"
+    finally:
+        w.hold.write_text("")
+
+
+def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
+        sup, tmp_path, monkeypatch):
+    """R8.2: the watchdog's boundary (`steer_deadlines`) meets a supervised session FIRST in the dict whose route
+    refuses (a held end whose cut is due, constructed: R8.1 leaves no steer route to one; a running CLI's stop is
+    C3-2b-4's). The ordinary sibling after it, whose held end's cut is due, is still served in the same call (its
+    cut made, its process stopped); the refusal is raised once, after every other session, as `kill_due` does."""
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        now = w.host.clock()
+        w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), now, lost=True)
+        w.od.held.lost = True                   # (its cut due: the process could not show S settled)
+        out = []
+        with pytest.raises(SupervisedRouteUnfinished) as e:
+            w.host.steer_deadlines(into=out, watchdog=True)
+        assert SIB in str(e.value) and SID not in str(e.value)
+        assert w.od.stopping_since is not None, "the ordinary sibling's due cut was served in the same call"
+        assert w.sv.stopping_since is None and w.sv.launch is not None, "nothing of the supervised one changed"
+    finally:
+        w.sv.held = None
+        w.hold.write_text("")
+
+
+def test_r8_a_held_end_with_no_cut_due_does_not_refuse(sup, tmp_path, monkeypatch):
+    """R8.3: `_hold_cut` decides whether a cut is due BEFORE it asks whether the route is built: a supervised session
+    holding an end with NO cut due (not lost, no steer whose contact ran out) does not refuse."""
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), w.host.clock(), lost=False)
+        out = []
+        w.host._hold_cut(w.sv, w.host.clock(), out)
+        assert out == [] and w.sv.stopping_since is None and w.sv.held is not None
+    finally:
+        w.sv.held = None
+        w.hold.write_text("")
+
+
+def test_n5_the_views_io_is_io_only(world):
+    """N5: the narrow view's pipe object (`ShimChild.piped_io`, the view's `_io`) holds the CLI's two pipe ends and the
+    I/O methods the view needs, and nothing else: no process object, no pid, no signal method (a numeric `killpg`)."""
+    w = world
+    w.send("one")
+    attached(w)
+    io = w.s.child._io
+    assert io is w.s.launch.handle.piped_io
+    for name in ("proc", "pid", "terminate", "kill", "poll", "_signal"):
+        assert not hasattr(io, name), name
+    for name in ("write", "read_lines", "close_stdin", "close", "eof", "bytes_read"):
+        assert hasattr(io, name), name
+    assert w.until(lambda: w.reported("turn_ended", 1)), "the turn went through it"
+
+
+def test_n5_nothing_under_agent_comms_reaches_a_popen_through_the_view():
+    """N5, statically: the view touches its `_io` only through the I/O methods; `piped_io` is read only by the view's
+    construction; and the class behind it declares only the pipe ends and the read state (`__slots__`), and no
+    attribute of a process."""
+    import ast
+    root = Path(__file__).resolve().parents[1] / "agent_comms"
+    tree = ast.parse((root / "session_host.py").read_text())
+    [view] = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "SupervisedView"]
+    used = {n.attr for n in ast.walk(view) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute)
+            and n.value.attr == "_io" and isinstance(n.value.value, ast.Name) and n.value.value.id == "self"}
+    assert used <= {"write", "read_lines", "close_stdin", "close", "eof", "bytes_read"}, used
+    readers = []
+    for path in sorted(root.rglob("*.py")):
+        for n in ast.walk(ast.parse(path.read_text())):
+            if isinstance(n, ast.Attribute) and n.attr == "piped_io":
+                readers.append(path.name)
+    assert readers == ["session_host.py"], readers
+    assert set(shimchild.PipedIO.__slots__) == {"_stdin", "_stdout", "_buf", "eof", "bytes_read"}
+    assert not any(hasattr(shimchild.PipedIO, a) for a in ("proc", "pid", "terminate", "kill", "poll"))
+
+
+def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(world, monkeypatch):
+    """N6: once a LOST is applied and its bookkeeping complete (the shim killed through its handle after the turn's
+    native result), the launch's proof is never waited for: it is no longer a proof target, so its marker is not read
+    again on every pass; and it does not keep the node on its short cadence, also with a message waiting in its inbox
+    (it waits, as behind any held checkout). HELD stays."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    assert w.host.groups.state(la.token) == HELD
+    reads, real = [], shimchild.read_marker
+    monkeypatch.setattr(shimchild, "read_marker",
+                        lambda path, *a, **k: (reads.append(path) if path == la.handle.marker else None,
+                                               real(path, *a, **k))[1])
+    w.send("two")
+    for _ in range(4):
+        w.step()
+    assert reads == [], f"its marker read again on {len(reads)} passes"
+    assert [t for t in w.host.proof_targets() if t[2] is la] == []
+    w.runner.pending.clear()                # (no hub here: what a hub would have taken)
+    assert not w.runner.active(), "a LOST launch does not keep the node on its short cadence"
+    assert [m.id for m in w.s.inbox] == ["2"] and w.host.groups.state(la.token) == HELD and w.s.launch is la
+
+
+def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, tmp_path):
+    """R7: a supervised Codex session whose process is held in its handshake (the stand-in answers `thread/start` only
+    once a file is gone): never ready, the message that made it start still in the inbox, nothing in flight or being
+    written, and a second message queued behind it. The shim is killed through its handle (LOST). Exactly ONE failure
+    report, for the starting message, with the LOST reason (main's `_fail_start`, as for a process that goes before it
+    is ready); the second message stays in the inbox, not failed (it waits, as behind any held checkout); the checkout
+    is HELD; nothing is released; no second report on later passes."""
+    import test_providers_codex as cx
+    from agent_comms.dispatch import DispatchConfig
+    from test_session_host import install_codex_stand_in
+    exe = install_codex_stand_in(tmp_path / "bin")
+    hold = tmp_path / "bin" / "stand-in-codex" / "hold-thread-start"
+    hold.parent.mkdir(parents=True, exist_ok=True)
+    hold.write_text("")
+    work = tmp_path / "checkout"
+    work.mkdir()
+    config = DispatchConfig.from_dict({
+        "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c", cx.APPROVE,
+                                  "{prompt}"]},
+        "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": 1, "sessions": {"codex": True}})
+    sup.supervision.select = lambda s: s.session_id == SID
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="codex", runtime="codex-cli", project=PROJECT)
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends():
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        assert s.supervised
+        for _ in range(5):
+            step()
+        assert not s.ready and s.in_flight is None and s.writing is None and [m.id for m in s.inbox] == ["1", "2"], \
+            "held in its handshake: the starting message still in the inbox"
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+        assert wait_for(lambda: (step(), host.groups.state(la.token) == HELD)[1]), "LOST: HELD"
+        for _ in range(4):
+            step()
+        got = ends()
+        assert len(got) == 1 and got[0]["message"] == 1 and not got[0]["ok"], got
+        assert got[0]["detail"] == SessionHost.LOST_DETAIL[:300], got
+        assert [m.id for m in s.inbox] == ["2"], "the later message waits, not failed"
+        assert host.groups.state(la.token) == HELD and s.launch is la, "held, attached"
+        assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in sup.ids(), "nothing released"
+    finally:
+        hold.unlink()
+
+
+@pytest.mark.parametrize("how", ["fresh", "staged"])
+def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monkeypatch, how):
+    """R6: the shim is killed through its handle before any LEADER_EXIT, while its stand-in CLI still reads stdin; the
+    proof's classification is made to fail, so no proof result is ever applied. The shim's observed end alone stops
+    every write to the session: a FRESH turn (a message queued after it) and the CONTINUATION of a turn already being
+    written (a staged write). Across the next tick and a further one: zero bytes reach the CLI's stdin; the launch
+    stays fenced and attached; nothing is released."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    view = w.s.child                        # (every write to the CLI goes through the view; its pipe object is I/O-only)
+    written, real_write = [], view.write
+    view.write = lambda data: (lambda n: (written.append(n if isinstance(n, int) else 0), n)[1])(real_write(data))
+    if how == "staged":
+        w.send("two " + "x" * (4 << 20))
+        assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), \
+            "a turn part written, the rest staged"
+    real_observe = session_host.observe
+
+    def observe(launch):
+        if launch is la:
+            raise RuntimeError("injected: the proof's classification failed")
+        return real_observe(launch)
+    monkeypatch.setattr(session_host, "observe", observe)
+    la.handle._kill_shim()
+    assert wait_for(lambda: la.handle._observe() is not None), "the shim is over (no LEADER_EXIT)"
+    assert la.handle.leader_code is None
+    assert w.until(lambda: w.s.child.shim_status is not None), "its end applied to the view"
+    try:
+        del written[:]
+        if how == "fresh":
+            w.send("two")
+        w.step()
+        w.step()
+        assert sum(written) == 0, f"bytes written to the CLI's stdin after its shim's end: {sum(written)}"
+        assert w.s.child.proof is None, "no proof result applied (its classification fails)"
+        assert w.s.launch is la and w.host.groups.state(la.token) == STOPPING, "fenced and attached"
+        assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in w.sup.ids(), "nothing released"
+        if how == "fresh":
+            assert [m.id for m in w.s.inbox] == ["2"], "the fresh turn waits"
+    finally:
+        w.s.child.close()
