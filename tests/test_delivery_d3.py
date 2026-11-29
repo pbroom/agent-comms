@@ -398,6 +398,72 @@ def test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_wi
     assert results(env, a)[0]["state"] == "pending"
 
 
+def test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_result_goes(env, monkeypatch):
+    """(Review round 3) MAX_WAITING results (3 here) wait for A; every write of their rows fails, through exhaustion,
+    so they stay pending. They are kept with their payloads, but they hold no place: once writes recover, the next
+    result is made `pending` (not undelivered for a full backlog) and goes in a turn of its own; and they keep no wake
+    back (`waiting`), no subtree open (`outstanding`), and are not offered to A's caller as coming."""
+    from agent_comms import hosted_spawn
+    monkeypatch.setattr(hosted_results, "MAX_WAITING", 3)
+    a = parent(env, PROJECT)
+    for i in range(3):
+        result(env, a, f"old {i}")
+    old = {f"{hosted_results.RESULT_PREFIX}{a}.{k}" for k in (1, 2, 3)}
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key in old:
+            raise RuntimeError("disk on fire")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    exhaust(env, a)
+    assert [x["state"] for x in results(env, a)] == ["pending"] * 3
+    assert hosted_results.stopped(env.board.conn, a) == {1, 2, 3}
+    assert not hosted_results.waiting(env.board, env.board.conn, a), "no wake is kept back by them"
+    assert not hosted_results.outstanding(env.board.conn, a), "no subtree is kept open by them"
+    monkeypatch.setattr(hosted_results, "_put", real)          # writes recover
+    env.node.hello()
+    kid = result(env, a, "new")
+    new = results(env, a)[-1]
+    assert (new["state"], new["n"]) == ("pending", 4), "the full backlog of stopped results held no place"
+    assert hosted_results.waiting(env.board, env.board.conn, a) and hosted_results.outstanding(env.board.conn, a)
+    view = hosted_spawn._child_view(env.board.conn, hosted._session(env.board.conn, kid), a, env.board)
+    assert view["results_waiting"] == [4]
+    out = listing(env)
+    [m] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
+    assert "new" in m["text"] and not any(f"old {i}" in m["text"] for i in range(3))
+    shown = ok(env.human.get(f"/api/hosted-sessions/{a}"))["results"]
+    assert [x["state"] for x in shown[:3]] == ["pending"] * 3
+    assert all("stopped" in x["waiting_because"] for x in shown[:3]), "kept, visible, said why"
+
+
+def test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_marked_repeat(env, monkeypatch):
+    """(Round 3, the neighbouring fault) Result 1 is in A's carrier, unconfirmed; result 2 waits; A's eligibility
+    check fails until exhaustion (stopped: result 2 only). The carrier then settles without confirmation: result 1
+    goes back to pending and, with the next result's fresh cycle, is sent once more, marked as a possible repeat;
+    result 2 never goes again."""
+    a = parent(env, PROJECT)
+    result(env, a, "one")
+    out = listing(env)
+    [m1] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
+    result(env, a, "two")
+    fail_eligibility_of(monkeypatch, a)
+    exhaust(env, a)
+    assert hosted_results.stopped(env.board.conn, a) == {2}
+    monkeypatch.undo()
+    env.node.hello()
+    ok(post(env, a, events=[{"kind": "turn_ended", "message": m1["n"], "ok": False, "detail": "timed out after 1s",
+                             "delivered": False}], state="idle"))
+    # (result 2, exhausted, was kept undelivered: its row could be written)
+    assert [(x["n"], x["state"], x["attempts"]) for x in results(env, a)] == [(1, "pending", [m1["n"]]),
+                                                                              (2, "undelivered", [])]
+    result(env, a, "three")
+    out = listing(env)
+    [m2] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
+    assert m2["text"].count("This may repeat result 1") == 1 and "three" in m2["text"] and "\ntwo\n" not in m2["text"]
+    assert [x["state"] for x in results(env, a)] == ["queued", "undelivered", "queued"]
+
+
 def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):
     """(Review round 2, finding 2) `_failures` raises every time for A (here, where A's turn is made and its earlier
     failures would be cleared). The failure is recorded from the outbox already read, and the cooldown honoured from

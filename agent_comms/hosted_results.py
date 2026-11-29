@@ -199,7 +199,8 @@ def _add(c, child: dict, fields: dict, now: float, kept: bool = False) -> dict |
         res |= _undelivered("its parent session had ended (or was being closed) when the result was made", now)
     elif kept:
         res |= {"state": "kept", "why": "the parent restarted this turn itself: not sent as a turn"}
-    elif sum(1 for x in held if _holds_a_place(x)) >= MAX_WAITING:
+    elif sum(1 for x in held if _holds_a_place(x) and x.get("n") not in _stopped(box)) >= MAX_WAITING:
+        # (D3, round 3) a result whose delivery stopped holds no place: it never goes again
         res |= _undelivered(f"{MAX_WAITING} results were already waiting for the parent session", now)
     box["next"] = k + 1
     if isinstance(box.get("failures"), dict) and box["failures"].get("exhausted_at") is not None \
@@ -458,19 +459,26 @@ def _pending_parents(conn) -> list[str]:
 def outstanding(conn, session_id: str) -> bool:
     """A result for this session is not settled yet: pending, or queued (in a turn of the session's that its
     provider has not confirmed it started: such a turn can still settle without that word, and the result then goes
-    back to pending, `carried`). Settled: delivered (that turn started), claimed or undelivered."""
-    return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
-                           AND json_extract(value, '$.state') IN ('pending', 'queued') LIMIT 1""",
-                        hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is not None
+    back to pending, `carried`). Settled: delivered (that turn started), claimed or undelivered. (D3, round 3) A
+    pending one whose delivery stopped is not outstanding: it never goes again (`waits`)."""
+    if conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                       AND json_extract(value, '$.state') IN ('pending', 'queued') LIMIT 1""",
+                    hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is None:
+        return False
+    ids = stopped(conn, session_id)
+    return not ids or any(waits(x, ids) for x in _results(conn, session_id))
 
 
 def waiting(board: Board, conn, session_id: str) -> bool:
-    """Results wait for this session (to be its next turn): a wake must not go before them."""
+    """Results wait for this session (to be its next turn): a wake must not go before them. (D3, round 3) Not one
+    whose delivery stopped: it never goes, so it keeps no wake back."""
     if not enabled(board):
         return False
-    return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
-                           AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
-                        hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is not None
+    if conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                       AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
+                    hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is None:
+        return False
+    return not stopped(conn, session_id) or _deliverable(conn, session_id)
 
 
 # (Delivery D3) A parent whose delivery FAILS (an exception while its eligibility is checked or its turn is made) is
@@ -494,18 +502,31 @@ def _failures(conn, pid: str) -> dict | None:
     return _retry(_get(conn, OUTBOX_PREFIX + pid))      # (finding 2 of round 1) any stored value, an object or not
 
 
-def _stopped_through(box: Any) -> int:
-    """(D3, review round 2, finding 1) The last result id that was waiting when delivery to the parent stopped after
-    FAILURES_MAX failures, 0 when it never did. A pending result at or below it is never delivered again (kept,
-    visible, `waiting_because` says why); one made after it starts a fresh retry cycle."""
+def _stopped(box: Any) -> set[int]:
+    """(D3, review rounds 2 and 3) The ids of the results that were PENDING when delivery to the parent stopped after
+    FAILURES_MAX failures (an explicit set: a result then queued in an unconfirmed carrier keeps its one marked
+    repeat). Such a result, while still pending, is never delivered again, holds no place under MAX_WAITING, keeps no
+    wake back and no subtree open (`waits`); it stays visible with its payload, `waiting_because` saying why. A result
+    made after it starts a fresh retry cycle."""
     s = box.get("stopped") if isinstance(box, dict) else None
-    return s["through"] if isinstance(s, dict) and type(s.get("through")) is int else 0
+    ids = s.get("results") if isinstance(s, dict) else None
+    return {k for k in ids if type(k) is int} if isinstance(ids, list) else set()
+
+
+def stopped(conn, pid: str) -> set[int]:
+    return _stopped(_get(conn, OUTBOX_PREFIX + pid))
+
+
+def waits(x: dict, stopped_ids: set[int]) -> bool:
+    """(D3, round 3) The result still waits to reach its parent: pending or queued, and not a pending one whose
+    delivery stopped. Every check of "waiting" goes through this."""
+    return x.get("state") in WAITING and not (x.get("state") == "pending" and x.get("n") in stopped_ids)
 
 
 def _deliverable(conn, pid: str) -> bool:
-    """(D3) A pending result for this parent above its stopped boundary."""
-    through = _stopped_through(_get(conn, OUTBOX_PREFIX + pid))
-    return any(x.get("state") == "pending" and x["n"] > through for x in _results(conn, pid))
+    """(D3) A pending result for this parent whose delivery has not stopped."""
+    ids = stopped(conn, pid)
+    return any(x.get("state") == "pending" and x["n"] not in ids for x in _results(conn, pid))
 
 
 def _cooling(conn, pid: str, now: float) -> bool:
@@ -587,8 +608,10 @@ def _failed(c, pid: str, kind: str, now: float) -> None:
         count = int((_retry(box) or {}).get("count") or 0) + 1     # (round 2, finding 2) the box already read
         if count >= FAILURES_MAX:
             box["failures"] = {"count": FAILURES_MAX, "kind": kind, "at": now, "next_at": None, "exhausted_at": now}
-            # (round 2, finding 1) the boundary: every result made so far is past its attempts, for good
-            box["stopped"] = {"through": box["next"] - 1, "count": FAILURES_MAX, "kind": kind, "at": now}
+            # (rounds 2 and 3) the boundary: the results pending now (and those stopped before that still are) are past
+            # their attempts, for good; one in an unconfirmed carrier is not among them
+            ids = sorted(x["n"] for x in _results(c, pid) if x.get("state") == "pending")
+            box["stopped"] = {"results": ids, "count": FAILURES_MAX, "kind": kind, "at": now}
         else:
             wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)
             box["failures"] = {"count": count, "kind": kind, "at": now, "next_at": now + wait}
@@ -632,9 +655,9 @@ def _recovered(c, pid: str, now: float) -> None:
 def _deliver(c, r: dict, now: float) -> dict | None:
     """The parent's waiting results, oldest first, as one message of kind `child`."""
     pid = r["session_id"]
-    through = _stopped_through(_get(c, OUTBOX_PREFIX + pid))     # (D3, round 2, finding 1) never the exhausted ones
+    ids = stopped(c, pid)       # (D3, round 2, finding 1) never the exhausted ones
     batch: list[dict] = []
-    for x in (x for x in _results(c, pid) if x.get("state") == "pending" and x["n"] > through):
+    for x in (x for x in _results(c, pid) if x.get("state") == "pending" and x["n"] not in ids):
         if len(batch) >= BATCH_MAX or (batch and len(render(batch + [x], "0" * 16).encode()) > BATCH_BYTES):
             break
         batch.append(x)
@@ -797,7 +820,7 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
         return "its parent session has ended or is being closed"
     box = _get(conn, OUTBOX_PREFIX + x["parent"])
     f = _retry(box)
-    if x["state"] == "pending" and type(x.get("n")) is int and x["n"] <= _stopped_through(box):
+    if x["state"] == "pending" and x.get("n") in _stopped(box):
         # (D3, round 1 finding 3, round 2 finding 1) its delivery stopped and this result could not even be marked
         # undelivered: kept, visible, and never delivered again (a later result is tried on its own)
         s = box["stopped"]

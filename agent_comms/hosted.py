@@ -340,7 +340,8 @@ def carried_copy(conn, r: dict, n: Any, box=None) -> str | None:
     held = [x for x in results if x.get("child") == r["session_id"] and x.get("message") == n and x.get("text")]
     if not held:
         return None
-    return "waits" if any(x.get("state") in hosted_results.WAITING for x in held) else "kept"
+    ids = hosted_results.stopped(conn, t["parent"])     # (D3, round 3) a result whose delivery stopped is kept
+    return "waits" if any(hosted_results.waits(x, ids) for x in held) else "kept"
 
 
 def _labelled(conn, r: dict, msgs: list[dict], projection: str | None, box=None) -> list[dict]:
