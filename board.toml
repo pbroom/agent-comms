@@ -212,8 +212,8 @@ allow_full_access = false
 # and markers, signal a supervisor, or read the node's memory; anything stronger needs a separate user or a sandbox.
 # Run the node from a versioned install outside every checkout it supervises: a supervised start is refused when its
 # checkout contains, or is inside, the node's package root or package directory, or contains a package file the
-# supervisor loads or its interpreter (each followed through symlinks), or when the package directory, the
-# supervisor's file or the interpreter is group- or world-writable.
+# supervisor runs (it runs them from source, never from a bytecode cache) or its interpreter (each followed through
+# symlinks), or when the package directory, the supervisor's file or the interpreter is group- or world-writable.
 
 # Child sessions (README "Parent and child sessions"): `board session start --parent <id> ...` starts a session
 # under another one, on the same node and in the same project, possibly for another agent and model, with its own

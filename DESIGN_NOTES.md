@@ -22114,9 +22114,9 @@ from that same tree supervises it.
   - `c`: `realpath(abspath(cwd))`, the checkout the CLI runs in;
   - directories: `r`, `realpath(abspath(<package root>))`, and `p`, `realpath(<package root>/agent_comms)` (the package
     directory at its resolved target);
-  - files: each package file the shim loads at its resolved target, `realpath(<package root>/agent_comms/<f>)` for
-    `__init__.py`, `groupshim.py`, `node_groups.py` and `hostlog.py` (`SHIM_PACKAGE_FILES`, pinned to what a child
-    run as the bootstrap runs actually loads); `n`, the interpreter as named, its directory resolved but not its last
+  - files: each package file the shim loads (from source only: review round 2, R3) at its resolved target,
+    `realpath(<package root>/agent_comms/<f>)` for `__init__.py`, `groupshim.py`, `node_groups.py` and `hostlog.py`
+    (`SHIM_PACKAGE_FILES`, pinned to what a child run as the bootstrap runs actually loads); `n`, the interpreter as named, its directory resolved but not its last
     component (where a venv's `python` symlink itself sits); `t`, `realpath(<interpreter>)`, its resolved target.
 - **Containment, `within(inner, outer)`,** is by path COMPONENTS (`PurePosixPath(inner).parts` starts with `outer`'s;
   `/a/bc` is not inside `/a/b`), never a string prefix. It is also by IDENTITY: some existing ancestor of `inner`
@@ -22134,7 +22134,9 @@ from that same tree supervises it.
 - **B1 and B5 agree on "the shim's file".** The bootstrap verifies `realpath(origin)` of `agent_comms` and
   `agent_comms.groupshim` against `realpath(<root>/agent_comms/__init__.py | groupshim.py)`: a symlinked file passes
   it, whatever it points to. Both resolved files are B1 components, so every origin the bootstrap accepts has been
-  examined by B1 (`test_r1_the_components_are_every_package_file_...` pins both). Not covered: a module that is not
+  examined by B1 (`test_r1_the_components_are_every_package_file_...` pins both). (Review round 2, R3) And the bytes
+  executed are those source files' own: the bootstrap turns module caching off before its first package import (B5),
+  so no `__pycache__` entry, wherever it points, is ever loaded. Not covered: a module that is not
   one of these files appearing in the package directory (an extension module beside `node_groups.py`, say), which
   only a same-user write to the runtime can put there (the stated limit), or B2 refuses when the directory is
   group- or world-writable.
@@ -22191,6 +22193,17 @@ import order").
     exit 2 or 7. groupshim itself never returns 8.
   - The check compares against `sys.path[-1]`, the root just appended. So a bootstrap that inserted the root FIRST
     instead would refuse every launch: fail closed.
+- **No bytecode cache (review round 2, R3).** The bootstrap's FIRST line is `sys.implementation.cache_tag = None`,
+  Python's documented switch for "module caching should be disabled": the source loader then neither reads nor
+  writes a cache. So every import after it, the package's four files and everything they import, runs from its
+  source file, and a launch writes nothing into the installed runtime. `-I -S` alone leave cache loading on, and
+  `-B` only stops writing; no environment variable is involved (`-I` ignores them).
+  - **Why this option, not a check of the cache directory:** it removes the component instead of examining it once;
+    a cache written after the launch's check would otherwise be loaded by a later import.
+  - **Its cost, measured** (`test_r3_the_start_cost_of_loading_from_source_is_bounded`, the shim's whole import in a
+    child run as the shim is, median of five; three runs): 75.5 to 80.5 ms from source, against 22.4 to 23.4 ms with
+    this tree's caches. That adds about 55 ms to each shim start, standard-library modules included (C3-1 measured
+    about 60 ms per start before).
 - **What is not covered.** The bootstrap trusts the interpreter and its standard library (`sys`, `os`,
   `importlib.util`). A same-user change to those is the stated limit, not something this check can see.
 
@@ -22235,8 +22248,9 @@ import order").
 
 ### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
 
-There are 26 rows, named "TRUST ...": 18 on the checks (B1 eleven, B2 seven), 2 on the one call, and 6 on B5 (the
-origin check, its refused status, and the command: append, `-S`, `-I`). Review round 1 (R1) removed the first three
+There are 27 rows, named "TRUST ...": 18 on the checks (B1 eleven, B2 seven), 2 on the one call, and 7 on B5 (the
+origin check, its refused status, the command: append, `-S`, `-I`, and since review round 2, R3, the bootstrap's
+cache switch). Review round 1 (R1) removed the first three
 B1 rows, whose anchors are gone, and added nine ("TRUST B1 R1 ...": the holds check, the inside check, and one per
 component: the root, the resolved package directory, the shim source, `__init__.py`, the other two package files,
 the interpreter by name, by target). The script was not run here. Each row was applied by hand and the file run with
@@ -22273,6 +22287,28 @@ depth; and the kernel behaviour that makes it redundant is pinned:
 `test_c3_1_an_ignored_sigchld_inherited_across_exec_keeps_the_zombie_so_the_shims_reset_is_belt_and_braces`. In its
 two probes, the inherited ignore keeps the exited child's zombie (exit 5) and an ignore set in-process loses it
 (ECHILD).
+
+**macOS only (review round 2, R4).** The conclusion holds for the macOS shim. Linux keeps an ignored SIGCHLD across
+`execve` AND auto-reaps under it, so on Linux the shim's reset would be LOAD-BEARING for the same zombie-anchor design.
+The shim's tests are skipped off macOS: before any non-macOS use, the reset must be pinned by a real test.
+groupshim's comment on the reset says the same.
+
+### Review round 2 (Sol on 823f2b1: one blocker, one should)
+
+- **Accepted:** R2's wording in both texts; the four source files cover the reachable package imports (the lazy
+  `session_host` import is on the legacy path, and the shim never calls `hostlog.facts()`); `-S` prevents
+  `sitecustomize`; no new refusal in the reported layouts; the SIGCHLD row's retirement, with the two-probe pin, for
+  macOS.
+- **R3, B1 missed bytecode caches.** With the four source files in the runtime and `agent_comms/__pycache__` (or one
+  cache file) a symlink into the supervised checkout, B1 accepted the layout, the bootstrap saw the expected SOURCE
+  origin, and CPython ran the cached bytes from inside the checkout. Reproduced first: the dir case ran the cached
+  `__init__`, and the file case never reached its CLI. Closed by option (a), source only (B5, above). Pinned:
+  `test_r3_a_bytecode_cache_symlinked_into_the_checkout_is_never_executed[pycache-dir-symlink|pycache-file-symlink|unchanged]`
+  (valid unchecked-hash caches whose code marks and exits 42: not run, and the launch is proved and released),
+  `test_r3_the_shim_writes_no_bytecode_cache_into_the_package_directory`,
+  `test_r3_in_the_child_caching_is_off_before_the_first_package_import`, and the measurement. Row: "TRUST B5 R3 the
+  bootstrap loads no bytecode cache and writes none".
+- **R4, the SIGCHLD conclusion scoped to macOS** (above).
 
 ### Runs
 
