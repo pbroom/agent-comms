@@ -59,14 +59,15 @@ def nothing_left(env) -> bool:
 
 
 def fake_runtime(base: Path) -> tuple[Path, Path]:
-    """A package root holding `agent_comms/groupshim.py` (0644, its directory 0755) and an interpreter target
-    (0755) beside it, under `base`: what B2 looks at, nothing that runs."""
+    """A package root holding the four package files the shim loads (0644, their directory 0755) and an interpreter
+    target (0755) beside it, under `base`: what B2 looks at, nothing that runs."""
     root = base / "root"
     (root / "agent_comms").mkdir(parents=True)
     (root / "agent_comms").chmod(0o755)
-    src = root / "agent_comms" / "groupshim.py"
-    src.write_text("")
-    src.chmod(0o644)
+    for name in shimtrust.SHIM_PACKAGE_FILES:
+        src = root / "agent_comms" / name
+        src.write_text("")
+        src.chmod(0o644)
     target = base / "system" / "python3.12"
     target.parent.mkdir(parents=True)
     target.write_text("")
@@ -299,8 +300,8 @@ def test_r1_the_components_are_every_package_file_the_shim_loads_and_every_origi
                          timeout=30, cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
     assert out.returncode == 0, out.stderr
     assert sorted(out.stdout.split()) == sorted(shimtrust.SHIM_PACKAGE_FILES), out.stdout
-    for name in ("__init__.py", "groupshim.py"):
-        assert f"'{name}'" in shimchild._BOOT and name in shimtrust.SHIM_PACKAGE_FILES, name
+    # (Review round 3, R5) the ONE list: the bootstrap checks exactly these files, as B1 and B2 examine them
+    assert repr(shimtrust.SHIM_PACKAGE_FILES) in shimchild._BOOT
     assert "os.path.realpath(s.origin)" in shimchild._BOOT
 
 
@@ -327,7 +328,8 @@ def test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink
     fake.asked.clear()
     assert shimtrust.writable_runtime(str(root), str(venv_bin / "python"), stat=fake) is None
     assert fake.asked == [r(str(root / "agent_comms" / "groupshim.py")), r(str(root / "agent_comms")),
-                          r(str(target))], fake.asked
+                          r(str(target))] + [r(str(root / "agent_comms" / n)) for n in shimtrust.SHIM_PACKAGE_FILES
+                                             if n != "groupshim.py"], fake.asked
     assert shimtrust.check(str(work), PACKAGE_ROOT, sys.executable) is None, "this checkout's own runtime passes"
 
 
@@ -437,7 +439,8 @@ def test_evidence_5_the_childs_path_has_the_standard_library_before_the_package_
     `json` is the standard library's."""
     root = tmp_path / "stub"
     (root / "agent_comms").mkdir(parents=True)
-    (root / "agent_comms" / "__init__.py").write_text("")
+    for name in shimtrust.SHIM_PACKAGE_FILES:      # (R5: the bootstrap requires all four as source)
+        (root / "agent_comms" / name).write_text("")
     out = tmp_path / "child.json"
     (root / "agent_comms" / "groupshim.py").write_text(STUB.format(out=str(out)))
     monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
@@ -532,8 +535,8 @@ def test_r3_in_the_child_caching_is_off_before_the_first_package_import(kit, tmp
     loaded, the package itself and a module the shim imports from it included, has no cache (`__spec__.cached`)."""
     root = tmp_path / "stub"
     (root / "agent_comms").mkdir(parents=True)
-    (root / "agent_comms" / "__init__.py").write_text("")
-    (root / "agent_comms" / "node_groups.py").write_text("")
+    for name in shimtrust.SHIM_PACKAGE_FILES:      # (R5: the bootstrap requires all four as source)
+        (root / "agent_comms" / name).write_text("")
     out = tmp_path / "child.json"
     (root / "agent_comms" / "groupshim.py").write_text(CACHE_STUB.format(out=str(out)))
     monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
@@ -542,6 +545,89 @@ def test_r3_in_the_child_caching_is_off_before_the_first_package_import(kit, tmp
     got = json.loads(out.read_text())
     assert got["cache_tag"] is None, got
     assert got["cached"] == {"agent_comms": None, "agent_comms.groupshim": None, "agent_comms.node_groups": None}, got
+
+
+# ---------------------------------------------------------------- review round 3, R5: the four modules, as source
+
+
+R5_CASES = ["node_groups:bare-pyc", "hostlog:bare-pyc", "node_groups:pyc-symlink", "hostlog:pyc-symlink",
+            "node_groups:extension", "hostlog:namespace", "unchanged"]
+
+
+def r5_runtime(tmp_path: Path, case: str):
+    """A copy of the package whose `__init__.py` notes every run of it, a checkout directory, and `case`'s layout
+    for one of the shim's package modules: its source missing and a bare VALID `.pyc` (code that marks and exits 42)
+    in the package directory, or that `.pyc` a symlink into the checkout; an extension module beside its source; a
+    namespace package (a directory, no `__init__.py`) in place of its source."""
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime" / "root"
+    pkg = root / "agent_comms"
+    shutil.copytree(Path(ROOT) / "agent_comms", pkg, ignore=shutil.ignore_patterns("__pycache__"))
+    init_ran, mark = tmp_path / "init-ran", tmp_path / "bytecode-ran"
+    (pkg / "__init__.py").write_text(f"open({str(init_ran)!r}, 'a').write('init ')\n")
+    if case != "unchanged":
+        name, how = case.split(":")
+        src = pkg / f"{name}.py"
+        if how in ("bare-pyc", "pyc-symlink"):
+            target = (pkg if how == "bare-pyc" else work) / f"{name}.pyc"
+            evil_cache(src, target, mark)
+            src.unlink()
+            if how == "pyc-symlink":
+                os.symlink(target, pkg / f"{name}.pyc")
+        elif how == "extension":
+            (pkg / (name + importlib.machinery.EXTENSION_SUFFIXES[0])).write_text("")
+        else:
+            src.unlink()
+            (pkg / name).mkdir()
+    return work, root, mark, init_ran
+
+
+@pytest.mark.parametrize("case", R5_CASES)
+def test_r5_the_bootstrap_requires_all_four_package_modules_as_source_before_any_package_code_runs(
+        kit, tmp_path, monkeypatch, case):
+    """(Review round 3, R5) THE BOOTSTRAP LAYER ALONE (the node-side check disabled: the shim is started through
+    `ShimChild` directly, which never calls shimtrust). For `node_groups` or `hostlog`: a bare `.pyc` with no source,
+    the same `.pyc` a symlink into the checkout, an extension module beside the source, a namespace package in its
+    place: the shim exits EXIT_ORIGIN; `refused()`; no package code ran, cached or not (not even `__init__.py`, which
+    notes every run); no log, no marker. The unchanged layout runs to its proof (and `__init__.py` ran then)."""
+    work, root, mark, init_ran = r5_runtime(tmp_path, case)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    if case == "unchanged":
+        c = kit.run(["/bin/sh", "-c", "exit 0"])
+        assert shim_exit(c) == groupshim.EXIT_EMPTY and c.empty() and init_ran.exists(), c.events
+        return
+    c = kit.start()
+    assert shim_exit(c) == shimchild.EXIT_ORIGIN, (shim_exit(c), c.events, mark.exists() and mark.read_text())
+    assert c.refused() is True and c.lost() is False and c.empty() is False
+    assert not mark.exists() and not init_ran.exists(), "no package code ran, cached or not"
+    assert not (c.dir / "shim.log").exists() and not os.path.exists(c.marker)
+
+
+@pytest.mark.parametrize("case", [c for c in R5_CASES if c != "unchanged"])
+def test_r5_the_node_side_refuses_a_missing_package_source_before_anything(env, monkeypatch, tmp_path, case):
+    """(Review round 3, R5) THE NODE-SIDE LAYER, which fires first: B2 judges all four package files, so a missing
+    source (a bare `.pyc`, here or linked into the checkout; a namespace directory) is `UnresolvableRuntime`
+    (`unresolvable`, `package file <name>.py`) before anything exists: no shim (so the bootstrap layer never runs), no
+    CLI, no record, no entry, no owner, no marker. An extension module BESIDE an existing source passes the node side
+    (every file it examines is sound); only the bootstrap layer sees it: the shim exits EXIT_ORIGIN, the CLI never
+    starts, and the launch is released on that refusal."""
+    work, root, mark, init_ran = r5_runtime(tmp_path, case)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    name = case.split(":")[0]
+    started = env.kit.path("started")
+    if case.endswith(":extension"):
+        assert shimtrust.check(str(work), str(root), sys.executable) is None
+        la = env.launch(env.kit.argv(exit=0, started=started), cwd=str(work))
+        assert shim_exit(la.handle) == shimchild.EXIT_ORIGIN and la.handle.refused(), (la.outcome, la.handle.events)
+        assert env.release(la) == shimlaunch.RELEASED and not Path(started).exists() and not init_ran.exists()
+        return
+    spawns = Spawns(monkeypatch)
+    with pytest.raises(shimtrust.UnresolvableRuntime) as e:
+        env.launch(env.kit.argv(exit=0, started=started), cwd=str(work))
+    assert (e.value.reason, e.value.what) == (shimtrust.UNRESOLVABLE, f"package file {name}.py")
+    assert spawns.calls == [] and not Path(started).exists() and nothing_left(env)
+    assert not mark.exists() and not init_ran.exists()
 
 
 def test_r3_the_start_cost_of_loading_from_source_is_bounded():
@@ -637,8 +723,9 @@ def test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trus
 
 
 def test_evidence_6_the_trust_checks_are_imported_only_by_the_launch_helper_and_import_nothing_of_the_package():
+    """(Review round 3, R5) Also by the handle, for the one list of package files its bootstrap checks."""
     importers = {rel for rel, src in _modules() if any(m == "shimtrust" for m, _ in _imports(src))}
-    assert importers == {"shimlaunch.py"}, importers
+    assert importers == {"shimlaunch.py", "shimchild.py"}, importers
     src = (Path(shimtrust.__file__)).read_text()
     assert _imports(src) == [], _imports(src)
     tree = ast.parse(src)

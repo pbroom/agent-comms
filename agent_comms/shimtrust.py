@@ -150,10 +150,14 @@ def shares_checkout(cwd: str, package_root: str, interpreter: str, *,
 
 
 def runtime_paths(package_root: str, interpreter: str) -> list[tuple[str, str, Callable[[int], bool]]]:
-    """B2's fixed set: (what, resolved path, the kind it must be)."""
+    """B2's fixed set: (what, resolved path, the kind it must be). (Review round 3, R5) With every package file the
+    shim loads, so a MISSING source among the four is refused here (`UnresolvableRuntime`, `unresolvable`), and the
+    node side examines the same four files the bootstrap requires as source."""
     return [(SHIM_FILE, resolved(os.path.join(package_root, PACKAGE, SHIM_SOURCE)), stat_mod.S_ISREG),
             (PACKAGE_DIR, resolved(os.path.join(package_root, PACKAGE)), stat_mod.S_ISDIR),
-            (INTERPRETER_TARGET, resolved(interpreter), stat_mod.S_ISREG)]
+            (INTERPRETER_TARGET, resolved(interpreter), stat_mod.S_ISREG)] + [
+        (f"package file {name}", resolved(os.path.join(package_root, PACKAGE, name)), stat_mod.S_ISREG)
+        for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]
 
 
 def writable_runtime(package_root: str, interpreter: str, *,

@@ -583,13 +583,20 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SLT', 'TRUST the launch runs the checks first', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    pass\n'),
     ('SLT', 'TRUST the launch checks the interpreter the shim will run', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, sys.executable)\n'),
     ('SCT', 'TRUST B5 the bootstrap refuses a module of another origin before it runs', '"if not ok:\\n"', '"if False:\\n"'),
-    ('SCT', "TRUST B5 the shim module's own origin is compared, not only the package's", " and origin_is('agent_comms.groupshim', 'groupshim.py')", ''),
+    # (Review round 3, R5: "the shim module's own origin is compared" is replaced by the two R5 rows below, its anchor
+    # gone with the check it mutated)
     ('SCT', 'TRUST B5 an origin refusal is a refusal (nothing was started)', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET, EXIT_ORIGIN})', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET})'),
     ('SCT', 'TRUST B5 the package root is appended after the standard library (the real command)', 'sys.path.append(sys.argv.pop(1))', 'sys.path.insert(0, sys.argv.pop(1))'),
     ('SCT', 'TRUST B5 the shim runs without site (the real command)', '"-I", "-S", "-c", _BOOT', '"-I", "-c", _BOOT'),
     ('SCT', 'TRUST B5 the shim runs isolated (the real command)', '"-I", "-S", "-c", _BOOT', '"-S", "-c", _BOOT'),
     # (Review round 2, R3) the bootstrap turns module caching off before its first package import
-    ('SCT', 'TRUST B5 R3 the bootstrap loads no bytecode cache and writes none', '"import sys; sys.implementation.cache_tag = None\\n"', '"import sys\\n"')]
+    ('SCT', 'TRUST B5 R3 the bootstrap loads no bytecode cache and writes none', '"import sys; sys.implementation.cache_tag = None\\n"', '"import sys\\n"'),
+    # (Review round 3, R5) all four package modules required as source before any package code runs; B2 judges the
+    # same four files (no row for the exact-loader clause: an origin equal to the expected .py is the source
+    # loader's, so the origin clause already implies it and its mutant is equivalent)
+    ('SCT', 'TRUST B5 R5 every package submodule is required as source, not only the shim', "for f in %r if f != '__init__.py')", "for f in %r if f == 'groupshim.py')"),
+    ('SCT', 'TRUST B5 R5 the package itself is checked, first', "    ok = source_at(p, '__init__.py') and all(", '    ok = all('),
+    ('TR', 'TRUST B2 R5 a missing source among the four package files is refused', 'for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]', 'for name in () if name != SHIM_SOURCE]')]
 # (Ownership C3-1) The shim's rows run only its own tests: nothing else imports groupshim or shimchild yet.
 ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # (Ownership C3-2b-1) the journal, the restore and the helpers have their own tests; the handle's host locks

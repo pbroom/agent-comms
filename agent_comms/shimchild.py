@@ -55,7 +55,7 @@ import threading
 import time
 from typing import Callable
 
-from . import groupshim, hostlog
+from . import groupshim, hostlog, shimtrust
 from .dispatch import PipedChild
 
 class PipedIO:
@@ -140,30 +140,37 @@ MARKER_MAX = groupshim.MARKER_MAX   # bytes a marker may have (4096; the shim's 
 # library and `agent_comms`). What remains is the owner's (DESIGN_NOTES C3-2b-1): the node's code, virtualenv and
 # interpreter are writable by the same user as the supervised CLI.
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(groupshim.__file__)))
-# (The trust boundary, B5) The ORIGIN check, in the bootstrap, before the shim module's top-level code runs: the
-# resolved origins of `agent_comms` and `agent_comms.groupshim` (`find_spec`, which does not run the shim's module)
-# must be the package root's own `__init__.py` and `groupshim.py`. Anything else (a namespace package, a module that
-# shadows the file, a copy elsewhere on the path, or the check itself failing) exits EXIT_ORIGIN before any fork: a
-# refusal (`REFUSED_EXITS`), nothing started. A sanity check against accidents, not attestation (DESIGN_NOTES).
+# (The trust boundary, B5; review round 3, R5) The SOURCE check, in the bootstrap, before ANY package code runs. For
+# each of the four package modules the shim loads (`shimtrust.SHIM_PACKAGE_FILES`, the one list, which B1 and B2
+# examine node-side too): its spec is found, its loader is exactly `SourceFileLoader` (never sourceless, extension,
+# frozen, zip or namespace), and its resolved origin is that file under the package root given. The order: the
+# package itself first, by a top-level `find_spec` (which imports nothing); then each submodule by
+# `PathFinder.find_spec` against the VERIFIED package's own search path (which does not import its parent, so
+# `__init__.py` has not run yet either). Anything else, or the check raising, exits EXIT_ORIGIN before any package
+# code and any fork: a refusal (`REFUSED_EXITS`), nothing started. A sanity check against accidents, not
+# attestation (DESIGN_NOTES).
 EXIT_ORIGIN = 8
 # (Review round 2, R3) Its first line turns module caching OFF for every import after it (`sys.implementation.
 # cache_tag` None: documented as "module caching should be disabled"; the source loader then neither reads nor
-# writes a cache): the package's modules, and everything they import, run from their SOURCE files, the files B1 and
-# the origin check examine, never from a `__pycache__` that could point elsewhere; and a launch writes no cache into
-# the installed runtime. No environment variable is involved (`-I` ignores them).
+# writes a cache), so no `__pycache__`, wherever it points, is loaded, and a launch writes no cache into the installed
+# runtime; the four package modules are, in addition, required above to be source files at their expected origins.
+# The standard library is outside the check (the interpreter's own, trusted). No environment variable is involved
+# (`-I` ignores them).
 _BOOT = ("import sys; sys.implementation.cache_tag = None\n"
          "import os, importlib.util as u; sys.path.append(sys.argv.pop(1))\n"
-         "def origin_is(name, file):\n"
-         "    s = u.find_spec(name)\n"
-         "    return s is not None and s.origin is not None and "
-         "os.path.realpath(s.origin) == os.path.realpath(os.path.join(sys.path[-1], 'agent_comms', file))\n"
+         "import importlib.machinery as m\n"
+         "def source_at(s, file):\n"
+         "    return (s is not None and type(s.loader) is m.SourceFileLoader and s.origin is not None and "
+         "os.path.realpath(s.origin) == os.path.realpath(os.path.join(sys.path[-1], 'agent_comms', file)))\n"
          "try:\n"
-         "    ok = origin_is('agent_comms', '__init__.py') and origin_is('agent_comms.groupshim', 'groupshim.py')\n"
+         "    p = u.find_spec('agent_comms')\n"
+         "    ok = source_at(p, '__init__.py') and all(source_at(m.PathFinder.find_spec('agent_comms.' + f[:-3], "
+         "p.submodule_search_locations), f) for f in %r if f != '__init__.py')\n"
          "except Exception:\n"
          "    ok = False\n"
          "if not ok:\n"
          "    os._exit(%d)\n"
-         "from agent_comms.groupshim import entry; entry(sys.argv[1:])" % EXIT_ORIGIN)
+         "from agent_comms.groupshim import entry; entry(sys.argv[1:])" % (shimtrust.SHIM_PACKAGE_FILES, EXIT_ORIGIN))
 EVENTS_PER_PUMP = 256 * 1024        # bytes one pump takes at most (non-blocking: never waits)
 # (C3-2b-1) A launch given up before GO: the bound on waiting for its shim to exit on EOF (`abandon_before_go`), twice
 # at most (the second after a SIGKILL of the node's own unreaped, pinned child)
