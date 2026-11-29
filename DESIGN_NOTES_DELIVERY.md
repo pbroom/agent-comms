@@ -252,7 +252,10 @@ are kept `undelivered` with the reason (`EXHAUSTED`: the count and the exception
 child's reply (`board session show`). If those rows cannot be written (round 1, finding 3: the very write that kept
 failing), they stay `pending` with their text, visible, and `waiting_because` says their delivery stopped. Any other
 result (a new one, or one an unconfirmed carrier gives back as its marked repeat) goes on its own, with no unrelated
-result needed to unblock it (round 4, finding 1). A stopped row is retained and dropped as an undelivered one is
+result needed to unblock it (round 4, finding 1). A parent left with only stopped results is not looked at at all,
+neither by `due` nor by `deliver` when a sibling opens the listing's write transaction: `deliver` checks for a
+deliverable result inside the parent's savepoint before its eligibility check, so a check that keeps failing can
+never start another retry cycle for it (round 5). A stopped row is retained and dropped as an undelivered one is
 (`_trim`: within MAX_KEPT, each drop counted on `dropped`, its id leaving the boundary with its row; round 4, finding
 2), and `show` lists every one with its reply, not only the most recent.
 Every check of "still waiting" goes through one rule (`waits`, round 3): a pending result whose delivery stopped is
@@ -305,7 +308,8 @@ this branch's run (D1's `report_id` feature name aside).
   finding 2); `test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_result_goes` and
   `test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_marked_repeat` (round 3; since round 4
   with no third result: the repeat goes on its own); `test_repeated_exhaustion_keeps_stopped_results_within_the_retention_cap`
-  and `test_an_old_stopped_result_is_listed_like_an_undelivered_one` (round 4, finding 2); and, in tests/test_delivery_d3_part0.py,
+  and `test_an_old_stopped_result_is_listed_like_an_undelivered_one` (round 4, finding 2);
+  `test_a_parent_with_only_stopped_results_is_never_checked_while_a_sibling_is_delivered` (round 5); and, in tests/test_delivery_d3_part0.py,
   `test_a_malformed_report_without_an_id_gets_the_legacy_validation_answer` (finding 4: the route's dependency reads
   the body's bytes only, parsed for a report with an id).
 - `test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free`.
@@ -315,8 +319,9 @@ this branch's run (D1's `report_id` feature name aside).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
-Twelve, then twenty after review round 1, twenty-six after round 2, thirty-three after round 3, and thirty-six after
-round 4 (six new: `D3 exhaustion suppresses no parent`, `D3 the next cycle starts afresh`, `D3 a stopped result is
+Twelve, then twenty after review round 1, twenty-six after round 2, thirty-three after round 3, thirty-six after
+round 4, and thirty-seven after round 5 (`D3 deliver never checks a parent with only stopped results`; two
+retargeted). Round 4's (six new: `D3 exhaustion suppresses no parent`, `D3 the next cycle starts afresh`, `D3 a stopped result is
 retained as an undelivered one`, `D3 a dropped stopped result is counted`, `D3 a dropped stopped result leaves the
 boundary`, `D3 an old stopped result is listed`; three retired with the code they named: `D3 a new result starts an
 exhausted count again`, `D3 exhaustion is terminal`, `D3 an exhausted parent is passed over`). Round 3's (`D3 the boundary is
