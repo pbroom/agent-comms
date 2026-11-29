@@ -946,7 +946,9 @@ def test_c3_1_an_ignored_sigchld_inherited_across_exec_keeps_the_zombie_so_the_s
     across exec still keeps the zombie. Measured here, in two probes of this test's own: one inherits SIGCHLD ignored
     across `execv` (as the shim does from a node that ignores it), one sets it itself. Both read it as ignored; only the
     second loses its exited child's zombie (ECHILD). If a macOS release ever made an inherited ignore auto-reap, this
-    test fails, and the reset (kept, as defence in depth) becomes the line that keeps the anchor."""
+    test fails, and the reset (kept, as defence in depth) becomes the line that keeps the anchor. (Review round 2, R4)
+    This holds for macOS only: Linux keeps an ignored SIGCHLD across execve and auto-reaps under it, so there the reset
+    is load-bearing and must be pinned by a real test before any non-macOS use (this module is skipped off macOS)."""
     probe = tmp_path / "probe.py"
     probe.write_text(SIGCHLD_PROBE)
     setter = ("import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "

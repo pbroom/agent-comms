@@ -146,7 +146,13 @@ _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(groupshim.__file
 # shadows the file, a copy elsewhere on the path, or the check itself failing) exits EXIT_ORIGIN before any fork: a
 # refusal (`REFUSED_EXITS`), nothing started. A sanity check against accidents, not attestation (DESIGN_NOTES).
 EXIT_ORIGIN = 8
-_BOOT = ("import sys, os, importlib.util as u; sys.path.append(sys.argv.pop(1))\n"
+# (Review round 2, R3) Its first line turns module caching OFF for every import after it (`sys.implementation.
+# cache_tag` None: documented as "module caching should be disabled"; the source loader then neither reads nor
+# writes a cache): the package's modules, and everything they import, run from their SOURCE files, the files B1 and
+# the origin check examine, never from a `__pycache__` that could point elsewhere; and a launch writes no cache into
+# the installed runtime. No environment variable is involved (`-I` ignores them).
+_BOOT = ("import sys; sys.implementation.cache_tag = None\n"
+         "import os, importlib.util as u; sys.path.append(sys.argv.pop(1))\n"
          "def origin_is(name, file):\n"
          "    s = u.find_spec(name)\n"
          "    return s is not None and s.origin is not None and "

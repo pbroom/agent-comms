@@ -451,6 +451,124 @@ def test_evidence_5_the_childs_path_has_the_standard_library_before_the_package_
     assert os.path.dirname(got["json"]) == os.path.join(stdlib, "json"), got["json"]
 
 
+# ---------------------------------------------------------------- review round 2, R3: no bytecode cache is executed
+
+
+def evil_cache(source: Path, target: Path, mark: Path, status: int = 42) -> None:
+    """A VALID cache for `source` (unchecked-hash: CPython loads it whatever the source says) whose code differs
+    observably: it writes `mark` and exits `status` before anything of the source runs."""
+    import py_compile
+    evil = target.parent / (target.name + ".src.py")
+    evil.write_text(f"import os\nopen({str(mark)!r}, 'a').write({source.name!r} + ' ')\nos._exit({status})\n")
+    py_compile.compile(str(evil), cfile=str(target), dfile=str(source), doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    evil.unlink()
+
+
+def cache_name(source: Path) -> str:
+    import importlib.util
+    return os.path.basename(importlib.util.cache_from_source(str(source)))
+
+
+@pytest.mark.parametrize("case", ["pycache-dir-symlink", "pycache-file-symlink", "unchanged"])
+def test_r3_a_bytecode_cache_symlinked_into_the_checkout_is_never_executed(env, monkeypatch, tmp_path, case):
+    """(Review round 2, R3) An installed runtime keeps its four source files, but its `agent_comms/__pycache__` is a
+    symlink into the supervised checkout holding a VALID cache, whose code writes a mark and exits 42, for every
+    package file the shim loads; or one cache file (`groupshim`'s) is such a symlink. The shim loads the package from
+    SOURCE only (the bootstrap turns bytecode caching off before its first package import): the launch starts, its
+    CLI runs, its group is proved empty and it is released, and no cached byte ran. The unchanged layout too."""
+    work = tmp_path / "work"            # the supervised checkout
+    work.mkdir()
+    root = tmp_path / "runtime" / "root"
+    pkg = root / "agent_comms"
+    shutil.copytree(Path(ROOT) / "agent_comms", pkg, ignore=shutil.ignore_patterns("__pycache__"))
+    mark = tmp_path / "cached-code-ran"
+    if case == "pycache-dir-symlink":
+        (work / "pyc").mkdir()
+        for name in shimtrust.SHIM_PACKAGE_FILES:
+            evil_cache(pkg / name, work / "pyc" / cache_name(pkg / name), mark)
+        os.symlink(work / "pyc", pkg / "__pycache__")
+    elif case == "pycache-file-symlink":
+        (pkg / "__pycache__").mkdir()
+        evil_cache(pkg / "groupshim.py", work / "groupshim.pyc", mark)
+        os.symlink(work / "groupshim.pyc", pkg / "__pycache__" / cache_name(pkg / "groupshim.py"))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    started = env.kit.path("started")
+    la = env.launch(env.kit.argv(exit=0, started=started), cwd=str(work))
+    assert la.outcome == shimlaunch.STARTED and la.accept(env.groups) is True, (la.outcome, la.error,
+                                                                                mark.exists() and mark.read_text())
+    assert wait_for(lambda: Path(started).exists()), "the CLI ran"
+    assert shim_exit(la.handle) == groupshim.EXIT_EMPTY and env.release(la) == shimlaunch.RELEASED
+    assert not mark.exists(), mark.read_text()
+
+
+def test_r3_the_shim_writes_no_bytecode_cache_into_the_package_directory(kit, tmp_path, monkeypatch):
+    """A launch never modifies the installed runtime: a copy of the package with no `__pycache__` runs a shim to its
+    proof, and still has none (nor any other new file)."""
+    root = tmp_path / "root"
+    shutil.copytree(Path(ROOT) / "agent_comms", root / "agent_comms", ignore=shutil.ignore_patterns("__pycache__"))
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    c = kit.run(["/bin/sh", "-c", "exit 0"])
+    assert shim_exit(c) == groupshim.EXIT_EMPTY and c.empty(), c.events
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before
+    assert not (root / "agent_comms" / "__pycache__").exists()
+
+
+CACHE_STUB = r'''
+import json, os, sys
+from . import node_groups
+def entry(argv):
+    mods = {{n: m.__spec__.cached for n, m in list(sys.modules.items()) if n.split(".")[0] == "agent_comms"}}
+    with open({out!r}, "w") as f:
+        f.write(json.dumps({{"cache_tag": sys.implementation.cache_tag, "cached": mods}}))
+    os._exit(2)
+'''
+
+
+def test_r3_in_the_child_caching_is_off_before_the_first_package_import(kit, tmp_path, monkeypatch):
+    """The real command, with a package whose `groupshim.entry` reports: `sys.implementation.cache_tag` is None (the
+    documented switch that turns module caching off: no cache is read or written), and every `agent_comms` module
+    loaded, the package itself and a module the shim imports from it included, has no cache (`__spec__.cached`)."""
+    root = tmp_path / "stub"
+    (root / "agent_comms").mkdir(parents=True)
+    (root / "agent_comms" / "__init__.py").write_text("")
+    (root / "agent_comms" / "node_groups.py").write_text("")
+    out = tmp_path / "child.json"
+    (root / "agent_comms" / "groupshim.py").write_text(CACHE_STUB.format(out=str(out)))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    c = kit.start()
+    assert shim_exit(c) == 2 and wait_for(out.exists), c.events
+    got = json.loads(out.read_text())
+    assert got["cache_tag"] is None, got
+    assert got["cached"] == {"agent_comms": None, "agent_comms.groupshim": None, "agent_comms.node_groups": None}, got
+
+
+def test_r3_the_start_cost_of_loading_from_source_is_bounded():
+    """What loading from source costs at shim start: the shim's whole import (the bootstrap's own imports, then
+    `agent_comms.groupshim` and what it imports) in a child run as the shim is, with caching off (the bootstrap's
+    first line) and with caching on (this tree's caches), five each. Printed (`-s`); bounded loosely (a loaded machine
+    must not fail it): under 2 s at the median."""
+    import statistics
+    import time
+    first = shimchild._BOOT.split("\n", 1)[0]
+    assert first == "import sys; sys.implementation.cache_tag = None", first
+    body = ("import os, importlib.util; sys.path.append(sys.argv.pop(1)); import agent_comms.groupshim")
+    times = {}
+    for label, code in (("source", first + "\n" + body), ("cached", "import sys\n" + body)):
+        runs = []
+        for _ in range(5):
+            t = time.monotonic()
+            r = subprocess.run([sys.executable, "-I", "-S", "-c", code, PACKAGE_ROOT], capture_output=True, timeout=30,
+                               cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+            runs.append(time.monotonic() - t)
+            assert r.returncode == 0, r.stderr
+        times[label] = statistics.median(runs)
+    print(f"\nshim import median: from source {times['source'] * 1000:.1f} ms, "
+          f"with caches {times['cached'] * 1000:.1f} ms")
+    assert times["source"] < 2.0, times
+
+
 def test_evidence_5_a_module_named_like_the_standard_librarys_in_the_roots_parent_or_the_cwd_is_never_imported(
         kit, tmp_path, monkeypatch):
     """Evidence 5 (planted modules): a copy of the package; modules named like those the shim imports from the

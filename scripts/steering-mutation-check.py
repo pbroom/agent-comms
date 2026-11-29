@@ -352,7 +352,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('GS', 'C3-1 the CLI leads its own session', '        os.setsid()\n        os.write(hs_w, b"S")', '        os.write(hs_w, b"S")'),
     ('GS', "C3-1 a direct child's SIGPIPE and SIGXFSZ", '        for s in (signal.SIGPIPE, signal.SIGXFSZ):      # what', '        for s in ():      # what'),
     ('GS', "C3-1 the node's ignored signals, ignored for the CLI", '        for s in ignored:                               # ignored', '        for s in ():                               # ignored'),
-    # (Retired, the trust-boundary PR's addendum) 'C3-1 the shim keeps SIGCHLD at its default': equivalent on macOS.
+    # (Retired, the trust-boundary PR's addendum) 'C3-1 the shim keeps SIGCHLD at its default': equivalent on macOS
+    # only (on Linux the reset is load-bearing and needs a real test before any use there).
     # The shim's SIGCHLD can only be inherited ignored, and an ignore inherited across exec never auto-reaps;
     # tests/test_groupshim.py's `test_c3_1_an_ignored_sigchld_inherited_across_exec_...` pins that kernel behaviour.
     ('SC', "C3-1 the events are drained before the shim's exit is said", '        for _ in range(1024):\n            if self._pump():', '        for _ in range(0):\n            if self._pump():'),
@@ -586,7 +587,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SCT', 'TRUST B5 an origin refusal is a refusal (nothing was started)', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET, EXIT_ORIGIN})', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET})'),
     ('SCT', 'TRUST B5 the package root is appended after the standard library (the real command)', 'sys.path.append(sys.argv.pop(1))', 'sys.path.insert(0, sys.argv.pop(1))'),
     ('SCT', 'TRUST B5 the shim runs without site (the real command)', '"-I", "-S", "-c", _BOOT', '"-I", "-c", _BOOT'),
-    ('SCT', 'TRUST B5 the shim runs isolated (the real command)', '"-I", "-S", "-c", _BOOT', '"-S", "-c", _BOOT')]
+    ('SCT', 'TRUST B5 the shim runs isolated (the real command)', '"-I", "-S", "-c", _BOOT', '"-S", "-c", _BOOT'),
+    # (Review round 2, R3) the bootstrap turns module caching off before its first package import
+    ('SCT', 'TRUST B5 R3 the bootstrap loads no bytecode cache and writes none', '"import sys; sys.implementation.cache_tag = None\\n"', '"import sys\\n"')]
 # (Ownership C3-1) The shim's rows run only its own tests: nothing else imports groupshim or shimchild yet.
 ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # (Ownership C3-2b-1) the journal, the restore and the helpers have their own tests; the handle's host locks
