@@ -280,6 +280,10 @@ class SessionRunner:
             raise ValueError(f"[dispatch] kill_grace_seconds is too large for hosted sessions: this node could take "
                              f"{self.shutdown_bound:g} s to stop a session's process after the hub last heard from it, "
                              f"and the hub waits at most {SHUTDOWN_BOUND_MAX:g} s")
+        # (C3-2b-4a, L4) a supervised launch's proof-pending deadline: the same budget as the node's promise of how long
+        # it may still be stopping a process after the hub last heard from it (`shutdown_bound`): past it, a launch
+        # whose end cannot be proved is treated as a process that cannot be proved gone (HELD, its session ended)
+        self.host.proof_deadline = self.shutdown_bound
         self.pending: list[tuple[str, dict]] = []     # (session id, event) not yet taken by the hub, oldest first
         self._refused: list = []                      # (C3-2b-3, R2) a pass's refusals, raised at its end (`_served`)
         self.checkpoints: dict[str, dict] = {}       # Claude steering: a held end's checkpoint, sent once (`_checkpoint`)
@@ -1889,6 +1893,12 @@ class SessionRunner:
                 self.host.steer_deadlines(into=self.watched_steer, watchdog=True)
             except Exception:
                 log.exception("hosted sessions: the steer deadlines failed")
+            # (C3-2b-4a, L4) last, still in this one section: a supervised launch whose proof never came within its
+            # deadline is ended with its checkout HELD (memory only; nothing at all without the test-only seam)
+            try:
+                self.host.proof_deadlines(into=self.watched)
+            except Exception:
+                log.exception("hosted sessions: the proof deadlines failed")
 
     def _watch(self) -> None:
         me = threading.get_ident()

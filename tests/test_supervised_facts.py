@@ -1746,6 +1746,152 @@ def test_l1_a_handshake_failure_settles_only_its_starting_message(sup, tmp_path,
         assert ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
 
 
+def _proof_pending_world(sup, tmp_path, deadline=1.5):
+    """(C3-2b-4a, L4) A supervised session (SID, a real shim, its turn "1" held open) and an ordinary sibling (OTHER,
+    a fake process with its turn in flight), one host and runner; the proof-pending deadline shortened to `deadline`
+    (production derives it from the runner's `shutdown_bound`)."""
+    from types import SimpleNamespace
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    third = tmp_path / "sib-checkout"
+    third.mkdir()
+    other = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SID
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    assert host.proof_deadline == runner.shutdown_bound, "derived from the shutdown budget"
+    host.proof_deadline = deadline
+    hold = tmp_path / "hold"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(other, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SID, f"hold {hold}", message_id="1")
+    host.send(other, "sibling", message_id="1")
+    a = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    assert wait_for(lambda: (step(), a.supervised and a.in_flight is not None
+                             and host.sessions[other].in_flight is not None)[1])
+    assert wait_for(lambda: (step(), a.begun)[1]), "its turn began (held open by the stand-in)"
+    [child] = spawner.children
+    return SimpleNamespace(host=host, runner=runner, a=a, la=a.launch, other=other, child=child, hold=hold,
+                           step=step)
+
+
+def _kill_due_sibling_and_watch(w):
+    """The ordinary sibling's stop, its grace run out; then ONE watchdog pass (`enforce_deadlines`), timed."""
+    w.child.exits_on_terminate = False
+    with w.runner.lock:
+        w.host._stop(w.host.sessions[w.other], w.runner.clock())
+    stopped = w.host.sessions[w.other].stopping_since
+    assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+    began = time.monotonic()
+    w.runner.enforce_deadlines()
+    took = time.monotonic() - began
+    with w.runner.lock:
+        w.runner._emit([])
+    assert w.child.killed == 1 and took < 1.0, (w.child.killed, took)
+
+
+def _turn_ends(w, n="1"):
+    return [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "turn_ended" and e.get("message") == int(n)]
+
+
+def test_l4_a_classifier_that_raises_forever_is_bounded_by_the_watchdog(sup, tmp_path, monkeypatch):
+    """L4: the shim is killed through its handle while the turn runs; its classification raises on EVERY pass, so no
+    proof result is ever applied. The deadline starts at the FIRST observation of the shim's terminal status and is
+    not reset by the repeated exceptions; at its expiry the WATCHDOG (under the runner lock, from memory) fails the
+    turn ONCE with the stated reason, makes the checkout HELD and ends the session, and the sibling's due KILL is still
+    sent in under a second in that same pass. A classifier that later works changes nothing: no second failure, no
+    release, no respawn."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        real_observe = session_host.observe
+        broken = {"on": True, "calls": 0}
+
+        def observe(launch):
+            if launch is w.la and broken["on"]:
+                broken["calls"] += 1
+                raise RuntimeError("injected: the classification keeps failing")
+            return real_observe(launch)
+        monkeypatch.setattr(session_host, "observe", observe)
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        assert wait_for(lambda: (w.step(), w.a.child.shim_status is not None)[1]), "its end observed"
+        first = w.a.sup_over_since
+        assert first is not None
+        assert wait_for(lambda: (w.step(), broken["calls"] >= 3)[1]), "the classification raised again and again"
+        assert w.a.sup_over_since == first, "repeated exceptions never reset the deadline"
+        assert not w.a.ended and _turn_ends(w) == [], "nothing settled while the proof is pending"
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        ends = _turn_ends(w)
+        assert len(ends) == 1 and not ends[0]["ok"] and ends[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ends
+        assert w.a.ended and w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids()
+        broken["on"] = False                # (the classifier works again)
+        for _ in range(4):
+            w.step()
+        assert len(_turn_ends(w)) == 1, "no second failure"
+        assert w.host.groups.state(w.la.token) == HELD and w.a.launch is w.la and w.a.attempt is None
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED
+    finally:
+        w.hold.write_text("")
+
+
+def test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing(sup, tmp_path, monkeypatch):
+    """L4: the classification HANGS (the loop thread blocked in it, off the runner lock). The watchdog, not the
+    blocked thread, crosses the deadline: one failure, HELD, ended, the sibling's due KILL in under a second. The
+    classifier then returns a late "empty" result (a proof of the group gone): nothing changes (no reopening, no
+    release, HELD kept, no respawn, no second failure): proof may legitimately do nothing here, since the release of a
+    launch whose turn was unsettled was never authorized and an expired launch is no proof target again."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        real_observe = session_host.observe
+        gate, inside = threading.Event(), threading.Event()
+
+        def observe(launch):
+            if launch is w.la and not gate.is_set():
+                inside.set()
+                assert gate.wait(WAIT)
+                late = real_observe(launch)
+                return session_host.Observation(leader_code=0, shim_status=late.shim_status, proof="empty",
+                                                start_unknown=False)
+            return real_observe(launch)
+        monkeypatch.setattr(session_host, "observe", observe)
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        errors = []
+        t = threading.Thread(target=lambda: _run(w.runner._launch_phase, errors), daemon=True)
+        t.start()
+        try:
+            assert inside.wait(WAIT), "the classification hangs, on the loop thread"
+            first = w.a.sup_over_since
+            assert first is not None
+            assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+            _kill_due_sibling_and_watch(w)
+            assert t.is_alive(), "the classifier was still hanging when the deadline was enforced"
+            ends = _turn_ends(w)
+            assert len(ends) == 1 and ends[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ends
+            assert w.a.ended and w.host.groups.state(w.la.token) == HELD
+        finally:
+            gate.set()
+            t.join(WAIT)
+        assert errors == [], errors
+        for _ in range(4):
+            w.step()
+        assert len(_turn_ends(w)) == 1, "no second failure from the late result"
+        assert w.a.ended and w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids()
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED and w.a.launch is w.la and w.a.attempt is None
+    finally:
+        w.hold.write_text("")
+
+
 @pytest.mark.parametrize("how", ["fresh", "staged"])
 def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monkeypatch, how):
     """R6: the shim is killed through its handle before any LEADER_EXIT, while its stand-in CLI still reads stdin; the

@@ -653,6 +653,9 @@ class Session:
     # through `_fail_start`); `_settle` then takes neither handshake branch, so no later message is failed with it.
     # Per launch: reset with `sup_seen`
     sup_start_failed: bool = False
+    # (C3-2b-4a, L4) when this launch's terminal shim status was FIRST observed (the host's monotonic clock): the
+    # proof-pending deadline counts from here, and nothing resets it but a new launch (reset with `sup_seen`)
+    sup_over_since: float | None = None
 
     @property
     def supervised(self) -> bool:
@@ -883,6 +886,10 @@ class SessionHost:
         # under the runner lock, `run_attempt` off it, `attach_attempts` under it again); `_attempts` are the pending
         # ones, in the order they were reserved (touched only under the runner lock, and by the loop thread)
         self.supervision = supervision
+        # (C3-2b-4a, L4) how long a supervised launch may stay proof-pending (its shim's end observed, no proof result
+        # applied) before the deadline watchdog ends it with its checkout HELD; set by the node's runner from its
+        # shutdown budget (`node_sessions.shutdown_bound`); None: no runner, no watchdog, no expiry
+        self.proof_deadline: float | None = None
         self._attempts: list[_Attempt] = []
         self._attempt_seq = itertools.count(1)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
@@ -3407,7 +3414,7 @@ class SessionHost:
         view (`SupervisedView`) over the handle's stdio pipes; the full handle stays on `s.launch`."""
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
-        s.sup_start_failed = False      # (C3-2b-4a, L1: per launch, reset with `sup_seen`)
+        s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3558,6 +3565,9 @@ class SessionHost:
             s = self.sessions.get(sid)
             if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):
                 continue        # (stale: an old incarnation, or a replaced launch)
+            if self.held_for_good(s):
+                continue        # (C3-2b-4a, L4: a late result for a launch held for good, its LOST settled or its
+                #                 proof-pending deadline expired: nothing reopens, nothing is undone)
             matched.append((sid, s, la, obs, rel))
         for sid, s, la, obs, rel in matched:
             try:
@@ -3606,6 +3616,8 @@ class SessionHost:
         if obs.leader_code is not None:
             v.leader_code = obs.leader_code
         if obs.shim_status is not None:
+            if s.sup_over_since is None:
+                s.sup_over_since = now      # (C3-2b-4a, L4: the FIRST observation of its terminal status; never reset)
             v.shim_status = obs.shim_status
         if obs.proof is not None:
             v.proof = obs.proof
@@ -3644,7 +3656,7 @@ class SessionHost:
             self._end_held(s, self.LOST_ENDED, now)
         return False
 
-    def _end_held(self, s: Session, detail: str, now: float) -> None:
+    def _end_held(self, s: Session, detail: str, now: float, out: list | None = None) -> None:
         """(C3-2b-4a, L3; under the runner lock) A supervised session whose launch can never be released here (LOST, or
         its proof never came: L4) is ENDED through main's terminal path (`_end`): the turn it still had is failed, what
         it had queued is reported undelivered with the `ended` event (the hub fails every message it had not settled,
@@ -3653,7 +3665,53 @@ class SessionHost:
         respawns (an ended session never starts a process), and the launch stays on the session (`s.launch`, its view
         `s.child`), which is kept while its process is attached (`forget` refuses it): where a later proof or restart
         path (C3-3) finds its handle."""
-        self._end(s, detail, now, self._outbox)
+        self._end(s, detail, now, self._outbox if out is None else out)
+
+    def proof_deadlines(self, into: list | None = None) -> list[HostEvent]:
+        """(C3-2b-4a, L4; the node's deadline watchdog, under the runner lock, from memory only) A supervised launch
+        whose shim's terminal status was observed (`sup_over_since`) and whose proof result never came (its
+        classification raising, or a proof read that never returns on the loop thread: this path is not that thread)
+        is bounded: `proof_deadline` after that FIRST observation, it is HELD (`restore_held`: fenced, proof-only), its
+        turn still unsettled is failed ONCE with PROOF_EXPIRED (a pending handshake message included; a turn already
+        settled is left alone), its bookkeeping is complete, and the session is ended (`_end_held`). Nothing here reads
+        a pipe, a marker or a file: output written after the shim's end is not read. What this boundary publishes goes
+        into `into` (the node's `watched`), as `steer_deadlines` does."""
+        if self.proof_deadline is None or self.supervision is None:
+            return []
+        kept, own = self._outbox, _Outbox(self)
+        self._outbox, now = own, self.clock()
+        self._defer_save = True     # (as the steer deadlines: on the watchdog's path nothing is persisted here)
+        try:
+            for s in list(self.sessions.values()):
+                if (self._supervised(s) and not s.ended and s.sup_over_since is not None and s.child.proof is None
+                        and not self.held_for_good(s) and now - s.sup_over_since >= self.proof_deadline):
+                    self._expire_proof(s, now, own)
+        finally:
+            self._defer_save = False
+            self._outbox = kept
+            published = own.current()
+            if published:
+                self._save_due = True
+                (into if into is not None else kept).extend(published)
+        return published if into is not None else self._take_outbox()
+
+    PROOF_EXPIRED = ("the supervisor of the session's process ended and its exit could not be proved in time: the "
+                     "turn is failed, and its checkout is held for a person to check")
+
+    def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only: HELD is kept)
+        s.sup_seen = "lost"
+        log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout stays "
+                    "held (nothing is released)", s.session_id)
+        if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
+            if s.in_flight is not None or s.writing is not None:
+                s.outbuf.clear()
+                self._fail(s, self.PROOF_EXPIRED, out)
+            elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):
+                s.outbuf.clear()
+                self._fail_start(s, self.PROOF_EXPIRED, out)
+            s.sup_read = s.sup_settled = True
+        self._end_held(s, self.PROOF_EXPIRED, now, out)
 
     @staticmethod
     def _terminal(v: SupervisedView) -> str | None:
@@ -3734,7 +3792,7 @@ class SessionHost:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed = False
+            s.sup_start_failed, s.sup_over_since = False, None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
