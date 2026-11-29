@@ -635,6 +635,35 @@ def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
     assert w.s.child._io is la.handle.piped_io
 
 
+def test_l6_a_release_whose_bookkeeping_raises_still_closes_the_launchs_pipes(world):
+    """(C3-2b-4a, L6(a)) The release is applied and `_released` raises after it cleared the attachment (its state save
+    fails once). The launch phase still closes that released launch's handle (its command pipe's raw descriptor
+    among them): a whole life with that failure leaves no descriptor open."""
+    import errno
+    w = world
+    _life(w)
+    before = open_fds()
+    real_save, real_released, armed = w.host._save_state, w.host._released, {"on": False, "n": 0}
+
+    def released(s):
+        armed["on"] = True
+        try:
+            return real_released(s)
+        finally:
+            armed["on"] = False
+
+    def save():
+        if armed["on"] and armed["n"] == 0:
+            armed["n"] = 1
+            raise OSError(errno.ENOSPC, "injected: the state save failed")
+        return real_save()
+    w.host._released, w.host._save_state = released, save
+    la = _life(w)
+    assert armed["n"] == 1, "the failure was injected"
+    assert la.handle._cmd is None, "its command pipe closed"
+    assert open_fds() == before, (before, open_fds())
+
+
 def test_9_the_view_is_reachable_only_through_the_seam():
     """Pin 9 (beside test_supervised_launch's static pins, kept): nothing under agent_comms/ constructs the view but
     the session host's attach, and nothing passes the seam."""
@@ -904,14 +933,19 @@ def fds(request):
     """(Review round 4) "high-fds": about 1100 descriptors held for the whole test, so every descriptor it opens (the
     shims' pipes among them) is numbered above FD_SETSIZE (1024), as in a whole-suite run whose earlier tests left
     that many open. Nothing the test waits on may depend on a descriptor's number (`select.select` refuses one past
-    FD_SETSIZE: `poll` does not)."""
+    FD_SETSIZE: `poll` does not). (C3-2b-4a, L6(b)) Skipped where the soft descriptor limit is too low to hold that
+    many (macOS shells default to 256); every descriptor is opened inside the `try`, so one that fails to open leaks
+    none of those already opened."""
+    import resource
     held = []
-    if request.param == "high-fds":
-        r, w = os.pipe()
-        held = [r, w]
-        while held[-1] < 1100:
-            held.append(os.dup(w))
+    if request.param == "high-fds" and resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1200:
+        pytest.skip("the soft RLIMIT_NOFILE is below 1200: descriptors past FD_SETSIZE cannot be held")
     try:
+        if request.param == "high-fds":
+            r, w = os.pipe()
+            held += [r, w]
+            while held[-1] < 1100:
+                held.append(os.dup(w))
         yield request.param
     finally:
         for fd in held:

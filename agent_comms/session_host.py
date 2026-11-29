@@ -3431,9 +3431,16 @@ class SessionHost:
         for la in parked:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
                 shimlaunch.let_go(la)
-        swept = shimlaunch.sweep_abandoned(self.groups, sup.journal, sup.owners)
+        swept: dict = {}
         for la in parked:
-            if swept.get(la.launch_id) == shimlaunch.RELEASED and la.handle is not None:
+            # (C3-2b-4a, L6(a)) one launch at a time (`shimlaunch.sweep_abandoned`'s own rule), so a release that
+            # raises partway never skips the close of one already released
+            try:
+                swept[la.launch_id] = shimlaunch.release_if_abandoned(self.groups, sup.journal, sup.owners, la)
+            except Exception:
+                log.exception("an abandoned supervised start could not be released yet; the next sweep retries")
+                continue
+            if swept[la.launch_id] in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None:
                 # (C3-2b-3b, review round 4) a launch the sweep released has its handle's pipes closed now (its shim
                 # is over: that is its proof), as the proof phase closes a released launch's; never left to the
                 # garbage collector, nor open while anything still holds the launch
@@ -3442,6 +3449,13 @@ class SessionHost:
                 except Exception:
                     log.exception("a released supervised start's pipes could not be closed")
         return swept
+
+    @staticmethod
+    def released_launches(results: list[tuple]) -> list:
+        """(C3-2b-4a, L6(a)) The launches of these proof results whose release answered RELEASED or ALREADY_RELEASED,
+        whatever applying them did: their handles are closed by the caller, off the lock."""
+        return [la for _sid, _gen, la, _obs, rel in results
+                if rel in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None]
 
     # ------------------------------------------------------------ (C3-2b-3b) the proof phase and the three facts
 

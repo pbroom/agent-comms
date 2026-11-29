@@ -1120,6 +1120,10 @@ class SessionRunner:
                 released += host.apply_proofs(results)
                 if not self.stopping.is_set():
                     self._emit([])
+            # (C3-2b-4a, L6(a)) every launch whose release this pass answered RELEASED or ALREADY_RELEASED has its
+            # handle closed, whatever applying it did (an `_released` that raised after clearing the attachment):
+            # its shim is over and it is unparked; the close is idempotent
+            released += [la for la in host.released_launches(results) if la not in released]
         for la in released:
             try:
                 la.handle.close()
