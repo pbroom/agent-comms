@@ -22942,10 +22942,10 @@ Line numbers are at this PR's head, in agent_comms/session_host.py unless said.
     already the write cutoff;
   - the view's stdin is cut off (`SupervisedView.cut_writes`: `write` answers 0);
   - then TERM is asked for.
-- **The fence on each path:**
-  - On the loop it is `Groups.stopping`, which waits for the registry, as main's `_stop` does.
-  - On the watchdog's self-stop it is `try_stopping`. BUSY commits NOTHING: no clock, no settlement, no command. The
-    view's stdin is cut off at once anyway. The watchdog's next pass and the loop's own self-stop ask again.
+- **The fence on each path** (as corrected by the review below, findings 2 and 3): `try_stopping`, on the loop's path
+  as on the watchdog's. BUSY commits NOTHING: no clock, no settlement, no command. The view's stdin is cut off at once
+  anyway, and the stop request is kept (`sup_stop_wanted`) and retried by `_kill_if_due` on every loop pass and every
+  watchdog pass, whatever the hub's contact.
 - **The cutoff lasts** through the proof and the detachment: the view is dropped only by `_released`.
 - `_reserved_stop`, steering-only, stays unreachable for a supervised session.
 - Pins:
@@ -23001,3 +23001,38 @@ session. `SupervisedView` and `ShimCommands` exist only for supervised launches.
 - The shutdown's `_stop(shutdown=True)` for a supervised session, which still refuses.
 - Main's ordinary `_stop` waits for the registry on the watchdog's self-stop; whether the shutdown should try it
   instead.
+- A supervised CLI that exits by itself while a member of its group lives: stop that group by command, as main's reap
+  stops a leader's leftover members (see the review below).
+
+### Review (Sol on 8e20c35: four blockers, all confirmed and fixed)
+
+- **Finding 1: escalation stopped at the CLI's exit.** `_kill_if_due` returned once the view was over, and a CLI
+  leader's exit makes it over. If TERM ended the leader but a member of its group ignored TERM, the shim ran on and
+  KILL was never queued. Escalation is now gated on the SHIM's terminal status. The loop's pass also keeps asking for
+  an over session that is stopping; the watchdog's `kill_due` already did. Pin:
+  `test_rv1_a_descendant_that_ignores_term_after_the_leader_exits_still_gets_its_kill`, using the stand-in's new
+  `stubborn-member PATH`.
+- **Finding 2: the loop could hold up the watchdog.** `_sup_stop` took the registry with the blocking
+  `Groups.stopping` on the loop while holding the runner lock, so an ordinary spawn could delay a sibling's due KILL.
+  The fence is now `try_stopping` on both paths. Pin, with the loop first:
+  `test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibling_is_killed_on_time`. The watchdog-first
+  ordering is pinned by `test_s2_the_watchdogs_self_stop_never_waits_…`.
+- **Finding 3: a busy registry could cut stdin with no stop.** BUSY cut stdin off and kept nothing; the only retry was
+  the self-stop, which runs only while the hub is silent. The request is now kept (`sup_stop_wanted`) and retried by
+  `_kill_if_due` on every pass, whatever the hub's contact. A self-stop that met BUSY keeps its reason
+  (`sup_stop_reason`, which replaces the broken-pipe field), and the turn, still unsettled when its exit is settled,
+  fails with it. Pin: `test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns`.
+- **Finding 4: a close then CLOSED bypassed the deadline.** `proof_deadlines` skipped ended sessions, so a close whose
+  stop met a closed command channel left the checkout STOPPING for good while the shim ran. An ended session's attached
+  launch is now tracked: at its deadline its reservation is promoted to HELD, its bookkeeping is marked done, and no
+  second end is published. Pin: `test_rv4_a_close_then_a_closed_channel_with_the_shim_running_is_promoted_held_at_the_deadline`.
+- **Rows:**
+  - new: "rv1 escalation waits for the shim's end, not the CLI's exit"; "rv4 an ended session's attached launch is still
+    bounded"; "rv4 an ended session is promoted without a second end"; "rv3 a kept stop is retried whatever the hub
+    contact"; "rv3 a busy self-stop keeps its turn's reason";
+  - re-anchored: the three S2 registry rows and the two broken-pipe rows;
+  - every one re-applied by hand and killed.
+- **Each pin failed on 8e20c35 before its fix.**
+- **Left as it was:** a CLI that exits BY ITSELF while a member of its group lives is still only fenced (STOPPING), as
+  C3-2b-3b decided. Nothing stops that member, and with the shim still running no deadline starts. Main stops such a
+  group; building that is outside these findings, and is listed for C3-2b-4b-2.
