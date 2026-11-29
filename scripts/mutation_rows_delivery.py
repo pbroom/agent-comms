@@ -3,10 +3,12 @@ steering-mutation-check.py's style: (file key, name, the exact text, what replac
 script loads them in its main() (FILES, ONLY and ROWS are extended there). The D1 and D3 Part 0 rows (HD, AD) run
 tests/test_delivery_d1.py and tests/test_delivery_d3_part0.py only; D3's (RD) run tests/test_delivery_d3.py only."""
 
-FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent_comms/hosted_results.py"}
+FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent_comms/hosted_results.py",
+         # (D3, round 3) D3's sites outside hosted_results.py, run against tests/test_delivery_d3.py
+         "HDR": "agent_comms/hosted.py", "SDR": "agent_comms/hosted_spawn.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
-        "RD": ["tests/test_delivery_d3.py"]}
+        "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -210,18 +212,40 @@ ROWS = [
      '    f = _retry(box)\n',
      '    f = None\n'),
     ('RD', 'D3 a person sees that delivery to the parent stopped',
-     '    if x["state"] == "pending" and type(x.get("n")) is int and x["n"] <= _stopped_through(box):',
+     '    if x["state"] == "pending" and x.get("n") in _stopped(box):',
      '    if False:'),
     # (Review round 2) finding 1: the exhausted boundary; finding 2: the retry state is read once
     ('RD', 'D3 the exhausted boundary is recorded',
-     '            box["stopped"] = {"through": box["next"] - 1,',
-     '            box["stopped"] = {"through": 0,'),
+     '            box["stopped"] = {"results": ids,',
+     '            box["stopped"] = {"results": [],'),
     ('RD', 'D3 every outbox writer keeps the boundary',
      '        out["stopped"] = box["stopped"]',
      '        pass'),
     ('RD', 'D3 an exhausted result is never in a turn again',
-     'if x.get("state") == "pending" and x["n"] > through):',
+     'if x.get("state") == "pending" and x["n"] not in ids):',
      'if x.get("state") == "pending"):'),
+    # (Review round 3) one rule for "still waiting", at every site; the boundary is the ids pending at exhaustion
+    ('RD', 'D3 the boundary is the results pending at exhaustion',
+     'ids = sorted(x["n"] for x in _results(c, pid) if x.get("state") == "pending")',
+     'ids = list(range(1, box["next"]))'),
+    ('RD', 'D3 a stopped result is not waiting',
+     '    return x.get("state") in WAITING and not (x.get("state") == "pending" and x.get("n") in stopped_ids)',
+     '    return x.get("state") in WAITING'),
+    ('RD', 'D3 a stopped result holds no place',
+     'if _holds_a_place(x) and x.get("n") not in _stopped(box)) >= MAX_WAITING:',
+     'if _holds_a_place(x)) >= MAX_WAITING:'),
+    ('RD', 'D3 a stopped result keeps no wake back',
+     '    return not stopped(conn, session_id) or _deliverable(conn, session_id)',
+     '    return True'),
+    ('RD', 'D3 a stopped result keeps no subtree open',
+     '    return not ids or any(waits(x, ids) for x in _results(conn, session_id))',
+     '    return True'),
+    ('HDR', 'D3 a stopped result\'s reply is kept, not going to the parent',
+     'return "waits" if any(hosted_results.waits(x, ids) for x in held) else "kept"',
+     'return "waits" if any(x.get("state") in hosted_results.WAITING for x in held) else "kept"'),
+    ('SDR', 'D3 a stopped result is not offered to the caller as coming',
+     'if x.get("state") == "pending" and x["n"] not in stopped]',
+     'if x.get("state") == "pending"]'),
     ('RD', 'D3 due needs a result above the boundary',
      'if (not _cooling(conn, pid, board.now()) and _deliverable(conn, pid)',
      'if (not _cooling(conn, pid, board.now()) and True'),

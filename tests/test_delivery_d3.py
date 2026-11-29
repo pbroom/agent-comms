@@ -406,8 +406,7 @@ def test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_re
     from agent_comms import hosted_spawn
     monkeypatch.setattr(hosted_results, "MAX_WAITING", 3)
     a = parent(env, PROJECT)
-    for i in range(3):
-        result(env, a, f"old {i}")
+    old_kids = [result(env, a, f"old {i}") for i in range(3)]
     old = {f"{hosted_results.RESULT_PREFIX}{a}.{k}" for k in (1, 2, 3)}
     real = hosted_results._put
 
@@ -421,6 +420,8 @@ def test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_re
     assert hosted_results.stopped(env.board.conn, a) == {1, 2, 3}
     assert not hosted_results.waiting(env.board, env.board.conn, a), "no wake is kept back by them"
     assert not hosted_results.outstanding(env.board.conn, a), "no subtree is kept open by them"
+    assert hosted.carried_copy(env.board.conn, hosted._session(env.board.conn, old_kids[0]), 1) == "kept", \
+        "their reply is kept here, not going to the parent"
     monkeypatch.setattr(hosted_results, "_put", real)          # writes recover
     env.node.hello()
     kid = result(env, a, "new")
