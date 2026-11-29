@@ -2892,3 +2892,124 @@ def test_s1_a_full_command_pipe_is_pending_and_never_waits(world):
     finally:
         la.handle._kill_shim(signal.SIGCONT)
     assert wait_for(lambda: la.handle.shim_poll() is not None), "it read the TERMs once running again"
+
+
+def test_s3_a_kill_queued_before_the_shim_reads_term_still_gets_the_full_grace(world, tmp_path):
+    """S3: two clocks. The CLI ignores SIGTERM (it notes each one's wall-clock time). The shim is paused (SIGSTOP
+    through its handle), the live turn is cancelled: the stop commits and TERM is QUEUED, which proves only that it
+    was enqueued. The node's grace runs out on ITS clock and `kill_due` queues KILL (the node's part ends: `killed`).
+    Only then is the shim let run (SIGCONT): it reads TERM and KILL together, attempts TERM first, and sends KILL no
+    earlier than its OWN first TERM attempt + the full grace: measured from the CLI's noted TERM to the shim's
+    observed exit. The cancelled turn is settled once, with the cancel's reason."""
+    w = world
+    hold, noted = tmp_path / "hold", tmp_path / "term-times"
+    w.send(f"hold {hold} ignore-term {noted}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun, tick=True), "its turn began"
+        la.handle._kill_shim(signal.SIGSTOP)
+        try:
+            with w.runner.lock:
+                w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+            assert w.s.stopping_since is not None and w.s.sup_cmd is None, "the stop committed; TERM queued"
+            assert wait_for(lambda: w.runner.clock() - w.s.stopping_since >= w.host.kill_grace, WAIT, 0.02)
+            with w.runner.lock:
+                assert [sid for sid, _ in w.host.kill_due()] == [SID]
+            assert w.s.killed and w.s.sup_cmd is None, "KILL queued before the shim read TERM"
+            resumed = time.time()
+        finally:
+            la.handle._kill_shim(signal.SIGCONT)
+        assert wait_for(lambda: la.handle._observe() is not None, WAIT, 0.005)
+        exited = time.time()
+        terms = [float(x) for x in noted.read_text().split()]
+        assert terms and terms[0] >= resumed - 0.05, ("the shim's TERM came after it ran again", terms, resumed)
+        assert exited - terms[0] >= w.host.kill_grace - 0.05, ("KILL before the full grace", exited - terms[0])
+        assert w.until(lambda: w.s.launch is None), "released on its proof"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+    finally:
+        hold.write_text("")
+
+
+def test_s2_once_the_stop_commits_no_stdin_byte_reaches_the_cli(world):
+    """S2: a turn is being written in pieces (4 MiB: part written, the rest staged). The session is closed: the stop
+    commits (fenced, intent clock, the view's stdin cut off). From then on, across further passes, ZERO bytes reach
+    the CLI's stdin through the view (the staged rest is never completed), until the launch is released."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    view = w.s.child
+    written = []
+
+    class Counting:                         # (every byte the view writes to the CLI's stdin, counted)
+        def __init__(self, io):
+            self.io = io
+
+        def write(self, data):
+            n = self.io.write(data)
+            written.append(n)
+            return n
+
+        def __getattr__(self, name):
+            return getattr(self.io, name)
+    view._io = Counting(view._io)
+    w.send("two " + "x" * (4 << 20))
+    assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), "part written"
+    with w.runner.lock:
+        w.runner._emit(w.host.close(SID))
+    assert w.s.stopping_since is not None and view.cut and w.host.groups.state(la.token) == STOPPING
+    del written[:]
+    assert view.write(b"anything\n") == 0, "the view writes nothing once cut"
+    assert w.until(lambda: w.s.launch is None), "released on its proof"
+    assert sum(written) == 0, f"bytes reached the CLI's stdin after the stop committed: {sum(written)}"
+
+
+def test_s1_a_full_command_pipe_is_pending_retried_and_a_siblings_deadline_fires_on_time(sup, tmp_path):
+    """S1: the supervised shim is paused and its command pipe filled (PENDING). The live turn's stop is asked (a
+    cancel): it COMMITS (fenced, stdin cut off) but TERM is PENDING, so nothing about its delivery advances. The
+    deadline watchdog's pass asks again (PENDING again, never waiting), and sends an ordinary sibling its due KILL
+    in under a second meanwhile. The shim let run, a later retry QUEUES the command."""
+    w = _proof_pending_world(sup, tmp_path)
+    la = w.la
+    cmds = la.handle.commands
+    la.handle._kill_shim(signal.SIGSTOP)
+    try:
+        while cmds.term() == shimchild.QUEUED:      # (the pipe filled with TERMs the shim will read later)
+            pass
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.a.stopping_since is not None and w.a.child.cut and w.a.sup_cmd == "TERM", "committed; TERM pending"
+        _kill_due_sibling_and_watch(w)       # (asserts the sibling's KILL in under a second; the TERM asked again)
+        assert w.a.sup_cmd in ("TERM", "KILL") and not w.a.killed, "still pending: nothing advanced"
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+    try:
+        assert wait_for(lambda: (w.runner.enforce_deadlines(), w.a.sup_cmd is None)[1]), "a retry queued it"
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
+    finally:
+        w.hold.write_text("")
+
+
+def test_s1_closed_under_the_lock_raises_nothing_and_the_running_shim_ends_bounded_and_held(sup, tmp_path):
+    """S1 and Sol's #3: the command channel answers CLOSED while the shim still RUNS (the capability stubbed to answer
+    CLOSED; the real shim is untouched). The stop commits and the CLOSED answer raises nothing under the lock: no
+    command is owed any more, and the proof deadline runs from that moment, so the outcome is bounded and visible:
+    at the deadline the session is ended with its checkout HELD (the cancelled turn failed once, not again)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        w.a.sup_commands = shimchild.ShimCommands(lambda word: shimchild.CLOSED)
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.a.stopping_since is not None and w.a.sup_cmd is None and w.a.sup_over_since is not None
+        assert w.la.handle.shim_poll() is None, "the shim still runs"
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        ended = _ended(w)
+        assert w.a.ended and len(ended) == 1, ended
+        assert w.host.groups.state(w.la.token) == HELD and len(_turn_ends(w)) == 1, "HELD; the turn failed once"
+        assert _turn_ends(w)[0]["detail"] == "cancelled by the test"
+    finally:
+        w.hold.write_text("")
+        w.la.handle.close_commands()        # (the test's cleanup: the shim stops its CLI on EOF)

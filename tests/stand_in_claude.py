@@ -19,6 +19,8 @@ What a turn does is in its text:
   lives until the file PATH exists (at most 60 seconds), with its stdio on /dev/null.
 - `exit-on PATH` anywhere in the text: after the turn's result, the process exits by itself (code 0) once the file
   PATH exists (at most 60 seconds): an exit at the moment a test chooses.
+- `ignore-term PATH` anywhere in the text: (Ownership C3-2b-4b-1) from the turn's start, a SIGTERM does not end the
+  process: the wall-clock time of each one is appended to the file PATH, and the turn goes on (only a SIGKILL ends it).
 - `deny ...`: the result lists a refused Write (the turn itself succeeds, as Claude's does).
 - `big ...`: the reply is 40 KB.
 - a turn that asks for a result as data (its text has the frame's `<<<output-schema T>>>` line) and says `data-valid`,
@@ -95,6 +97,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -457,6 +460,12 @@ def main() -> None:
         # `bg` are read at the start of the task itself (the reply still names the whole text).
         framed = re.search(r"<<<task [0-9a-f]+>>>\n(.*?)\n<<<end task [0-9a-f]+>>>", text, re.S)
         cmd = framed.group(1) if framed else text
+        ignore_term = re.search(r"\bignore-term (/\S+)", text)
+        if ignore_term:
+            def noted(*_, path=ignore_term.group(1)):
+                with open(path, "a") as f:
+                    f.write(f"{time.time()}\n")
+            signal.signal(signal.SIGTERM, noted)
         pause = re.match(r"(sleep|think) (\d+(?:\.\d+)?)\b", cmd)
         if pause:
             tool = pause.group(1) == "sleep"
