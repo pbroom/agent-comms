@@ -119,6 +119,12 @@ log = hostlog.get("agent_comms.session_host")
 STATE_FILE = "node-sessions.json"   # session id -> {pid, proc_start, ...}: what a restarted host must clean up
 PROVIDER_FILE = "node-session-providers.json"   # session id -> the provider's own id for it (Codex's thread id)
 HANDSHAKE_SECONDS = 60.0            # a process whose provider has a handshake must be ready within this
+# (C3-2b-4a, L5) A supervised start its supervisor REFUSED (it exited before any fork) is retried for the same starting
+# message at most this many starts in all, each after the previous refusal's release, with these waits between them
+# (no existing constant counts starts; the waits, 3 s in all, stay well inside HANDSHAKE_SECONDS, the bound on a start
+# becoming ready); past them the message fails once (REFUSED_STARTS)
+REFUSED_STARTS_MAX = 3
+REFUSED_BACKOFF_SECONDS = (1.0, 2.0)
 SESSIONS_DIR = "sessions"           # <session id>.jsonl (stdout) and <session id>.stderr.log
 STATES = ("starting", "idle", "running", "waiting", "ended")
 TURN_WITHDRAWN = ("the message was not delivered: before all of it was written to the agent's process, the session "
@@ -656,6 +662,9 @@ class Session:
     # (C3-2b-4a, L4) when this launch's terminal shim status was FIRST observed (the host's monotonic clock): the
     # proof-pending deadline counts from here, and nothing resets it but a new launch (reset with `sup_seen`)
     sup_over_since: float | None = None
+    # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
+    # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
+    refused_starts: tuple | None = None
 
     @property
     def supervised(self) -> bool:
@@ -3739,6 +3748,7 @@ class SessionHost:
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
+            self._refused_start(s, now, out)
         else:
             if not s.sup_read:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
@@ -3761,6 +3771,26 @@ class SessionHost:
                 self._went_by_itself(s, s.child.leader_code, s.ready or not handshake, s.checking and handshake, out)
         s.sup_settled = True
         self._save_state()
+
+    REFUSED_STARTS = ("the agent's process could not be started: its supervisor refused every start "
+                      f"({REFUSED_STARTS_MAX} in all)")
+
+    def _refused_start(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """(C3-2b-4a, L5; under the runner lock, in a refusal's settlement) One more refused start of the message at the
+        head of the inbox: below the bound, the next start waits (REFUSED_BACKOFF_SECONDS, asked by `_write` before it
+        reserves one; the next start is reserved only once this refused launch is released, so never beside an
+        unproved group); at the bound, that message fails once (a start that could not be made), and the next message,
+        if any, starts afresh under the session's normal policy."""
+        head = s.inbox[0].id if s.inbox else None
+        if head is None:
+            s.refused_starts = None
+            return
+        n = s.refused_starts[1] + 1 if s.refused_starts is not None and s.refused_starts[0] == head else 1
+        if n >= REFUSED_STARTS_MAX:
+            s.refused_starts = None
+            self._fail_start(s, self.REFUSED_STARTS, out)
+            return
+        s.refused_starts = (head, n, now + REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1])
 
     def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
@@ -3832,6 +3862,10 @@ class SessionHost:
                 return      # (C3-2b-3, B.1) its supervised start is pending: no second start, nothing written
             if not s.inbox:
                 return
+            if (s.refused_starts is not None and s.refused_starts[0] == s.inbox[0].id
+                    and now < s.refused_starts[2]):
+                return      # (C3-2b-4a, L5) its supervisor refused this message's last start: the next one waits
+            #               (never set without the test-only seam: an ordinary session's start is main's)
             if self.may_start is not None and not self.may_start():
                 return      # the node is past its self-stop deadline: nothing starts (node_sessions `_may_start`)
             if self.groups.blocked(s.cwd):

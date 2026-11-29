@@ -249,6 +249,55 @@ def test_5_refused_never_started_is_released_and_its_message_waits(sup, tmp_path
     assert w.reported("turn_ended", 1)[0]["ok"] and w.s.launch is not la
 
 
+def test_l5_a_refusing_supervisor_is_retried_with_a_bound(sup, tmp_path):
+    """L5: a shim that refuses EVERY start (exits 2 before any fork, after GO went). The starting message is retried
+    a bounded number of times (REFUSED_STARTS_MAX starts in all), each start only after the previous refusal's
+    release (never beside an unproved group), with a growing backoff between them; at the bound the message fails
+    ONCE with the stated reason (a start that could not be made). When the shim stops refusing, the session runs its
+    next message as usual."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "fail-boot").write_text("")
+    w = World(sup, tmp_path, gate=str(gate))
+    starts = []
+
+    def started(la):
+        starts.append((time.monotonic(), [x.lifecycle for x in sup.seen if x is not la]))
+        la.handle._kill_shim(signal.SIGSTOP)
+    sup.at["started"] = started
+    sup.at["went"] = lambda la: la.handle._kill_shim(signal.SIGCONT)
+    def step(tick=True):
+        if tick:
+            try:
+                with w.runner.lock:
+                    w.runner._emit(w.host.tick())
+            except SupervisedRouteUnfinished:
+                pass    # (a write into a refused shim's pipe before its refusal is observed: the pass refuses that
+                #         stop loudly, C3-2b-4b's, and completes, as the runner's own pass does)
+        w.runner._launch_phase()
+    w.step = step
+    w.send("one")
+    assert w.until(lambda: w.reported("turn_ended", 1), timeout=WAIT), (
+        len(starts), w.s.inbox, w.s.writing, w.s.in_flight, w.s.launch and w.s.launch.lifecycle, w.s.sup_seen,
+        w.s.sup_settled, w.s.child and (w.s.child.leader_code, w.s.child.shim_status, w.s.child.proof), w.s.ended,
+        w.s.attempt, [e["kind"] for _, e in w.runner.pending])
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and not ends[0]["ok"] and ends[0]["detail"] == SessionHost.REFUSED_STARTS[:300], ends
+    assert len(starts) == session_host.REFUSED_STARTS_MAX, starts
+    assert all(all(state == shimlaunch.Launch.RELEASED for state in prior) for _, prior in starts), \
+        "each start only after every earlier refusal's release"
+    gaps = [b[0] - a[0] for a, b in zip(starts, starts[1:])]
+    assert all(gap >= backoff for gap, backoff in zip(gaps, session_host.REFUSED_BACKOFF_SECONDS)), gaps
+    for _ in range(3):
+        w.step()
+    assert len(w.reported("turn_ended", 1)) == 1 and len(starts) == session_host.REFUSED_STARTS_MAX, "no more"
+    (gate / "fail-boot").unlink()
+    sup.at.clear()
+    w.send("two")
+    assert w.until(lambda: w.reported("turn_ended", 2))
+    assert w.reported("turn_ended", 2)[0]["ok"], "usable again once the shim stops refusing"
+
+
 def test_5_start_unknown_is_a_run_that_may_have_touched_the_checkout(sup, tmp_path):
     """Pin 5: the child exits after RELEASE and before its exec (test gate `pause.after-release` with an exit):
     START_UNKNOWN. It is the EXIT path (fenced, settled, released on the proof), never REFUSED's "never started"."""
