@@ -2814,3 +2814,66 @@ def test_p3d_a_proof_read_that_always_fails_backs_off(world, monkeypatch):
     assert passes >= 20 and 2 <= len(starts) <= 3, (passes, len(starts))
     assert all(b - a >= session_host.REFUSED_BACKOFF_SECONDS[0] - 0.1 for a, b in zip(starts, starts[1:])), starts
     assert w.s.launch is la, "nothing released without a proof"
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, Part 1: stops by command
+
+
+def test_s1_the_command_capability_never_waits_contention_is_pending(world):
+    """S1: the narrow capability (`ShimChild.commands`: TERM and KILL only) never waits for the command lock. While
+    another thread holds it (as GO's write or the endpoint's close does), a command answers PENDING at once and
+    writes nothing. Free, TERM is QUEUED (the CLI then stops through its supervisor). Once the shim is gone, a
+    command answers CLOSED (the write's EPIPE, or the endpoint closed); nothing raises."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    cmds = la.handle.commands
+    assert not hasattr(cmds, "pid") and not hasattr(cmds, "handle") and set(type(cmds).__slots__) == {"_send"}
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with la.handle._wlock:
+            held.set()
+            release.wait(WAIT)
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    try:
+        assert held.wait(WAIT)
+        began = time.monotonic()
+        assert cmds.term() == shimchild.PENDING and cmds.kill() == shimchild.PENDING
+        assert time.monotonic() - began < 0.1, "never waited for the lock"
+    finally:
+        release.set()
+        t.join(WAIT)
+    assert la.handle.shim_poll() is None, "nothing was written: the CLI runs on"
+    assert cmds.term() == shimchild.QUEUED
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
+    assert cmds.term() == shimchild.CLOSED and cmds.kill() == shimchild.CLOSED
+    la.handle.close_commands()
+    assert cmds.term() == shimchild.CLOSED
+
+
+def test_s1_a_full_command_pipe_is_pending_and_never_waits(world):
+    """S1: the shim is paused (SIGSTOP and SIGCONT to the node's own unreaped child, through its handle's test-only
+    `_kill_shim`), so it reads no command; commands are written until the pipe is FULL. The next answers PENDING at
+    once (no write waits), and so does every one after it until the shim reads again."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    cmds = la.handle.commands
+    la.handle._kill_shim(signal.SIGSTOP)
+    try:
+        answers = []
+        for _ in range(100000):
+            began = time.monotonic()
+            answers.append(cmds.term())
+            assert time.monotonic() - began < 0.1, "a write waited"
+            if answers[-1] != shimchild.QUEUED:
+                break
+        assert answers[-1] == shimchild.PENDING and len(answers) > 100, (answers[-1], len(answers))
+        assert cmds.kill() == shimchild.PENDING
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "it read the TERMs once running again"
