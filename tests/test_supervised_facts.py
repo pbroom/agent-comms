@@ -789,14 +789,33 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
     assert errors == [], errors
 
 
+@pytest.fixture(params=["low-fds", "high-fds"])
+def fds(request):
+    """(Review round 4) "high-fds": about 1100 descriptors held for the whole test, so every descriptor it opens (the
+    shims' pipes among them) is numbered above FD_SETSIZE (1024), as in a whole-suite run whose earlier tests left
+    that many open. Nothing the test waits on may depend on a descriptor's number (`select.select` refuses one past
+    FD_SETSIZE: `poll` does not)."""
+    held = []
+    if request.param == "high-fds":
+        r, w = os.pipe()
+        held = [r, w]
+        while held[-1] < 1100:
+            held.append(os.dup(w))
+    try:
+        yield request.param
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
 def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next_targets_proof_read(sup, tmp_path,
-                                                                                                   monkeypatch):
+                                                                                                   monkeypatch, fds):
     """R2's invariant, decision 1: no terminal observation made by ANY step is followed by a potentially blocking call
     before it is applied and fenced under the runner lock. Targets in order A, then B. B's CLI has exited (its shim
     gone); A's runs on. A's CLI exits, leaving a member of its group alive, AFTER the first sub-phase observed A still
     running: the second sub-phase's own observation of A is what sees it. B's proof read (its marker) is made to block.
     While it blocks, A is fenced (a start in A's checkout is refused) and the watchdog sends an ordinary sibling its
-    due KILL in under a second."""
+    due KILL in under a second. (Review round 4) Run with the shims' descriptors numbered low and above FD_SETSIZE."""
     import select
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
@@ -840,16 +859,32 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
     assert a.sup_seen is None and b.sup_seen is None and host.groups.state(la_a.token) == LIVE
     [child] = spawner.children
     child.exits_on_terminate = False
-    seen_first, real_observe_targets = [], host.observe_targets
+    seen_first, real_observe_targets, sub1 = [], host.observe_targets, []
 
     def observe_targets(targets):
         got = real_observe_targets(targets)
+        sub1.append([(("A" if r[2] is la_a else "B" if r[2] is la_b else "?"), r[3]) for r in got])
         if not seen_first:                  # (the first sub-phase of the pass under test: A still running)
             seen_first.extend(r[3].leader_code for r in got if r[2] is la_a)
             quit_a.write_text("")
-            assert select.select([la_a.handle._evt], [], [], WAIT)[0], "A's exit event is there (not read)"
+            ready = select.poll()           # (poll, not select: a descriptor past FD_SETSIZE is waited on all the same)
+            ready.register(la_a.handle._evt, select.POLLIN)
+            assert ready.poll(WAIT * 1000), "A's exit event is there (not read)"
         return got
     host.observe_targets = observe_targets
+    proved, full, real_prove, real_observe = [], [], host.prove, session_host.observe
+
+    def prove(targets):
+        got = real_prove(targets)
+        proved.append([(("A" if t[2] is la_a else "B" if t[2] is la_b else "?"), t[3], t[4]) for t in targets]
+                      + [("->", ("A" if r[2] is la_a else "B" if r[2] is la_b else "?"), r[3], r[4]) for r in got])
+        return got
+    host.prove = prove
+
+    def observe(launch):
+        full.append("A" if launch is la_a else "B" if launch is la_b else "?")
+        return real_observe(launch)
+    monkeypatch.setattr(session_host, "observe", observe)
     gate, inside = threading.Event(), threading.Event()
     real = shimchild.read_marker
 
@@ -860,10 +895,22 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
         return real(path, *args, **kw)
     monkeypatch.setattr(shimchild, "read_marker", read_marker)
     errors = []
+
+    def why():
+        """What the pass under test did, when B's proof read was not reached."""
+        return {"errors": [repr(e) for e in errors], "thread alive": t.is_alive(), "first sub-phase": sub1,
+                "prove calls (targets, then results)": proved, "full observations (marker path)": full,
+                "A": (a.sup_seen, a.sup_read, a.sup_settled, a.child and (a.child.leader_code, a.child.shim_status,
+                                                                         a.child.proof)),
+                "B": (b.sup_seen, b.sup_read, b.sup_settled, b.child and (b.child.leader_code, b.child.shim_status,
+                                                                         b.child.proof), b.launch is la_b),
+                "registry": (host.groups.state(la_a.token), host.groups.state(la_b.token)),
+                "B handle": (la_b.handle._status, la_b.handle._evt is None, la_b.handle.leader_code),
+                "read_marker patched": shimchild.read_marker is read_marker}
     t = threading.Thread(target=lambda: _run(runner._launch_phase, errors), daemon=True)
     t.start()
     try:
-        assert inside.wait(WAIT), "B's proof read is blocked"
+        assert inside.wait(WAIT), ("B's proof read is blocked", why())
         assert seen_first == [None], "the first sub-phase saw A still running"
         spawned = []
         assert host.groups.start(a.cwd, ("run", "x"), lambda: spawned.append(1)) == (False, None) and not spawned, \
