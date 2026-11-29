@@ -760,6 +760,9 @@ class Session:
     # that did not fail it itself (a broken stdin write; a self-stop whose fence met a busy registry), unless the
     # launch was REFUSED (L5: the turn never reached a process, and is put back). Per launch
     sup_stop_reason: str | None = None
+    # (Review 3, finding 1) the id of the message that reason belongs to (the turn in flight or being written, else
+    # the starting message at the head of the inbox, when it was kept): it fails THAT message only, never a later one
+    sup_stop_for: str | None = None
     # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
     # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
     sup_stop_wanted: bool = False
@@ -1896,6 +1899,10 @@ class SessionHost:
                 return gates    # still going down: nothing new starts beside it
         if acted:
             return gates    # the budget stopped its process (or failed it) in this pass: what comes next, the next
+        if s.sup_stop_wanted:
+            # (C3-2b-4b-1, review 3, finding 1) its stop is asked but not yet fenced (the registry was busy): its native
+            # output is still read (above), but no new turn is staged and nothing is written (an interrupt, a turn)
+            return gates
         if not s.ended:
             self._restart_pass(s, now, out)
             self._steer_pass(s, now, out)
@@ -2320,6 +2327,9 @@ class SessionHost:
             limit = f"the agent process was not ready after {self.handshake_seconds:g} seconds"
             if not self._sup_fence_first(s, now, reason=limit):
                 return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
+            if self._supervised(s):
+                s.sup_start_failed = True   # (review 3, finding 2: the start is answered; a loss takes no handshake
+                #                             branch for the next message, as for a refused handshake: L1)
             self._fail_start(s, limit, out)
             self._stop(s, now)
             return
@@ -2662,10 +2672,20 @@ class SessionHost:
         if self._sup_stop(s, now):
             return True
         if reason is not None:
-            s.sup_stop_reason = s.sup_stop_reason or reason[:300]
+            self._sup_keep_reason(s, reason)
         if end is not None:
             s.sup_end_wanted = s.sup_end_wanted or end
         return False
+
+    @staticmethod
+    def _sup_keep_reason(s: Session, reason: str) -> None:
+        """(C3-2b-4b-1, review 3, finding 1) Keep the reason a stop's route did not settle with, BOUND to its message:
+        the turn in flight or being written, else the starting message at the head of the inbox. The first kept reason
+        stands. The settlement applies it to that message only, so a turn that ended natively meanwhile, or a later
+        message, is never failed with it."""
+        if s.sup_stop_reason is None:
+            m = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
+            s.sup_stop_reason, s.sup_stop_for = reason[:300], (m.id if m is not None else None)
 
     def _sup_deliver(self, s: Session, now: float) -> None:
         """(C3-2b-4b-1, S1 and S3) ONE attempt to deliver the command still owed (`sup_cmd`) through the capability,
@@ -3615,6 +3635,7 @@ class SessionHost:
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
         s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
+        s.sup_stop_for = None
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -4074,7 +4095,10 @@ class SessionHost:
                 # made now (its CLI is over, so its stop is a no-op), answering its turn and queue once
                 end, s.sup_end_wanted = s.sup_end_wanted, None
                 self._end(s, end, now, out)
-            if s.sup_stop_reason is not None and (s.in_flight is not None or s.writing is not None or s.inbox):
+            target = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
+            if s.sup_stop_reason is not None and target is not None and target.id == s.sup_stop_for:
+                # (review 3, finding 1: only the message the reason was kept for; one that ended natively meanwhile is
+                # not there, and a later one is not it)
                 # (C3-2b-4b-1) its stdin write failed and its stop was committed then: the turn fails now with that
                 # route's reason, as the ordinary route fails it (the message that made it start, during its handshake;
                 # else the turn), once; a native end read just above stands
@@ -4162,7 +4186,7 @@ class SessionHost:
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
             s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
-            s.sup_end_wanted = None
+            s.sup_end_wanted, s.sup_stop_for = None, None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
@@ -4302,7 +4326,7 @@ class SessionHost:
                 # end is applied: with this route's reason for an exit or a loss (`sup_stop_reason`), while a launch
                 # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
                 # and retried (L5), never failed here
-                s.sup_stop_reason = detail
+                self._sup_keep_reason(s, detail)
                 self._sup_stop(s, now)
                 return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):
@@ -4445,7 +4469,7 @@ class SessionHost:
                                 else:
                                     # (review, finding 3) BUSY: the kept stop is retried whatever the hub's contact,
                                     # and its turn, still unsettled when its exit is settled, fails with this reason
-                                    s.sup_stop_reason = s.sup_stop_reason or detail[:300]
+                                    self._sup_keep_reason(s, detail)
                         except Exception:
                             log.exception("session %s: could not stop its turn", s.session_id)
                         continue

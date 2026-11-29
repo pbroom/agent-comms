@@ -3563,6 +3563,110 @@ def test_rv6_a_handshake_broken_pipe_then_a_loss_answers_the_next_message_only_b
         (store / "hold-thread-start").unlink()
 
 
+def test_rv9_a_native_result_during_a_busy_stop_stages_no_new_turn_and_its_reason_fails_nothing_else(world, tmp_path):
+    """Review 3, finding 1: m1 runs and m2 is queued; the watchdog's self-stop meets a registry held by an ordinary
+    spawn (BUSY: its stop kept with the self-stop's reason, bound to m1). m1's native result then arrives and is READ:
+    m1 settles natively. While the stop is still pending, m2 is never staged (`writing` stays empty, nothing written).
+    Once the kept stop commits and the CLI is released, the self-stop's reason fails NOTHING (m1 ended natively; m2
+    is not the message it was kept for): m2 waits, and the next process runs it."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "m1 runs"
+    w.send("two")
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    real_silent = w.runner._silent
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        w.runner._silent = lambda now=None: True
+        w.runner.enforce_deadlines()
+        w.runner._silent = lambda now=None: False
+        assert w.s.sup_stop_wanted and w.s.sup_stop_for == "1", "kept, bound to m1"
+        hold.write_text("")                 # (m1 completes natively)
+        assert w.until(lambda: w.reported("turn_ended", 1)), "m1's native result read and settled"
+        assert w.reported("turn_ended", 1)[0]["ok"], "natively"
+        for _ in range(5):
+            w.step()
+        assert w.s.writing is None and [m.id for m in w.s.inbox] == ["2"], "m2 never staged while the stop is kept"
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.s.stopping_since is not None, "the kept stop committed"
+        assert w.until(lambda: w.s.launch is not la and w.reported("turn_ended", 2)), "released, then m2 runs"
+        assert len(w.reported("turn_ended", 1)) == 1 and w.reported("turn_ended", 2)[0]["ok"], \
+            ("the self-stop's reason failed no other message", w.reported("turn_ended"))
+    finally:
+        w.runner._silent = real_silent
+        gate.set()
+        hold.write_text("")
+
+
+def test_rv10_a_handshake_limit_then_a_loss_answers_the_next_message_only_by_the_end(sup, tmp_path):
+    """Review 3, finding 2: a supervised Codex session held in its handshake, m1 its starting message and m2 queued.
+    The handshake limit fails m1 ONCE and commits the stop; its TERM is held PENDING (the command lock taken) and the
+    shim is killed (LOST before readiness). The loss takes NO handshake branch for m2: m2 is answered only by the LOST
+    session's `ended` (L3)."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.handshake_seconds = 0.5
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    held, release = threading.Event(), threading.Event()
+    t = None
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+
+        def lock():
+            with la.handle._wlock:
+                held.set()
+                release.wait(WAIT)
+        t = threading.Thread(target=lock, daemon=True)
+        t.start()
+        assert held.wait(WAIT)
+
+        def tick_only():
+            with runner.lock:
+                runner._emit(host.tick())
+        assert wait_for(lambda: (tick_only(), ends(1) != [])[1]), "the handshake limit failed m1"
+        assert s.stopping_since is not None and s.sup_cmd == "TERM"
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "LOST before readiness"
+        release.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (step(), s.ended)[1]), "LOST: ended"
+        for _ in range(3):
+            step()
+        assert len(ends(1)) == 1 and "ready" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [], ("m2 is never failed by a handshake branch", ends())
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+    finally:
+        release.set()
+        if t is not None:
+            t.join(WAIT)
+        (store / "hold-thread-start").unlink()
+
+
 def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
     """Review, finding 3: the watchdog's self-stop meets a registry held by an ordinary spawn: BUSY, nothing
     committed, stdin cut off. Hub contact then RETURNS (the self-stop is not asked again). The kept stop request is
