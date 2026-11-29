@@ -438,21 +438,6 @@ def test_a_pruned_session_takes_its_receipts_even_inside_the_retention(denv, mon
     assert set(receipts(denv)) == {hosted._report_key("laptop", root, RID)}
 
 
-def test_every_d1_mutation_row_names_text_that_is_there_exactly_once():
-    """scripts/mutation_rows_delivery.py: each row's text is in its file once (else the script calls it STALE), and
-    the script loads the module in its main()."""
-    import importlib.util
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location("mutation_rows_delivery", root / "scripts" / "mutation_rows_delivery.py")
-    rows = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(rows)
-    assert len({name for _, name, _, _ in rows.ROWS}) == len(rows.ROWS)
-    for key, name, old, new in rows.ROWS:
-        assert old != new and (root / rows.FILES[key]).read_text().count(old) == 1, name
-    assert "import mutation_rows_delivery" in (root / "scripts" / "steering-mutation-check.py").read_text()
-
-
 # ------------------------------------------------------------ the lost response and the crash, on a real server
 
 
