@@ -53,6 +53,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Callable
 
 from . import groupshim, hostlog
@@ -164,6 +165,38 @@ PROOF_PAIRS = frozenset({(groupshim.EXIT_EMPTY, "empty"), (groupshim.EXIT_NOGO, 
                          (groupshim.EXIT_UNSYNCED, "empty"), (groupshim.EXIT_UNSYNCED, "never_started")})
 # The statuses the shim returns only before any fork, with no marker: nothing was ever started.
 REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET})
+
+
+@dataclass(frozen=True)
+class ProofSnapshot:
+    """(Ownership C3-2b-4a, review round 1, R2) What a proof reader needs, taken by the loop thread from a handle whose
+    shim's terminal status it OBSERVED (`ShimChild.proof_snapshot`) and nothing more: the marker's path, the launch's
+    secret and boot (to authenticate it) and that observed exit status. Immutable; it holds no handle, so a reader
+    can reach no stateful API, no pipe and no lock of the handle's."""
+    marker: str
+    key: bytes
+    boot: str
+    status: int
+
+
+@dataclass(frozen=True)
+class ProofRead:
+    """(C3-2b-4a, R2) A reader's result for one snapshot: `kind` "empty" (the release pair holds: the authenticated
+    marker's outcome belongs with the observed exit status, `PROOF_PAIRS`) or "lost" (it does not); `record` the
+    authenticated marker in the first case. Taken by the handle that made the snapshot (`ShimChild.take_proof`)."""
+    snapshot: ProofSnapshot
+    kind: str
+    record: dict | None
+
+
+def read_proof(snapshot: ProofSnapshot) -> ProofRead:
+    """(C3-2b-4a, R2) THE proof read, off the loop thread: a pure function of an immutable snapshot (`read_marker`, the
+    one marker reader, then the release pair's rule). It touches no handle, no lock, no registry and no journal, and
+    decides nothing: the loop takes its result (`ShimChild.take_proof`) and makes any release."""
+    rec = read_marker(snapshot.marker, snapshot.key, snapshot.boot)
+    if rec is not None and (snapshot.status, rec["outcome"]) in PROOF_PAIRS:
+        return ProofRead(snapshot, "empty", rec)
+    return ProofRead(snapshot, "lost", None)
 
 
 def check_marker_dir(path: str) -> None:
@@ -613,6 +646,31 @@ class ShimChild:
             return None
         self._proof = rec
         return rec
+
+    def proof_snapshot(self) -> ProofSnapshot | None:
+        """(C3-2b-4a, R2; the loop thread, non-blocking) What a proof reader needs, once this handle has OBSERVED its
+        shim's terminal exit status (an int: an UNKNOWN status is no status, and a running shim has none): else None."""
+        status = self._status
+        if type(status) is not int:
+            return None
+        return ProofSnapshot(self.marker, self._key, self.boot, status)
+
+    def take_proof(self, read: ProofRead) -> bool:
+        """(C3-2b-4a, R2; the loop thread, non-blocking) Take a reader's validated result as this handle's release
+        pair, without reading the marker again: only if it was made from THIS handle's snapshot (its marker, its
+        secret, its boot) and for the exit status THIS handle observed (reaped once, it cannot change), and the pair
+        holds. True: the pair is kept (`_release_pair` answers it from now on), and the CLI's exit code taken from it
+        if no LEADER_EXIT came. A reader's result for another launch, another status or no pair: False, nothing kept."""
+        snap = read.snapshot
+        if not (read.kind == "empty" and read.record is not None and snap.marker == self.marker
+                and hmac.compare_digest(snap.key, self._key) and snap.boot == self.boot
+                and type(self._status) is int and snap.status == self._status
+                and (snap.status, read.record["outcome"]) in PROOF_PAIRS):
+            return False
+        self._proof = read.record
+        if self.leader_code is None and type(read.record.get("leader_exit")) is int:
+            self.leader_code = read.record["leader_exit"]
+        return True
 
     def poll(self) -> int | None:
         """The CLI's exit: the `LEADER_EXIT` code (as `Popen.returncode`: negative for a signal), else the exit code the

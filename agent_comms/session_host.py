@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import signal
 import threading
 import time
@@ -100,6 +101,7 @@ from . import hostlog, node_groups, providers, runner_preflight, session_access,
 from .dispatch import (DispatchConfig, _signal_group, _within, child_env, probe_process, process_start,
                        render_argv, spawn_piped, stop_verified, with_writable_roots)
 from .providers import Event, ProviderSession, validate_model, validate_session_id
+from . import shimchild
 from .shimchild import STATUS_UNKNOWN, ShimChild
 
 # (Review round 5, ruling W) The threads that run the node's deadline watchdog (node_sessions registers its own). On
@@ -319,19 +321,6 @@ class Observation:
     start_unknown: bool
 
 
-def observe(la: Any) -> Observation:
-    """(C3-2b-3b, B.2) OFF the runner lock (the proof phase): pump the handle's events, observe the shim's status (its
-    own `waitpid`), read the proof (the marker): file I/O and a wait-status read, never under the lock. The proof result
-    is `shimlaunch.classify`'s, kept only once the shim is over: None while it runs."""
-    h = la.handle
-    code = h.poll()                     # (events pumped; with the release pair, the marker's exit code)
-    kind = shimlaunch.classify(h)
-    proof = {shimlaunch.PROVED: "empty", shimlaunch.REFUSED: "refused", shimlaunch.LOST: "lost",
-             shimlaunch.UNKNOWN: "unknown"}.get(kind)
-    return Observation(leader_code=code if code is not None else h.leader_code, shim_status=h.shim_poll(),
-                       proof=proof, start_unknown=bool(h.start_unknown))
-
-
 def observe_quickly(la: Any) -> Observation:
     """(C3-2b-3b, review round 1, R2) The proof phase's FIRST, non-blocking observation of a supervised launch, made
     off the runner lock for every target before any marker read. Its only calls: the shim's status through the
@@ -339,11 +328,77 @@ def observe_quickly(la: Any) -> Observation:
     (a NON-BLOCKING pipe read, bounded per call, and drained to its EOF only once the shim has exited); and `refused()`,
     which is the same status read. NO marker read, no journal I/O: nothing that can stall on a filesystem. What it can
     tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit 2 or 7); an
-    empty or lost proof needs the marker, and is the second sub-phase's (`observe`)."""
+    empty or lost proof needs the marker, and is a proof reader's (`ProofReaders`, C3-2b-4a review round 1, R2)."""
     h = la.handle
     status = h.shim_poll()
     proof = "unknown" if status == STATUS_UNKNOWN else ("refused" if h.refused() else None)
     return Observation(leader_code=h.leader_code, shim_status=status, proof=proof, start_unknown=bool(h.start_unknown))
+
+
+# (C3-2b-4a, review round 1, R2) At most this many proof reads outstanding at once, over every launch. Each reader
+# blocks on the same thing (one local marker directory: a hung filesystem hangs them all alike), so more threads buy no
+# progress, only threads stuck in the kernel; a few let reads that are merely slow overlap. A launch that finds no
+# capacity is asked again on the next pass, and its proof-pending deadline (`sup_over_since`) runs meanwhile
+PROOF_READERS_MAX = 4
+
+
+class ProofReaders:
+    """(C3-2b-4a, review round 1, R2) The proof reads, OFF the loop thread. The loop REQUESTS a read with an immutable
+    snapshot (`shimchild.ProofSnapshot`, taken once the shim's terminal status is applied and fenced) and COLLECTS
+    completed results WITHOUT WAITING (`take`). A reader thread runs `shimchild.read_proof(snapshot)` (the marker read
+    and its classification: a pure function of the snapshot) and puts `(key, result)` on a `queue.SimpleQueue`; it
+    holds no handle, calls no stateful handle API, takes no host lock (no launch's `state_lock`, the runner's, the
+    registry's) and decides nothing: any release is the loop's (`shimlaunch.release`, with the result as evidence).
+    At most ONE read is outstanding per launch, and at most PROOF_READERS_MAX in all; a read that raises is answered
+    FAILED and asked again on a later pass. A result is keyed by (session id, incarnation, launch id) (the sweep's by
+    (None, None, launch id)) and kept until its key is no longer wanted (`retain`), so taking it again is idempotent.
+    Everything here but the queue is touched by the loop thread only."""
+
+    FAILED = object()
+
+    def __init__(self, cap: int = PROOF_READERS_MAX):
+        self.cap = cap
+        self._done: queue.SimpleQueue = queue.SimpleQueue()
+        self.outstanding: dict[str, tuple] = {}     # launch id -> key, while its reader runs
+        self.results: dict[tuple, Any] = {}         # key -> its ProofRead (FAILED is never kept)
+        self.started = 0                            # reads started (for the tests: one per launch, no more)
+
+    def collect(self) -> None:
+        """The completed reads, taken without waiting (`get_nowait`)."""
+        while True:
+            try:
+                key, res = self._done.get_nowait()
+            except queue.Empty:
+                return
+            if self.outstanding.get(key[2]) == key:
+                del self.outstanding[key[2]]
+            if res is not self.FAILED:
+                self.results[key] = res
+
+    def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
+        """This key's completed result, or None: then a read is started for it, unless one is outstanding for its
+        launch or every reader is busy (the next pass asks again). Never waits."""
+        self.collect()
+        if key in self.results:
+            return self.results[key]
+        if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
+            self.outstanding[key[2]] = key
+            self.started += 1
+            threading.Thread(target=self._read, args=(key, snapshot), daemon=True,
+                             name=f"proof-reader-{key[2]}").start()
+        return None
+
+    def _read(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> None:
+        try:
+            res = shimchild.read_proof(snapshot)
+        except BaseException:
+            res = self.FAILED
+        self._done.put((key, res))
+
+    def retain(self, keys: set, sweep: bool) -> None:
+        """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
+        for key in [k for k in self.results if (k[0] is None) == sweep and k not in keys]:
+            del self.results[key]
 
 
 def group_alive(pgid: int) -> bool:
@@ -662,6 +717,9 @@ class Session:
     # (C3-2b-4a, L4) when this launch's terminal shim status was FIRST observed (the host's monotonic clock): the
     # proof-pending deadline counts from here, and nothing resets it but a new launch (reset with `sup_seen`)
     sup_over_since: float | None = None
+    # (C3-2b-4a, review round 1, R1) its proof-pending deadline expired (`_expire_proof`): ended, its checkout held;
+    # a release AUTHORIZED before the expiry may still be applied on a genuine proof (once), nothing else. Per launch
+    sup_expired: bool = False
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -899,6 +957,8 @@ class SessionHost:
         # applied) before the deadline watchdog ends it with its checkout HELD; set by the node's runner from its
         # shutdown budget (`node_sessions.shutdown_bound`); None: no runner, no watchdog, no expiry
         self.proof_deadline: float | None = None
+        # (C3-2b-4a, review round 1, R2) the proof reads, off the loop thread: requested and collected by the loop only
+        self.readers = ProofReaders()
         self._attempts: list[_Attempt] = []
         self._attempt_seq = itertools.count(1)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
@@ -3424,6 +3484,7 @@ class SessionHost:
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
+        s.sup_expired = False                                   # (and review round 1, R1)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3462,11 +3523,18 @@ class SessionHost:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
                 shimlaunch.let_go(la)
         swept: dict = {}
+        self.readers.retain({(None, None, la.launch_id) for la in parked}, sweep=True)
         for la in parked:
             # (C3-2b-4a, L6(a)) one launch at a time (`shimlaunch.sweep_abandoned`'s own rule), so a release that
             # raises partway never skips the close of one already released
             try:
-                swept[la.launch_id] = shimlaunch.release_if_abandoned(self.groups, sup.journal, sup.owners, la)
+                # (C3-2b-4a, review round 1, R2) no marker read on this thread: the release is given the evidence (a
+                # refusal's status, or a proof reader's completed result); a read still outstanding: asked next pass
+                waiting, evidence = self._sweep_evidence(la)
+                if waiting:
+                    continue
+                swept[la.launch_id] = shimlaunch.release_if_abandoned(self.groups, sup.journal, sup.owners, la,
+                                                                      evidence=evidence)
             except Exception:
                 log.exception("an abandoned supervised start could not be released yet; the next sweep retries")
                 continue
@@ -3479,6 +3547,22 @@ class SessionHost:
                 except Exception:
                     log.exception("a released supervised start's pipes could not be closed")
         return swept
+
+    def _sweep_evidence(self, la: Any) -> tuple[bool, Any]:
+        """(C3-2b-4a, review round 1, R2; the loop thread, nothing that blocks) (waiting, evidence) for the sweep's
+        release of `la`: waiting True while its proof reader's result has not come (no release is asked this pass).
+        A launch not ABANDONED now, one with no handle, a shim still running (the release answers KEPT before any
+        proof), or an UNKNOWN status (no proof can come): NO_EVIDENCE, never a marker read; a refusal: its status."""
+        h = la.handle
+        if la.lifecycle != shimlaunch.Launch.ABANDONED or h is None or h.shim_poll() is None:
+            return False, shimlaunch.NO_EVIDENCE
+        if h.refused():
+            return False, shimlaunch.REFUSED_EVIDENCE
+        snap = h.proof_snapshot()
+        if snap is None:
+            return False, shimlaunch.NO_EVIDENCE
+        read = self.readers.take((None, None, la.launch_id), snap)
+        return read is None, read
 
     @staticmethod
     def released_launches(results: list[tuple]) -> list:
@@ -3495,11 +3579,16 @@ class SessionHost:
         bookkeeping (`sup_settled`) of an "exit" or a "refused" (`sup_seen`; never "lost"), applied by an earlier apply
         step, of an earlier pass or of this one. (Review round 1, decision 1) And the facts already APPLIED to its view
         (the CLI's exit, the shim's status, the proof result), so the second sub-phase can tell a fact it is the first
-        to see. Memory only."""
-        return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),
-                 (s.child.leader_code, s.child.shim_status, s.child.proof))
-                for s in self.sessions.values()
-                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]
+        to see. Memory only. (C3-2b-4a, review round 1, R1) A launch whose deadline expired AFTER its release was
+        authorized stays a target (its genuine proof may still release it, once); one expired unsettled is held for
+        good. (R2; the loop thread) The proof readers' kept results of launches no longer targets are dropped."""
+        targets = [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),
+                    (s.child.leader_code, s.child.shim_status, s.child.proof))
+                   for s in self.sessions.values()
+                   if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]
+        self.readers.collect()      # (every completed read frees its reader, wanted or not)
+        self.readers.retain({(sid, gen, la.launch_id) for sid, gen, la, *_ in targets}, sweep=False)
+        return targets
 
     def held_for_good(self, s: Session) -> bool:
         """(C3-2b-3b, review round 3, N6) A supervised launch whose LOST (or UNKNOWN) observation is applied and whose
@@ -3532,9 +3621,14 @@ class SessionHost:
           shim's end, a refusal or an unknown status first seen now), it is returned AS IT IS: no marker read, no
           release, nothing that can block, before it is applied and fenced;
         - only otherwise (the shim's end already applied, and so fenced, and its event pipe drained to EOF, with no
-          writer left: nothing new can arrive) the proof read (`observe`: the marker) and, for an AUTHORIZED one whose
-          observation still supports it (not lost or unknown: R3), its release (`shimlaunch.release`: on proof, the
-          journal record removed, then the registry entry lifted).
+          writer left: nothing new can arrive) its proof and, for an AUTHORIZED one whose observation still supports it
+          (not lost or unknown: R3), its release (`shimlaunch.release`: on proof, the journal record removed, then the
+          registry entry lifted). (C3-2b-4a, review round 1, R2) The proof is NEVER read here: a refusal is its
+          observed status alone (`shimlaunch.REFUSED_EVIDENCE`); an exit's marker is read by a proof reader
+          (`ProofReaders`, from the handle's immutable snapshot), whose COMPLETED result is collected without waiting,
+          or, while it is still outstanding, the target is returned with no proof and no release, and asked again on
+          a later pass. A result is taken by its own handle only (`ShimChild.take_proof`: its marker, secret, boot and
+          observed status), and the release is given that result as its evidence, so it reads no marker either.
         Reads and writes nothing of a session."""
         sup = self.supervision
         results = []
@@ -3542,14 +3636,33 @@ class SessionHost:
             try:
                 obs, rel = observe_quickly(la), None
                 if obs.shim_status is not None and not self._new(obs, known):
-                    obs = observe(la)
-                    rel = (shimlaunch.release(self.groups, sup.journal, sup.owners, la)
-                           if authorized and obs.proof not in ("lost", "unknown") else None)
+                    evidence = None
+                    if obs.proof == "refused":
+                        evidence = shimlaunch.REFUSED_EVIDENCE
+                    elif obs.proof is None:
+                        evidence = self._proof_read(sid, gen, la)
+                        if evidence is not None:
+                            took = la.handle.take_proof(evidence)
+                            obs = dataclasses.replace(obs, leader_code=la.handle.leader_code,
+                                                      proof="empty" if took else "lost")
+                    if authorized and evidence is not None and obs.proof in ("empty", "refused"):
+                        # (R3: never on a result that no longer supports it; and the release itself takes a reader's
+                        # result only through `take_proof`, so a lost or foreign one proves nothing there either)
+                        rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
             results.append((sid, gen, la, obs, rel))
         return results
+
+    def _proof_read(self, sid: str | None, gen: int | None, la: Any) -> shimchild.ProofRead | None:
+        """(C3-2b-4a, review round 1, R2; the loop thread) This launch's proof reader's completed result, else None (a
+        read requested, outstanding, or waiting for a free reader). The snapshot is taken from the handle here (a
+        status already observed: no I/O) and handed to the reader; nothing else of the handle is."""
+        snap = la.handle.proof_snapshot()
+        if snap is None:
+            return None
+        return self.readers.take((sid, gen, la.launch_id), snap)
 
     @staticmethod
     def _new(obs: Observation, known: tuple) -> bool:
@@ -3574,9 +3687,11 @@ class SessionHost:
             s = self.sessions.get(sid)
             if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):
                 continue        # (stale: an old incarnation, or a replaced launch)
-            if self.held_for_good(s):
+            if self.held_for_good(s) and rel not in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
                 continue        # (C3-2b-4a, L4: a late result for a launch held for good, its LOST settled or its
-                #                 proof-pending deadline expired: nothing reopens, nothing is undone)
+                #                 proof-pending deadline expired unsettled: nothing reopens, nothing is undone; review
+                #                 round 1, R1(b): but a release that DID happen, on proof, is applied: detached, still
+                #                 ended, nothing resettled, nothing respawned)
             matched.append((sid, s, la, obs, rel))
         for sid, s, la, obs, rel in matched:
             try:
@@ -3692,8 +3807,9 @@ class SessionHost:
         self._defer_save = True     # (as the steer deadlines: on the watchdog's path nothing is persisted here)
         try:
             for s in list(self.sessions.values()):
-                if (self._supervised(s) and not s.ended and s.sup_over_since is not None and s.child.proof is None
-                        and not self.held_for_good(s) and now - s.sup_over_since >= self.proof_deadline):
+                if (self._supervised(s) and not s.ended and not s.sup_expired and s.sup_over_since is not None
+                        and s.child.proof is None and not self.held_for_good(s)
+                        and now - s.sup_over_since >= self.proof_deadline):
                     self._expire_proof(s, now, own)
         finally:
             self._defer_save = False
@@ -3708,8 +3824,16 @@ class SessionHost:
                      "turn is failed, and its checkout is held for a person to check")
 
     def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
-        self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only: HELD is kept)
-        s.sup_seen = "lost"
+        """(C3-2b-4a, L4; review round 1, R1) The expiry PROMOTES the launch's existing reservation to HELD
+        (`Groups.hold`, atomically under the registry's lock) and never installs one: with no entry (its group was
+        released on proof, its result not applied yet) nothing is held. A release AUTHORIZED before now (an exit whose
+        bookkeeping was complete) stays authorized: its genuine proof may still clear the journal and the fence, once,
+        and is applied as a release (detached, the session still ended); anything else is LOST from now on (held for
+        good: no proof target, a late result dropped)."""
+        self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)
+        s.sup_expired = True
+        if not (s.sup_settled and s.sup_seen == "exit"):
+            s.sup_seen = "lost"
         log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout stays "
                     "held (nothing is released)", s.session_id)
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
@@ -3822,7 +3946,7 @@ class SessionHost:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed, s.sup_over_since = False, None
+            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, False
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None

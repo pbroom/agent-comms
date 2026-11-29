@@ -470,6 +470,21 @@ class Groups:
                 self.entries.setdefault(k, {})[token] = [self.HELD, cwd]
             self.held.add(token)
 
+    def hold(self, token: Hashable) -> bool:
+        """(Ownership C3-2b-4a, review round 1, R1) PROMOTE an EXISTING reservation of `token` to HELD, atomically under
+        the registry's lock (under every key it has, and in the HELD index); True if there was one. With no entry for
+        the token NOTHING is installed and False: its group was released on proof (the entry goes only through
+        `release`), so there is nothing left to hold. Unlike `restore_held`, which installs one."""
+        with hostlog.BOUNDARY, self.lock:
+            found = False
+            for groups in self.entries.values():
+                if token in groups:
+                    groups[token][0] = self.HELD
+                    found = True
+            if found:
+                self.held.add(token)
+            return found
+
     def close_admission(self, reason: str) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`
         answers True, for the life of the process (the supervised-launch journal could not be read: which checkouts

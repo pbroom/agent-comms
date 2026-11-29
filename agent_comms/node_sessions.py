@@ -930,6 +930,7 @@ class SessionRunner:
                            or (s.child is not None and s.stopping_since is not None)
                            or s.attempt is not None     # (C3-2b-3: a pending supervised start)
                            or (s.supervised and s.child.over))   # (C3-2b-3b: awaiting its release)
+                           and not (s.supervised and s.sup_expired)  # (C3-2b-4a, review round 1, R1: ended, held)
                            for sid, s in self.host.sessions.items()))
 
     def stopping_checkouts(self) -> set[str]:
@@ -1117,22 +1118,25 @@ class SessionRunner:
         # applied and fenced before any later target's marker read or release can stall the loop.
         with hostlog.BOUNDARY, self.lock:
             targets = host.proof_targets()
-        released = []
         for target in targets:
-            results = host.prove([target])
-            with hostlog.BOUNDARY, self.lock:
-                released += host.apply_proofs(results)
-                if not self.stopping.is_set():
-                    self._emit([])
-            # (C3-2b-4a, L6(a)) every launch whose release this pass answered RELEASED or ALREADY_RELEASED has its
-            # handle closed, whatever applying it did (an `_released` that raised after clearing the attachment):
-            # its shim is over and it is unparked; the close is idempotent
-            released += [la for la in host.released_launches(results) if la not in released]
-        for la in released:
+            results, released = [], []
             try:
-                la.handle.close()
-            except Exception:
-                log.exception("hosted sessions: a released supervised process's pipes could not be closed")
+                results = host.prove([target])
+                with hostlog.BOUNDARY, self.lock:
+                    released += host.apply_proofs(results)
+                    if not self.stopping.is_set():
+                        self._emit([])
+            finally:
+                # (C3-2b-4a, L6(a)) every launch whose release this pass answered RELEASED or ALREADY_RELEASED has its
+                # handle closed, whatever applying it did (an `_released` that raised after clearing the attachment):
+                # its shim is over and it is unparked; the close is idempotent. (Review round 1, R3) Per target, off
+                # the lock, in this `finally`: closed before the next target's step, which may block or raise
+                released += [la for la in host.released_launches(results) if la not in released]
+                for la in released:
+                    try:
+                        la.handle.close()
+                    except Exception:
+                        log.exception("hosted sessions: a released supervised process's pipes could not be closed")
 
     def _held(self, s) -> set[int]:
         ids = [m.id for m in s.inbox] + [m.id for m in (s.writing, s.in_flight) if m is not None]
@@ -1894,9 +1898,13 @@ class SessionRunner:
             except Exception:
                 log.exception("hosted sessions: the steer deadlines failed")
             # (C3-2b-4a, L4) last, still in this one section: a supervised launch whose proof never came within its
-            # deadline is ended with its checkout HELD (memory only; nothing at all without the test-only seam)
+            # deadline is ended with its checkout HELD (memory only; nothing at all without the test-only seam).
+            # (Review round 1, found by R2's real-hub pin) Into `watched_steer`, the lane handed to the report queue
+            # BEFORE a listing is reconciled (ruling M, S2-06): the hub is reachable here, so in `watched` (which waits
+            # through a reconciliation: S5(c), meant for the hub-silent self-stop) the expired turn, no longer held,
+            # was reported by the reconciliation as a synthetic LOST ("the node restarted") ahead of its real end
             try:
-                self.host.proof_deadlines(into=self.watched)
+                self.host.proof_deadlines(into=self.watched_steer)
             except Exception:
                 log.exception("hosted sessions: the proof deadlines failed")
 

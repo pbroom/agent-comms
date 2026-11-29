@@ -21490,6 +21490,9 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - **restore after restart** (C3-3): a node that restarts finds its supervised launches in the journal (restored
     HELD) and must prove or hand them to a person; an ended LOST or expired session's launch is where C3-2b-4a leaves
     it, on the session (`s.launch`).
+  - **move the release's journal removal and sync off the loop** (C3-2b-4a review round 1, R2): `shimlaunch.release`
+    stays on the loop thread, serialized under the launch's lock, with `journal.remove` and its directory sync; a
+    stalled sync still stalls the loop (limit (i) stays for it; it is retired for marker reads only).
   - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
