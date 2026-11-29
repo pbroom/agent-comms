@@ -24,7 +24,7 @@ from typing import Any, Callable, Hashable
 
 from . import hostlog, node_groups, shimjournal
 from .dispatch import process_start
-from .shimchild import ABANDON_SECONDS, STATUS_UNKNOWN, ShimChild
+from .shimchild import ABANDON_SECONDS, STATUS_UNKNOWN, ProofRead, ShimChild
 from .shimjournal import Journal, Record
 
 # `launch` outcomes
@@ -309,8 +309,12 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
         handle.close_commands()
 
 
+REFUSED_EVIDENCE = "refused"    # (C3-2b-4a, R2) `release`'s evidence: the shim's observed refusal (its status alone)
+NO_EVIDENCE = "none"            # (C3-2b-4a, R2) evidence that proves nothing (and reads nothing)
+
+
 def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch: Launch,
-            pause: Callable[[str, Launch], None] | None = None) -> str:
+            pause: Callable[[str, Launch], None] | None = None, evidence: Any = None) -> str:
     """THE only way a supervised launch's reservation and record go. Call it with no host lock held: it reads the
     marker and syncs the journal's directory (off deadline-critical paths, outside the runner's lock).
 
@@ -334,6 +338,11 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
     NOT_ADMITTED, or one that failed before its commit created anything, whose abandoned shim was not yet reaped) is
     released once its shim, if any, is reaped by its handle: no record is removed and no registry entry is touched.
     The released owner is unparked.
+
+    (C3-2b-4a, review round 1, R2) `evidence`: given by the session host, whose loop must never read a marker, it is
+    the ONLY evidence considered and no marker is read here: `REFUSED_EVIDENCE` (the handle's observed `refused()`,
+    its status alone) or a `shimchild.ProofRead` a proof reader returned, accepted only through `ShimChild.take_proof`
+    (for this handle's marker, key and boot, and its observed exit status). None: as before (`empty()` reads it).
 
     `pause(step, launch)`: TEST-ONLY, at "record-removed" (the record gone, the reservation still installed)."""
     with hostlog.BOUNDARY, launch.state_lock:
@@ -363,7 +372,15 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
             return KEPT
 
         def proof() -> bool:
-            if not (handle.empty() or handle.refused()):
+            if evidence is not None:
+                # (C3-2b-4a, R2) the evidence the caller already validated, never a marker read here: the shim's
+                # observed refusal (its status, read by this handle's own `waitpid`), or a proof reader's result for
+                # THIS handle's snapshot and observed exit status (`ShimChild.take_proof`); anything else is no proof
+                proved = (handle.refused() if evidence == REFUSED_EVIDENCE
+                          else isinstance(evidence, ProofRead) and handle.take_proof(evidence))
+            else:
+                proved = handle.empty() or handle.refused()
+            if not proved:
                 return False
             journal.remove(launch.launch_id)
             return True
@@ -378,15 +395,15 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
 
 
 def release_if_abandoned(groups: node_groups.Groups, journal: Journal, owners: Owners, launch: Launch,
-                         pause: Callable[[str, Launch], None] | None = None) -> str:
+                         pause: Callable[[str, Launch], None] | None = None, evidence: Any = None) -> str:
     """(Review round 3, R8) The SWEEP's release: under the launch's own lock, it proceeds (as `release`, in the same
     hold of that lock) only if the launch is ABANDONED at that moment; RELEASED ones answer ALREADY_RELEASED; ACTIVE
     and HANDED_OFF ones answer SKIPPED, and nothing is done or changed (no fence, no HELD). So a sweep acting on a
     stale list can never fence a launch that was handed off (and perhaps accepted) since. A receiver releases its OWN
-    launch with `release`."""
+    launch with `release`. (C3-2b-4a, R2) `evidence` is passed to `release` as it is."""
     with hostlog.BOUNDARY, launch.state_lock:   # (an RLock: `release` re-enters it, in this same hold)
         if launch.lifecycle == Launch.ABANDONED:
-            return release(groups, journal, owners, launch, pause=pause)
+            return release(groups, journal, owners, launch, pause=pause, evidence=evidence)
         return ALREADY_RELEASED if launch.lifecycle == Launch.RELEASED else SKIPPED
 
 

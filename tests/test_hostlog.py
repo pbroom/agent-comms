@@ -1124,7 +1124,9 @@ def test_the_r18_pin_refuses_each_unsafe_form(src):
 THREADS = {"hosted-sessions": ("run_forever", "the session loop"),
            "hosted-sessions-deadlines": ("_watch", "the watchdog"),
            "hosted-sessions-checkpoints": ("_send_checkpoints", "the checkpoint sender"),
-           "WRITER_NAME": ("_write_loop", "the writer")}
+           "WRITER_NAME": ("_write_loop", "the writer"),
+           # (Ownership C3-2b-4a, review round 1, R2) a proof reader, one per outstanding marker read
+           "f'proof-reader-{key[2]}'": ("_proof_reader", "a proof reader")}
 
 
 def test_every_thread_the_host_side_modules_start_is_a_lifecycle_thread():
