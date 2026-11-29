@@ -96,6 +96,7 @@ class NodeSessionReportIn(Body):
     checkout: str | None = None     # a root: the directory it runs in on the node
     modes: list[str] | None = None  # what the session's adapter can do with a turn in flight (restart)
     held: Any = None    # Claude steering: the checkpoint of N's held native end (hosted_steer.checkpoint)
+    report_id: str | None = None    # Delivery D1: the report's id, a UUID the node chose (hosted.report: its receipt)
 
 
 class HostedStartIn(Body):
@@ -941,13 +942,16 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     @app.post("/api/nodes/sessions/{session_id}")
     def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P):
         from . import hosted
+        # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
+        extra = {} if body.report_id is None else {"report_id": body.report_id}
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
-                            checkout=body.checkout, modes=body.modes, held=body.held)
-        if body.held is None:
+                            checkout=body.checkout, modes=body.modes, held=body.held, **extra)
+        if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
-            # ruling K): its own sender's call never counts as the node's contact.
+            # ruling K): its own sender's call never counts as the node's contact. Nor is a replayed report (Delivery
+            # D1, R3: a replay writes nothing), so a node must not count a replayed answer as contact either.
             hosted.note_contact(board, p)
         return out
 
