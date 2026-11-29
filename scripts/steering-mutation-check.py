@@ -710,6 +710,12 @@ REST = ["tests/test_claude_correlation.py", "tests/test_codex_steering.py", "tes
 
 
 def main() -> int:
+    # (Delivery D1) rows kept in modules of their own, loaded here: scripts/mutation_rows_delivery.py
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import mutation_rows_delivery as delivery
+    FILES.update(delivery.FILES)
+    ONLY.update(delivery.ONLY)
+    ROWS.extend(delivery.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

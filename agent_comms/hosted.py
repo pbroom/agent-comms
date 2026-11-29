@@ -99,10 +99,15 @@ SHOW_MESSAGES = 20                 # the most recent messages `show` lists
 KEEP_ENDED_SECONDS = 7 * 86400     # an ended session's record is kept this long
 KEEP_SETTLED_SECONDS = 86400       # a settled message's record, in a session that goes on
 NODE_WAIT_MAX = 25                 # seconds one long-poll of a node may wait
-NODE_REPORT_FEATURES = ("answered", "restart", "held", "steer")  # report fields this hub takes beyond the first ones
-                                                # (`_listed`); `restart`: `modes`, and `restarted_by` on a turn's end;
-                                                # `steer`: the steer extension on a turn's end (hosted_steer.py)
-                                                # `held`: Claude steering's checkpoint, a report of its own (step 3)
+NODE_REPORT_FEATURES = ("answered", "restart", "report_id", "held", "steer")  # report fields this hub takes beyond
+                                                # the first ones (`_listed`); `restart`: `modes`, and `restarted_by` on
+                                                # a turn's end; `steer`: the steer extension on a turn's end
+                                                # (hosted_steer.py); `held`: Claude steering's checkpoint, a report of
+                                                # its own (step 3); `report_id`: a report's receipt (Delivery D1)
+# Delivery D1 (DESIGN_NOTES_DELIVERY.md): a report that carries a report id gets a receipt, committed with its effects.
+REPORT_PREFIX = "host.report."     # <session id>.<key of (node, report id)>: one report's receipt
+REPORT_RECEIPT_SECONDS = 2 * 86400  # how long a receipt is kept, and replayable: twice the node's 24 hours of retries
+REPORT_RECEIPTS_MAX = 20_000       # live receipts per session at most; a new id past it is refused, none is evicted
 HUMAN_WAIT_MAX = 30                # ... and one of the human's CLI
 WAIT_POLL_SECONDS = 0.25           # how often a waiting call re-reads the database
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -545,7 +550,8 @@ def _human(board: Board, p: Principal, what: str) -> None:
 
 def _prune(c, now: float) -> None:
     for r in _sessions(c):
-        if r.get("state") == "ended" and float(r.get("updated_at") or 0) < now - KEEP_ENDED_SECONDS:
+        if (r.get("state") == "ended" and float(r.get("updated_at") or 0) < now - KEEP_ENDED_SECONDS
+                and not _holds_live_receipt(c, r["session_id"], now)):     # (Delivery D1, R5) kept while replayable
             c.execute("DELETE FROM board_state WHERE key = ?", (SESSION_PREFIX + r["session_id"],))
             c.execute("DELETE FROM board_state WHERE key >= ? AND key < ?", _range(f"{MSG_PREFIX}{r['session_id']}."))
             from . import hosted_results       # what its children sent it, kept for the human until now
@@ -557,6 +563,10 @@ def _prune(c, now: float) -> None:
                 hosted_steer.prune_session(c, r["session_id"])    # its steers, with the session
     from . import hosted_steer
     hosted_steer.prune_orphans(c)       # steer rows of sessions that are gone
+    # (R5) every receipt past its retention, whatever its session (one that never reports again, or is gone: a
+    # session is pruned only once none of its receipts is live, so this takes all of a pruned session's)
+    c.execute("DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?",
+              (*_range(REPORT_PREFIX), now - REPORT_RECEIPT_SECONDS))
 
 
 def _enqueue(c, r: dict, kind: str, text: str, by: str, now: float, output: dict | None = None) -> dict:
@@ -1542,10 +1552,107 @@ def _apply(c, r: dict, ev: dict, by: str, now: float, results: bool = False) -> 
     _put(c, _msg_key(sid, n), m, by, now)
 
 
+class ReportConflict(Conflict):
+    """(Delivery D1, R3) A report id this node already used on this session, with a different payload: 409, as any
+    conflict with stored state, under its own code. Never 400 or 422, which a node takes for a report the hub cannot
+    read (node_sessions drops it, or retries it stripped of fields: a different payload under the same id again)."""
+    code = "report_conflict"
+
+
+def _report_id(report_id: Any) -> str | None:
+    """A report id is a UUID the node chose, in its one canonical spelling (lower case, hyphens): two spellings of one
+    id are never two receipts."""
+    if report_id is None:
+        return None
+    try:
+        if isinstance(report_id, str) and str(uuid.UUID(report_id)) == report_id:
+            return report_id
+    except ValueError:
+        pass
+    raise Invalid("report_id must be a UUID (lower case, with hyphens)")
+
+
+def _report_digest(payload: dict) -> str:
+    """The digest of everything a report carries but its id, as it arrived (the events before they are checked and
+    capped): an exact repeat has the same one; anything changed (a new `seq` included) does not."""
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+def _report_key(node: str, session_id: str, report_id: str) -> str:
+    """The receipt's key: (node, session, report id), the node and the id hashed into one fixed-width part."""
+    return (f"{REPORT_PREFIX}{session_id}."
+            + hashlib.sha256(json.dumps([node, report_id]).encode()).hexdigest()[:32])
+
+
+def _report_answer(answer: dict, report_id: str, outcome: str, ignored: list) -> dict:
+    return answer | {"report_id": report_id, "outcome": outcome, "ignored": ignored}
+
+
+def _ignored_end(c, r: dict, i: int, ev: dict, why: str | None = None) -> dict | None:
+    """(Delivery D1; review round 1, finding 3) A turn's end in a report that settles nothing, so its reply and (for a
+    child) its result are not taken: its message was settled already (`settled`: e.g. the hub failed the turn as
+    node_lost, and it is never reopened), there is no such message (`unknown`), or the session had ended (`ended`).
+    Said in the answer and the receipt, so that `applied` never stands for a turn end the hub dropped. Read just
+    before the event is applied, so an earlier event of the same report counts."""
+    if ev["kind"] != "turn_ended":
+        return None
+    if why is None:
+        m = _get(c, _msg_key(r["session_id"], ev["message"])) if ev["message"] is not None else None
+        why = "unknown" if not isinstance(m, dict) else "settled" if m.get("state") in SETTLED else None
+    return None if why is None else {"index": i, "kind": ev["kind"], "message": ev["message"], "why": why}
+
+
+def _replayed(report_id: str, receipt: dict) -> dict:
+    """(R3, R4) The answer to an exact repeat: the id, `replayed`, and what the receipt says happened when the report
+    was committed. Nothing of the session as it stands (no session id, state, stop, turns, queue or turn in flight):
+    such an answer is no new acknowledgement, so a node can neither renew authority from it (node_sessions'
+    `_ack_report` takes a session's answer naming its turn in flight as fresh evidence) nor act on old state as new."""
+    return {"report_id": report_id, "outcome": "replayed",
+            "receipt": {"outcome": receipt.get("outcome"), "committed_at": receipt.get("at"),
+                        "ignored": (receipt.get("answer") or {}).get("ignored", [])}}
+
+
+class ReceiptsFull(BoardError):
+    """(Delivery D1, R5; review round 1, finding 2) The session already holds REPORT_RECEIPTS_MAX live receipts: a
+    report with a NEW id is refused before anything of it is applied (429, its own code: a node takes any status but
+    400, 404 and 422 as "try again later"). No live receipt is ever evicted to make room."""
+    status, code = 429, "report_receipts_full"
+
+
+def _receipt_room(c, session_id: str, now: float) -> None:
+    """(R5) Before a new report with an id is applied: the session's receipts past REPORT_RECEIPT_SECONDS go, and if
+    REPORT_RECEIPTS_MAX live ones remain, the report is refused (ReceiptsFull; the transaction, this deletion
+    included, is rolled back)."""
+    lo, hi = _range(f"{REPORT_PREFIX}{session_id}.")
+    c.execute("DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?",
+              (lo, hi, now - REPORT_RECEIPT_SECONDS))
+    (count,) = c.execute("SELECT COUNT(*) FROM board_state WHERE key >= ? AND key < ?", (lo, hi)).fetchone()
+    if count >= REPORT_RECEIPTS_MAX:
+        raise ReceiptsFull(f"session {session_id} holds {count} report receipts younger than "
+                           f"{REPORT_RECEIPT_SECONDS // 3600} hours: a report with a new id waits until some expire")
+
+
+def _holds_live_receipt(c, session_id: str, now: float) -> bool:
+    """(R5; review round 1, finding 2) The session has a receipt still inside its retention: its record is kept (and
+    with it the node check a replay needs) until that receipt expires."""
+    return c.execute("SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND updated_at >= ? LIMIT 1",
+                     (*_range(f"{REPORT_PREFIX}{session_id}."), now - REPORT_RECEIPT_SECONDS)).fetchone() is not None
+
+
+def _commit_receipt(c, node: str, session_id: str, report_id: str, digest: str, outcome: str, answer: dict,
+                    now: float) -> None:
+    """(R2) The receipt, in the report's own write transaction, with its effects (room was made by `_receipt_room`
+    in the same transaction, before anything was applied)."""
+    _put(c, _report_key(node, session_id, report_id),
+         {"node": node, "session_id": session_id, "report_id": report_id, "digest": digest, "outcome": outcome,
+          "answer": answer, "at": now}, node, now)
+
+
 def report(board: Board, p: Principal, session_id: Any, events: Any = None, state: Any = None, pid: Any = None,
            resume: Any = None, seq: Any = None, provider_id: Any = None, access: Any = None,
            worktree: Any = None, ceiling: Any = None, checkout: Any = None, modes: Any = None,
-           held: Any = None) -> dict:
+           held: Any = None, report_id: Any = None) -> dict:
     """`modes`: what the session's adapter on the node can do with a turn in flight (providers.MODES: restart, and
     steer, which no adapter says yet), as the node says; `restart_target` reads it, and nothing else decides it.
     The node reports what happened in one of its sessions, in order (`events`: delivered, turn_started,
@@ -1565,9 +1672,18 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
     root's): the directory it runs in there. A `worktree_removed` event is the one thing applied to a session that
     has ended: the node removes a child's worktree after its process is gone.
     `held` (Claude steering, step 3): the checkpoint of N's held native end, in a report of its own with no events
-    (hosted_steer.checkpoint: write-once, refused with a conflict when it does not fit)."""
+    (hosted_steer.checkpoint: write-once, refused with a conflict when it does not fit).
+    `report_id` (Delivery D1, DESIGN_NOTES_DELIVERY.md; only from a node whose hub names `report_id` among its
+    features): a UUID the node chose for this report. Checked for (node, session, id) inside the write transaction,
+    after the node is known to be the session's and before anything is applied: an exact repeat gets `replayed` and
+    changes nothing; the same id with anything else changed is refused (ReportConflict, 409). Otherwise the report is
+    taken as below, and its receipt (digest, outcome, answer) is committed with its effects; the answer adds the id
+    and `outcome`: `applied`, or `stale` when its status was not taken (the session had ended, or a status with a
+    higher `seq` was applied already). Without an id, nothing here changes. A checkpoint carries none."""
     nodes._require_node(board, p)
-    events = _events([] if events is None else events)
+    raw_events = [] if events is None else events
+    events = _events(raw_events)
+    report_id = _report_id(report_id)
     if state is not None and state not in SESSION_STATES:
         raise Invalid("state must be one of " + ", ".join(SESSION_STATES))
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int)):
@@ -1591,16 +1707,30 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
             state, pid, resume, seq, provider_id, access, worktree, ceiling, checkout, modes))):
         # (Review round 2, shoulds) a checkpoint is a report of its own: never mixed with an ordinary one
         raise Invalid("a checkpoint (held) is a report of its own: no events or status with it")
+    if held is not None and report_id is not None:
+        raise Invalid("a checkpoint (held) carries no report_id: it is write-once already")
     for what, path in (("worktree", worktree), ("checkout", checkout)):
         if path is not None and (not isinstance(path, str) or not path.startswith("/") or len(path) > 1024
                                  or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)):
             raise Invalid(f"{what} must be an absolute path")
+    digest = None if report_id is None else _report_digest({
+        "events": raw_events, "state": state, "pid": pid, "resume": resume, "seq": seq, "provider_id": provider_id,
+        "access": access, "worktree": worktree, "ceiling": ceiling, "checkout": checkout, "modes": modes})
     with db.write_tx(board.conn) as c:
         now = board.now()       # read under the write lock
         r = _get(c, SESSION_PREFIX + _sid(session_id))
         if not isinstance(r, dict) or r.get("node") != p.name:
             raise NotFound(f"session {session_id} is not hosted on this node")
-        removed = (any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
+        if report_id is not None:
+            # (R1) Under the write lock, once the node is known to be the session's, before any event is applied.
+            receipt = _get(c, _report_key(p.name, r["session_id"], report_id))
+            if isinstance(receipt, dict):
+                if receipt.get("digest") != digest:
+                    raise ReportConflict(f"report {report_id} was already taken on session {r['session_id']} with a "
+                                         "different payload: a changed report needs a new report id")
+                return _replayed(report_id, receipt)    # (R3) nothing applied, nothing written
+            _receipt_room(c, r["session_id"], now)      # (R5) a new id: refused here when the session's quota is full
+        removed =(any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
                    and r.get("worktree_removed_at") is None)
         if r["state"] == "ended" and held is not None:
             from .core import Conflict
@@ -1617,6 +1747,12 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                 r["node_ended_at"] = now
             if removed or ended_here:
                 _put(c, SESSION_PREFIX + r["session_id"], r, p.name, now)
+            if report_id is not None:
+                # (R2, R4) stale: its status is not taken by an ended session; the receipt goes with what was written
+                ignored = [x for i, ev in enumerate(events) if (x := _ignored_end(c, r, i, ev, "ended"))]
+                answer = _report_answer(_node_view(r), report_id, "stale", ignored)
+                _commit_receipt(c, p.name, r["session_id"], report_id, digest, "stale", answer, now)
+                return answer
             return _node_view(r)
         results = _results_on(board)
         if held is not None:
@@ -1624,13 +1760,22 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
             hosted_steer.checkpoint(c, r, held, now, p.name)
             # (ruling K) a checkpoint is no report of the session loop's: the session's report time is not moved
             return _node_view(r)
-        for ev in events:
+        ignored: list = []      # (D1, finding 3) the turn ends of this report that settle nothing (reports with an id)
+        for i, ev in enumerate(events):
+            if report_id is not None and (x := _ignored_end(c, r, i, ev)):
+                ignored.append(x)
             _apply(c, r, ev, p.name, now, results=results)
             if r["state"] == "ended":
+                if report_id is not None:   # what follows the end in this report is not applied at all
+                    ignored += [x for j, e in enumerate(events) if j > i and (x := _ignored_end(c, r, j, e, "ended"))]
                 break
         if removed and r["state"] == "ended":
             r["worktree_removed_at"] = now
-        if r["state"] != "ended" and (seq is None or seq > int(r.get("status_seq") or 0)):
+        taken = r["state"] != "ended" and (seq is None or seq > int(r.get("status_seq") or 0))
+        # (D1) stale: the status was not taken, as not newer than the last applied (a report whose events ended the
+        # session was applied)
+        stale = not taken and r["state"] != "ended"
+        if taken:
             if seq is not None:
                 r["status_seq"] = seq
             if state is not None and state != "ended":
@@ -1648,10 +1793,15 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                 r["modes"] = list(modes)
         r |= {"updated_at": now, "node_reported_at": now}
         _put(c, SESSION_PREFIX + r["session_id"], r, p.name, now)
+        answer = None
+        if report_id is not None:
+            outcome = "stale" if stale else "applied"
+            answer = _report_answer(_node_view(r), report_id, outcome, ignored)
+            _commit_receipt(c, p.name, r["session_id"], report_id, digest, outcome, answer, now)   # (R2)
     if r["state"] == "ended":
         from . import hosted_spawn
         hosted_spawn.flush(board)       # an agent-started child that ended: its audit line, and a limit that lifted
-    return _node_view(r)
+    return _node_view(r) if answer is None else answer
 
 
 def holds(board_or_conn: Any, agent: str, project: Any, post_id: Any, now: float) -> bool:
