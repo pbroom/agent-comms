@@ -23036,3 +23036,35 @@ session. `SupervisedView` and `ShimCommands` exist only for supervised launches.
 - **Left as it was:** a CLI that exits BY ITSELF while a member of its group lives is still only fenced (STOPPING), as
   C3-2b-3b decided. Nothing stops that member, and with the shim still running no deadline starts. Main stops such a
   group; building that is outside these findings, and is listed for C3-2b-4b-2.
+
+### Review 2 (Sol on 8af1370: two blockers, both confirmed and fixed)
+
+- **Finding 1: the loop settled a cancel before its stop was fenced.**
+  - The ordinary route order is to fail the turn, then `_stop`. On a BUSY registry the cancel was published while the
+    checkout was still LIVE.
+  - Every loop route that settles and then stops now commits a supervised stop FIRST (`_sup_fence_first`): a cancel,
+    the turn timeout (both paths), the handshake limit, a refused handshake, the own-turn wait, the no-progress
+    budget's second expiry, the binding stop, a withdrawn turn, and a session's end (`_end`: a close, a fatal frame, a
+    host error, the unverified seal).
+  - On BUSY nothing is settled or published. The stop is kept with what the route would settle:
+    - `sup_stop_reason`: the turn's failure, made by the exit's settlement if the turn is still unsettled then;
+    - `sup_end_wanted`: the session's end, made by `_kill_if_due` once the kept stop commits, or by the exit's
+      settlement if the exit comes first.
+  - Routes that only stop (park, the binding restart, the no-progress budget's first expiry) settle nothing, and the
+    kept stop is enough for them.
+  - The own-turn wait and the no-progress budget take the message off the inbox (`writing`) before the check, so a
+    kept stop's settlement fails it as the ordinary route does.
+  - Pins:
+    - `test_rv2_…`, extended: no turn outcome is published while the registry is held;
+    - `test_rv5_a_close_with_the_registry_held_publishes_nothing_until_the_kept_stop_is_fenced`.
+  - Rows: "rv7 a cancel settles nothing before its stop is fenced", "rv7 a session's end is decided only once its stop
+    is fenced", "rv7 a kept end is made once the kept stop commits".
+- **Finding 2: a deferred handshake failure could consume the next queued message.**
+  - The settlement failed the starting message with `sup_stop_reason`, and then the LOST branch, whose handshake test
+    was unchanged, failed the next message too.
+  - The deferred failure now marks the start answered (`sup_start_failed`), so the loss takes no handshake branch.
+  - Pin: `test_rv6_a_handshake_broken_pipe_then_a_loss_answers_the_next_message_only_by_the_end`. A Codex handshake, a
+    broken stdin, TERM held pending, the shim killed: m1 fails once with the broken pipe's reason, and m2 is answered
+    only by the LOST session's `ended`.
+  - Row: "rv8 a deferred handshake failure is answered once".
+- Each pin fails on 8af1370's behaviour, as the hand-applied rows show (each row restores the old line).
