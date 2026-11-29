@@ -3369,3 +3369,28 @@ def test_rv1_a_descendant_that_ignores_term_after_the_leader_exits_still_gets_it
     finally:
         hold.write_text("")
         gone.write_text("")
+
+
+def test_rv4_a_close_then_a_closed_channel_with_the_shim_running_is_promoted_held_at_the_deadline(sup, tmp_path):
+    """Review, finding 4: the session is CLOSED (ended first, then its stop asked) and its command channel answers
+    CLOSED while the shim still runs (the capability stubbed; the real shim untouched). The proof deadline runs from
+    the CLOSED answer and keeps tracking the attached launch of the ENDED session: at the deadline its reservation is
+    promoted to HELD, and no second `ended` is published (the session ended once, with the close's reason)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        w.a.sup_commands = shimchild.ShimCommands(lambda word: shimchild.CLOSED)
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert w.a.ended and w.a.sup_over_since is not None and w.la.handle.shim_poll() is None
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        assert w.host.groups.state(w.la.token) == STOPPING, "not yet held"
+        _kill_due_sibling_and_watch(w)
+        assert w.host.groups.state(w.la.token) == HELD, "promoted to HELD at the deadline"
+        assert w.a.sup_expired is not None and w.a.launch is w.la
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == "closed", ("one end, the close's", ended)
+        assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["detail"] == "session ended: closed"
+    finally:
+        w.hold.write_text("")
+        w.la.handle.close_commands()

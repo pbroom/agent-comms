@@ -3899,7 +3899,15 @@ class SessionHost:
         try:
             for s in list(self.sessions.values()):
                 try:
-                    if not self._supervised(s) or s.ended or s.launch is None:
+                    if not self._supervised(s) or s.launch is None:
+                        continue
+                    if s.ended:
+                        # (C3-2b-4b-1, review, finding 4) an ENDED session's attached launch is still bounded (a close
+                        # whose stop met a closed command channel, say): at its deadline its reservation is promoted
+                        # to HELD, and no second end is published
+                        if (s.sup_expired is None and s.sup_over_since is not None
+                                and now - s.sup_over_since >= self.proof_deadline):
+                            self._expire_proof(s, now, own)
                         continue
                     if s.sup_expired is not None or self.held_for_good(s):
                         # (P3(a)) an ending step that raised before: the session is ended now, with its reason
@@ -3970,6 +3978,9 @@ class SessionHost:
         else:
             log.warning("session %s: its supervised process's release did not complete in time: its checkout stays "
                         "held", s.session_id)
+        if s.ended:
+            s.sup_read = s.sup_settled = True   # (review, finding 4: its end answered its turn and queue already)
+            return
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
             if s.in_flight is not None or s.writing is not None:
                 s.outbuf.clear()
