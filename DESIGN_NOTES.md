@@ -22070,9 +22070,10 @@ lines and comments that say so); a comment in board.toml's `[dispatch.sessions]`
 ### The limit, stated
 
 - **One user.** The node, the shim and every supervised CLI run as the SAME macOS user.
-- **What the supervisor gives: protection against ACCIDENTS, for cleanup and admission.** (Review round 1, R2) While a
-  supervised CLI runs normally, its checkout follows the same sharing rule as any direct start (C1): other work can
-  share it. ONCE FENCED (at a stop, at the CLI's exit, or when the supervisor is lost), the checkout stays blocked
+- **What the supervisor gives: protection against ACCIDENTS, for cleanup and admission.** (Review round 1, R2; round
+  5, nit d) While its start is being confirmed (the entry is PROVISIONAL, a fencing state, from admission until the
+  receiver's `accept()`), the checkout is fenced; once a supervised CLI runs normally, its checkout follows the same
+  sharing rule as any direct start (C1): other work can share it. ONCE FENCED (at a stop, at the CLI's exit, or when the supervisor is lost), the checkout stays blocked
   until a verified release, and a group that cannot be proved gone stays held. When the shim stops a group, it reaches
   a CLI's descendants **while those descendants remain in the supervised process group.** (Sol) A descendant that leaves the group (its own
   session or group: `setsid`, `setpgid`) is outside the guarantee. Claude Code runs each Bash-tool command that way
@@ -22092,7 +22093,8 @@ lines and comments that say so); a comment in board.toml's `[dispatch.sessions]`
 
 ### The cheap checks: at the launch, off every host lock, before anything
 
-**Where.** `shimtrust.py` holds pure functions over paths (`stat` injectable), with no lock, no logging and no import of
+**Where.** `shimtrust.py` holds functions over paths (`stat` injectable; `os.path.realpath` makes its own `lstat`
+calls, which are not: review round 5, nit c), with no lock, no logging and no import of
 the package. `shimlaunch.launch` calls it once, as its first statement, with no host lock held:
 `shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)`. The package root is the one the shim will
 import from; the interpreter is the one it will run.
@@ -22113,7 +22115,11 @@ they supervise"). The realistic accident is a CLI told to edit the Agent Comms c
 from that same tree supervises it.
 - **The paths compared** (all resolved real paths; review round 1, R1: EVERY resolved runtime component,
   `shimtrust.runtime_components`):
-  - `c`: `realpath(abspath(cwd))`, the checkout the CLI runs in;
+  - `c`: `realpath(cwd)`, the checkout the CLI runs in, resolved AS THE KERNEL RESOLVES IT (review round 5, V1): each
+    symlink before the `..` that follows it, as `chdir` and `os.stat` do; never `abspath` first, which collapses `..`
+    as text (`work/lnk/..`, with `lnk` a symlink into the runtime, is the parent of `lnk`'s target, not `work`). A
+    relative checkout is resolved against the node's working directory; every other path below is resolved the same
+    way (`named` on the path as given);
   - directories: `r`, `realpath(abspath(<package root>))`, and `p`, `realpath(<package root>/agent_comms)` (the package
     directory at its resolved target);
   - files: each package file the shim loads (from source only: review round 2, R3) at its resolved target,
@@ -22160,6 +22166,23 @@ from that same tree supervises it.
   anything exists, and so before the bootstrap could see it.
 - **Refused:** a path that is missing or of the wrong kind (`UnresolvableRuntime`: `unresolvable`, `wrong-kind`), or
   one that is group- or world-writable (`mode & 0o022`; `WritableRuntime`).
+- **Refused: a package source file with another hard link** (review round 5, V3). Any of the four package source files
+  whose `st_nlink` is not 1 is `WritableRuntime` (`linked-elsewhere`, what `shim source` or `package file <name>`):
+  a hard link in a checkout (`os.link(<root>/agent_comms/groupshim.py, work/groupshim.py)`) names no runtime path
+  but lets an in-place write through the checkout's name change the shim's source. Not the interpreter
+  (`/usr/bin/python3` has many links) and not directories. The orchestrator and the reviewer checked the installed
+  runtime on this Mac: all four files have one link. The operator sees the session end with `could not start:
+  WritableRuntime: ... linked-elsewhere (shim source)` (and the log line `WritableRuntime errno=1`); the remedy is to
+  reinstall the runtime, or to copy the file over itself (`cp` to a new name, then `mv` back) so it has one link. A
+  hard link made AFTER the launch-time sample is, like everything here, outside a sanity check.
+- **Probably refused, NOT verified here: a python.org framework interpreter** (review round 5, V4). As far as the
+  reviewer knows, the python.org macOS installer makes `/Library/Frameworks/Python.framework` root:admin and
+  GROUP-WRITABLE. A runtime whose `uv sync` picked that interpreter would then get `WritableRuntime (interpreter
+  target)` on every supervised start. Refusing it is consistent with the rule (the admin group can change it), but it
+  is a supported way to get Python. The operator's remedy: a uv-managed interpreter, which is what the installed
+  runtime uses, or Homebrew's; a `chmod g-w` on a root-owned framework needs sudo and is the operator's call.
+  Checked on this Mac: uv-managed CPython 3.12.14, `/usr/bin/python3`, the installed runtime (all pass). Not
+  checked: Homebrew, pyenv, python.org (none installed here).
 - **Not judged: the owner.** The owner is never asked: a root-owned system interpreter passes when it is not group- or
   world-writable, and so does a venv's `python` symlink to it.
 - **Refused on purpose: group-write bits on the package.** A package directory or shim file with group-write bits (a
@@ -22255,7 +22278,8 @@ import order").
    and `test_r1_the_components_are_every_package_file_the_shim_loads_and_every_origin_the_bootstrap_accepts`.
 3. **Ownership is not judged.** `test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink_pass`: a
    uid-0 target through a venv symlink (whose own directory is 0775) passes, simulated through the injectable `stat`;
-   the paths B2 asks about are exactly the three resolved targets.
+   the paths B2 asks about are exactly the six resolved targets (the four package files, the package directory, the
+   interpreter), and the four package files' link counts are judged too (review round 5, nit a; V3).
 4. **Writable paths are refused.** `test_evidence_4_each_fixed_path_group_or_world_writable_is_refused[3 paths x
    group|world]` (root-owned, through `stat`), and
    `test_evidence_4_through_the_launch_a_group_writable_shim_file_starts_nothing` (a real chmod on the test's own
@@ -22275,11 +22299,12 @@ import order").
 
 ### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
 
-There are 30 rows, named "TRUST ...": 19 on the checks (B1 eleven, B2 eight), 2 on the one call, and 9 on B5 (the
+There are 34 rows, named "TRUST ...": 22 on the checks (B1 thirteen, B2 nine), 2 on the one call, and 10 on B5 (the
 source check's refusal, its refused status, the command: append, `-S`, `-I`; since review round 2, R3, the
 bootstrap's cache switch; since review round 3, R5, "every package submodule is required as source" and "the package
 itself is checked, first", replacing "the shim module's own origin is compared", whose anchor went with the check;
-since review round 4, S2, "the loader must be exactly the source loader").
+since review round 4, S2, "the loader must be exactly the source loader"; since review round 5, V1 two, V2 one, V3
+one).
 Review round 1 (R1) removed the first three
 B1 rows, whose anchors are gone, and added nine ("TRUST B1 R1 ...": the holds check, the inside check, and one per
 component: the root, the resolved package directory, the shim source, `__init__.py`, the other two package files,
@@ -22366,6 +22391,41 @@ groupshim's comment on the reset says the same.
 - **Wording:** the bootstrap's comment now says what is true: caches are off for imports after its first line; the
   four package modules are, in addition, required to be source files at their expected origins; the standard
   library is outside the check. board.toml's source-only sentence is kept: all four now enforce it.
+
+### Review round 5 (independent review on 08d59d6: one blocker, three shoulds, two nits)
+
+Sol had approved 08d59d6 (PR #131). The independent reviewer answered "NOT OK to merge"; each item below was
+reproduced first (the tests named failed on 08d59d6's code), then fixed.
+- **V1 [blocker], `..` resolved before symlinks.** `resolved` was `realpath(abspath(path))`, and `abspath` collapses
+  `..` as text before the symlink it follows; `chdir` and `os.stat` follow the symlink first. `work/lnk/..`, with
+  `lnk` -> `<root>/agent_comms`, passed B1 and the CLI ran in the package root. Now `resolved` is `realpath` alone,
+  `named` works on the path as given, and `shimchild._PACKAGE_ROOT` no longer collapses `..`.
+  - Tests: `test_v1_the_checkout_is_resolved_as_the_kernel_resolves_it[dotdot-after-link-into-the-package|inverse-dotdot-inside-the-root-leading-elsewhere|dotdot-after-a-symlinked-checkout|relative|trailing-slash|doubled-slash]`
+    and `test_v1_the_interpreter_by_name_is_resolved_as_the_kernel_resolves_it`. The two elsewhere-spellings now
+    start (the CLI's `os.getcwd()` is that elsewhere); on 08d59d6 they were refused, failing closed.
+  - Rows: "TRUST B1 V1 the checkout is resolved as the kernel resolves it", "TRUST B1 V1 the interpreter by name is
+    resolved as the kernel resolves it".
+- **V2, a package-shaped `agent_comms.groupshim`.** A directory `agent_comms/groupshim/` whose `__init__.py` links to
+  the real `groupshim.py` passed every clause, and its own `from . import node_groups` ran a fifth module. The
+  bootstrap now also requires the unresolved origin's name to be the expected file, and package-ness to match.
+  - Tests: `[groupshim:package-shaped]` and `[groupshim:package-shaped-link]` in both R5 tests: exit 8, no package
+    code ran.
+  - Row: "TRUST B5 V2 a module is not package-shaped, and its unresolved name is the expected one". The two clauses
+    imply each other for a source-loader spec from the path finder, so one row covers the pair; a row on either one
+    alone would be equivalent.
+- **V3, a hard link in the checkout.** B2 refuses any of the four package source files with another hard link (above).
+  - Tests: `test_v3_a_hard_link_to_a_package_file_inside_the_checkout_is_refused_before_anything` (a real `os.link`)
+    and `test_v3_the_link_count_is_judged_for_the_four_package_files_only[...]` (injectable `stat`: nlink 2 refused,
+    1 passes; the interpreter with 78 and the directory pass).
+  - Row: "TRUST B2 V3 a package source file with another hard link is refused".
+- **V4, a python.org framework interpreter:** notes only (B2, above).
+- **Nits:**
+  - (a) the docstrings and these notes say six paths and the link count;
+  - (b) `test_evidence_4_each_fixed_path_group_or_world_writable_is_refused` covers all six;
+  - (c) `realpath`'s own `lstat` calls are said not to be injectable;
+  - (d) the sharing sentence says the checkout is fenced while its start is being confirmed (PROVISIONAL from
+    admission until `accept()`), here and in board.toml.
+- **Rows:** 34 in all.
 
 ### Runs
 
