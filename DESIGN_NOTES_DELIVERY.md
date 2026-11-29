@@ -149,8 +149,18 @@ those past the retention.
   approval report sent again is still replayed, its denials not written again),
   `test_starting_a_session_prunes_old_receipts_of_every_session_and_those_of_a_pruned_session`,
   `test_an_ended_session_due_for_pruning_is_kept_while_a_fresh_receipt_of_it_is_replayable`.
-- Contact: `test_a_replay_writes_no_row_at_all_not_even_the_node_loops_contact` (past the contact interval),
-  `test_a_newly_applied_report_with_an_id_still_records_the_contact`; the real-server pins compare every row.
+- Contact (as changed by D3, P2): `test_a_replay_moves_only_the_node_loops_contact` (past the contact interval),
+  `test_a_newly_applied_report_with_an_id_still_records_the_contact`; the real-server pins allow only the contact to
+  move (`only_contact_moved`); and in tests/test_delivery_d3_part0.py,
+  `test_a_replay_records_contact_so_an_ended_sessions_checkout_stays_held_through_the_shutdown_bound`.
+- D3 Part 0 (tests/test_delivery_d3_part0.py): `test_the_frozen_d1_rule_gives_the_digest_d1s_code_stored`,
+  `test_a_d1_receipt_is_replayed_after_the_model_gains_a_default_and_a_changed_payload_is_still_409` (a receipt
+  recorded from D1's code, tests/fixtures/d1_receipt.json, replayed by an app built with a later model),
+  `test_a_new_receipt_is_versioned_and_replayed_under_the_later_model`,
+  `test_key_order_and_whitespace_do_not_matter_and_an_explicit_value_differs_from_an_omitted_one`,
+  `test_the_d1_rule_never_matches_a_request_d1_could_not_have_taken`,
+  `test_at_capacity_a_replay_is_replayed_and_a_changed_payload_is_409_not_429`,
+  `test_the_quota_counts_live_receipts_only_and_a_report_deletes_a_bounded_batch_of_expired_ones`.
 - Ignored ends: `test_a_childs_turn_end_after_the_hub_failed_it_as_node_lost_is_said_ignored_and_never_reopens_it`,
   `test_in_a_mixed_report_only_the_turn_ends_that_settle_nothing_are_said_ignored`.
 - Validation: `test_a_report_id_must_be_a_canonical_uuid`, `test_a_checkpoint_carries_no_report_id` (a checkpoint is
@@ -166,12 +176,106 @@ that, from all three listings. No assertion of the existing tests changed.
 
 ### Mutation rows (scripts/mutation_rows_delivery.py; loaded at the top of the script's `main()`)
 
-Twenty-seven rows after review round 1, keys HD (hosted.py) and AD (api.py), each run against tests/test_delivery_d1.py only. Each was
-re-applied by hand (its literal text, exactly its file, `-q -p no:cacheprovider -x`) and caught; the failing pins are
-listed in the hand-back of this PR. The script itself was not run (the scoped shell cannot run it).
+Keys HD (hosted.py) and AD (api.py), run against tests/test_delivery_d1.py and (since D3) tests/test_delivery_d3_part0.py.
+D3's Part 0 retargeted five rows to the changed code, replaced the replay-contact row by its opposite (`D3 P2 a replay
+records the node loop's contact`) and added `D3 P1 ...` (4) and `D3 P4 ...` (2). Each new or changed row was re-applied
+by hand (its literal text, exactly its file, `-q -p no:cacheprovider -x`) and caught. The script itself was not run
+(the scoped shell cannot run it).
 
-### Not done here (D2, D3)
+### Not done here (D2)
 
 The node sends no id; main's resend-with-a-new-seq behaviour stays for requests without one (R6). The hub's
 concurrency pin uses two threads with their own SQLite connections in one process: the same file lock two hub
 processes would contend on, not two processes.
+
+## Delivery D3: a parent's result delivery is isolated from the other parents
+
+Hub side only, with today's node protocol (Sol's plan check, item 3: D3 before D2). The hub's durable parent results
+and the carrier-confirmation rules (`carried`, `confirmed_late`, MAX_ATTEMPTS: delivered once when confirmed, at most
+one marked repeat, never silently lost) are unchanged.
+
+### Where one parent could affect another's delivery (listed before the change), and what became of each
+
+1. **hosted_results.py `deliver` (510; was 480-498): one shared savepoint for every parent.** An exception for parent
+   A, in its eligibility check (`_free`, 423) or while making its turn (`_deliver`, 588), rolled back every parent's
+   turn made before A in that pass and skipped every parent after it. **Fixed:** each parent's lookup, eligibility
+   check and reservation run in a savepoint of its own (`hosted_results_parent`); a failure undoes that parent's
+   writes only and is recorded for it alone (`_failed`, 544, itself in its own savepoint and never raising).
+2. **hosted_results.py `due` (487; was 465-477): one try around every parent.** A's check raising returned False for
+   the whole node, so the listing's write transaction might not be taken and B's due turn waited. **Fixed:** each
+   parent in its own try; one whose check raises counts as due (so `deliver` runs and records its failure), and never
+   stops another from being found; one backing off is passed over.
+3. **hosted_results.py `_complain` (618): one 60 s throttle per message.** A failing parent silenced the same
+   complaint for every other parent. **Fixed:** throttled per parent. It now logs the exception's TYPE only (it used
+   `log.exception`, whose line carries the exception's text, which the logging rule forbids).
+4. **No backoff:** a parent whose delivery failed was tried again at every listing of its node, each attempt again a
+   rolled-back write transaction share. **Fixed:** per-parent backoff (below), passed over by `due` and `deliver`.
+5. **hosted_results.py `_pending_parents` (441): the one read of what waits, for every parent.** Left: shared
+   (enumeration). A failure there is a failure of the store, not of a parent: no turn is made for anyone and nothing
+   is written (`due` and `deliver` catch it and say so).
+6. **hosted_wake.py `listing` (482-523): the write transaction around the wake re-check (`_recheck` for every
+   session), `deliver`, and the listing's construction.** Left: shared boundaries. A savepoint cannot outlive its
+   outer transaction (Sol, item 3): a failure in the wake re-check, in the construction (`build`, `_listed`), or in the
+   commit rolls back every parent's turn with it; the node then gets the fallback listing (`_fallback`) with no new
+   turn, and the results stay `pending`, durable, for the next listing. Reservation and the listing stay in that one
+   transaction, so a turn is never shown that was not made, nor made without being shown.
+7. **hosted.py `node_sessions.deliver` (1171-1175): after results, `_reserve_tasks` (an agent's tasks, every
+   session) and `hosted_steer.offer` run in the same transaction.** Left: shared (task reservation, steer offers). An
+   exception there propagates to `listing`, which rolls back and falls back, as in 6.
+8. **hosted.py `_apply` (1476, 1500, 1534, 1536) and `_end` (1068): `confirmed_late`, `carried`, `turn`, `ended` in a
+   node's report of ONE session.** Left: parent-local on the hub (one report's transaction, one session); a failure
+   fails that report only. Its effect on other parents is the node's: today's node ends its whole report pass on a
+   5xx (D1 notes, P3), which D2 makes per session.
+9. **hosted.py `_settle` (1086): node-lost settlement.** Left: one transaction per session (parent-local).
+
+So the guarantee is scoped to **parent-local result failures**: an exception while one parent's eligibility is checked
+or its turn is made. Shared boundaries (enumeration, the wake re-check, task reservation and steer offers, the
+listing's construction, the commit) still fail every parent together, and lose nothing: results stay pending.
+
+### The backoff
+
+On the parent's outbox (`host.outbox.<parent>`, written in the listing's transaction, so it survives a restart):
+`failures: {count, kind (the exception's type, never its text), at, next_at}`. The next try waits
+`RETRY_BASE_SECONDS` (5) doubled per failure, at most `RETRY_MAX_SECONDS` (600); until then `due` and `deliver` pass
+the parent over (no hot polling). After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the
+parent's waiting results are kept `undelivered` with the reason (`EXHAUSTED`: the count and the exception type), shown
+to the human with the child's reply (`board session show`), and the count starts again for any later result. A turn
+made after failures clears the count. A parent that is merely busy (a turn in flight, a message queued, a dispatched
+run in its checkout: `_free` says no) is never counted: waiting costs no attempt, and the carrier attempts
+(MAX_ATTEMPTS) are only ever spent by turns that were made. What a person sees meanwhile: each waiting result's
+`waiting_because` says the hub failed to make its turn N times in a row (last exception type), when it tries again,
+and that after 10 it keeps the result undelivered; the hub's log says it once a minute per parent.
+
+### Healthy parents
+
+With no failure nothing new is written (no `failures` key, ever), and the listings and rows are main's byte for byte:
+`tests/golden_results_healthy.py`, recorded into `tests/fixtures/results_healthy_main.json` on an untouched origin/main
+checkout (33cc09a, whose delivery modules are byte-identical to c994053's, main's own `agent_comms` imported), equals
+this branch's run (D1's `report_id` feature name aside).
+
+### Pins (tests/test_delivery_d3.py; a real hub app on its real database in a temp directory)
+
+- `test_a_reservation_that_fails_midway_leaves_no_trace_and_the_other_parent_is_delivered[first|second]`: A fails at
+  its first result row's write, after its carrier message and session were written; A looked at before B, and after.
+  A's record, messages and results are as before (no partial reservation); B's turn is made, shown in the same
+  listing, and confirmed by its provider.
+- `test_a_parent_whose_eligibility_check_fails_never_keeps_another_due_parent_waiting`; and
+  `test_a_parent_alone_whose_check_raises_is_still_recorded_and_backed_off`.
+- `test_each_failing_parent_is_said_once_with_the_exception_type_and_never_its_text`.
+- `test_the_backoff_doubles_to_its_cap_survives_a_restart_and_ends_in_results_kept_for_the_human`: every wait, no try
+  before its time, a restart keeps count and wait, B made during A's cooldown is delivered at once, the tenth failure
+  keeps A's result undelivered with the reason and shows it.
+- `test_a_new_result_after_exhaustion_is_tried_again_and_success_clears_the_count`.
+- `test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free`.
+- `test_a_parent_that_closes_before_confirmation_keeps_its_results_and_the_other_parent_is_untouched`.
+- `test_an_ambiguous_consumption_gives_exactly_one_marked_repeat_while_another_parent_fails`.
+- `test_with_healthy_parents_every_listing_and_row_is_mains`.
+
+### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
+
+Twelve, each re-applied by hand and caught: `D3 a failed parent undoes its own writes`, `D3 a failed parent never ends
+the pass for the parents after it`, `D3 a failure is recorded for its parent`, `D3 a backing-off parent is passed
+over`, `D3 due passes over a backing-off parent`, `D3 due counts a parent whose check raises as due`, `D3 the backoff
+doubles to a cap`, `D3 the failures are bounded and the results kept for the human`, `D3 a made turn clears the count`,
+`D3 a person sees why a backing-off parent's result waits`, `D3 complaints are throttled per parent`, `D3 a complaint
+carries the exception type, never its text`.
