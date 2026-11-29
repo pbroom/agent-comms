@@ -3672,14 +3672,9 @@ class SessionHost:
                     if authorized and evidence is not None and obs.proof in ("empty", "refused"):
                         # (R3: never on a result that no longer supports it; and the release itself takes a reader's
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
-                        try:
-                            rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
-                        except Exception:
-                            # (C3-2b-4b-1, P2) a release that raised (its journal removal failing): said, and retried
-                            # next pass; the observation is still returned, so its proof is applied (and the deadline,
-                            # which runs until a release is applied, bounds the retries)
-                            log.exception("session %s: its release on proof could not be completed; the next pass "
-                                          "retries", sid)
+                        # (C3-2b-4b-1, P2: a journal removal that raises is no proof to `Groups.release`, which then
+                        # answers KEPT with the token HELD; the observation, its proof included, is applied as usual)
+                        rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue

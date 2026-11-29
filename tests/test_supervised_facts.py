@@ -2555,3 +2555,262 @@ def test_rr2_r4_four_failed_starts_do_not_disable_reads_for_another_launch(world
     la = attached(w)
     assert w.until(lambda: w.s.launch is None), "another launch's proof still read, and it is released"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and len(failed) == 4
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, Part 0
+
+
+def _ended(w, sid=SID):
+    with w.runner.lock:
+        w.runner._emit([])
+    return [e for x, e in w.runner.pending if x == sid and e["kind"] == "ended"]
+
+
+def test_p2_a_journal_removal_that_raises_forever_is_bounded(sup, tmp_path, monkeypatch):
+    """P2: the CLI exits mid-turn (code 3: its turn failed once by its settlement); the shim's proof is genuine, so the
+    release is authorized and attempted, but the journal record's removal RAISES on every attempt. The proof deadline
+    runs until a release is APPLIED, so the watchdog bounds it: ONE end, with PROOF_EXPIRED_UNREMOVED (the exit was
+    proved, its record could not be removed), the turn's failure still the one from its settlement (not failed again),
+    the checkout HELD, the record kept, and the sibling's due KILL in under a second in that same watchdog pass."""
+    w = _proof_pending_world(sup, tmp_path, text="crash")
+    attempts = []
+
+    def remove(launch_id):
+        attempts.append(launch_id)
+        raise OSError(28, "injected: the record cannot be removed")
+    monkeypatch.setattr(sup.journal, "remove", remove)
+    try:
+        assert wait_for(lambda: (w.step(), len(attempts) >= 2 and w.a.child.proof == "empty")[1]), \
+            "proved, authorized, its removal failing again and again"
+        ends = _turn_ends(w)
+        assert len(ends) == 1 and not ends[0]["ok"] and "code 3" in ends[0]["detail"], ends
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        assert not w.a.ended, "not ended before the deadline"
+        _kill_due_sibling_and_watch(w)
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_UNREMOVED[:300], ended
+        for _ in range(3):
+            w.step()
+        assert len(_ended(w)) == 1 and len(_turn_ends(w)) == 1, "one end; the turn failed once"
+        assert w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids(), "HELD, the record kept"
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED and w.a.attempt is None
+    finally:
+        w.hold.write_text("")
+
+
+def test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later(sup, tmp_path, monkeypatch):
+    """P2, apart from repeated errors: the release's journal removal HANGS on the loop thread (its sync), once the
+    proof is taken. The watchdog, not the blocked loop, bounds it at the deadline: ended with PROOF_EXPIRED_UNREMOVED
+    (the handle holds its release pair, not yet applied), HELD, the sibling's due KILL in under a second. When the sync
+    returns, the release completes and is applied: the launch detached, the session still ENDED (one end), nothing
+    respawned."""
+    w = _proof_pending_world(sup, tmp_path, text="crash")
+    gate, inside, real = threading.Event(), threading.Event(), sup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 3)
+        return real(launch_id)
+    monkeypatch.setattr(sup.journal, "remove", remove)
+    errors = []
+    t = None
+    try:
+        assert wait_for(lambda: (w.step(), w.a.sup_settled and w.a.child.shim_status is not None)[1])
+        def loop():
+            deadline = time.monotonic() + WAIT
+            while not inside.is_set() and time.monotonic() < deadline:
+                w.runner._launch_phase()            # (blocks in the release's removal once the proof is taken)
+                time.sleep(0.02)
+        t = threading.Thread(target=lambda: _run(loop, errors), daemon=True)
+        t.start()
+        assert inside.wait(WAIT), "the release's removal hangs, on the loop thread"
+        assert w.la.handle.proved and w.a.child.proof is None, "the proof taken, not yet applied"
+        first = w.a.sup_over_since
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        assert t.is_alive(), "the loop still blocked in the sync when the deadline was enforced"
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_UNREMOVED[:300], ended
+        assert w.host.groups.state(w.la.token) == HELD
+        gate.set()
+        t.join(WAIT)
+        assert errors == [], errors
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release completed and was applied"
+        assert w.la.lifecycle == shimlaunch.Launch.RELEASED and w.la.launch_id not in sup.ids()
+        assert w.a.ended and w.a.attempt is None and len(_ended(w)) == 1, "still ended, once; nothing respawned"
+    finally:
+        gate.set()
+        if t is not None:
+            t.join(WAIT)
+        w.hold.write_text("")
+
+
+def test_p3a_an_expirys_ending_step_that_raises_strands_no_session_and_skips_no_other(sup, tmp_path, monkeypatch):
+    """P3(a): two supervised sessions (A, B, each its own checkout), each with a turn held open, both shims killed
+    and both proof reads hung; both deadlines pass. A's ending step RAISES once. In the same watchdog pass B is still
+    expired and ended (A's raise skips no other); A is left expired, its turn failed once, not ended; the NEXT watchdog
+    pass ends A with its expiry reason, once."""
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    reads = BlockedReads(monkeypatch)
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1,
+                       spawner=FakeSpawner(child=FakeSessionChild))
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.proof_deadline = 1.5
+    hold_a, hold_b = tmp_path / "hold-a", tmp_path / "hold-b"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, f"hold {hold_a}", message_id="1")
+    host.send(SIB, f"hold {hold_b}", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def emitted(sid, kind):
+        with runner.lock:
+            runner._emit([])
+        return [e for x, e in runner.pending if x == sid and e["kind"] == kind]
+    real_end, raised = host._end_held, []
+
+    def end_held(s, detail, now, out=None):
+        if s is a and not raised:
+            raised.append(1)
+            raise RuntimeError("injected: the ending step raised")
+        return real_end(s, detail, now, out)
+    host._end_held = end_held
+    try:
+        assert wait_for(lambda: (step(), a.in_flight is not None and b.in_flight is not None
+                                 and a.begun and b.begun)[1])
+        la_a, la_b = a.launch, b.launch
+        la_a.handle._kill_shim()
+        la_b.handle._kill_shim()
+        assert wait_for(lambda: la_a.handle._observe() is not None and la_b.handle._observe() is not None)
+        assert wait_for(lambda: (step(), a.sup_over_since is not None and b.sup_over_since is not None)[1])
+        last = max(a.sup_over_since, b.sup_over_since)
+        assert wait_for(lambda: runner.clock() - last >= host.proof_deadline, WAIT, 0.02)
+        runner.enforce_deadlines()
+        assert raised and not a.ended and a.sup_expired == SessionHost.PROOF_EXPIRED, "A stranded once"
+        assert b.ended and len(emitted(SIB, "ended")) == 1, "B expired and ended in the same pass"
+        assert len(emitted(SID, "turn_ended")) == 1 and emitted(SID, "ended") == []
+        runner.enforce_deadlines()
+        ended = emitted(SID, "ended")
+        assert a.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        runner.enforce_deadlines()
+        assert len(emitted(SID, "ended")) == 1 and len(emitted(SID, "turn_ended")) == 1, "once each"
+        assert host.groups.state(la_a.token) == HELD and host.groups.state(la_b.token) == HELD
+    finally:
+        reads.gate.set()
+        hold_a.write_text("")
+        hold_b.write_text("")
+
+
+def test_p3a_a_lost_session_whose_end_raised_is_ended_by_the_next_watchdog_pass(world):
+    """P3(a), the other strand: a LOST launch (its shim killed: no marker) is applied and settled, but the step that
+    ends the session (L3) RAISES once. The session is then held for good (no proof target) and not ended; the next
+    watchdog pass, long before any proof deadline, ends it with LOST_ENDED, once."""
+    w = world
+    real_end, raised = w.host._end_held, []
+
+    def end_held(s, detail, now, out=None):
+        if not raised:
+            raised.append(detail)
+            raise RuntimeError("injected: the ending step raised")
+        return real_end(s, detail, now, out)
+    w.host._end_held = end_held
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.host.held_for_good(w.s)), "LOST applied and settled"
+    assert raised == [SessionHost.LOST_ENDED] and not w.s.ended, "its end raised: stranded"
+    assert w.runner.clock() - w.s.sup_over_since < w.host.proof_deadline, "far from its deadline"
+    w.runner.enforce_deadlines()
+    with w.runner.lock:
+        w.runner._emit([])
+    ended = w.reported("ended")
+    assert w.s.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+    w.runner.enforce_deadlines()
+    assert len(w.reported("ended")) == 1 and w.host.groups.state(la.token) == HELD
+
+
+def test_p3b_the_expiry_never_waits_for_a_registry_held_across_an_ordinary_spawn(sup, tmp_path, monkeypatch):
+    """P3(b): the deadline passes while an ORDINARY start holds the registry across its spawn (`Groups.start` runs the
+    spawn under the registry lock; the spawn is made to block). The watchdog pass returns in under a second, with the
+    sibling's due KILL sent: the expiry's promotion (`try_hold`) found the registry BUSY and changed nothing (not
+    ended, nothing HELD). Once the spawn returns, the next watchdog pass expires the session: HELD, ended once."""
+    reads = BlockedReads(monkeypatch)
+    w = _proof_pending_world(sup, tmp_path)
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    t = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn), daemon=True)
+    try:
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        assert wait_for(lambda: (w.step(), w.a.sup_over_since is not None and reads.inside.is_set())[1])
+        first = w.a.sup_over_since
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        assert not w.a.ended and w.a.sup_expired is None
+        holds, real_try = [], w.host.groups.try_hold
+        w.host.groups.try_hold = lambda token: (lambda r: (holds.append(r), r)[1])(real_try(token))
+        # (the sibling's stop is made BEFORE the spawn: main's `_stop` marks its group STOPPING through the registry)
+        w.child.exits_on_terminate = False
+        with w.runner.lock:
+            w.host._stop(w.host.sessions[w.other], w.runner.clock())
+        stopped = w.host.sessions[w.other].stopping_since
+        t.start()
+        assert spawning.wait(WAIT), "an ordinary spawn holds the registry"
+        assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        w.runner.enforce_deadlines()
+        assert w.child.killed == 1 and time.monotonic() - began < 1.0, "the sibling's KILL, on time"
+        assert holds == [node_groups.Groups.BUSY], holds
+        assert not w.a.ended and w.a.sup_expired is None, "BUSY: nothing changed"
+        gate.set()                          # (the spawn returns; `state` itself takes the registry, so only after it)
+        t.join(WAIT)
+        assert not t.is_alive()
+        assert w.host.groups.state(w.la.token) == STOPPING, "nothing promoted while the registry was held"
+        w.runner.enforce_deadlines()
+        ended = _ended(w)
+        assert w.a.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        assert w.host.groups.state(w.la.token) == HELD
+    finally:
+        gate.set()
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_p3d_a_proof_read_that_always_fails_backs_off(world, monkeypatch):
+    """P3(d): the proof read RAISES every time. Readers are not started on every pass: after a failed read the next
+    waits REFUSED_BACKOFF_SECONDS (1 s, then 2 s), so over about 2.5 s of continuous passes (dozens) at most three
+    reads start, and at least two (it is retried)."""
+    w = world
+    starts = []
+
+    def read_proof(snapshot):
+        starts.append(time.monotonic())
+        raise RuntimeError("injected: the proof read fails")
+    monkeypatch.setattr(shimchild, "read_proof", read_proof)
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: bool(starts)), "the first read"
+    passes, until = 0, time.monotonic() + 2.5
+    while time.monotonic() < until:
+        w.step()
+        passes += 1
+        time.sleep(0.02)
+    assert passes >= 20 and 2 <= len(starts) <= 3, (passes, len(starts))
+    assert all(b - a >= session_host.REFUSED_BACKOFF_SECONDS[0] - 0.1 for a, b in zip(starts, starts[1:])), starts
+    assert w.s.launch is la, "nothing released without a proof"

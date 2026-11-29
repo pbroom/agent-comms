@@ -96,6 +96,17 @@ def test_c3_2b4a_rows_exist():
         assert check.ONLY[key] == ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]
 
 
+def test_c3_2b4b1_rows_exist():
+    """(C3-2b-4b-1) This PR's rows: Part 0 (P1 one, P2 three, P3 four); each on a key that runs the supervised facts
+    tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-1 ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)), names
+    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1)):
+        assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+
+
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])
 def test_each_anchor_occurs_once_and_its_mutant_parses(row):
     key, name, old, new = row

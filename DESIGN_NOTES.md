@@ -22127,7 +22127,10 @@ first (or by putting the old code back through its row's mutant), with real shim
   - an unsettled turn is failed ONCE with PROOF_EXPIRED: the pending handshake message is included, and a turn already
     settled is left alone;
   - the bookkeeping is complete, and the session is ended as in L3;
-  - no pipe, marker or file is read, so output written after the shim's end is not read.
+  - no pipe, marker or file is read. (Corrected by C3-2b-4b-1, P3(c): it is not only output written after the
+    shim's end that goes unread. Everything still in the CLI's stdout pipe at the expiry is dropped unread, whenever
+    it was written, a native result written before the shim ended included: the turn is failed with the expiry's
+    reason all the same.)
 - **A late classifier result** (`apply_proofs` drops a result for a launch held for good, and an expired launch is no
   proof target) changes nothing: no reopening, no release, HELD kept, no respawn.
   - *What proof may legitimately do: nothing,* for a launch whose turn was unsettled at the expiry, since its release
