@@ -1845,7 +1845,10 @@ class SessionHost:
     def _steps(self, s: Session, now: float, out: list[HostEvent]) -> tuple[bool, bool] | None:
         if self._over(s):
             # (C3-2b-3b, C) its CLI is over and its facts applied (fenced, drained, settled): no further step (no read,
-            # write, timer or stop) until its release result is applied; the launch stays attached: no respawn
+            # write, timer or stop) until its release result is applied; the launch stays attached: no respawn.
+            # (C3-2b-4b-1, review, finding 1) but a committed stop's escalation goes on while its shim runs
+            if s.stopping_since is not None:
+                self._kill_if_due(s, now)
             return None
         if s.child is not None:
             self._read(s, now, out)
@@ -4301,7 +4304,9 @@ class SessionHost:
             # (C3-2b-4b-1, S1, S3, S4) never `may_signal`, a veto or a number: a command still owed is asked again, and
             # once the grace after the node's stop intent is over, KILL is owed (taking over a TERM still pending: the
             # shim attempts TERM first if it has not, and sends no KILL before its OWN first TERM attempt + the grace)
-            if s.child is None or s.stopping_since is None or s.killed or s.child.over:
+            # (Review, finding 1) gated on the SHIM's terminal status, never on the CLI's exit: a leader that exited
+            # on TERM can leave a member of its group that ignores it, and the shim runs on until that group is gone
+            if s.child is None or s.stopping_since is None or s.killed or s.child.shim_status is not None:
                 return False
             if now - s.stopping_since >= self.kill_grace:
                 s.sup_cmd = "KILL"

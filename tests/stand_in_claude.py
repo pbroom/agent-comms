@@ -19,6 +19,8 @@ What a turn does is in its text:
   lives until the file PATH exists (at most 60 seconds), with its stdio on /dev/null.
 - `exit-on PATH` anywhere in the text: after the turn's result, the process exits by itself (code 0) once the file
   PATH exists (at most 60 seconds): an exit at the moment a test chooses.
+- `stubborn-member PATH` anywhere in the text: (C3-2b-4b-1) at the turn's start, a member of the process's group is
+  started that IGNORES SIGTERM and lives until the file PATH exists (at most 60 seconds) or a SIGKILL ends it.
 - `ignore-term PATH` anywhere in the text: (Ownership C3-2b-4b-1) from the turn's start, a SIGTERM does not end the
   process: the wall-clock time of each one is appended to the file PATH, and the turn goes on (only a SIGKILL ends it).
 - `deny ...`: the result lists a refused Write (the turn itself succeeds, as Claude's does).
@@ -114,6 +116,15 @@ def leave_member(path: str) -> None:
     """(C3-2b-3b) A member of this process's group (the default: no new session or group) that outlives it, until the
     file exists (at most 60 s); its stdio is /dev/null, so it holds none of the CLI's pipes."""
     subprocess.Popen([sys.executable, "-c", "import os, sys, time\nend = time.monotonic() + 60\n"
+                      "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
+                      path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True)
+
+
+def stubborn_member(path: str) -> None:
+    """(C3-2b-4b-1, review) `leave_member`'s member, but it IGNORES SIGTERM: only a SIGKILL (or the file) ends it."""
+    subprocess.Popen([sys.executable, "-c", "import os, signal, sys, time\nsignal.signal(signal.SIGTERM, "
+                      "signal.SIG_IGN)\nend = time.monotonic() + 60\n"
                       "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
                       path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      close_fds=True)
@@ -460,6 +471,9 @@ def main() -> None:
         # `bg` are read at the start of the task itself (the reply still names the whole text).
         framed = re.search(r"<<<task [0-9a-f]+>>>\n(.*?)\n<<<end task [0-9a-f]+>>>", text, re.S)
         cmd = framed.group(1) if framed else text
+        stubborn = re.search(r"\bstubborn-member (/\S+)", text)
+        if stubborn:
+            stubborn_member(stubborn.group(1))
         ignore_term = re.search(r"\bignore-term (/\S+)", text)
         if ignore_term:
             def noted(*_, path=ignore_term.group(1)):

@@ -3340,3 +3340,32 @@ def test_s5_a_handshake_limit_stop_fails_only_its_starting_message(sup, tmp_path
         (store / "hold-thread-start").unlink()
     assert wait_for(lambda: (step(), ends(2) != [])[1]), "the next process runs m2"
     assert len(ends(1)) == 1 and len(ends(2)) == 1 and ends(2)[0]["ok"], ends()
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, review (Sol on 8e20c35)
+
+
+def test_rv1_a_descendant_that_ignores_term_after_the_leader_exits_still_gets_its_kill(world, tmp_path):
+    """Review, finding 1: the turn starts a member of the CLI's group that IGNORES SIGTERM. The live turn is
+    cancelled: TERM ends the CLI (its leader exit observed and applied: the view is `over`), but the member lives on, so
+    the shim keeps running. Escalation is gated on the SHIM's terminal status, not the leader's exit: once the grace
+    after the stop intent is over, KILL is queued, the shim kills the group, and the launch is released on proof. The
+    turn is settled once, with the cancel's reason."""
+    w = world
+    hold, gone = tmp_path / "hold", tmp_path / "member-go"
+    w.send(f"hold {hold} stubborn-member {gone}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs, the stubborn member started"
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.until(lambda: w.s.child is None or w.s.child.leader_code is not None), "the CLI (the leader) exited"
+        assert la.handle.shim_poll() is None, "the shim runs on: the member ignored TERM"
+        assert w.until(lambda: w.s.killed), "KILL queued after the grace, the leader's exit notwithstanding"
+        assert w.until(lambda: w.s.launch is None), "the group killed, the launch released on its proof"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and not gone.exists()
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+    finally:
+        hold.write_text("")
+        gone.write_text("")
