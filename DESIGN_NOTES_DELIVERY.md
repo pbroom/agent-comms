@@ -242,16 +242,19 @@ On the parent's outbox (`host.outbox.<parent>`, written in the listing's transac
 `RETRY_BASE_SECONDS` (5) doubled per failure, at most `RETRY_MAX_SECONDS` (600); until then `due` and `deliver` pass
 the parent over (no hot polling). Every writer of the outbox keeps the record (`_box`; review round 1, finding 1: a
 child's new result during the cooldown used to write the outbox back without it, resetting the count and the wait).
-After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the delivery to that parent STOPS: the
-terminal state (`count` 10, `exhausted_at`, no next try) is recorded first, alone in its savepoint; then, in a
-savepoint of their own (`_keep_undelivered`), the parent's waiting results are kept `undelivered` with the reason
-(`EXHAUSTED`: the count and the exception type), shown to the human with the child's reply (`board session show`). If
-those rows cannot be written (finding 3: the very write that kept failing), they stay `pending` with their text,
-visible, `waiting_because` says delivery stopped, and the parent is passed over all the same. A new result for the
-parent clears the terminal state: the count starts again, but only for results after the exhausted ones (review round
-2, finding 1). At exhaustion the outbox also records a durable boundary, `stopped: {results, count, kind, at}`
-(`results`: the ids of the results PENDING then, kept by every writer of the outbox; round 3 made it this explicit set
-instead of "every id up to the last", so that a result then in an unconfirmed carrier keeps its one marked repeat).
+After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the delivery of the results pending then
+STOPS, each on its own; the parent itself is never suppressed (review round 4, finding 1). The terminal state is a
+durable boundary, `stopped: {results, count, kind, at}` (`results`: the ids of the results PENDING then, kept by every
+writer of the outbox; round 3 made it this explicit set instead of "every id up to the last", so that a result then in
+an unconfirmed carrier keeps its one marked repeat), recorded first, alone in its savepoint, with the retry count
+cleared: the parent's next cycle starts afresh. Then, in a savepoint of their own (`_keep_undelivered`), those results
+are kept `undelivered` with the reason (`EXHAUSTED`: the count and the exception type), shown to the human with the
+child's reply (`board session show`). If those rows cannot be written (round 1, finding 3: the very write that kept
+failing), they stay `pending` with their text, visible, and `waiting_because` says their delivery stopped. Any other
+result (a new one, or one an unconfirmed carrier gives back as its marked repeat) goes on its own, with no unrelated
+result needed to unblock it (round 4, finding 1). A stopped row is retained and dropped as an undelivered one is
+(`_trim`: within MAX_KEPT, each drop counted on `dropped`, its id leaving the boundary with its row; round 4, finding
+2), and `show` lists every one with its reply, not only the most recent.
 Every check of "still waiting" goes through one rule (`waits`, round 3): a pending result whose delivery stopped is
 not waiting. So it is never put in a turn again (`_deliver`), makes no parent due (`due`, so a parent left with only
 such rows is not polled), holds no place under MAX_WAITING (`_add`: a full exhausted backlog never turns the next
@@ -300,7 +303,9 @@ this branch's run (D1's `report_id` feature name aside).
   (finding 3; extended in round 2 with a new result: delivered on its own, the exhausted row visible and never
   attempted again); `test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off` (round 2,
   finding 2); `test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_result_goes` and
-  `test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_marked_repeat` (round 3); and, in tests/test_delivery_d3_part0.py,
+  `test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_marked_repeat` (round 3; since round 4
+  with no third result: the repeat goes on its own); `test_repeated_exhaustion_keeps_stopped_results_within_the_retention_cap`
+  and `test_an_old_stopped_result_is_listed_like_an_undelivered_one` (round 4, finding 2); and, in tests/test_delivery_d3_part0.py,
   `test_a_malformed_report_without_an_id_gets_the_legacy_validation_answer` (finding 4: the route's dependency reads
   the body's bytes only, parsed for a report with an id).
 - `test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free`.
@@ -310,7 +315,11 @@ this branch's run (D1's `report_id` feature name aside).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
-Twelve, then twenty after review round 1, twenty-six after round 2, and thirty-three after round 3 (`D3 the boundary is
+Twelve, then twenty after review round 1, twenty-six after round 2, thirty-three after round 3, and thirty-six after
+round 4 (six new: `D3 exhaustion suppresses no parent`, `D3 the next cycle starts afresh`, `D3 a stopped result is
+retained as an undelivered one`, `D3 a dropped stopped result is counted`, `D3 a dropped stopped result leaves the
+boundary`, `D3 an old stopped result is listed`; three retired with the code they named: `D3 a new result starts an
+exhausted count again`, `D3 exhaustion is terminal`, `D3 an exhausted parent is passed over`). Round 3's (`D3 the boundary is
 the results pending at exhaustion`, `D3 a stopped result is not waiting`, `D3 a stopped result holds no place`, `D3 a
 stopped result keeps no wake back`, `D3 a stopped result keeps no subtree open`, and, keys HDR and SDR,
 `D3 a stopped result's reply is kept, not going to the parent`, `D3 a stopped result is not offered to the caller as
