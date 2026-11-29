@@ -354,7 +354,7 @@ def test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_wi
     real = hosted_results._put
 
     def put(c, key, value, by, now):
-        if key.startswith(f"{hosted_results.RESULT_PREFIX}{a}."):
+        if key == f"{hosted_results.RESULT_PREFIX}{a}.1":       # (the original result's row: every write fails)
             raise RuntimeError("disk on fire")
         return real(c, key, value, by, now)
     monkeypatch.setattr(hosted_results, "_put", put)
@@ -374,6 +374,56 @@ def test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_wi
     assert (x["state"], x["text"]) == ("pending", "for a")
     why = hosted_results.waiting_because(env.board, env.board.conn, x)
     assert "stopped" in why and str(hosted_results.FAILURES_MAX) in why
+    # (Review round 2, finding 1) a new result clears the terminal marker and starts a fresh cycle, but the exhausted
+    # row stays behind its boundary: visible, never in a turn again; the new result goes on its own
+    env.node.hello()
+    result(env, a, "newer for a")
+    assert failures(env, a) is None
+    out = listing(env)
+    [m] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
+    assert "newer for a" in m["text"] and "for a\n" not in m["text"].replace("newer for a", "")
+    old, new = results(env, a)
+    assert (old["state"], old["text"], old["carrier"]) == ("pending", "for a", None)
+    assert (new["state"], new["carrier"]) == ("queued", m["n"])
+    assert "stopped" in hosted_results.waiting_because(env.board, env.board.conn, old)
+    ok(post(env, a, events=[{"kind": "delivered", "message": m["n"]}, {"kind": "turn_started", "message": m["n"]},
+                            {"kind": "turn_ended", "message": m["n"], "ok": True, "text": "x", "answered": True}],
+            state="idle"))
+    attempts.clear()
+    for _ in range(3):
+        env.clock.advance(hosted_results.RETRY_MAX_SECONDS * 2)
+        out = listing(env)
+        assert not [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
+    assert attempts == [] and not hosted_results.due(env.board, env.board.conn, "laptop"), "the old row: never again"
+    assert results(env, a)[0]["state"] == "pending"
+
+
+def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):
+    """(Review round 2, finding 2) `_failures` raises every time for A (here, where A's turn is made and its earlier
+    failures would be cleared). The failure is recorded from the outbox already read, and the cooldown honoured from
+    it: A is not tried again before its next try, at every listing; B goes on."""
+    a, b = two_parents(env)
+    real = hosted_results._failures
+
+    def failures_raising(conn, pid):
+        if pid == a:
+            raise LookupError("broken lookup")
+        return real(conn, pid)
+    monkeypatch.setattr(hosted_results, "_failures", failures_raising)
+    tried = []
+    real_deliver = hosted_results._deliver
+    monkeypatch.setattr(hosted_results, "_deliver", lambda c, r, now: (tried.append(r["session_id"]),
+                                                                       real_deliver(c, r, now))[1])
+    out = listing(env)
+    assert_delivered(env, b, out, ["for b"])
+    f = real(env.board.conn, a)
+    assert (f["count"], f["kind"]) == (1, "LookupError") and tried.count(a) == 1
+    for _ in range(3):
+        listing(env)
+    assert tried.count(a) == 1 and real(env.board.conn, a)["count"] == 1, "not tried at every listing"
+    env.clock.t = f["next_at"]
+    listing(env)
+    assert tried.count(a) == 2 and real(env.board.conn, a)["count"] == 2
 
 
 # ------------------------------------------------------------ busy, closed, ambiguous

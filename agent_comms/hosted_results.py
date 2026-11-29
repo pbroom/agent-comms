@@ -146,6 +146,8 @@ def _box(conn, parent_id: str) -> dict:
     out = {"parent": parent_id, "next": nxt, "dropped": dropped}
     if isinstance(box.get("failures"), dict):
         out["failures"] = box["failures"]       # (D3, review round 1, finding 1) the backoff is kept by every writer
+    if isinstance(box.get("stopped"), dict):
+        out["stopped"] = box["stopped"]         # (D3, review round 2, finding 1) and so is the exhausted boundary
     return out
 
 
@@ -481,16 +483,35 @@ EXHAUSTED = ("the hub failed to make the turn that would carry it {count} times 
              "tried again and is kept here for you")
 
 
-def _failures(conn, pid: str) -> dict | None:
-    box = _get(conn, OUTBOX_PREFIX + pid)       # (finding 2) any stored value: one that is not an object has none
+def _retry(box: Any) -> dict | None:
+    """(D3) The retry state an outbox value holds, or None: read from a value already read (review round 2, finding 2:
+    the bookkeeping and the cooldown never read it a second time)."""
     f = box.get("failures") if isinstance(box, dict) else None
     return f if isinstance(f, dict) and type(f.get("count")) is int and f["count"] > 0 else None
+
+
+def _failures(conn, pid: str) -> dict | None:
+    return _retry(_get(conn, OUTBOX_PREFIX + pid))      # (finding 2 of round 1) any stored value, an object or not
+
+
+def _stopped_through(box: Any) -> int:
+    """(D3, review round 2, finding 1) The last result id that was waiting when delivery to the parent stopped after
+    FAILURES_MAX failures, 0 when it never did. A pending result at or below it is never delivered again (kept,
+    visible, `waiting_because` says why); one made after it starts a fresh retry cycle."""
+    s = box.get("stopped") if isinstance(box, dict) else None
+    return s["through"] if isinstance(s, dict) and type(s.get("through")) is int else 0
+
+
+def _deliverable(conn, pid: str) -> bool:
+    """(D3) A pending result for this parent above its stopped boundary."""
+    through = _stopped_through(_get(conn, OUTBOX_PREFIX + pid))
+    return any(x.get("state") == "pending" and x["n"] > through for x in _results(conn, pid))
 
 
 def _cooling(conn, pid: str, now: float) -> bool:
     """(D3) The parent's last delivery failed and its next try is not due yet, or its delivery stopped after
     FAILURES_MAX failures (until a new result for it arrives, `_add`): it is passed over, never polled hot."""
-    f = _failures(conn, pid)
+    f = _retry(_get(conn, OUTBOX_PREFIX + pid))
     return f is not None and (f.get("exhausted_at") is not None
                               or (isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]))
 
@@ -510,7 +531,8 @@ def due(board: Board, conn, node: str) -> bool:
         return False
     for pid in pids:
         try:
-            if not _cooling(conn, pid, board.now()) and _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board):
+            if (not _cooling(conn, pid, board.now()) and _deliverable(conn, pid)
+                    and _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board)):
                 return True     # (a busy checkout: not now)
         except Exception:
             _complain("hosted sessions: could not look for a child session's results", pid)
@@ -562,9 +584,11 @@ def _failed(c, pid: str, kind: str, now: float) -> None:
     c.execute("SAVEPOINT hosted_results_failed")
     try:
         box = _box(c, pid)
-        count = int((_failures(c, pid) or {}).get("count") or 0) + 1
+        count = int((_retry(box) or {}).get("count") or 0) + 1     # (round 2, finding 2) the box already read
         if count >= FAILURES_MAX:
             box["failures"] = {"count": FAILURES_MAX, "kind": kind, "at": now, "next_at": None, "exhausted_at": now}
+            # (round 2, finding 1) the boundary: every result made so far is past its attempts, for good
+            box["stopped"] = {"through": box["next"] - 1, "count": FAILURES_MAX, "kind": kind, "at": now}
         else:
             wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)
             box["failures"] = {"count": count, "kind": kind, "at": now, "next_at": now + wait}
@@ -608,8 +632,9 @@ def _recovered(c, pid: str, now: float) -> None:
 def _deliver(c, r: dict, now: float) -> dict | None:
     """The parent's waiting results, oldest first, as one message of kind `child`."""
     pid = r["session_id"]
+    through = _stopped_through(_get(c, OUTBOX_PREFIX + pid))     # (D3, round 2, finding 1) never the exhausted ones
     batch: list[dict] = []
-    for x in (x for x in _results(c, pid) if x.get("state") == "pending"):
+    for x in (x for x in _results(c, pid) if x.get("state") == "pending" and x["n"] > through):
         if len(batch) >= BATCH_MAX or (batch and len(render(batch + [x], "0" * 16).encode()) > BATCH_BYTES):
             break
         batch.append(x)
@@ -770,12 +795,14 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
             "its parent session is not on record"
     if parent.get("state") == "ended" or parent.get("stop"):
         return "its parent session has ended or is being closed"
-    f = _failures(conn, x["parent"])
-    if f is not None and f.get("exhausted_at") is not None:
-        # (D3, finding 3) its delivery stopped, and this result could not even be marked undelivered: kept, visible
-        return (f"delivery to the parent stopped after the hub failed to make its turn {f['count']} times in a row "
-                f"(last: {f.get('kind')}); it is kept here, and tried again only when another result arrives for "
-                "the parent")
+    box = _get(conn, OUTBOX_PREFIX + x["parent"])
+    f = _retry(box)
+    if x["state"] == "pending" and type(x.get("n")) is int and x["n"] <= _stopped_through(box):
+        # (D3, round 1 finding 3, round 2 finding 1) its delivery stopped and this result could not even be marked
+        # undelivered: kept, visible, and never delivered again (a later result is tried on its own)
+        s = box["stopped"]
+        return (f"delivery of this result stopped after the hub failed to make its turn {s.get('count')} times in a "
+                f"row (last: {s.get('kind')}); it is kept here and not sent again")
     if f is not None:
         # (D3) what a person sees while this parent's delivery keeps failing (every other parent goes on)
         left = (f.get("next_at") - board.now()) if board is not None and isinstance(f.get("next_at"), (int, float)) \
