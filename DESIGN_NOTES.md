@@ -22048,3 +22048,173 @@ then found R7, judged valid.
   - in all, 6429 passed, 10 skipped, the known 8 failed.
 - **Not run here:** the whole suite in one process. It takes longer than the 10-minute limit on a foreground
   command.
+
+## The supervisor's trust boundary (stated; cheap checks)
+
+The owner's decision on the question every C3 section left open ("Still the owner's: the trust boundary"): **state the
+limit and harden cheaply.** Not a root-owned or read-only runtime. A reviewer (Sol) shaped this before the build; its
+rulings are marked (Sol).
+
+**Still nothing is reachable in production.** There is no config key. The checks run only inside
+`shimlaunch.launch`, which only the session host's test-only seam reaches (tests/test_shim_static.py and
+tests/test_supervised_launch.py pin both, unchanged). With supervision off, which is every production path, nothing of
+this runs: `test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trust_checks` pins it.
+
+New: `agent_comms/shimtrust.py` and `tests/test_shim_trust.py`. Changed: `shimlaunch.py` (one call, its import and its
+docstring); `shimchild.py` (the bootstrap's origin check, `EXIT_ORIGIN` among the refused statuses, two docstring
+lines); a comment in board.toml's `[dispatch.sessions]` (NO key); the mutation rows. `session_host.py`,
+`node_sessions.py`, the journal and the marker directory's checks are not touched.
+
+### The limit, stated
+
+- **One user.** The node, the shim and every supervised CLI run as the SAME macOS user.
+- **What the supervisor gives: protection against ACCIDENTS, for cleanup and admission.** A CLI's descendants are
+  stopped, and its checkout is not admitted to other work again until its process group is proved empty, **while
+  those descendants remain in the supervised process group.** (Sol) A descendant that leaves the group (its own
+  session or group: `setsid`, `setpgid`) is outside the guarantee. Claude Code runs each Bash-tool command that way
+  (C3-1, observed 2026-11-27), so such a command can outlive the proof and still work in the checkout.
+- **What binds a release to a launch.** The authenticated marker (HMAC-SHA256 under the per-launch secret) and the shim
+  exit status the node itself observed bind a LIVE release (by the node that started the shim) to this launch (C3-2a).
+  A release after a node RESTART needs its own evidence: nobody then holds the shim's status or the secret. That is a
+  later PR's; until then a restarted node holds every journalled checkout.
+- **What it is not: a security boundary.** A hostile process of the same user can:
+  - rewrite the runtime's files: the package, the virtualenv, the interpreter;
+  - rewrite the journal and the marker directories;
+  - signal the shim (kill it: the launch is LOST, and its CLI runs unsupervised);
+  - read the node's memory, where the launch secrets are.
+- **What a stronger boundary would need: OS-enforced isolation,** that is, a separate user for the node and its shims
+  (or for the CLIs), or a sandbox. (Sol) A protected runtime alone (root-owned or read-only files) would still leave
+  same-user signalling and the mutable state (the journal, the markers, the node's memory) in scope.
+
+### The cheap checks: at the launch, off every host lock, before anything
+
+**Where.** `shimtrust.py` holds pure functions over paths (`stat` injectable), with no lock, no logging and no import of
+the package. `shimlaunch.launch` calls it once, as its first statement, with no host lock held:
+`shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)`. The package root is the one the shim will
+import from; the interpreter is the one it will run.
+
+**A refusal** raises a `shimtrust.Untrusted` (a `PermissionError`, errno EPERM): `SharesCheckout` (B1),
+`WritableRuntime` or `UnresolvableRuntime` (B2).
+- Its `reason` and `what` are FACTS: fixed codes such as `checkout-holds-package-root` and `package root`, never a
+  path, and its text carries no path either.
+- **Nothing of the launch exists:** no `Launch`, no owner parked, no shim spawned, no CLI, no journal record, no
+  registry entry, no marker.
+- **Through the session host's seam** (session_host.py unchanged): `run_attempt` keeps it as the attempt's error.
+  `attach_attempts` then ends the session as main ends one whose spawn failed, and logs it as facts
+  (`hostlog.facts`: the type's name and the errno, never the text): `could not start session <id>: SharesCheckout
+  errno=1`.
+
+**B1: the runtime outside the checkout** (Sol: "run the node and shim from a versioned install outside any checkout
+they supervise"). The realistic accident is a CLI told to edit the Agent Comms checkout or runtime while code loaded
+from that same tree supervises it.
+- **The paths compared** (all resolved real paths):
+  - `c`: `realpath(abspath(cwd))`, the checkout the CLI runs in;
+  - `r`: `realpath(abspath(<package root>))`;
+  - `n`: the interpreter as named, its directory resolved but not its last component (where a venv's `python` symlink
+    itself sits);
+  - `t`: `realpath(<interpreter>)`, its resolved target.
+- **Containment, `within(inner, outer)`,** is by path COMPONENTS (`PurePosixPath(inner).parts` starts with `outer`'s;
+  `/a/bc` is not inside `/a/b`), never a string prefix. It is also by IDENTITY: some existing ancestor of `inner`
+  (itself included) has `outer`'s (`st_dev`, `st_ino`). That catches another spelling of the same directory: a case
+  variant on a case-insensitive volume, or the `/System/Volumes/Data` firmlinked path. An `outer` that cannot be
+  stat'd is judged by its components alone, so a missing checkout is not refused for being missing: its CLI's `chdir`
+  fails as before.
+- **Refused when:**
+  - `within(r, c)`: the checkout holds the package root, or is it;
+  - `within(c, r)`: the checkout is inside the package root;
+  - `within(n, c)` or `within(t, c)`: the checkout holds the interpreter.
+- **What passes.** An installed runtime outside the checkout passes. So does this checkout's own test set-up: the
+  package root is this worktree and the interpreter is `.venv/bin/python` (a symlink to a uv-managed CPython), and every
+  shim test launches into a temporary directory. A separate git worktree of the Agent Comms repository is a different
+  directory and passes; editing it changes nothing the running node loaded.
+- **What it costs.** The node cannot supervise a CLI in its own source tree, or in a directory above it (such as the
+  home directory that holds it).
+
+**B2: a small FIXED set of runtime paths** (Sol: judge "change", not ownership).
+- **The set:** the shim's source file (`<package root>/agent_comms/groupshim.py`), the package directory
+  (`<package root>/agent_comms`) and the interpreter's resolved target. Each is judged at its resolved target, by
+  `os.stat`.
+- **Refused:** a path that is missing or of the wrong kind (`UnresolvableRuntime`: `unresolvable`, `wrong-kind`), or
+  one that is group- or world-writable (`mode & 0o022`; `WritableRuntime`).
+- **Not judged: the owner.** A trusted root-owned system interpreter passes, as do a uv-managed or Homebrew one and a
+  venv's `python` symlink to any of them.
+- **Not judged: the directories above these objects,** the symlink's own directory (a venv's `bin/`) included. This is
+  kept minimal on purpose, for two reasons. Some supported installs have a group-writable directory there by design
+  (Homebrew's older `/usr/local/bin`, group `admin`, 0775), and they would be refused. And a writable ancestor can
+  replace any of these objects anyway, which no check of a fixed set of paths can close.
+- **A sanity check, not attestation.** It looks at the disk once, at the launch. It does not establish which bytes are
+  loaded, does not cover every import (the standard library, the package's other modules), and does not bind to the
+  later exec: a file can change between the check and the shim's start.
+
+**B3: no digest of the runtime's files** (Sol: dropped). A digest at start-up measures the disk at one instant. It cannot
+establish which bytes were loaded, cover every import, or bind to the later exec.
+
+**B4: the journal and marker directories' checks already exist, unchanged.** Each directory must be a real directory
+(never a symlink), owned by this effective user, with no group or other permission bit, and is refused, never
+repaired, otherwise:
+- `shimchild.check_marker_dir`, run by `make_marker_dir` and by every `ShimChild.start`;
+- `shimjournal._check_private`, run by the journal's `make` and `load`.
+
+**B5: the launch command and the import order, pinned on the real command** (Sol: "pin the actual launch command and
+import order").
+- **The command** (C3-2b-1, E, unchanged): `<interpreter> -I -S -c <boot> <package root> ...`, cwd `/`, with only
+  `LC_ALL` and `PATH` in the environment. The boot APPENDS the package root to `sys.path`, after the standard library.
+- **The ORIGIN check (new), in the bootstrap, before the shim module's top-level code runs.**
+  - `importlib.util.find_spec` locates a module without running it. The resolved origins of `agent_comms` and of
+    `agent_comms.groupshim` must be `<package root>/agent_comms/__init__.py` and `.../groupshim.py`.
+  - The first lookup runs nothing. The second imports the package itself, whose `__init__.py` the first lookup has
+    just verified and which is empty.
+  - **Anything else exits `EXIT_ORIGIN` (8) before any fork:** a namespace package (no `__init__.py`); an extension
+    module that would shadow `groupshim.py` (the import system prefers extensions to source); a copy found earlier on
+    the path (an `agent_comms` planted in a writable standard-library directory, say); or the check itself raising.
+  - 8 is one of `shimchild.REFUSED_EXITS`, so `refused()` holds, nothing was started, and the release takes it as for
+    exit 2 or 7. groupshim itself never returns 8.
+  - The check compares against `sys.path[-1]`, the root just appended. So a bootstrap that inserted the root FIRST
+    instead would refuse every launch: fail closed.
+- **What is not covered.** The bootstrap trusts the interpreter and its standard library (`sys`, `os`,
+  `importlib.util`). A same-user change to those is the stated limit, not something this check can see.
+
+### Evidence (tests/test_shim_trust.py; real shims where a process is involved)
+
+1. **An installed runtime passes.** `test_evidence_1_a_launch_from_this_checkouts_runtime_into_a_temporary_checkout_succeeds`:
+   this checkout's interpreter and package; the checkout is the test's temporary directory, so nothing has to be
+   arranged. It is STARTED and accepted, its CLI runs, and it is released on its proof.
+   `test_evidence_1_the_check_runs_once_first_and_with_no_host_lock_held`: the call happens once, with
+   `hostlog.depth()` 0, the registry lock not held, and no record, entry or owner yet. The existing shim tests pass
+   unchanged.
+2. **A checkout sharing the runtime is refused.**
+   `test_evidence_2_a_checkout_sharing_the_runtime_is_refused_before_anything[holds-package-root|is-package-root|inside-package-root|symlink-to-package-root|holds-interpreter|holds-interpreter-target]`
+   (the real package root): `SharesCheckout` with its reason and what; no shim spawned (a spy on `ShimChild._launch`);
+   no CLI started; no record, entry, owner or marker.
+   `test_evidence_2_through_the_session_host_the_refusal_ends_the_start_and_is_logged_as_facts`: the session ends, and
+   the one log line is the facts.
+   `test_a_sibling_whose_name_extends_the_package_roots_passes` (components) and
+   `test_another_spelling_of_the_same_directory_is_caught_by_identity` (the firmlinked spelling, and a case variant
+   where the volume allows it).
+3. **Ownership is not judged.** `test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink_pass`: a
+   uid-0 target through a venv symlink (whose own directory is 0775) passes, simulated through the injectable `stat`;
+   the paths B2 asks about are exactly the three resolved targets.
+4. **Writable paths are refused.** `test_evidence_4_each_fixed_path_group_or_world_writable_is_refused[3 paths x
+   group|world]` (root-owned, through `stat`), and
+   `test_evidence_4_through_the_launch_a_group_writable_shim_file_starts_nothing` (a real chmod on the test's own
+   runtime). Also: `test_a_missing_or_wrong_kind_runtime_path_is_refused[4 cases]`.
+5. **The command and the import order.**
+   - `test_evidence_5_the_launch_command_is_isolated_without_site_with_the_package_root_appended`: the argv the launch
+     helper really passes to `Popen`.
+   - `test_evidence_5_the_childs_path_has_the_standard_library_before_the_package_root`: a stub `entry` in the child
+     reports `sys.path` and its flags. The standard library comes before the root, which is last; there is no `""` and
+     no site-packages; `isolated`, `safe_path` and `no_site` hold.
+   - `test_evidence_5_a_module_named_like_the_standard_librarys_in_the_roots_parent_or_the_cwd_is_never_imported`.
+   - `test_evidence_5_the_bootstrap_refuses_a_shim_module_from_anywhere_else_before_its_code_runs[extension-shadows-the-shim|namespace-package]`:
+     exit 8; the module's top-level never ran; no log and no marker; `refused()`.
+6. **Nothing of this runs with supervision off.** The tripwire (above);
+   `test_evidence_6_the_trust_checks_are_imported_only_by_the_launch_helper_and_import_nothing_of_the_package`;
+   `test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step` (AST); the static pins, unchanged.
+
+### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
+
+There are 20 rows, named "TRUST ...": 12 on the checks (B1 five, B2 seven), 2 on the one call, and 6 on B5 (the
+origin check, its refused status, and the command: append, `-S`, `-I`). The script was not run here. Each row was
+applied by hand and the file run with `-q -p no:cacheprovider -x`, and every one was caught (the assertions are in the
+hand-back). One is caught indirectly: "the package root is appended after the standard library" fails because the
+origin check then refuses every launch (exit 8, so GO's pipe is broken) before the path pin is reached.
