@@ -22438,3 +22438,11 @@ reproduced first (the tests named failed on 08d59d6's code), then fixed.
   home directory and `/`; `/usr/bin/python3` passes.
 - This build's runs are in the hand-backs (the targeted files, then the whole suite serially in three chunks, with the
   known `AGENT_COMMS_MANAGED=1` failures only).
+
+**The exact-loader clause, re-pinned (after round 5).** V2's name clause also refuses the extension-suffixed symlink,
+so "TRUST B5 S2" was no longer caught there. One input reaches the bootstrap through the real path finder that only
+the loader clause refuses: a ZIP file as the package root. `zipimporter`, a default path hook, finds all four modules;
+each origin, `<root>.zip/agent_comms/<file>`, has the expected name and package shape, and its non-strict `realpath`
+equals the expected one. `test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone` (the bootstrap layer
+alone; B2 refuses such a runtime node-side first) exits 8 with the clause and runs the zip's code without it. The row
+is kept, renamed "(re-pinned: a zip package root)".

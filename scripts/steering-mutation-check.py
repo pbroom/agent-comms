@@ -598,7 +598,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SCT', 'TRUST B5 R5 every package submodule is required as source, not only the shim', "for f in %r if f != '__init__.py')", "for f in %r if f == 'groupshim.py')"),
     ('SCT', 'TRUST B5 R5 the package itself is checked, first', "    ok = source_at(p, '__init__.py') and all(", '    ok = all('),
     ('TR', 'TRUST B2 R5 a missing source among the four package files is refused', 'for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]', 'for name in () if name != SHIM_SOURCE]'),
-    ('SCT', 'TRUST B5 S2 the loader must be exactly the source loader', 'type(s.loader) is m.SourceFileLoader and ', ''),
+    # (Re-pinned after review round 5's V2, whose name clause now also refuses the extension-suffixed symlink: a ZIP
+    # package root is the input only the loader clause refuses, test_s2_a_zip_package_root_...)
+    ('SCT', 'TRUST B5 S2 the loader must be exactly the source loader (re-pinned: a zip package root)', 'type(s.loader) is m.SourceFileLoader and ', ''),
     # (Review round 5, the independent review) V1: paths resolved as the kernel resolves them; V2: no package-shaped
     # module (one row for the pair of clauses, which imply each other); V3: one link per package source file
     ('TR', 'TRUST B1 V1 the checkout is resolved as the kernel resolves it', '    return os.path.realpath(path)\n', '    return os.path.realpath(os.path.abspath(path))\n'),

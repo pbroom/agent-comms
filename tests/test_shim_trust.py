@@ -630,6 +630,29 @@ def test_r5_the_bootstrap_requires_all_four_package_modules_as_source_before_any
     assert not (c.dir / "shim.log").exists() and not os.path.exists(c.marker)
 
 
+def test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone(kit, tmp_path, monkeypatch):
+    """(Review round 4, S2, re-pinned after round 5's V2) THE BOOTSTRAP LAYER ALONE (`ShimChild` directly). A package
+    root that is a ZIP file holding `agent_comms/` with all four files: the real path finder finds each through
+    `zipimporter` (a default path hook, active under `-I -S`). Every other clause passes: the origin is
+    `<root>.zip/agent_comms/<file>` (the expected name, a package exactly for `__init__.py`), and its `realpath` is
+    the expected one (Python's non-strict `realpath` keeps the components after a file). Only the exact-loader clause
+    refuses it: exit 8, `refused()`, no package code ran (`__init__.py` notes every run; the zip's `groupshim.entry`
+    would exit 42). (The node side refuses this runtime first: B2 cannot stat a package directory inside a file.)"""
+    import zipfile
+    ran = tmp_path / "init-ran"
+    root = tmp_path / "runtime.zip"
+    with zipfile.ZipFile(root, "w") as z:
+        z.writestr("agent_comms/__init__.py", f"open({str(ran)!r}, 'a').write('init ')\n")
+        z.writestr("agent_comms/groupshim.py", "import os\ndef entry(argv):\n    os._exit(42)\n")
+        z.writestr("agent_comms/node_groups.py", "")
+        z.writestr("agent_comms/hostlog.py", "")
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    assert shimtrust.check(str(tmp_path), str(root), sys.executable) is not None, "the node side refuses it first"
+    c = kit.start()
+    assert shim_exit(c) == shimchild.EXIT_ORIGIN, (shim_exit(c), c.events, ran.exists())
+    assert c.refused() is True and not ran.exists(), "no package code ran"
+
+
 @pytest.mark.parametrize("case", [c for c in R5_CASES if c != "unchanged"])
 def test_r5_the_node_side_refuses_a_missing_package_source_before_anything(env, monkeypatch, tmp_path, case):
     """(Review round 3, R5) THE NODE-SIDE LAYER, which fires first: B2 judges all four package files, so a missing
