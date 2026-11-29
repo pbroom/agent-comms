@@ -248,7 +248,15 @@ savepoint of their own (`_keep_undelivered`), the parent's waiting results are k
 (`EXHAUSTED`: the count and the exception type), shown to the human with the child's reply (`board session show`). If
 those rows cannot be written (finding 3: the very write that kept failing), they stay `pending` with their text,
 visible, `waiting_because` says delivery stopped, and the parent is passed over all the same. A new result for the
-parent clears the terminal state: the count starts again. A turn made after failures clears the count. A parent that is merely busy (a turn in flight, a message queued, a dispatched
+parent clears the terminal state: the count starts again, but only for results after the exhausted ones (review round
+2, finding 1). At exhaustion the outbox also records a durable boundary, `stopped: {through, count, kind, at}`
+(`through`: the last result id made so far, kept by every writer of the outbox): a pending result at or below it is
+never put in a turn again (`_deliver` skips it, `due` needs a result above it, so a parent left with only such rows
+is not polled), and its `waiting_because` says its delivery stopped; it stays visible with its text. So repeated new
+results can never give an exhausted row more attempts, nor hold newer results behind it. A turn made after failures
+clears the count. The retry state is read from the outbox value already read (`_retry`), by the bookkeeping and by
+the cooldown alike (round 2, finding 2): a lookup that keeps failing can neither lose a failure nor defeat the
+backoff. A parent that is merely busy (a turn in flight, a message queued, a dispatched
 run in its checkout: `_free` says no) is never counted: waiting costs no attempt, and the carrier attempts
 (MAX_ATTEMPTS) are only ever spent by turns that were made. What a person sees meanwhile: each waiting result's
 `waiting_because` says the hub failed to make its turn N times in a row (last exception type), when it tries again,
@@ -279,7 +287,9 @@ this branch's run (D1's `report_id` feature name aside).
   (finding 1); `test_a_parent_local_lookup_failure_after_another_parent_reserved_never_undoes_that_reservation`
   (`[cooldown lookup]`, `[after success]`) and `test_an_outbox_that_is_not_an_object_never_breaks_a_delivery`
   (finding 2); `test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_with_no_hot_retries`
-  (finding 3); and, in tests/test_delivery_d3_part0.py,
+  (finding 3; extended in round 2 with a new result: delivered on its own, the exhausted row visible and never
+  attempted again); `test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off` (round 2,
+  finding 2); and, in tests/test_delivery_d3_part0.py,
   `test_a_malformed_report_without_an_id_gets_the_legacy_validation_answer` (finding 4: the route's dependency reads
   the body's bytes only, parsed for a report with an id).
 - `test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free`.
@@ -289,7 +299,10 @@ this branch's run (D1's `report_id` feature name aside).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
-Twelve, then twenty after review round 1 (finding 1: `D3 every outbox writer keeps the backoff`, `D3 a new result
+Twelve, then twenty after review round 1, then twenty-six after round 2 (`D3 the exhausted boundary is recorded`,
+`D3 every outbox writer keeps the boundary`, `D3 an exhausted result is never in a turn again`, `D3 due needs a result
+above the boundary`, `D3 the bookkeeping reads the outbox already read`, `D3 the cooldown reads the retry state
+itself`; three retargeted). Round 1's (finding 1: `D3 every outbox writer keeps the backoff`, `D3 a new result
 starts an exhausted count again`; finding 2: `D3 the cooldown lookup is inside the parent's savepoint`, `D3 clearing
 the failures is inside the parent's savepoint`, `D3 an outbox that is not an object has no failures`; finding 3: `D3
 exhaustion is terminal`, `D3 an exhausted parent is passed over`, `D3 the terminal state is recorded apart from the
