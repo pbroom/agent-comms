@@ -21474,9 +21474,10 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     visible as held work. (A handshake message is stranded in that state too; see "Review round 3".) **Settled by
     C3-2b-4a (L4):** see that section.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a), each as its own small PR where
-  it touches every session:
-  - **the trust-boundary PR** (still the owner's);
+- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a and C3-2b-4b-1), each as its
+  own small PR where it touches every session:
+  - *Removed by C3-2b-4b-1:* the trust-boundary PR, merged as #131;
+  - **the node's shutdown of a supervised session** (C3-2b-4b-2): still refused, before anything changes;
   - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
@@ -22127,7 +22128,10 @@ first (or by putting the old code back through its row's mutant), with real shim
   - an unsettled turn is failed ONCE with PROOF_EXPIRED: the pending handshake message is included, and a turn already
     settled is left alone;
   - the bookkeeping is complete, and the session is ended as in L3;
-  - no pipe, marker or file is read, so output written after the shim's end is not read.
+  - no pipe, marker or file is read. (Corrected by C3-2b-4b-1, P3(c): it is not only output written after the
+    shim's end that goes unread. Everything still in the CLI's stdout pipe at the expiry is dropped unread, whenever
+    it was written, a native result written before the shim ended included: the turn is failed with the expiry's
+    reason all the same.)
 - **A late classifier result** (`apply_proofs` drops a result for a launch held for good, and an expired launch is no
   proof target) changes nothing: no reopening, no release, HELD kept, no respawn.
   - *What proof may legitimately do: nothing,* for a launch whose turn was unsettled at the expiry, since its release
@@ -22825,3 +22829,320 @@ each origin, `<root>.zip/agent_comms/<file>`, has the expected name and package 
 equals the expected one. `test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone` (the bootstrap layer
 alone; B2 refuses such a runtime node-side first) exits 8 with the clause and runs the zip's code without it. The row
 is kept, renamed "(re-pinned: a zip package root)".
+
+## Ownership C3-2b-4b-1: a running supervised CLI is stopped by command (test-driven only)
+
+Every route that stops a running supervised CLI now sends a command to its supervisor, except the node's shutdown
+(C3-2b-4b-2) and the steering stops (supervised steering stays refused at the offer). The seam is still test-only: no
+config key selects supervision. Part 0 first, from the independent reviews of #132 and #131.
+
+### Part 0
+
+- **P1: the expiry's reasons.** `_expire_proof` now has four outcomes:
+  - no reservation was left to hold (the release won the race): PROOF_EXPIRED_RELEASED;
+  - a reservation was promoted and the exit was proved, but its record was not removed: PROOF_EXPIRED_UNREMOVED (P2);
+  - a reservation was promoted, no proof came, and the release was already authorized (the turn had ended):
+    PROOF_EXPIRED_SETTLED, new. The turn is not failed, and the checkout is held until the exit is proved;
+  - a reservation was promoted, no proof came, and the turn was unsettled: PROOF_EXPIRED (the turn is failed).
+  - The expiry-first pin asserts PROOF_EXPIRED_SETTLED. **R5's wording, corrected:** R5 said that when a reservation
+    was promoted the reason is PROOF_EXPIRED, "held for a person to check". That holds only for an unsettled turn; an
+    authorized release not yet applied gets PROOF_EXPIRED_SETTLED.
+- **P2: the deadline runs until the release is APPLIED,** not until a proof is read. Before, a valid proof whose journal
+  removal kept failing had no bound and was listed nowhere.
+  - At expiry the session is ended with PROOF_EXPIRED_UNREMOVED, and the checkout stays HELD (only an existing
+    reservation is promoted).
+  - "Proved" is the view's proof, or the handle's release pair already taken on the loop (`ShimChild.proved`, memory
+    only). The second covers a journal sync that hangs on the loop before the proof is applied.
+  - A journal removal that raises is no proof to `Groups.release`, which answers KEPT with the token HELD; the
+    observation, its proof included, is applied as usual. An authorized launch keeps retrying its release, and a
+    later success detaches it; the session is never reopened.
+  - Pins: `test_p2_a_journal_removal_that_raises_forever_is_bounded` (one end, the turn failed once by its
+    settlement, HELD, the record kept, the sibling's KILL on time);
+    `test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later` (the loop blocked in the sync; the
+    watchdog ends it at the deadline; the release completes later and detaches the launch; the session stays
+    ended, once).
+  - A sync on the loop still blocks hub reporting while it hangs: "move the release's journal removal and sync off
+    the loop" stays in the list to land before the switch.
+- **P3:**
+  - **(a)** `proof_deadlines` handles each session in its own `try`. A supervised session held for good (its LOST
+    settled) or expired, whose ending step raised, is ended on the next watchdog pass with its reason
+    (`sup_expired` now holds that reason). Pins:
+    `test_p3a_an_expirys_ending_step_that_raises_strands_no_session_and_skips_no_other` and
+    `test_p3a_a_lost_session_whose_end_raised_is_ended_by_the_next_watchdog_pass`.
+  - **(b)** `Groups.hold` waited on the registry lock while the runner lock was held. That wait was NOT bounded: the
+    registry lock is held across an ordinary spawn (`Groups.start` creates the process under it). It is now
+    `Groups.try_hold`, which never waits: BUSY changes nothing and the expiry comes on a later pass. Pin:
+    `test_p3b_the_expiry_never_waits_for_a_registry_held_across_an_ordinary_spawn`. (Main's own `_stop` of an
+    ordinary session still waits for the registry; this PR leaves that alone.)
+  - **(c)** The L4 note said output written after the shim's end goes unread. In fact everything still in the CLI's
+    stdout pipe at the expiry is dropped, whenever it was written, a native result included. Corrected there.
+  - **(d)** A proof read that FAILED waits `REFUSED_BACKOFF_SECONDS` (1 s, then 2 s) before its next reader, the
+    existing backoff for refused starts. Before, it started a new reader every pass. Pin:
+    `test_p3d_a_proof_read_that_always_fails_backs_off`.
+- **P4 (from #131):**
+  - (a) `test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone` judges from a checkout beside the zip, so
+    B1 passes, and asserts `UnresolvableRuntime` (`unresolvable`, `shim source`): B2, as the comment and the notes
+    above already said.
+  - (b) Two docstrings now say a refusal is an exit in `REFUSED_EXITS` (2, 7 or 8).
+- **Removed after writing:** a try around the release in `prove()`. `Groups.release` already turns a raising proof
+  into "not proved", so the try was dead code and its row survived for that reason.
+
+### The routes
+
+Line numbers are at this PR's head, in agent_comms/session_host.py unless said.
+
+| Route | Here |
+| --- | --- |
+| a session's close (`close`, then `_end`) | built |
+| a cancel of its live turn (`cancel`) | built |
+| the restart send mode (`_restart_pass`) | not a stop: an in-band interrupt written to stdin; unchanged; once a stop is committed, nothing more is written |
+| the turn timeout, and the handshake limit (`_hold_to_timeout`) | built |
+| a refused handshake (`_on_event`) | built |
+| the own-turn wait (`_held`) | built |
+| the no-progress budget (`_spent`) | built |
+| the binding change's restart and stop, a withdrawn turn (`_write`) | built |
+| a broken pipe (`_write`) | built: the stop is committed at once, and the turn is failed by the settlement with this route's reason; a refused launch keeps L5 (put back, retried) |
+| parking an idle process (`park`) | built |
+| a host error's end (`_host_error`, then `_end`) | built |
+| the self-stop when the hub is lost (`stop_turns`, the loop's and the watchdog's) | built; on the watchdog the registry is only tried |
+| the KILL after the grace (`_kill_if_due`, `kill_due`) | built, as a KILL command |
+| a steer's cut, a held end's cut, the cutoff stop, the reserved stop | still refused (`_unfinished`): supervised steering is refused at the offer (C3-2b-4a, L2), so these are unreachable; `_stop` refuses `reserved`, `at_signal` and `shutdown` for a supervised session before anything changes, and `_reserved_stop`'s numeric preparation stays unreachable |
+| C1's release (`_release`, `_never_c1`) | never taken (a numeric proof, not a stop) |
+| the node's shutdown (`stop_all`; node_sessions.py `signal`, `alive`, `kill`, `unproved`) | still refused: C3-2b-4b-2 |
+
+### S1: command writes go through a narrow capability
+
+- **`ShimChild.try_command(word)`:**
+  - It only TRIES the command lock (`_wlock`, held across GO's write and the endpoint's close). If the lock is held,
+    it answers PENDING.
+  - Once taken, it keeps the lock through ONE non-blocking write, so a close cannot recycle the descriptor mid-write.
+    A command line is under PIPE_BUF, so the write is all of it or BlockingIOError: a full pipe answers PENDING.
+  - QUEUED proves only that the line was enqueued.
+  - CLOSED (the endpoint closed, EPIPE, or before GO) proves nothing.
+  - It never raises an OSError.
+- **`ShimCommands`** (`ShimChild.commands`) is the session host's whole reach: TERM and KILL, `__slots__ = ("_send",)`,
+  no pid, no signal, no pipe of the CLI. It is attached as `Session.sup_commands`.
+- **PENDING** is retried by `_kill_if_due`, which runs on the loop's pass (`_steps`) and on the deadline watchdog's
+  (`kill_due`).
+- **CLOSED** owes no further command. The proof phase observes the shim off the lock on its next pass, and the proof
+  deadline (L4) runs from that moment. So a shim that runs on with a closed command channel ends visibly, with its
+  checkout HELD, at that bound.
+- Pins:
+  - `test_s1_the_command_capability_never_waits_contention_is_pending`;
+  - `test_s1_a_full_command_pipe_is_pending_and_never_waits`;
+  - `test_s1_a_full_command_pipe_is_pending_retried_and_a_siblings_deadline_fires_on_time`;
+  - `test_s1_closed_under_the_lock_raises_nothing_and_the_running_shim_ends_bounded_and_held`;
+  - `test_s1_command_lock_contention_during_a_close_is_pending_then_delivered`.
+
+### S2: committing the stop
+
+- **`_sup_stop` commits in one step:**
+  - the checkout is FENCED (STOPPING);
+  - the stop-intent clock is set (`stopping_since`). Main's `_steps` writes nothing to a stopping process, so this is
+    already the write cutoff;
+  - the view's stdin is cut off (`SupervisedView.cut_writes`: `write` answers 0);
+  - then TERM is asked for.
+- **The fence on each path** (as corrected by the review below, findings 2 and 3): `try_stopping`, on the loop's path
+  as on the watchdog's. BUSY commits NOTHING: no clock, no settlement, no command. The view's stdin is cut off at once
+  anyway, and the stop request is kept (`sup_stop_wanted`) and retried by `_kill_if_due` on every loop pass and every
+  watchdog pass, whatever the hub's contact.
+- **The cutoff lasts** through the proof and the detachment: the view is dropped only by `_released`.
+- `_reserved_stop`, steering-only, stays unreachable for a supervised session.
+- Pins:
+  - `test_s2_once_the_stop_commits_no_stdin_byte_reaches_the_cli`;
+  - `test_s2_the_watchdogs_self_stop_never_waits_for_a_registry_held_by_a_spawn_while_the_loop_is_blocked`.
+
+### S3: two clocks
+
+- **The node's clock:** `stopping_since` is its stop intent, set when the stop is committed. `sup_cmd` is the command
+  still owed. PENDING never advances it.
+- **KILL:** once the grace after the intent is over, KILL is owed, and it may take over a TERM still pending. A queued
+  KILL ends the node's part (`killed`); the shim repeats KILL itself from then on.
+- **The shim's clock:** the shim attempts TERM first if it has not, and sends no KILL before its OWN first TERM attempt
+  plus the full grace (groupshim, rule 7), so a KILL queued before it read TERM never cuts the grace short.
+- Pin: `test_s3_a_kill_queued_before_the_shim_reads_term_still_gets_the_full_grace`. The CLI ignores TERM and notes
+  its time (the stand-in's new `ignore-term PATH`). The KILL lands no earlier than the noted TERM plus the grace.
+
+### S4: no numeric path
+
+A supervised session's stop and KILL never reach `may_signal`, a veto, `signal_group`, `os.kill` or `os.killpg`.
+`_kill_if_due` takes its supervised branch first. The tripwires are kept in
+`test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reaches_a_supervised_process`, which now takes
+a cancel and a close by command under them, and in pin 8.
+
+### S5: after the stop
+
+- The existing proof phase does the rest: fence, settle once, release only on proof and journal removal, bounded by
+  L4's deadline.
+- A committed stop is the stop mark. The exit's settlement takes no `_went_by_itself`, as main's reap does not for a
+  stopped process, so the route's own reason stands and no queued message is failed as a handshake's.
+- Pins:
+  - `test_each_built_route_gives_a_supervised_session_the_ordinary_outcome_and_reason[close|cancel|turn-timeout|park|withdrawn-turn|host-error|broken-pipe]`:
+    one host runs the same stand-in CLI for a supervised and an ordinary session, and each route gives the same turn
+    outcomes and the same end;
+  - `test_s5_a_handshake_limit_stop_fails_only_its_starting_message`;
+  - `test_s5_a_stop_racing_the_clis_own_exit_settles_the_turn_once`;
+  - `test_s5_a_stop_during_proof_pending_settles_nothing_twice_and_sends_nothing`;
+  - `test_s5_a_native_end_competing_with_a_pending_stop_publishes_one_outcome_as_an_ordinary_session`.
+- The five pins that asserted these refusals were rewritten to the built behaviour, keeping their tripwires: the
+  routes pin, the hub close pin, both D pins, and R4's pass-read case. R4's host error now ends the session, as main's
+  `_host_error` does.
+
+### Ordinary sessions, with the seam unused
+
+Each edit on an ordinary path is behind `self._supervised(s)` (`_stop`, `_kill_if_due`, `stop_turns`, `_write`'s
+broken pipe, `_settle`). Every route guard removed was the `_unfinished` call, which never raised for an ordinary
+session. `SupervisedView` and `ShimCommands` exist only for supervised launches. tests/test_shim_static.py passes.
+
+### What C3-2b-4b-2 (shutdown) must add
+
+- `stop_all` and the node's `signal`, `kill`, `alive` and `unproved` for supervised sessions: TERM and KILL by command
+  (the capability above), the shutdown's watch on the proof instead of C1's numeric proof, and its final reads.
+- The shutdown's `_stop(shutdown=True)` for a supervised session, which still refuses.
+- Main's ordinary `_stop` waits for the registry on the watchdog's self-stop; whether the shutdown should try it
+  instead.
+- A supervised CLI that exits by itself while a member of its group lives: stop that group by command, as main's reap
+  stops a leader's leftover members (see the review below).
+
+### Review (Sol on 8e20c35: four blockers, all confirmed and fixed)
+
+- **Finding 1: escalation stopped at the CLI's exit.** `_kill_if_due` returned once the view was over, and a CLI
+  leader's exit makes it over. If TERM ended the leader but a member of its group ignored TERM, the shim ran on and
+  KILL was never queued. Escalation is now gated on the SHIM's terminal status. The loop's pass also keeps asking for
+  an over session that is stopping; the watchdog's `kill_due` already did. Pin:
+  `test_rv1_a_descendant_that_ignores_term_after_the_leader_exits_still_gets_its_kill`, using the stand-in's new
+  `stubborn-member PATH`.
+- **Finding 2: the loop could hold up the watchdog.** `_sup_stop` took the registry with the blocking
+  `Groups.stopping` on the loop while holding the runner lock, so an ordinary spawn could delay a sibling's due KILL.
+  The fence is now `try_stopping` on both paths. Pin, with the loop first:
+  `test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibling_is_killed_on_time`. The watchdog-first
+  ordering is pinned by `test_s2_the_watchdogs_self_stop_never_waits_…`.
+- **Finding 3: a busy registry could cut stdin with no stop.** BUSY cut stdin off and kept nothing; the only retry was
+  the self-stop, which runs only while the hub is silent. The request is now kept (`sup_stop_wanted`) and retried by
+  `_kill_if_due` on every pass, whatever the hub's contact. A self-stop that met BUSY keeps its reason
+  (`sup_stop_reason`, which replaces the broken-pipe field), and the turn, still unsettled when its exit is settled,
+  fails with it. Pin: `test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns`.
+- **Finding 4: a close then CLOSED bypassed the deadline.** `proof_deadlines` skipped ended sessions, so a close whose
+  stop met a closed command channel left the checkout STOPPING for good while the shim ran. An ended session's attached
+  launch is now tracked: at its deadline its reservation is promoted to HELD, its bookkeeping is marked done, and no
+  second end is published. Pin: `test_rv4_a_close_then_a_closed_channel_with_the_shim_running_is_promoted_held_at_the_deadline`.
+- **Rows:**
+  - new: "rv1 escalation waits for the shim's end, not the CLI's exit"; "rv4 an ended session's attached launch is still
+    bounded"; "rv4 an ended session is promoted without a second end"; "rv3 a kept stop is retried whatever the hub
+    contact"; "rv3 a busy self-stop keeps its turn's reason";
+  - re-anchored: the three S2 registry rows and the two broken-pipe rows;
+  - every one re-applied by hand and killed.
+- **Each pin failed on 8e20c35 before its fix.**
+- **Left as it was:** a CLI that exits BY ITSELF while a member of its group lives is still only fenced (STOPPING), as
+  C3-2b-3b decided. Nothing stops that member, and with the shim still running no deadline starts. Main stops such a
+  group; building that is outside these findings, and is listed for C3-2b-4b-2.
+
+### Review 2 (Sol on 8af1370: two blockers, both confirmed and fixed)
+
+- **Finding 1: the loop settled a cancel before its stop was fenced.**
+  - The ordinary route order is to fail the turn, then `_stop`. On a BUSY registry the cancel was published while the
+    checkout was still LIVE.
+  - Every loop route that settles and then stops now commits a supervised stop FIRST (`_sup_fence_first`): a cancel,
+    the turn timeout (both paths), the handshake limit, a refused handshake, the own-turn wait, the no-progress
+    budget's second expiry, the binding stop, a withdrawn turn, and a session's end (`_end`: a close, a fatal frame, a
+    host error, the unverified seal).
+  - On BUSY nothing is settled or published. The stop is kept with what the route would settle:
+    - `sup_stop_reason`: the turn's failure, made by the exit's settlement if the turn is still unsettled then;
+    - `sup_end_wanted`: the session's end, made by `_kill_if_due` once the kept stop commits, or by the exit's
+      settlement if the exit comes first.
+  - Routes that only stop (park, the binding restart, the no-progress budget's first expiry) settle nothing, and the
+    kept stop is enough for them.
+  - The own-turn wait and the no-progress budget take the message off the inbox (`writing`) before the check, so a
+    kept stop's settlement fails it as the ordinary route does.
+  - Pins:
+    - `test_rv2_…`, extended: no turn outcome is published while the registry is held;
+    - `test_rv5_a_close_with_the_registry_held_publishes_nothing_until_the_kept_stop_is_fenced`.
+  - Rows: "rv7 a cancel settles nothing before its stop is fenced", "rv7 a session's end is decided only once its stop
+    is fenced", "rv7 a kept end is made once the kept stop commits".
+- **Finding 2: a deferred handshake failure could consume the next queued message.**
+  - The settlement failed the starting message with `sup_stop_reason`, and then the LOST branch, whose handshake test
+    was unchanged, failed the next message too.
+  - The deferred failure now marks the start answered (`sup_start_failed`), so the loss takes no handshake branch.
+  - Pin: `test_rv6_a_handshake_broken_pipe_then_a_loss_answers_the_next_message_only_by_the_end`. A Codex handshake, a
+    broken stdin, TERM held pending, the shim killed: m1 fails once with the broken pipe's reason, and m2 is answered
+    only by the LOST session's `ended`.
+  - Row: "rv8 a deferred handshake failure is answered once".
+- Each pin fails on 8af1370's behaviour, as the hand-applied rows show (each row restores the old line).
+
+### Review 3 (Sol on afed6d7: two blockers, both confirmed and fixed)
+
+- **Finding 1: a pending stop could stage the next turn and fail it with the previous turn's reason.**
+  - A kept stop that met BUSY again let `_steps` go on into `_write`. Once the first turn's native result was read,
+    the next queued message was staged into `writing` (stdin cut), and the settlement failed it with the reason kept
+    for the first turn.
+  - Now, while a stop is kept (`sup_stop_wanted`), native output is still read, but no new turn is staged and nothing
+    is written: no interrupt, no turn.
+  - The kept reason is bound to its message (`sup_stop_for`, set by `_sup_keep_reason`: the turn in flight or being
+    written, else the starting message at the inbox's head), and the settlement applies it to that message only.
+  - Pin: `test_rv9_a_native_result_during_a_busy_stop_stages_no_new_turn_and_its_reason_fails_nothing_else`. m1
+    settles natively while its stop is kept; m2 is never staged meanwhile, is not failed after the stop commits, and
+    the next process runs it.
+  - Row: "rv9 a pending stop stages no new turn" (killed: m2 was staged).
+  - The binding has no row: with staging blocked no later message can be in flight or being written when the reason
+    is applied, so its mutant survives. It is kept as a second net.
+- **Finding 2: the handshake limit did not mark the start answered.**
+  - A loss before readiness then failed the next queued message too. The handshake limit now sets
+    `sup_start_failed`, as a refused handshake (L1) and the deferred broken pipe (review 2) do.
+  - Pin: `test_rv10_a_handshake_limit_then_a_loss_answers_the_next_message_only_by_the_end`.
+  - Row: "rv10 the handshake limit's failure answers the start" (killed: m2 failed by the handshake branch).
+- **Neighbouring routes checked:**
+  - For finding 2, every place a supervised launch's handshake message is failed: the refused handshake (flag set),
+    the deferred broken pipe (flag set), the unverified seal (`_end`: the inbox is cleared, nothing left), the L4
+    expiry (settles and ends), `_went_by_itself` (only inside the settlement itself), and the self-stop (never stops
+    a session in its handshake: not `busy`). Only the handshake limit lacked the flag.
+  - For finding 1: `_restart_pass`, `_write`'s staging, the steering pass (unreachable), the timers, spawning (none
+    while a process is attached).
+- **Re-anchored:** the S2 and S5 broken-pipe rows and the rv3 reason row; each re-applied by hand and killed.
+
+### Four rows the mutation script missed on 5fbf9a1
+
+Each was missed in a parallel shard and again alone. Each is now caught, or retired with its code:
+
+- **"C3-2b-4b-1 S5 a committed stop is the stop mark".**
+  - Its pin was the handshake-limit stop. Review 3 made the limit mark the start answered, so `_went_by_itself` had
+    nothing left to fail there.
+  - The stop mark still matters for a stop that settles NOTHING during a handshake: the binding change's restart.
+  - New pin: `test_s5_a_binding_restart_during_the_handshake_keeps_the_starting_message`. Under the mutant, m1 is
+    failed as "exited before it was ready"; main keeps it for the next process.
+- **"C3-2b-3b D a stop is refused only while the supervised CLI runs": retired with its clause.**
+  - Since this PR, `_unfinished` is called only by routes no supervised session reaches: steering's stops, and a
+    steering or shutdown `_stop`. `stop_all` leaves supervised sessions out of `live`, and the node refuses first.
+  - So the "only while its CLI runs" clause was dead, and was removed. Those routes now refuse any supervised session,
+    which never passes an over session on to steering's numeric preparation.
+- **"C3-2b-3 R2 the pass serves every other session before the refusal".**
+  - Its pin was the D binding-restart test, rewritten by this PR once that stop was built.
+  - The refusal machinery stays for the routes still refused, so it is pinned with a CONSTRUCTED refusal (a real
+    `_unfinished` call put into the supervised session's own step): `test_r2_a_refusal_in_the_hosts_pass_serves_every_other_session_first`.
+- **"C3-2b-3 R2 the runner's pass completes before the refusal"** (NSV, the launch tests only): the same construction
+  through the runner's pass and a real hub, `test_r2_the_runners_pass_completes_before_a_refusal`. Under the mutant,
+  the ordinary session's delivery has not reached the hub when the pass raises (`'queued' == 'delivered'`).
+
+### The PR's review bot: a kept end and a refused launch
+
+- **The finding, confirmed.** A close kept by a busy registry (`sup_end_wanted`), then a launch its supervisor refuses,
+  applied before any retry of the kept stop (`_kill_if_due` retries only while no terminal shim status is applied):
+  the refused branch of `_settle` never made the kept end. The release's `_released` then cleared it, and L5 put the
+  turn back to run in another process after the close.
+- **The fix.** The refused branch makes the kept end (`_end`: its CLI never started, so its stop is a no-op). `_end`
+  empties the inbox, so nothing is retried.
+- **Pin:** `test_rv11_a_close_kept_by_a_busy_registry_then_a_refused_launch_ends_the_session_once`. The session ends
+  once with the close's reason, its messages are answered by that end, and no other process is started.
+- **Row:** "rv11 a kept end is made when the launch is refused", re-applied by hand and killed.
+- **The same shape, checked elsewhere:**
+  - `sup_end_wanted` is cleared at attach and in `_released`, and consumed by `_kill_if_due` (once the kept stop
+    commits) and by `_settle`. `_released` follows only an authorized settlement (an exit or a refusal: both now make
+    the end), and attach follows a release.
+  - The terminal branches: exit and lost make the kept end before either branch (a loss's LOST end is then skipped,
+    already ended); refused, now; the proof expiry ends the session once, with its own reason (which says the checkout
+    is held), so a kept end is answered by that end, never dropped.
+  - `sup_stop_reason` is consumed by the exit and lost settlement for its bound message. On a refusal it is not
+    applied by design: L5 puts back a turn that never reached a process. For a broken pipe that requeue is L5 itself;
+    a kept cancel is listed again by the hub, and `cancel()` drops the requeued message with its reason; at the proof
+    deadline an unsettled turn is failed once with PROOF_EXPIRED.
+  - `sup_stop_wanted` is cleared only when the stop commits, or with the launch; once the shim has ended there is
+    nothing left to stop.

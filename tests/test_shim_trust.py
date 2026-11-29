@@ -637,7 +637,8 @@ def test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone(kit, tmp_pa
     `<root>.zip/agent_comms/<file>` (the expected name, a package exactly for `__init__.py`), and its `realpath` is
     the expected one (Python's non-strict `realpath` keeps the components after a file). Only the exact-loader clause
     refuses it: exit 8, `refused()`, no package code ran (`__init__.py` notes every run; the zip's `groupshim.entry`
-    would exit 42). (The node side refuses this runtime first: B2 cannot stat a package directory inside a file.)"""
+    would exit 42). (The node side refuses this runtime first, by B2: it cannot stat the shim source inside a file.
+    C3-2b-4b-1, P4(a): judged from a checkout that does NOT hold the zip, so B1 cannot be what refuses it.)"""
     import zipfile
     ran = tmp_path / "init-ran"
     root = tmp_path / "runtime.zip"
@@ -647,7 +648,12 @@ def test_s2_a_zip_package_root_is_refused_by_the_loader_clause_alone(kit, tmp_pa
         z.writestr("agent_comms/node_groups.py", "")
         z.writestr("agent_comms/hostlog.py", "")
     monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
-    assert shimtrust.check(str(tmp_path), str(root), sys.executable) is not None, "the node side refuses it first"
+    checkout = tmp_path / "apart"           # (a checkout beside the zip, not holding it)
+    checkout.mkdir()
+    assert shimtrust.shares_checkout(str(checkout), str(root), sys.executable) is None, "B1 passes: not held"
+    refusal = shimtrust.check(str(checkout), str(root), sys.executable)
+    assert isinstance(refusal, shimtrust.UnresolvableRuntime), refusal
+    assert (refusal.reason, refusal.what) == (shimtrust.UNRESOLVABLE, shimtrust.SHIM_FILE), "B2 refuses it first"
     c = kit.start()
     assert shim_exit(c) == shimchild.EXIT_ORIGIN, (shim_exit(c), c.events, ran.exists())
     assert c.refused() is True and not ran.exists(), "no package code ran"

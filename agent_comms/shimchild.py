@@ -59,6 +59,27 @@ from typing import Callable
 from . import groupshim, hostlog, shimtrust
 from .dispatch import PipedChild
 
+# (Ownership C3-2b-4b-1, S1) `ShimChild.try_command`'s answers (the same words as shimlaunch's `request_term`)
+QUEUED, PENDING, CLOSED = "queued", "pending", "closed"
+
+
+class ShimCommands:
+    """(C3-2b-4b-1, S1) A running supervised CLI's stop, and NOTHING ELSE: TERM and KILL as commands to its
+    supervisor, each ONE non-blocking attempt (`ShimChild.try_command`: QUEUED, PENDING or CLOSED; it never waits for
+    a lock and never raises an OSError). No pid, no signal, no process object, no pipe of the CLI: the only way the
+    session host stops a supervised CLI (S4)."""
+    __slots__ = ("_send",)
+
+    def __init__(self, send: Callable[[bytes], str]):
+        self._send = send
+
+    def term(self) -> str:
+        return self._send(b"TERM")
+
+    def kill(self) -> str:
+        return self._send(b"KILL")
+
+
 class PipedIO:
     """(C3-2b-3b, review round 3, N5) The CLI's stdio pipes and NOTHING ELSE: the shim's stdin and stdout pipe ends
     (non-blocking), with dispatch.PipedChild's own write and line-read code over them (its MAX_LINE and READ_BUDGET).
@@ -564,6 +585,36 @@ class ShimChild:
                         pass
         return self._status
 
+    def try_command(self, word: bytes) -> str:
+        """(Ownership C3-2b-4b-1, S1) ONE command, for a caller that may hold the node's runner lock (the deadline
+        watchdog included): it NEVER waits. The command lock (`_wlock`, held across GO's write and the endpoint's
+        close) is only TRIED: held by anyone, PENDING. Taken, it is kept through ONE non-blocking write, so a close
+        cannot recycle the descriptor mid-write. A command line is under PIPE_BUF, so the write is all of it or
+        BlockingIOError (a full pipe: PENDING). QUEUED: the line is in the pipe, which proves only that it was
+        enqueued. CLOSED: the endpoint is closed, or the write failed otherwise (the shim gone: EPIPE): it proves
+        nothing, and the caller has the shim classified off the lock. Before GO (never the case for an attached
+        session) CLOSED too, and nothing is written. Never raises an OSError."""
+        with hostlog.BOUNDARY:
+            if not self._wlock.acquire(blocking=False):
+                return PENDING
+            try:
+                if self._cmd is None or not self._went:
+                    return CLOSED
+                try:
+                    os.write(self._cmd, word + b"\n")
+                except BlockingIOError:
+                    return PENDING
+                except OSError:
+                    return CLOSED
+                return QUEUED
+            finally:
+                self._wlock.release()
+
+    @property
+    def commands(self) -> "ShimCommands":
+        """(C3-2b-4b-1, S1) The narrow command capability for the session host (`ShimCommands`)."""
+        return ShimCommands(self.try_command)
+
     def terminate(self) -> None:
         self._command(b"TERM")
 
@@ -694,6 +745,12 @@ class ShimChild:
         if type(status) is not int:
             return None
         return ProofSnapshot(self.marker, self._key, self.boot, status)
+
+    @property
+    def proved(self) -> bool:
+        """(C3-2b-4b-1, P2) Whether this handle holds its release pair (taken by `take_proof` or `_release_pair`): a
+        read of memory only, no I/O and no lock, so the deadline watchdog may ask it."""
+        return self._proof is not None
 
     def take_proof(self, read: ProofRead) -> bool:
         """(C3-2b-4a, R2; the loop thread, non-blocking) Take a reader's validated result as this handle's release

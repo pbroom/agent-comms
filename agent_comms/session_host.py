@@ -273,6 +273,11 @@ class SupervisedView:
         self.shim_status: Any = None
         self.proof: str | None = None
         self.start_unknown = False
+        self.cut = False        # (C3-2b-4b-1, S2) set once a stop is committed (or asked): no byte reaches its stdin
+
+    def cut_writes(self) -> None:
+        """(C3-2b-4b-1, S2) From now on `write` writes nothing (it answers 0, so nothing is taken as written)."""
+        self.cut = True
 
     @property
     def over(self) -> bool:
@@ -287,6 +292,8 @@ class SupervisedView:
         return self.leader_code
 
     def write(self, data: bytes) -> int:
+        if self.cut:
+            return 0            # (S2: its stop is committed or asked: nothing more reaches the CLI)
         if self._io is None:
             raise BrokenPipeError(32, "this supervised process's stdio is not piped to the node")
         return self._io.write(data)
@@ -327,7 +334,7 @@ def observe_quickly(la: Any) -> Observation:
     handle's own `waitpid(pid, WNOHANG)` (`shim_poll`: it never waits for the shim), which also pumps the event pipe
     (a NON-BLOCKING pipe read, bounded per call, and drained to its EOF only once the shim has exited); and `refused()`,
     which is the same status read. NO marker read, no journal I/O: nothing that can stall on a filesystem. What it can
-    tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit 2 or 7); an
+    tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit in `REFUSED_EXITS`: 2, 7 or 8); an
     empty or lost proof needs the marker, and is a proof reader's (`ProofReaders`, C3-2b-4a review round 1, R2)."""
     h = la.handle
     status = h.shim_poll()
@@ -356,11 +363,14 @@ class ProofReaders:
 
     FAILED = object()
 
-    def __init__(self, cap: int = PROOF_READERS_MAX):
-        self.cap = cap
+    def __init__(self, cap: int = PROOF_READERS_MAX, clock: Callable[[], float] = time.monotonic):
+        self.cap, self.clock = cap, clock
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self.outstanding: dict[str, tuple] = {}     # launch id -> key, while its reader runs
         self.results: dict[tuple, Any] = {}         # key -> its ProofRead (FAILED is never kept)
+        # (C3-2b-4b-1, P3(d)) key -> (reads FAILED in a row, when the next may start): a read that keeps failing waits
+        # REFUSED_BACKOFF_SECONDS (1 s, then 2 s) before its next reader, never one every pass
+        self.failed: dict[tuple, tuple[int, float]] = {}
         self.started = 0                            # reads started (for the tests: one per launch, no more)
 
     def collect(self) -> None:
@@ -374,13 +384,21 @@ class ProofReaders:
                 del self.outstanding[key[2]]
             if res is not self.FAILED:
                 self.results[key] = res
+                self.failed.pop(key, None)
+            else:
+                n = self.failed.get(key, (0, 0.0))[0] + 1
+                wait = REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1]
+                self.failed[key] = (n, self.clock() + wait)
 
     def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
         """This key's completed result, or None: then a read is started for it, unless one is outstanding for its
-        launch or every reader is busy (the next pass asks again). Never waits."""
+        launch, every reader is busy, or its last read failed less than its backoff ago (the next pass asks again).
+        Never waits."""
         self.collect()
         if key in self.results:
             return self.results[key]
+        if key in self.failed and self.clock() < self.failed[key][1]:
+            return None
         if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
             reader = threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
                                       name=f"proof-reader-{key[2]}")
@@ -409,6 +427,8 @@ class ProofReaders:
         """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
         for key in [k for k in self.results if (k[0] is None) == sweep and k not in keys]:
             del self.results[key]
+        for key in [k for k in self.failed if (k[0] is None) == sweep and k not in keys]:
+            del self.failed[key]
 
 
 def group_alive(pgid: int) -> bool:
@@ -728,8 +748,27 @@ class Session:
     # proof-pending deadline counts from here, and nothing resets it but a new launch (reset with `sup_seen`)
     sup_over_since: float | None = None
     # (C3-2b-4a, review round 1, R1) its proof-pending deadline expired (`_expire_proof`): ended, its checkout held;
-    # a release AUTHORIZED before the expiry may still be applied on a genuine proof (once), nothing else. Per launch
-    sup_expired: bool = False
+    # a release AUTHORIZED before the expiry may still be applied on a genuine proof (once), nothing else. Per launch.
+    # (C3-2b-4b-1, P3(a)) The expiry's reason (None: not expired), kept so an ending step that raised is finished with it
+    sup_expired: str | None = None
+    # (C3-2b-4b-1, S1 to S4) the attached launch's command capability (`shimchild.ShimCommands`: TERM and KILL to its
+    # supervisor, never a number), and the command still to DELIVER ("TERM" or "KILL"; None: none, or the last was
+    # QUEUED or CLOSED). Delivery is apart from the node's stop-intent clock (`stopping_since`). Per launch
+    sup_commands: Any = None
+    sup_cmd: str | None = None
+    # (C3-2b-4b-1) the reason a turn still unsettled when its exit is settled is failed with, given by a stop's route
+    # that did not fail it itself (a broken stdin write; a self-stop whose fence met a busy registry), unless the
+    # launch was REFUSED (L5: the turn never reached a process, and is put back). Per launch
+    sup_stop_reason: str | None = None
+    # (Review 3, finding 1) the id of the message that reason belongs to (the turn in flight or being written, else
+    # the starting message at the head of the inbox, when it was kept): it fails THAT message only, never a later one
+    sup_stop_for: str | None = None
+    # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
+    # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
+    sup_stop_wanted: bool = False
+    # (Review 2, finding 1) a session END a route asked (a close, a fatal frame, a host error) whose stop met a BUSY
+    # registry: nothing was settled; the end is made (`_end`) once the kept stop commits, or at the exit's settlement
+    sup_end_wanted: str | None = None
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -1666,7 +1705,6 @@ class SessionHost:
         """End a session now: its process is terminated, its turn in flight fails, its queue is dropped."""
         out = self._outbox
         s = self._session(session_id)
-        self._unfinished(s, "closing")      # (C3-2b-3: before anything is drained or decided)
         if not s.ended:
             live = self.live_attempt(s)
             self._end(s, detail, self._drain_before_stop(s, self.clock(), out), out, at_signal=live)
@@ -1816,8 +1854,13 @@ class SessionHost:
     def _steps(self, s: Session, now: float, out: list[HostEvent]) -> tuple[bool, bool] | None:
         if self._over(s):
             # (C3-2b-3b, C) its CLI is over and its facts applied (fenced, drained, settled): no further step (no read,
-            # write, timer or stop) until its release result is applied; the launch stays attached: no respawn
+            # write, timer or stop) until its release result is applied; the launch stays attached: no respawn.
+            # (C3-2b-4b-1, review, finding 1) but a committed stop's escalation goes on while its shim runs
+            if s.stopping_since is not None:
+                self._kill_if_due(s, now)
             return None
+        if s.child is not None and s.sup_stop_wanted and s.stopping_since is None:
+            self._kill_if_due(s, now)       # (C3-2b-4b-1, review, findings 2 and 3: a kept stop, asked again)
         if s.child is not None:
             self._read(s, now, out)
             self._reap(s, now, out)
@@ -1856,6 +1899,10 @@ class SessionHost:
                 return gates    # still going down: nothing new starts beside it
         if acted:
             return gates    # the budget stopped its process (or failed it) in this pass: what comes next, the next
+        if s.sup_stop_wanted:
+            # (C3-2b-4b-1, review 3, finding 1) its stop is asked but not yet fenced (the registry was busy): its native
+            # output is still read (above), but no new turn is staged and nothing is written (an interrupt, a turn)
+            return gates
         if not s.ended:
             self._restart_pass(s, now, out)
             self._steer_pass(s, now, out)
@@ -2004,12 +2051,14 @@ class SessionHost:
             # If the provider says its session cannot be resumed, that is put on record FIRST (the flag, the state
             # file, the provider id's record): a host that restarts right after the failure was reported must not
             # try the same resume again.
-            self._unfinished(s, "a refused handshake's stop")      # (C3-2b-3b: before anything is recorded or failed)
             self._correct_start_mode(s)
             self._save_state()
+            refused = ev.detail or "the agent process refused to start the session"
+            if not self._sup_fence_first(s, now, reason=refused):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             if self._supervised(s):
                 s.sup_start_failed = True       # (C3-2b-4a, L1: the settlement's handshake branches are not taken)
-            self._fail_start(s, ev.detail or "the agent process refused to start the session", out)
+            self._fail_start(s, refused, out)
             self._stop(s, now)
 
     def _check_access(self, s: Session, ev: Event, now: float, out: list[HostEvent]) -> bool:
@@ -2250,7 +2299,6 @@ class SessionHost:
             return
         if s.interrupted_at is not None:
             if now - s.interrupted_at >= self.kill_grace:     # the provider's own interrupt did not end the turn
-                self._unfinished(s, "the turn timeout's stop")     # (C3-2b-3b: before the turn is failed)
                 live = self.live_attempt(s)
                 if live:
                     now = self._drain_before_stop(s, now, out)      # (R3-05)
@@ -2260,6 +2308,8 @@ class SessionHost:
                     # (ruling T; enabling PR, ruling S1: the cause and the session's state decide the path)
                     self._cutoff_stop(s, self._timeout_detail(), now, out, live=live, cause=CAUSE_TIMEOUT)
                     return
+                if not self._sup_fence_first(s, now, reason=self._timeout_detail()):
+                    return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
                 self._fail(s, self._timeout_detail(), out)
                 self._stop_from(s, now, live)
             return
@@ -2274,8 +2324,13 @@ class SessionHost:
                 log.warning("session %s: %s", s.session_id, session_access.SEAL_UNVERIFIED)
                 self._end(s, session_access.SEAL_UNVERIFIED, now, out)
                 return
-            self._unfinished(s, "the handshake limit's stop")      # (C3-2b-3b: before the message is failed)
-            self._fail_start(s, f"the agent process was not ready after {self.handshake_seconds:g} seconds", out)
+            limit = f"the agent process was not ready after {self.handshake_seconds:g} seconds"
+            if not self._sup_fence_first(s, now, reason=limit):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
+            if self._supervised(s):
+                s.sup_start_failed = True   # (review 3, finding 2: the start is answered; a loss takes no handshake
+                #                             branch for the next message, as for a refused handshake: L1)
+            self._fail_start(s, limit, out)
             self._stop(s, now)
             return
         if now - s.busy_since < self.timeout_minutes * 60:
@@ -2286,7 +2341,6 @@ class SessionHost:
                 s.outbuf += b
             s.interrupted_at = now
             return
-        self._unfinished(s, "the turn timeout's stop")     # (C3-2b-3b: before the turn is failed)
         live = self.live_attempt(s)
         if live:
             now = self._drain_before_stop(s, now, out)      # a native end behind buffered output is N's own (R3-05)
@@ -2305,6 +2359,8 @@ class SessionHost:
             # attempt's included), is main's)
             self._cutoff_stop(s, detail, now, out, live=live, cause=CAUSE_TIMEOUT)
             return
+        if not self._sup_fence_first(s, now, reason=detail):
+            return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
         self._fail(s, detail, out)
         self._stop_from(s, now, live)
 
@@ -2365,10 +2421,13 @@ class SessionHost:
         if s.held_since is None:
             s.held_since = now
         if now - s.held_since >= self.timeout_minutes * 60:
-            self._unfinished(s, "the own-turn wait's stop")     # (C3-2b-3b: before the message is failed)
             s.writing, s.held_since = s.inbox.popleft(), None
-            self._fail(s, f"the agent was busy with a turn of its own for {self.timeout_minutes:g} minutes; the "
-                          "message was not written", out)
+            busy = (f"the agent was busy with a turn of its own for {self.timeout_minutes:g} minutes; the message "
+                    "was not written")
+            if not self._sup_fence_first(s, now, reason=busy):
+                return True     # (review 2, finding 1: BUSY: nothing settled; the stop kept; the message, being
+                #                 written, is failed with this reason by the exit's settlement; its stdin is cut off)
+            self._fail(s, busy, out)
             self._stop(s, now)
         return True
 
@@ -2495,7 +2554,6 @@ class SessionHost:
         time is unbounded only by host-side waits, as on main."""
         if msg.counted is None or msg.counted < self.timeout_minutes * 60:
             return False
-        self._unfinished(s, "the no-progress budget's stop")    # (C3-2b-3b: before anything is unstaged or failed)
         if s.writing is msg:
             self._unstage(s, now, out)      # exactly its own bytes leave the buffer: it is first in the inbox again
         if not msg.recovered:
@@ -2509,6 +2567,8 @@ class SessionHost:
         log.warning("session %s: message %s made no progress for a second %g minutes (not one byte of it accepted "
                     "on stdin); it fails, never written", s.session_id, msg.id, self.timeout_minutes)
         s.writing = s.inbox.popleft()
+        if not self._sup_fence_first(s, now, reason=self.HELD.format(m=self.timeout_minutes)):
+            return True     # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
         self._fail(s, self.HELD.format(m=self.timeout_minutes), out)
         self._stop(s, now)
         return True
@@ -2540,8 +2600,13 @@ class SessionHost:
         KILL came first, node_sessions `kill`, where main's shutdown then ran this stop in full) keeps main's
         bookkeeping, its stop's clock and its STOPPING mark, with no signal, so the shutdown's final reads decide as
         on main (a stopping process's late turn events are dropped, `_take_lines`). A HELD one gets nothing (R2)."""
-        self._unfinished(s, "stopping")     # (C3-2b-3: a command, C3-2b-4's; never `may_signal` or a number)
         if self._supervised(s):
+            if reserved or shutdown or at_signal:
+                # (steering's stops and the node's shutdown stay refused: supervised steering is refused at the offer,
+                # and the shutdown is C3-2b-4b-2's; refused before anything is changed)
+                self._unfinished(s, "stopping")
+            if not s.child.over:
+                self._sup_stop(s, now)      # (C3-2b-4b-1: by command; never `may_signal` or a number)
             return      # (C3-2b-3b: its CLI is over, so there is nothing to stop: its release comes by proof alone)
         if s.child is not None and not self.groups.may_signal(s.group_token):
             if shutdown and s.stopping_since is None and self.groups.state(s.group_token) != self.groups.HELD:
@@ -2571,6 +2636,79 @@ class SessionHost:
         stays, in `steered`, so the same steer is never taken again; a replacement process starts with no slot."""
         s.steer = None      # (one process at a time: any slot held now was taken for the one let go of)
 
+    def _sup_stop(self, s: Session, now: float) -> bool:
+        """(Ownership C3-2b-4b-1, S2 to S4; under the runner lock) The stop of a supervised CLI that still runs, by
+        command only. COMMITTED (True) in one step: the checkout FENCED (STOPPING), the stop-intent clock set
+        (`stopping_since`: from it, nothing more is written to the session, as main's `_steps` writes nothing to a
+        stopping process) and the view's stdin cut off; then TERM is asked for (`_sup_deliver`). (Review, findings 2
+        and 3) The fence only TRIES the registry (`try_stopping`), on the loop's path as on the watchdog's: it can be
+        held across an ordinary spawn, and the runner lock is held here. BUSY commits NOTHING (no clock, no
+        settlement, no command; False): its stdin is cut off at once and the stop request is KEPT (`sup_stop_wanted`),
+        retried by `_kill_if_due` on every pass of the loop and of the deadline watchdog, whatever the hub's contact.
+        Already stopping: True, nothing changed. No pid, no group id, no `may_signal`, no veto (S4)."""
+        if s.stopping_since is not None:
+            return True
+        if self.groups.try_stopping(s.group_token) == node_groups.Groups.BUSY:
+            s.child.cut_writes()        # (nothing committed; nothing more reaches the CLI meanwhile)
+            s.sup_stop_wanted = True
+            return False
+        s.sup_stop_wanted = False
+        s.stopping_since = now
+        s.child.cut_writes()
+        s.sup_cmd = "TERM"
+        self._sup_deliver(s, now)
+        return True
+
+    def _sup_fence_first(self, s: Session, now: float, reason: str | None = None, end: str | None = None) -> bool:
+        """(C3-2b-4b-1, review 2, finding 1; under the runner lock) A route that SETTLES and then stops (a cancel, a
+        timeout, a session's end...) calls this first, before anything is settled. True: nothing to stop (not
+        supervised, no process, its CLI over, or already stopping) or the stop is COMMITTED now (fenced): the route
+        goes on as for an ordinary session, its own stop then a no-op. False: the registry was BUSY: NOTHING is settled
+        or published; the stop request is kept (`_sup_stop`), with what the route would settle: `reason`, the turn's
+        failure, made by the exit's settlement if the turn is still unsettled then; `end`, a session end, made once
+        the kept stop commits (`_kill_if_due`) or at the exit's settlement."""
+        if not self._supervised(s) or s.child is None or s.child.over or s.stopping_since is not None:
+            return True
+        if self._sup_stop(s, now):
+            return True
+        if reason is not None:
+            self._sup_keep_reason(s, reason)
+        if end is not None:
+            s.sup_end_wanted = s.sup_end_wanted or end
+        return False
+
+    @staticmethod
+    def _sup_keep_reason(s: Session, reason: str) -> None:
+        """(C3-2b-4b-1, review 3, finding 1) Keep the reason a stop's route did not settle with, BOUND to its message:
+        the turn in flight or being written, else the starting message at the head of the inbox. The first kept reason
+        stands. The settlement applies it to that message only, so a turn that ended natively meanwhile, or a later
+        message, is never failed with it."""
+        if s.sup_stop_reason is None:
+            m = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
+            s.sup_stop_reason, s.sup_stop_for = reason[:300], (m.id if m is not None else None)
+
+    def _sup_deliver(self, s: Session, now: float) -> None:
+        """(C3-2b-4b-1, S1 and S3) ONE attempt to deliver the command still owed (`sup_cmd`) through the capability,
+        which never waits. QUEUED: delivered (it proves only that it was enqueued); a queued KILL ends the node's part,
+        the shim repeating KILL from then on (`killed`). PENDING (the command lock held, or the pipe full): nothing
+        advances; asked again by `_kill_if_due`, on the loop's pass and on the deadline watchdog's (`kill_due`).
+        CLOSED: nothing more can be sent, and nothing is proved: the proof phase observes the shim off the lock on its
+        next pass, and the proof deadline (L4) runs from now if no terminal status was observed yet, so a shim that
+        runs on with a closed command channel ends visibly, HELD, at that bound."""
+        word = s.sup_cmd
+        if word is None or s.sup_commands is None:
+            return
+        answer = s.sup_commands.term() if word == "TERM" else s.sup_commands.kill()
+        if answer == shimchild.PENDING:
+            return
+        s.sup_cmd = None
+        if word == "KILL":
+            s.killed = True
+        if answer == shimchild.CLOSED:
+            s.sup_over_since = now if s.sup_over_since is None else s.sup_over_since   # (L4 runs from here)
+            log.warning("session %s: its supervisor's command channel is closed: its stop is left to its proof",
+                        s.session_id)
+
     def _stop_from(self, s: Session, now: float, steering: bool) -> None:
         """A single-session path's stop (R8-01): dated at its SIGTERM when `steering` (this call drained a live
         attempt, or is the cut); otherwise main's own call, `_stop(s, now)`, unchanged in shape."""
@@ -2580,8 +2718,9 @@ class SessionHost:
             self._stop(s, now)
 
     def _end(self, s: Session, detail: str, now: float, out: list[HostEvent], at_signal: bool = False) -> None:
-        self._unfinished(s, "ending (its stop)")    # (C3-2b-3: refused before anything is decided)
         self._withdraw(s, "ended")      # (C3-2b-3, B.3: a pending supervised start never attaches to an ended session)
+        if not self._sup_fence_first(s, now, end=detail):
+            return      # (C3-2b-4b-1, review 2, finding 1: BUSY: nothing decided or published; the end is kept)
 
         def decide():
             s.ended, s.error, s.waiting = True, detail[:300], False
@@ -2633,9 +2772,6 @@ class SessionHost:
         drained = False
         if (s.in_flight is not None and s.in_flight.id == message_id) or (
                 s.writing is not None and s.writing.id == message_id):
-            self._unfinished(s, "cancelling the live turn (its stop)")     # (C3-2b-3: before anything is changed)
-        if (s.in_flight is not None and s.in_flight.id == message_id) or (
-                s.writing is not None and s.writing.id == message_id):
             # Only a cancel of the live turn stops the process: what it wrote is read first, so a native end already
             # in the pipe settles N as N's own (S2-06). A cancel of a message behind it reads nothing (R2-04).
             drained = self.live_attempt(s)
@@ -2664,6 +2800,8 @@ class SessionHost:
                 self._claim(s, lambda: (s.outbuf.clear() if s.writing is not None else None,
                                         self._fail(s, detail, out)), lambda: self._stop_from(s, now, drained))
                 return self._take_outbox()
+            if not self._sup_fence_first(s, now, reason=detail):
+                return self._take_outbox()      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
             if s.writing is not None:
                 s.outbuf = bytearray()
             self._fail(s, detail, out)
@@ -3358,8 +3496,12 @@ class SessionHost:
         the reads of its child) is refused LOUDLY, before anything is changed, and never falls through to a numeric
         signal or a numeric probe. (C3-2b-3b) Its reads are built now: what still refuses is a STOP of a supervised
         process whose CLI is still running (no exit, no proof result applied to its view); once its CLI is over there
-        is nothing to stop, and its release comes by proof alone."""
-        if self._supervised(s) and not s.child.over:
+        is nothing to stop, and its release comes by proof alone. (C3-2b-4b-1) Its stops are built now, by command:
+        what still calls this is a route no supervised session reaches (steering's stops: supervised steering is
+        refused at the offer; a steering or shutdown `_stop`: the shutdown refuses supervised sessions before it), and
+        each refuses ANY supervised session; the "only while its CLI runs" clause was removed as dead (an over CLI never
+        reaches these routes), so none of them can ever pass a supervised session on to its numeric preparation."""
+        if self._supervised(s):
             raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} of a supervised process is not built "
                                             f"yet (C3-2b-4)")
 
@@ -3494,7 +3636,10 @@ class SessionHost:
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
-        s.sup_expired = False                                   # (and review round 1, R1)
+        s.sup_expired = None                                    # (and review round 1, R1)
+        s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
+        s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
+        s.sup_stop_for = None
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3658,6 +3803,8 @@ class SessionHost:
                     if authorized and evidence is not None and obs.proof in ("empty", "refused"):
                         # (R3: never on a result that no longer supports it; and the release itself takes a reader's
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
+                        # (C3-2b-4b-1, P2: a journal removal that raises is no proof to `Groups.release`, which then
+                        # answers KEPT with the token HELD; the observation, its proof included, is applied as usual)
                         rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
@@ -3808,8 +3955,14 @@ class SessionHost:
         is bounded: `proof_deadline` after that FIRST observation, it is HELD (`restore_held`: fenced, proof-only), its
         turn still unsettled is failed ONCE with PROOF_EXPIRED (a pending handshake message included; a turn already
         settled is left alone), its bookkeeping is complete, and the session is ended (`_end_held`). Nothing here reads
-        a pipe, a marker or a file: output written after the shim's end is not read. What this boundary publishes goes
-        into `into` (the node's `watched`), as `steer_deadlines` does."""
+        a pipe, a marker or a file: nothing still in the CLI's pipe at the expiry is read, whenever it was written. What
+        this boundary publishes goes into `into` (the node's `watched_steer`).
+
+        (C3-2b-4b-1, P2) The deadline runs until the release is APPLIED (`_released` detaches the launch and resets
+        `sup_over_since`), not until a proof is read: a valid proof whose journal removal keeps failing, or whose sync
+        hangs on the loop, is bounded too. (P3(a)) Each session is handled on its own (one that raises is said and skips
+        no other), and a supervised session held for good (its LOST settled, or its deadline expired) that is not yet
+        ended, because an earlier ending step raised, is ended here with its reason."""
         if self.proof_deadline is None or self.supervision is None:
             return []
         kept, own = self._outbox, _Outbox(self)
@@ -3817,10 +3970,25 @@ class SessionHost:
         self._defer_save = True     # (as the steer deadlines: on the watchdog's path nothing is persisted here)
         try:
             for s in list(self.sessions.values()):
-                if (self._supervised(s) and not s.ended and not s.sup_expired and s.sup_over_since is not None
-                        and s.child.proof is None and not self.held_for_good(s)
-                        and now - s.sup_over_since >= self.proof_deadline):
-                    self._expire_proof(s, now, own)
+                try:
+                    if not self._supervised(s) or s.launch is None:
+                        continue
+                    if s.ended:
+                        # (C3-2b-4b-1, review, finding 4) an ENDED session's attached launch is still bounded (a close
+                        # whose stop met a closed command channel, say): at its deadline its reservation is promoted
+                        # to HELD, and no second end is published
+                        if (s.sup_expired is None and s.sup_over_since is not None
+                                and now - s.sup_over_since >= self.proof_deadline):
+                            self._expire_proof(s, now, own)
+                        continue
+                    if s.sup_expired is not None or self.held_for_good(s):
+                        # (P3(a)) an ending step that raised before: the session is ended now, with its reason
+                        self._end_held(s, s.sup_expired or self.LOST_ENDED, now, own)
+                    elif s.sup_over_since is not None and now - s.sup_over_since >= self.proof_deadline:
+                        self._expire_proof(s, now, own)
+                except Exception:
+                    log.exception("session %s: its proof deadline could not be enforced; the next pass retries",
+                                  s.session_id)
         finally:
             self._defer_save = False
             self._outbox = kept
@@ -3835,6 +4003,15 @@ class SessionHost:
     # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
     PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
                               "session is ended, and its checkout was released")
+    # (C3-2b-4b-1, P1) its turn had already ended (the release AUTHORIZED, not yet applied) and no proof came: the turn
+    # is not failed, and a genuine proof may still release the checkout later
+    PROOF_EXPIRED_SETTLED = ("the supervisor of the session's process ended and its exit could not be proved in time: "
+                             "the session is ended (its turn had already ended), and its checkout is held until its "
+                             "exit is proved")
+    # (P2) the exit WAS proved, but the release's journal record could not be removed (its removal failing, or not
+    # finished) by the deadline
+    PROOF_EXPIRED_UNREMOVED = ("the supervisor of the session's process ended and its exit was proved, but its record "
+                               "could not be removed in time: the session is ended, and its checkout is held")
 
     def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """(C3-2b-4a, L4; review round 1, R1) The expiry PROMOTES the launch's existing reservation to HELD
@@ -3842,20 +4019,40 @@ class SessionHost:
         released on proof, its result not applied yet) nothing is held. A release AUTHORIZED before now (an exit whose
         bookkeeping was complete) stays authorized: its genuine proof may still clear the journal and the fence, once,
         and is applied as a release (detached, the session still ended); anything else is LOST from now on (held for
-        good: no proof target, a late result dropped)."""
-        held = self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)
-        s.sup_expired = True
-        if not (s.sup_settled and s.sup_seen == "exit"):
-            s.sup_seen = "lost"
-        # (Review round 2, R5) the reason says what became of the checkout: HELD only when a reservation was promoted;
-        # with none, its group was already released on proof (the release won the race)
-        reason = self.PROOF_EXPIRED if held else self.PROOF_EXPIRED_RELEASED
-        if held:
-            log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout "
-                        "stays held (nothing is released)", s.session_id)
+        good: no proof target, a late result dropped).
+
+        (C3-2b-4b-1, P3(b)) The promotion never waits for the registry (`Groups.try_hold`): BUSY changes nothing, and
+        the expiry is made on a later pass. (P1, P2) The reason says what became of the checkout and the turn:
+        - no reservation left (the release won the race): PROOF_EXPIRED_RELEASED;
+        - promoted, the exit proved (the view's proof, or the handle's release pair taken on the loop, which a hung
+          journal sync keeps from being applied) but its record not removed: PROOF_EXPIRED_UNREMOVED;
+        - promoted, no proof, the release authorized (the turn had ended): PROOF_EXPIRED_SETTLED;
+        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED."""
+        promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
+        if promoted == node_groups.Groups.BUSY:
+            return                  # (nothing changed: the registry is held, maybe across a spawn; asked again)
+        authorized = s.sup_settled and s.sup_seen in ("exit", "refused")
+        proved = s.child.proof in ("empty", "refused") or bool(getattr(s.launch.handle, "proved", False))
+        if promoted == node_groups.Groups.MISSING:
+            reason = self.PROOF_EXPIRED_RELEASED
+        elif proved:
+            reason = self.PROOF_EXPIRED_UNREMOVED
+        elif authorized:
+            reason = self.PROOF_EXPIRED_SETTLED
         else:
+            reason = self.PROOF_EXPIRED
+        s.sup_expired = reason
+        if not authorized:
+            s.sup_seen = "lost"
+        if promoted == node_groups.Groups.MISSING:
             log.warning("session %s: ended at its proof deadline; its checkout was already released on proof",
                         s.session_id)
+        else:
+            log.warning("session %s: its supervised process's release did not complete in time: its checkout stays "
+                        "held", s.session_id)
+        if s.ended:
+            s.sup_read = s.sup_settled = True   # (review, finding 4: its end answered its turn and queue already)
+            return
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
             if s.in_flight is not None or s.writing is not None:
                 s.outbuf.clear()
@@ -3892,11 +4089,38 @@ class SessionHost:
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
+            if s.sup_end_wanted is not None and not s.ended:
+                # (C3-2b-4b-1, PR review) a session END kept while its stop met a busy registry, the refusal come
+                # first: made now (its CLI never started, so its stop is a no-op), answering every message once; nothing
+                # is put back to run (`_end` empties the inbox, so `_refused_start` below finds no message to retry)
+                end, s.sup_end_wanted = s.sup_end_wanted, None
+                self._end(s, end, now, out)
             self._refused_start(s, now, out)
         else:
             if not s.sup_read:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
                 s.sup_read = True
+            if s.sup_end_wanted is not None and not s.ended:
+                # (review 2, finding 1) a session end asked while its stop met a busy registry, the exit come first:
+                # made now (its CLI is over, so its stop is a no-op), answering its turn and queue once
+                end, s.sup_end_wanted = s.sup_end_wanted, None
+                self._end(s, end, now, out)
+            target = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
+            if s.sup_stop_reason is not None and target is not None and target.id == s.sup_stop_for:
+                # (review 3, finding 1: only the message the reason was kept for; one that ended natively meanwhile is
+                # not there, and a later one is not it)
+                # (C3-2b-4b-1) its stdin write failed and its stop was committed then: the turn fails now with that
+                # route's reason, as the ordinary route fails it (the message that made it start, during its handshake;
+                # else the turn), once; a native end read just above stands
+                s.outbuf.clear()
+                if (s.provider.waits_for_ready and not s.ready) or s.checking:
+                    if not s.sup_start_failed and s.inbox:
+                        self._fail_start(s, s.sup_stop_reason, out)
+                        # (review 2, finding 2) the start's failure is answered: no handshake branch below (a loss's)
+                        # takes the next message for it
+                        s.sup_start_failed = True
+                elif s.in_flight is not None or s.writing is not None:
+                    self._fail(s, s.sup_stop_reason, out)
             if s.sup_seen == "lost":
                 if s.in_flight is not None or s.writing is not None:
                     s.outbuf.clear()
@@ -3912,7 +4136,11 @@ class SessionHost:
             else:
                 # (C3-2b-4a, L1) a start that already failed takes no handshake branch here either
                 handshake = not s.sup_start_failed
-                self._went_by_itself(s, s.child.leader_code, s.ready or not handshake, s.checking and handshake, out)
+                if s.stopping_since is None:
+                    self._went_by_itself(s, s.child.leader_code, s.ready or not handshake, s.checking and handshake,
+                                         out)
+                # (C3-2b-4b-1, S5) else its stop was COMMITTED by a route (`_sup_stop`), which settled the turn with its
+                # own reason before the stop: main's reap takes no `_went_by_itself` for a stopped process either
         s.sup_settled = True
         self._save_state()
 
@@ -3966,7 +4194,9 @@ class SessionHost:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, False
+            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
+            s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
+            s.sup_end_wanted, s.sup_stop_for = None, None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
@@ -4024,7 +4254,6 @@ class SessionHost:
             # the session has now (or with one it no longer has), also one that came into the inbox during the
             # process's handshake. The process is stopped (not while its provider runs a turn of its own) and the
             # message stays in the inbox for the next one, which gets the binding as it is then.
-            self._unfinished(s, "a binding change's restart")      # (C3-2b-3b: before anything is decided)
             if self._correlated(s):
                 if not self._barrier(s, now, out):      # with its deadline (main's path below has none)
                     log.info("session %s: its process is restarted to take its binding as it is now", s.session_id)
@@ -4063,8 +4292,9 @@ class SessionHost:
             # passes): the rest never goes to the process started with the old one. As for the turn gate below: the
             # half-written line is not completed, the process is stopped, and the message fails as never delivered
             # (BINDING_CHANGED), for its sender to send again; it is not replayed, since part of it reached a process.
-            self._unfinished(s, "a binding change's stop")     # (C3-2b-3b: before the turn is failed)
             log.warning("session %s: its binding changed while a turn was being written", s.session_id)
+            if not self._sup_fence_first(s, now, reason=BINDING_CHANGED):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             s.outbuf.clear()
             self._fail(s, BINDING_CHANGED, out)
             self._stop(s, now)
@@ -4075,8 +4305,9 @@ class SessionHost:
             # line must not be completed later, nor left for the process to act on: the process is stopped and the
             # message fails as never delivered. The session stays, with no process; it starts another for its next
             # message, when it may take one again.
-            self._unfinished(s, "a withdrawn turn's stop")     # (C3-2b-3b: before the turn is failed)
             log.warning("session %s: a turn was withdrawn while it was being written", s.session_id)
+            if not self._sup_fence_first(s, now, reason=TURN_WITHDRAWN):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             s.outbuf.clear()
             self._fail(s, TURN_WITHDRAWN, out)
             self._stop(s, now)
@@ -4099,9 +4330,15 @@ class SessionHost:
                 n = e
         if isinstance(n, OSError):
             detail = f"could not write to the process: {type(n).__name__}"
-            # (C3-2b-3b) a supervised CLI that no longer reads: its stop is C3-2b-4's; nothing is changed (the buffer
-            # stays), and once its exit is applied (the proof phase) the turn is settled there, once
-            self._unfinished(s, "a broken pipe's stop")
+            if self._supervised(s):
+                # (C3-2b-4b-1) a supervised CLI that no longer reads: its stop is COMMITTED now, as the ordinary route
+                # stops its process (fence, stdin cut off, TERM), but the turn's failure is the settlement's, once its
+                # end is applied: with this route's reason for an exit or a loss (`sup_stop_reason`), while a launch
+                # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
+                # and retried (L5), never failed here
+                self._sup_keep_reason(s, detail)
+                self._sup_stop(s, now)
+                return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):
                 # (Enabling PR, rulings S1 and S2) The steer frame's own write failed (a Claude attempt, steering on):
                 # the reserved stop. Its preparation changes nothing: the buffer is read across (a native end behind
@@ -4164,14 +4401,29 @@ class SessionHost:
             return False
         if self._over(s):
             return False        # (C3-2b-3b: its CLI is over: nothing to stop; it goes when its release is applied)
-        self._unfinished(s, "parking")      # (C3-2b-3)
         self._stop(s, self.clock())
         return True
 
     def _kill_if_due(self, s: Session, now: float) -> bool:
-        if s.child is not None and s.stopping_since is not None and not s.killed \
-                and now - s.stopping_since >= self.kill_grace:
-            self._unfinished(s, "its KILL")     # (C3-2b-3: before `may_signal` and the veto)
+        if self._supervised(s):
+            # (C3-2b-4b-1, S1, S3, S4) never `may_signal`, a veto or a number: a command still owed is asked again, and
+            # once the grace after the node's stop intent is over, KILL is owed (taking over a TERM still pending: the
+            # shim attempts TERM first if it has not, and sends no KILL before its OWN first TERM attempt + the grace)
+            if (s.child is not None and s.sup_stop_wanted and s.stopping_since is None
+                    and s.child.shim_status is None):
+                self._sup_stop(s, now)      # (review, findings 2 and 3: a stop kept on a busy registry, retried)
+                if s.stopping_since is not None and s.sup_end_wanted is not None and not s.ended:
+                    end, s.sup_end_wanted = s.sup_end_wanted, None
+                    self._end(s, end, now, self._outbox)    # (review 2, finding 1: the kept end, now fenced)
+                return False
+            # (Review, finding 1) gated on the SHIM's terminal status, never on the CLI's exit: a leader that exited
+            # on TERM can leave a member of its group that ignores it, and the shim runs on until that group is gone
+            if s.child is None or s.stopping_since is None or s.killed or s.child.shim_status is not None:
+                return False
+            if now - s.stopping_since >= self.kill_grace:
+                s.sup_cmd = "KILL"
+            self._sup_deliver(s, now)
+            return s.killed
         if s.child is not None and s.stopping_since is not None and not s.killed \
                 and now - s.stopping_since >= self.kill_grace and self.groups.may_signal(s.group_token):
             s.killed = True
@@ -4216,9 +4468,20 @@ class SessionHost:
             for s in list(self.sessions.values()):
                 if s.child is not None and s.busy and not s.ended:
                     if self._supervised(s):
-                        # (C3-2b-3: its turn is neither failed nor its process stopped; refused after the others)
-                        refused = SupervisedRouteUnfinished(f"session {s.session_id}: stopping the turn of a "
-                                                            f"supervised process is not built yet (C3-2b-4)")
+                        # (C3-2b-4b-1) its stop is COMMITTED first (fence, intent clock, stdin cut off; TERM asked for),
+                        # then its turn is failed as an ordinary one's. On the watchdog's path (`own`) the registry is
+                        # only tried: BUSY commits nothing (its turn stays unsettled), and this self-stop, made on
+                        # every watchdog pass and every loop pass past the deadline, asks again
+                        try:
+                            if not s.child.over:
+                                if self._sup_stop(s, now):
+                                    self._fail(s, detail[:300], out)
+                                else:
+                                    # (review, finding 3) BUSY: the kept stop is retried whatever the hub's contact,
+                                    # and its turn, still unsettled when its exit is settled, fails with this reason
+                                    self._sup_keep_reason(s, detail)
+                        except Exception:
+                            log.exception("session %s: could not stop its turn", s.session_id)
                         continue
                     try:        # (ruling N) one session's fault never skips the others
                         self._fail(s, detail[:300], out)
