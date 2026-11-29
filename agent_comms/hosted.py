@@ -1585,8 +1585,22 @@ def _report_key(node: str, session_id: str, report_id: str) -> str:
             + hashlib.sha256(json.dumps([node, report_id]).encode()).hexdigest()[:32])
 
 
-def _report_answer(answer: dict, report_id: str, outcome: str) -> dict:
-    return answer | {"report_id": report_id, "outcome": outcome}
+def _report_answer(answer: dict, report_id: str, outcome: str, ignored: list) -> dict:
+    return answer | {"report_id": report_id, "outcome": outcome, "ignored": ignored}
+
+
+def _ignored_end(c, r: dict, i: int, ev: dict, why: str | None = None) -> dict | None:
+    """(Delivery D1; review round 1, finding 3) A turn's end in a report that settles nothing, so its reply and (for a
+    child) its result are not taken: its message was settled already (`settled`: e.g. the hub failed the turn as
+    node_lost, and it is never reopened), there is no such message (`unknown`), or the session had ended (`ended`).
+    Said in the answer and the receipt, so that `applied` never stands for a turn end the hub dropped. Read just
+    before the event is applied, so an earlier event of the same report counts."""
+    if ev["kind"] != "turn_ended":
+        return None
+    if why is None:
+        m = _get(c, _msg_key(r["session_id"], ev["message"])) if ev["message"] is not None else None
+        why = "unknown" if not isinstance(m, dict) else "settled" if m.get("state") in SETTLED else None
+    return None if why is None else {"index": i, "kind": ev["kind"], "message": ev["message"], "why": why}
 
 
 def _replayed(report_id: str, receipt: dict) -> dict:
@@ -1595,7 +1609,8 @@ def _replayed(report_id: str, receipt: dict) -> dict:
     such an answer is no new acknowledgement, so a node can neither renew authority from it (node_sessions'
     `_ack_report` takes a session's answer naming its turn in flight as fresh evidence) nor act on old state as new."""
     return {"report_id": report_id, "outcome": "replayed",
-            "receipt": {"outcome": receipt.get("outcome"), "committed_at": receipt.get("at")}}
+            "receipt": {"outcome": receipt.get("outcome"), "committed_at": receipt.get("at"),
+                        "ignored": (receipt.get("answer") or {}).get("ignored", [])}}
 
 
 class ReceiptsFull(BoardError):
@@ -1734,7 +1749,8 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                 _put(c, SESSION_PREFIX + r["session_id"], r, p.name, now)
             if report_id is not None:
                 # (R2, R4) stale: its status is not taken by an ended session; the receipt goes with what was written
-                answer = _report_answer(_node_view(r), report_id, "stale")
+                ignored = [x for i, ev in enumerate(events) if (x := _ignored_end(c, r, i, ev, "ended"))]
+                answer = _report_answer(_node_view(r), report_id, "stale", ignored)
                 _commit_receipt(c, p.name, r["session_id"], report_id, digest, "stale", answer, now)
                 return answer
             return _node_view(r)
@@ -1744,9 +1760,14 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
             hosted_steer.checkpoint(c, r, held, now, p.name)
             # (ruling K) a checkpoint is no report of the session loop's: the session's report time is not moved
             return _node_view(r)
-        for ev in events:
+        ignored: list = []      # (D1, finding 3) the turn ends of this report that settle nothing (reports with an id)
+        for i, ev in enumerate(events):
+            if report_id is not None and (x := _ignored_end(c, r, i, ev)):
+                ignored.append(x)
             _apply(c, r, ev, p.name, now, results=results)
             if r["state"] == "ended":
+                if report_id is not None:   # what follows the end in this report is not applied at all
+                    ignored += [x for j, e in enumerate(events) if j > i and (x := _ignored_end(c, r, j, e, "ended"))]
                 break
         if removed and r["state"] == "ended":
             r["worktree_removed_at"] = now
@@ -1775,7 +1796,7 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
         answer = None
         if report_id is not None:
             outcome = "stale" if stale else "applied"
-            answer = _report_answer(_node_view(r), report_id, outcome)
+            answer = _report_answer(_node_view(r), report_id, outcome, ignored)
             _commit_receipt(c, p.name, r["session_id"], report_id, digest, outcome, answer, now)   # (R2)
     if r["state"] == "ended":
         from . import hosted_spawn

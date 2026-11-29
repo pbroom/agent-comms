@@ -42,9 +42,9 @@ ROWS = [
      'if isinstance(report_id, str) and uuid.UUID(report_id):'),
     # R2: the receipt is committed with the effects, in the same transaction
     ('HD', 'D1 R2 the receipt is committed in the report\'s own transaction',
-     '            answer = _report_answer(_node_view(r), report_id, outcome)\n'
+     '            answer = _report_answer(_node_view(r), report_id, outcome, ignored)\n'
      '            _commit_receipt(c, p.name, r["session_id"], report_id, digest, outcome, answer, now)   # (R2)\n',
-     '            answer = _report_answer(_node_view(r), report_id, outcome)\n'
+     '            answer = _report_answer(_node_view(r), report_id, outcome, ignored)\n'
      '    if answer is not None:\n'
      '        with db.write_tx(board.conn) as c:\n'
      '            _commit_receipt(c, p.name, r["session_id"], report_id, digest, outcome, answer, now)   # (R2)\n'),
@@ -67,8 +67,21 @@ ROWS = [
      '        stale = not taken and r["state"] != "ended"',
      '        stale = False'),
     ('HD', 'D1 R4 a report into an ended session is stale',
-     '                answer = _report_answer(_node_view(r), report_id, "stale")',
-     '                answer = _report_answer(_node_view(r), report_id, "applied")'),
+     '                answer = _report_answer(_node_view(r), report_id, "stale", ignored)',
+     '                answer = _report_answer(_node_view(r), report_id, "applied", ignored)'),
+    # (Review round 1, finding 3) a turn end that settles nothing is said, in the answer, the receipt and a replay
+    ('HD', 'D1 R4 a turn end on a settled or unknown message is said ignored',
+     '        why = "unknown" if not isinstance(m, dict) else "settled" if m.get("state") in SETTLED else None',
+     '        why = None'),
+    ('HD', 'D1 R4 a turn end after an end in the same report is said ignored',
+     '                    ignored += [x for j, e in enumerate(events) if j > i and (x := _ignored_end(c, r, j, e, "ended"))]',
+     '                    pass'),
+    ('HD', 'D1 R4 every turn end into an ended session is said ignored',
+     '                ignored = [x for i, ev in enumerate(events) if (x := _ignored_end(c, r, i, ev, "ended"))]',
+     '                ignored = []'),
+    ('HD', 'D1 R4 a replay says what the receipt says was ignored',
+     ',\n                        "ignored": (receipt.get("answer") or {}).get("ignored", [])}}',
+     '}}'),
     # R5: retention and bounds
     ('HD', 'D1 R5 a session\'s old receipts go at its next report',
      '              (lo, hi, now - REPORT_RECEIPT_SECONDS))',

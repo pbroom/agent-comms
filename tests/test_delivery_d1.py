@@ -178,7 +178,7 @@ def test_an_exact_repeat_is_replayed_applies_nothing_and_answers_with_no_session
     before = state_rows(denv)
     again = ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
     assert again == {"report_id": RID, "outcome": "replayed",
-                     "receipt": {"outcome": "applied", "committed_at": first_commit(denv, sid, RID)}}
+                     "receipt": {"outcome": "applied", "committed_at": first_commit(denv, sid, RID), "ignored": []}}
     assert state_rows(denv) == before, "a replay writes nothing"
     r = hosted._session(denv.board.conn, sid)
     assert r["denials"] == [] and r["node_reported_at"] == before[f"host.session.{sid}"]["value"]["node_reported_at"]
@@ -290,6 +290,61 @@ def test_exactly_one_child_result_after_a_replay(denv):
     for _ in range(3):
         assert ok(post(denv, kid, **body))["outcome"] == "replayed"
     assert rows(denv, hosted_results.RESULT_PREFIX) == results and state_rows(denv) == before
+
+
+def test_a_childs_turn_end_after_the_hub_failed_it_as_node_lost_is_said_ignored_and_never_reopens_it(denv):
+    """(Review round 1, finding 3) The node goes silent with the child's turn in flight; the hub fails the turn as
+    node_lost (its result for the parent says so). The node's late turn end (newer seq, an id) is `applied` (its
+    status is taken), and the answer and receipt say the turn end was ignored as settled: the message stays failed,
+    no second result, the reply is not taken. A replay says the same."""
+    from agent_comms import nodes
+    root, kid = a_child(denv)
+    denv.clock.advance(nodes.NODE_LOST_SECONDS + 1)
+    ok(denv.human.get(f"/api/hosted-sessions/{kid}"))           # a read settles it
+    m = hosted._get(denv.board.conn, hosted._msg_key(kid, 1))
+    assert m["state"] == "failed" and m["detail"].startswith("node_lost")
+    results = rows(denv, hosted_results.RESULT_PREFIX)
+    assert len(results) == 1
+    body = dict(events=[{"kind": "turn_ended", "message": 1, "ok": True, "text": "late reply", "answered": True}],
+                state="idle", pid=200, seq=30, report_id=RID)
+    a = ok(post(denv, kid, **body))
+    ignored = [{"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"}]
+    assert (a["outcome"], a["ignored"]) == ("applied", ignored)
+    assert hosted._get(denv.board.conn, hosted._msg_key(kid, 1)) == m, "the turn is not reopened"
+    assert rows(denv, hosted_results.RESULT_PREFIX) == results
+    assert "late reply" not in json.dumps(rows(denv))
+    assert receipts(denv)[hosted._report_key("laptop", kid, RID)]["value"]["answer"]["ignored"] == ignored
+    assert ok(post(denv, kid, **body))["receipt"]["ignored"] == ignored
+
+
+def test_in_a_mixed_report_only_the_turn_ends_that_settle_nothing_are_said_ignored(denv):
+    """(Finding 3, mixed batches) An already settled end, an unknown message's end, then a real turn: only the first
+    two are listed, by their place in the report. After an `ended` in a report, a turn end that follows it is listed
+    as `ended` (it is not applied at all); in an ended session, every turn end is."""
+    sid = opened(denv)
+    ok(post(denv, sid, **END_1, seq=13, report_id=RID))
+    ok(denv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "second"}))
+    a = ok(post(denv, sid, events=[{"kind": "turn_ended", "message": 1, "ok": False, "detail": "late"},
+                                   {"kind": "turn_ended", "message": 99, "ok": True},
+                                   {"kind": "delivered", "message": 2}, {"kind": "turn_started", "message": 2},
+                                   {"kind": "turn_ended", "message": 2, "ok": True, "text": "r2"}],
+                state="idle", pid=100, seq=14, report_id=RID2))
+    assert a["ignored"] == [{"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"},
+                            {"index": 1, "kind": "turn_ended", "message": 99, "why": "unknown"}]
+    assert hosted._get(denv.board.conn, hosted._msg_key(sid, 2))["state"] == "done"
+    assert hosted._get(denv.board.conn, hosted._msg_key(sid, 1))["state"] == "done"
+    ok(denv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "third"}))
+    b = ok(post(denv, sid, events=[{"kind": "delivered", "message": 3}, {"kind": "ended", "detail": "crashed"},
+                                   {"kind": "turn_ended", "message": 3, "ok": True}], seq=15,
+                report_id=str(uuid.UUID(int=3))))
+    assert (b["outcome"], b["ignored"]) == ("applied", [{"index": 2, "kind": "turn_ended", "message": 3,
+                                                         "why": "ended"}])
+    c = ok(post(denv, sid, events=[{"kind": "turn_ended", "message": 3, "ok": True}], seq=16,
+                report_id=str(uuid.UUID(int=4))))
+    assert (c["outcome"], c["ignored"]) == ("stale", [{"index": 0, "kind": "turn_ended", "message": 3,
+                                                       "why": "ended"}])
+    plain = ok(post(denv, opened(denv), **APPROVAL, seq=12, report_id=str(uuid.UUID(int=5))))
+    assert plain["ignored"] == []
 
 
 def test_the_report_id_is_checked_in_the_write_transaction_before_any_event_is_applied(denv, monkeypatch):
