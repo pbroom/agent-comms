@@ -592,11 +592,13 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Review round 2, R3) the bootstrap turns module caching off before its first package import
     ('SCT', 'TRUST B5 R3 the bootstrap loads no bytecode cache and writes none', '"import sys; sys.implementation.cache_tag = None\\n"', '"import sys\\n"'),
     # (Review round 3, R5) all four package modules required as source before any package code runs; B2 judges the
-    # same four files (no row for the exact-loader clause: an origin equal to the expected .py is the source
-    # loader's, so the origin clause already implies it and its mutant is equivalent)
+    # same four files. (Review round 4, S2) The exact-loader clause has its row (last below): it is NOT implied by the
+    # origin clause, since an extension-suffixed symlink to the expected .py resolves to that file
+    # but is loaded by ExtensionFileLoader
     ('SCT', 'TRUST B5 R5 every package submodule is required as source, not only the shim', "for f in %r if f != '__init__.py')", "for f in %r if f == 'groupshim.py')"),
     ('SCT', 'TRUST B5 R5 the package itself is checked, first', "    ok = source_at(p, '__init__.py') and all(", '    ok = all('),
-    ('TR', 'TRUST B2 R5 a missing source among the four package files is refused', 'for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]', 'for name in () if name != SHIM_SOURCE]')]
+    ('TR', 'TRUST B2 R5 a missing source among the four package files is refused', 'for name in SHIM_PACKAGE_FILES if name != SHIM_SOURCE]', 'for name in () if name != SHIM_SOURCE]'),
+    ('SCT', 'TRUST B5 S2 the loader must be exactly the source loader', 'type(s.loader) is m.SourceFileLoader and ', '')]
 # (Ownership C3-1) The shim's rows run only its own tests: nothing else imports groupshim or shimchild yet.
 ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # (Ownership C3-2b-1) the journal, the restore and the helpers have their own tests; the handle's host locks

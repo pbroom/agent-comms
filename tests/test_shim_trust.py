@@ -551,7 +551,12 @@ def test_r3_in_the_child_caching_is_off_before_the_first_package_import(kit, tmp
 
 
 R5_CASES = ["node_groups:bare-pyc", "hostlog:bare-pyc", "node_groups:pyc-symlink", "hostlog:pyc-symlink",
-            "node_groups:extension", "hostlog:namespace", "unchanged"]
+            "node_groups:extension", "hostlog:namespace",
+            # (Review round 4, S2) a file with an extension-module suffix that is a SYMLINK to the expected source: it
+            # resolves to the expected file, but the finder picks ExtensionFileLoader from the suffix (extension
+            # suffixes are tried before source): only the exact-loader clause refuses it
+            "node_groups:ext-symlink", "groupshim:ext-symlink", "unchanged"]
+SOURCE_PRESENT = ("extension", "ext-symlink")     # (the node side passes these: every file it examines is sound)
 
 
 def r5_runtime(tmp_path: Path, case: str):
@@ -577,6 +582,8 @@ def r5_runtime(tmp_path: Path, case: str):
                 os.symlink(target, pkg / f"{name}.pyc")
         elif how == "extension":
             (pkg / (name + importlib.machinery.EXTENSION_SUFFIXES[0])).write_text("")
+        elif how == "ext-symlink":
+            os.symlink(src, pkg / (name + importlib.machinery.EXTENSION_SUFFIXES[0]))
         else:
             src.unlink()
             (pkg / name).mkdir()
@@ -609,14 +616,15 @@ def test_r5_the_node_side_refuses_a_missing_package_source_before_anything(env, 
     """(Review round 3, R5) THE NODE-SIDE LAYER, which fires first: B2 judges all four package files, so a missing
     source (a bare `.pyc`, here or linked into the checkout; a namespace directory) is `UnresolvableRuntime`
     (`unresolvable`, `package file <name>.py`) before anything exists: no shim (so the bootstrap layer never runs), no
-    CLI, no record, no entry, no owner, no marker. An extension module BESIDE an existing source passes the node side
-    (every file it examines is sound); only the bootstrap layer sees it: the shim exits EXIT_ORIGIN, the CLI never
-    starts, and the launch is released on that refusal."""
+    CLI, no record, no entry, no owner, no marker. An extension module BESIDE an existing source, or (review round 4,
+    S2) an extension-suffixed symlink TO it, passes the node side (every file it examines is sound); only the
+    bootstrap layer sees it: the shim exits EXIT_ORIGIN, the CLI never starts, and the launch is released on that
+    refusal."""
     work, root, mark, init_ran = r5_runtime(tmp_path, case)
     monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
     name = case.split(":")[0]
     started = env.kit.path("started")
-    if case.endswith(":extension"):
+    if case.split(":")[1] in SOURCE_PRESENT:
         assert shimtrust.check(str(work), str(root), sys.executable) is None
         la = env.launch(env.kit.argv(exit=0, started=started), cwd=str(work))
         assert shim_exit(la.handle) == shimchild.EXIT_ORIGIN and la.handle.refused(), (la.outcome, la.handle.events)
@@ -720,6 +728,45 @@ def test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trus
     first = henv.host.send(HSID, "go")
     assert [(e.kind, e.message_id) for e in henv.host.tick()] == [("delivered", first)]
     assert len(henv.spawner.calls) == 1 and calls == [], (henv.spawner.calls, calls)
+
+
+IMPORT_PROBE = r'''
+import builtins, io, json, os, sys
+sys.path.insert(0, sys.argv[1])
+import agent_comms.groupshim, agent_comms.hostlog, agent_comms.dispatch     # (shimchild's other imports, first)
+fresh = "agent_comms.shimchild" not in sys.modules and "agent_comms.shimtrust" not in sys.modules
+calls = []
+def spy(owner, name):
+    real = getattr(owner, name)
+    def f(*a, **k):
+        calls.append(name)
+        return real(*a, **k)
+    setattr(owner, name, f)
+for name in ("stat", "lstat", "listdir", "scandir", "readlink", "access", "open", "getcwd"):
+    spy(os, name)
+for name in ("realpath", "exists", "isdir", "isfile", "islink", "lexists"):
+    spy(os.path, name)
+spy(builtins, "open")
+spy(io, "open")
+import agent_comms.shimtrust, agent_comms.shimchild
+during = list(calls)
+os.path.realpath("/")                       # (the instrument's own self-check: a call IS recorded)
+print(json.dumps({"fresh": fresh, "calls": during, "boot": len(agent_comms.shimchild._BOOT) > 0,
+                  "instrument_works": calls[len(during):] == ["realpath"]}))
+'''
+
+
+def test_n1_importing_the_handle_and_the_checks_makes_no_filesystem_call(tmp_path):
+    """(Review round 4, N1) With no supervised launch, the only thing this PR runs is import-time setup (`shimchild`
+    imports `shimtrust` and builds the bootstrap string). In a child: shimchild's other imports first, then `os.stat`,
+    `os.lstat`, `os.path.realpath`, `open` (builtins, io and os) and their kin instrumented, then a FRESH import of
+    `agent_comms.shimtrust` and `agent_comms.shimchild`: no call. (The import system's own lookups go through `posix`
+    directly and are not counted: they are the interpreter's, not these modules' code.)"""
+    r = subprocess.run([sys.executable, "-c", IMPORT_PROBE, PACKAGE_ROOT], capture_output=True, text=True, timeout=60,
+                       cwd="/")
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    assert got == {"fresh": True, "calls": [], "boot": True, "instrument_works": True}, got
 
 
 def test_evidence_6_the_trust_checks_are_imported_only_by_the_launch_helper_and_import_nothing_of_the_package():

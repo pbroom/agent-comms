@@ -22057,8 +22057,10 @@ rulings are marked (Sol).
 
 **Still nothing is reachable in production.** There is no config key. The checks run only inside
 `shimlaunch.launch`, which only the session host's test-only seam reaches (tests/test_shim_static.py and
-tests/test_supervised_launch.py pin both, unchanged). With supervision off, which is every production path, nothing of
-this runs: `test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trust_checks` pins it.
+tests/test_supervised_launch.py pin both, unchanged). With supervision off, which is every production path, no check
+runs: `test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trust_checks` pins it. (Review round 4,
+N1) With no supervised launch, the only thing this PR runs is import-time setup (`shimchild` imports `shimtrust` and
+builds the bootstrap string): no filesystem call, no lock (`test_n1_importing_the_handle_and_the_checks_makes_no_filesystem_call`).
 
 New: `agent_comms/shimtrust.py` and `tests/test_shim_trust.py`. Changed: `shimlaunch.py` (one call, its import and its
 docstring); `shimchild.py` (the bootstrap's origin check, `EXIT_ORIGIN` among the refused statuses, and the docstring
@@ -22134,12 +22136,14 @@ from that same tree supervises it.
 - **The node side and the bootstrap examine the same four files** (review round 3, R5: one list,
   `shimtrust.SHIM_PACKAGE_FILES`, embedded in the bootstrap). The bootstrap requires each of the four package modules
   to be a source file whose `realpath(origin)` is `realpath(<root>/agent_comms/<file>)`: a symlinked file passes it,
-  whatever it points to. All four resolved files are B1 components, and B2 requires them to exist, so every origin
-  the bootstrap accepts has been examined node-side (`test_r1_the_components_are_every_package_file_...` pins the
-  list against what a child loads, and the bootstrap's copy of it). (Review round 2, R3) And the bytes executed are
-  those source files' own: module caching is off before the first package import (B5), so no `__pycache__` entry,
-  wherever it points, is ever loaded; and (R5) no sourceless `.pyc`, extension module or namespace package can stand in
-  for one of the four.
+  whatever it points to. All four resolved files are B1 components, and B2 requires them to exist, so the node side
+  examines, at launch, the same paths the bootstrap then accepts (`test_r1_the_components_are_every_package_file_...`
+  pins the list against what a child loads, and the bootstrap's copy of it). (Review round 2, R3) Module caching is
+  off before the first package import (B5), so no `__pycache__` entry, wherever it points, is loaded; and (R5) no
+  sourceless `.pyc`, extension module or namespace package can stand in for one of the four. (Review round 4, S1)
+  **What this does not establish:** both layers SAMPLE paths and loaders at launch, before the import. A concurrent
+  deploy, or a symlink changed between the lookup and the import, can invalidate that sample. This is a sanity check
+  against accidents, not attestation.
 - **What passes.** An installed runtime outside the checkout passes. So does this checkout's own test set-up: the
   package root is this worktree and the interpreter is `.venv/bin/python` (a symlink to a uv-managed CPython), and every
   shim test launches into a temporary directory. A separate git worktree of the Agent Comms repository is a different
@@ -22195,9 +22199,13 @@ import order").
     real import makes once the package is imported (the package's `__path__` is that list, and `__init__.py` is
     empty), and it does not import the parent: `__init__.py` has not run either. Only when all four pass does
     `from agent_comms.groupshim import entry` run.
-  - **(ii) and (iii) together.** A spec whose origin is the expected `.py` file can only come from the source loader,
-    so the loader clause has no mutation row of its own (its mutant would be equivalent); it is kept as written in
-    the ruling.
+  - **(ii) is not implied by (iii)** (review round 4, S2; round 3's note said otherwise, wrongly). A file with an
+    extension-module suffix (`node_groups.cpython-312-darwin.so`) that is a SYMLINK to the expected `node_groups.py`
+    resolves to the expected file, but the finder picks `ExtensionFileLoader` from the unresolved suffix, because
+    extension suffixes are tried before source. Only the loader clause refuses it. Pinned for `node_groups` and for
+    `groupshim` (`[node_groups:ext-symlink]`, `[groupshim:ext-symlink]` in both R5 tests). Row: "TRUST B5 S2 the loader
+    must be exactly the source loader". Under it the check accepts the layout, the import loads the `.py` as a native
+    extension, and the shim crashes (exit 1, not 8) after package code has run.
   - **Anything else exits `EXIT_ORIGIN` (8) before any package code and any fork:** a module missing; a bare `.pyc`
     (here, or linked into a checkout) standing in for a missing source; an extension module beside or instead of a
     source (the import system prefers extensions to source); a namespace package (a directory, no `__init__.py`);
@@ -22267,10 +22275,11 @@ import order").
 
 ### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
 
-There are 29 rows, named "TRUST ...": 19 on the checks (B1 eleven, B2 eight), 2 on the one call, and 8 on B5 (the
+There are 30 rows, named "TRUST ...": 19 on the checks (B1 eleven, B2 eight), 2 on the one call, and 9 on B5 (the
 source check's refusal, its refused status, the command: append, `-S`, `-I`; since review round 2, R3, the
 bootstrap's cache switch; since review round 3, R5, "every package submodule is required as source" and "the package
-itself is checked, first", replacing "the shim module's own origin is compared", whose anchor went with the check).
+itself is checked, first", replacing "the shim module's own origin is compared", whose anchor went with the check;
+since review round 4, S2, "the loader must be exactly the source loader").
 Review round 1 (R1) removed the first three
 B1 rows, whose anchors are gone, and added nine ("TRUST B1 R1 ...": the holds check, the inside check, and one per
 component: the root, the resolved package directory, the shim source, `__init__.py`, the other two package files,

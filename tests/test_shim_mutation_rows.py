@@ -67,12 +67,12 @@ def test_c3_2b3b_rows_exist():
 def test_the_trust_boundary_rows_exist():
     """(The supervisor's trust boundary) 19 on the checks (B1 eleven: review round 1, R1, replaced the first three
     with nine; B2 eight: review round 3, R5, the eighth), 2 on their one call, 8 on the bootstrap and the launch
-    command (B5; review round 2, R3: no bytecode cache; review round 3, R5: two replace the shim-origin row); each
-    file key runs exactly the one test file that pins them."""
+    command (B5; review round 2, R3: no bytecode cache; review round 3, R5: two replace the shim-origin row; review
+    round 4, S2: the exact-loader clause); each file key runs exactly the one test file that pins them."""
     names = [r[1] for r in TRUST]
-    assert len(names) == len(set(names)) == 29, names
+    assert len(names) == len(set(names)) == 30, names
     assert sorted({r[0] for r in TRUST}) == ["SCT", "SLT", "TR"]
-    assert [len([r for r in TRUST if r[0] == k]) for k in ("TR", "SLT", "SCT")] == [19, 2, 8]
+    assert [len([r for r in TRUST if r[0] == k]) for k in ("TR", "SLT", "SCT")] == [19, 2, 9]
     assert len([n for n in names if n.startswith("TRUST B1 R1 ")]) == 9, names
     for key in ("TR", "SLT", "SCT"):
         assert check.ONLY[key] == ["tests/test_shim_trust.py"] and (ROOT / check.ONLY[key][0]).exists()
