@@ -21984,3 +21984,67 @@ then found R7, judged valid.
   - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, 3 failed: the known tests/test_hosted_spawn.py tests;
   - `tests/test_[i-z]*.py`: 3218 passed, 5 failed: the known `wait.sh` tests;
   - in all, 6423 passed, 10 skipped, the known 8 failed.
+
+### Review round 4: the whole suite in one process
+
+- **The failure:** `test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next_targets_proof_read`
+  failed only when the whole suite ran in one process. Each chunk passed, and so did each group of files followed by
+  the test.
+- **The cause** (the orchestrator's hypothesis, confirmed): descriptor NUMBERS, not leaked state. The test waited for
+  A's exit event with `select.select` on the event pipe's descriptor, inside the first sub-phase, on the loop thread.
+  - `select.select` refuses any descriptor numbered 1024 or more (`ValueError: filedescriptor out of range in
+    select()`); `poll` does not, and the product uses `poll`.
+  - The soft descriptor limit here is 1,048,576, and earlier tests leave descriptors open, so late in a whole-suite
+    run the test's pipes are numbered above 1023.
+  - The lowest free descriptor after each group of files, run alone: `[a-c]` 151, `[d-h]` 199, `[i-r]` plus
+    `s[a-t]` 1186.
+  - The wrapper then raised on the thread, the pass died before the second sub-phase, and B's proof read was never
+    reached.
+- **The evidence:**
+  - holding about 1100 descriptors before the scenario reproduces it alone, every time;
+  - the new on-failure report shows the thread's `ValueError`, the thread dead, and no `prove` call;
+  - in this Python, `select` raised for descriptor 1100 and `poll` returned it.
+- **The fix:**
+  - the test waits with `poll`, and runs with its descriptors numbered both low and above 1024 (the `fds`
+    parameter, which failed first with `select`);
+  - on failure it reports the thread's errors, the `prove` calls and their results, the full observations, both
+    sessions' terminal bookkeeping, the registry, and the first sub-phase's observations;
+  - no other test in this series selects on a pipe end, and the whole facts file passes with every descriptor above
+    1024.
+- **Who leaks descriptors:**
+  - *The product,* measured as a second cycle against the first, after a collection:
+    - a whole supervised life leaves none, and neither does a refused start (both pinned);
+    - a start withdrawn after GO and released by the sweep LEAKED its CLI's stdin and stdout pipe ends. The sweep
+      released the launch but never closed its handle, so the pipes stayed open until garbage collection, or for good
+      while anything held the launch. Fixed: `SessionHost.sweep` closes the handle of every launch it released.
+      Pinned failing first ([8, 10]) and given a row.
+    - A settled LOST launch keeps exactly FOUR open, bounded per launch, because its handle stays attached (HELD): the
+      command pipe's write end, the CLI's stdin and stdout pipe ends (the view's I/O), and the session's transcript.
+      Its event pipe is closed, drained to EOF; the marker, the journal and the logs hold none. Pinned.
+  - *This series' fixtures:* each test left the transcript descriptor of every session it left attached, because
+    the host is dropped and a raw descriptor is never collected. Fixed: `sup` and `rsup` record every `SessionHost`
+    the test builds and close those transcripts in teardown. Each test on `sup`/`hsup` now leaves none.
+  - *Older fixtures, reported, not fixed:*
+    - `make_env`/`session_env` (tests/conftest.py, tests/test_hosted_sessions.py) build a Board with one sqlite
+      connection per thread that touches it, never closed: about 8 `board.db` handles plus `-wal` and `-shm`, roughly
+      6 to 14 descriptors per test that uses them, including this series' `rsup` tests.
+    - The largest file measured: `tests/test_structured_results.py` (added in #106) leaves about 520 over its 84
+      tests; `tests/test_session*.py` about 480.
+- **Row:** "C3-2b-3b round 4 a launch the sweep released has its pipes closed" (HSF).
+
+#### Runs (on 2580dc5's code; without `AGENT_COMMS_MANAGED=1`)
+
+- **The fixed test** (both parameters): 10 of 10 passed. **Its file:** 40 passed.
+- **In one process each:**
+  - `tests/test_[a-c]*.py` with the facts and launch files: 2075 passed;
+  - `tests/test_[d-h]*.py` with the facts and launch files: 1312 passed, 10 skipped, the known 3
+    tests/test_hosted_spawn.py failures;
+  - `tests/test_[i-r]*.py` and `tests/test_s[a-t]*.py` (every file before the facts file in the alphabet, which by
+    then leave descriptors past 1024) with the facts and launch files: 2900 passed, the known 5 `wait.sh` failures.
+- **The three serial chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed;
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, the known 3 failed;
+  - `tests/test_[i-z]*.py`: 3224 passed, the known 5 failed;
+  - in all, 6429 passed, 10 skipped, the known 8 failed.
+- **Not run here:** the whole suite in one process. It takes longer than the 10-minute limit on a foreground
+  command.
