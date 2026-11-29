@@ -3577,6 +3577,9 @@ class SessionHost:
     LOST_DETAIL = ("the supervisor of the session's process was lost (its exit could not be proved): the turn is "
                    "failed, and its checkout is held for a person to check")
     REFUSED_DETAIL = "the agent's process never started"
+    # (C3-2b-4a, L3) why a LOST session is ended (the hub's `error`; every message it had not settled fails with it)
+    LOST_ENDED = ("the supervisor of the session's process was lost: the session is ended, and its checkout is held "
+                  "for a person to check (nothing was released)")
 
     def apply_observation(self, s: Session, obs: Observation, rel: str | None, now: float) -> bool:
         """(C3-2b-3b, C; review round 1, R1 to R3; under the runner lock, for the matching incarnation only) The three
@@ -3637,7 +3640,20 @@ class SessionHost:
             return False
         if not s.sup_settled:
             self._settle(s, now)
+        if s.sup_seen == "lost" and s.sup_settled and not s.ended:
+            self._end_held(s, self.LOST_ENDED, now)
         return False
+
+    def _end_held(self, s: Session, detail: str, now: float) -> None:
+        """(C3-2b-4a, L3; under the runner lock) A supervised session whose launch can never be released here (LOST, or
+        its proof never came: L4) is ENDED through main's terminal path (`_end`): the turn it still had is failed, what
+        it had queued is reported undelivered with the `ended` event (the hub fails every message it had not settled,
+        once, with this reason), and further messages are refused as for any ended session. Its checkout stays HELD:
+        the registry entry and the journal record are left as they are (HELD is undone only by a proof), nothing
+        respawns (an ended session never starts a process), and the launch stays on the session (`s.launch`, its view
+        `s.child`), which is kept while its process is attached (`forget` refuses it): where a later proof or restart
+        path (C3-3) finds its handle."""
+        self._end(s, detail, now, self._outbox)
 
     @staticmethod
     def _terminal(v: SupervisedView) -> str | None:

@@ -1462,6 +1462,47 @@ def test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session(rsup, monk
         hold.write_text("")
 
 
+def test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held(rsup, tmp_path):
+    """L3, through the hub's own handling: a supervised session's turn runs and a second message waits behind it; the
+    shim is killed through its handle (LOST). The session is ENDED with a stated reason through the existing terminal
+    report: the hub shows it ended with that reason (the checkout held); the turn in flight failed once (the loss), the
+    queued message failed once (the session's end), a further message is refused as for any ended session. The
+    checkout stays HELD (registry entry and journal record untouched), nothing respawns, and the launch's handle stays
+    findable on the ended session (`host.sessions[sid].launch`) for a later proof or restart path."""
+    from agent_comms import hosted
+    from test_hosted_sessions import start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "two"})
+        assert r.status_code == 200, r.text
+        s = host.sessions[sid]
+        assert wait_for(lambda: (runner.pass_once(), [m["n"] for m in runner.queue.get(sid, [])] == [2])[1]), \
+            "m2 waits at the node (handed over only once the session is idle)"
+        la = s.launch
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None)
+        assert wait_for(lambda: (runner.pass_once(), s.ended)[1]), "the LOST session is ended"
+        for _ in range(2):
+            runner.pass_once()
+        rec = hosted._session(senv.board.conn, sid)
+        assert rec["state"] == "ended" and "held" in rec["error"], rec
+        msgs = {m["n"]: m for m in hosted._messages(senv.board.conn, sid)}
+        assert msgs[1]["state"] == "failed" and msgs[1]["detail"] == SessionHost.LOST_DETAIL[:300], msgs[1]
+        assert msgs[2]["state"] == "failed" and msgs[2]["detail"].startswith("session ended:"), msgs[2]
+        again = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "three"})
+        assert again.status_code != 200, again.text
+        assert host.groups.state(la.token) == HELD and la.launch_id in rsup.ids(), "the checkout held, the record kept"
+        assert host.sessions[sid].launch is la and la.lifecycle != shimlaunch.Launch.RELEASED
+        assert s.attempt is None, "no respawn"
+    finally:
+        hold.write_text("")
+
+
 def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
         sup, tmp_path, monkeypatch):
     """R8.2: the watchdog's boundary (`steer_deadlines`) meets a supervised session FIRST in the dict whose route
@@ -1537,8 +1578,9 @@ def test_n5_nothing_under_agent_comms_reaches_a_popen_through_the_view():
 def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(world, monkeypatch):
     """N6: once a LOST is applied and its bookkeeping complete (the shim killed through its handle after the turn's
     native result), the launch's proof is never waited for: it is no longer a proof target, so its marker is not read
-    again on every pass; and it does not keep the node on its short cadence, also with a message waiting in its inbox
-    (it waits, as behind any held checkout). HELD stays."""
+    again on every pass; and it does not keep the node on its short cadence. HELD stays. (C3-2b-4a, L3) The session is
+    ENDED (a further message is refused as for any ended session), and an ended session whose launch stays attached
+    keeps the node on its short cadence no more than before."""
     w = world
     w.send("one")
     la = attached(w)
@@ -1550,14 +1592,16 @@ def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(wo
     monkeypatch.setattr(shimchild, "read_marker",
                         lambda path, *a, **k: (reads.append(path) if path == la.handle.marker else None,
                                                real(path, *a, **k))[1])
-    w.send("two")
+    assert w.s.ended
+    with pytest.raises(ValueError):
+        w.send("two")
     for _ in range(4):
         w.step()
     assert reads == [], f"its marker read again on {len(reads)} passes"
     assert [t for t in w.host.proof_targets() if t[2] is la] == []
     w.runner.pending.clear()                # (no hub here: what a hub would have taken)
     assert not w.runner.active(), "a LOST launch does not keep the node on its short cadence"
-    assert [m.id for m in w.s.inbox] == ["2"] and w.host.groups.state(la.token) == HELD and w.s.launch is la
+    assert w.host.groups.state(la.token) == HELD and w.s.launch is la
 
 
 def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, tmp_path):
@@ -1611,7 +1655,11 @@ def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, 
         got = ends()
         assert len(got) == 1 and got[0]["message"] == 1 and not got[0]["ok"], got
         assert got[0]["detail"] == SessionHost.LOST_DETAIL[:300], got
-        assert [m.id for m in s.inbox] == ["2"], "the later message waits, not failed"
+        # (C3-2b-4a, L3) the LOST session is then ended: the later message is not failed as a handshake's, it is
+        # answered once by the session's end (the hub fails every message it had not settled with the reason)
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert s.ended and not s.inbox and len(ended) == 1, ended
+        assert ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
         assert host.groups.state(la.token) == HELD and s.launch is la, "held, attached"
         assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in sup.ids(), "nothing released"
     finally:
@@ -1693,6 +1741,9 @@ def test_l1_a_handshake_failure_settles_only_its_starting_message(sup, tmp_path,
         for _ in range(3):
             runner._launch_phase()
         assert len(ends(1)) == 1 and ends(2) == [] and host.groups.state(la.token) == HELD
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert s.ended and not s.inbox and len(ended) == 1, "m2 answered by the session's end, once"
+        assert ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
 
 
 @pytest.mark.parametrize("how", ["fresh", "staged"])
