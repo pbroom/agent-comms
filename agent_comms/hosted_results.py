@@ -482,7 +482,8 @@ EXHAUSTED = ("the hub failed to make the turn that would carry it {count} times 
 
 
 def _failures(conn, pid: str) -> dict | None:
-    f = (_get(conn, OUTBOX_PREFIX + pid) or {}).get("failures")
+    box = _get(conn, OUTBOX_PREFIX + pid)       # (finding 2) any stored value: one that is not an object has none
+    f = box.get("failures") if isinstance(box, dict) else None
     return f if isinstance(f, dict) and type(f.get("count")) is int and f["count"] > 0 else None
 
 
@@ -534,21 +535,21 @@ def deliver(board: Board, c, node: str, now: float) -> None:
         _complain("hosted sessions: could not deliver a child session's results")
         return
     for pid in pids:
-        if _cooling(c, pid, now):
-            continue
+        # (Review round 1, finding 2) everything about this parent, its backoff's lookups included, inside its own
+        # savepoint and handler: no parent-local exception reaches the listing's transaction
         c.execute("SAVEPOINT hosted_results_parent")
         try:
-            r = _get(c, hosted.SESSION_PREFIX + pid)
-            made = _deliver(c, r, now) if _free(r, node, board) else None
+            if not _cooling(c, pid, now):
+                r = _get(c, hosted.SESSION_PREFIX + pid)
+                made = _deliver(c, r, now) if _free(r, node, board) else None
+                if made is not None and _failures(c, pid) is not None:
+                    _recovered(c, pid, now)
             c.execute("RELEASE hosted_results_parent")
         except Exception as e:
             c.execute("ROLLBACK TO hosted_results_parent")
             c.execute("RELEASE hosted_results_parent")
             _complain("hosted sessions: could not deliver a child session's results", pid)
             _failed(c, pid, type(e).__name__, now)
-            continue
-        if made is not None and _failures(c, pid) is not None:
-            _recovered(c, pid, now)
 
 
 def _failed(c, pid: str, kind: str, now: float) -> None:
@@ -596,19 +597,12 @@ def _keep_undelivered(c, pid: str, why: str, now: float) -> None:
 
 
 def _recovered(c, pid: str, now: float) -> None:
-    """(D3) The parent's turn was made after earlier failures: its count starts again. Never raises (the turn stands
-    either way)."""
-    c.execute("SAVEPOINT hosted_results_recovered")
-    try:
-        box = _get(c, OUTBOX_PREFIX + pid)
-        if isinstance(box, dict):
-            box.pop("failures", None)
-            _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
-        c.execute("RELEASE hosted_results_recovered")
-    except Exception:
-        c.execute("ROLLBACK TO hosted_results_recovered")
-        c.execute("RELEASE hosted_results_recovered")
-        _complain("hosted sessions: could not clear a parent's failed deliveries", pid)
+    """(D3) The parent's turn was made after earlier failures: its count starts again. Inside the parent's own
+    savepoint (finding 2): if this raises, the parent's turn is undone with it and counted as a failure, never
+    another parent's."""
+    box = _box(c, pid)
+    box.pop("failures", None)
+    _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
 
 
 def _deliver(c, r: dict, now: float) -> dict | None:
