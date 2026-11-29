@@ -756,10 +756,13 @@ class Session:
     # QUEUED or CLOSED). Delivery is apart from the node's stop-intent clock (`stopping_since`). Per launch
     sup_commands: Any = None
     sup_cmd: str | None = None
-    # (C3-2b-4b-1) its stdin write failed (the ordinary route's reason): its stop is committed at once, and the turn
-    # is failed with this reason by the settlement, unless the launch was REFUSED (L5: the turn never reached a
-    # process, and is put back). Per launch
-    sup_pipe_broken: str | None = None
+    # (C3-2b-4b-1) the reason a turn still unsettled when its exit is settled is failed with, given by a stop's route
+    # that did not fail it itself (a broken stdin write; a self-stop whose fence met a busy registry), unless the
+    # launch was REFUSED (L5: the turn never reached a process, and is put back). Per launch
+    sup_stop_reason: str | None = None
+    # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
+    # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
+    sup_stop_wanted: bool = False
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -1850,6 +1853,8 @@ class SessionHost:
             if s.stopping_since is not None:
                 self._kill_if_due(s, now)
             return None
+        if s.child is not None and s.sup_stop_wanted and s.stopping_since is None:
+            self._kill_if_due(s, now)       # (C3-2b-4b-1, review, findings 2 and 3: a kept stop, asked again)
         if s.child is not None:
             self._read(s, now, out)
             self._reap(s, now, out)
@@ -2602,22 +2607,23 @@ class SessionHost:
         stays, in `steered`, so the same steer is never taken again; a replacement process starts with no slot."""
         s.steer = None      # (one process at a time: any slot held now was taken for the one let go of)
 
-    def _sup_stop(self, s: Session, now: float, wait: bool = True) -> bool:
+    def _sup_stop(self, s: Session, now: float) -> bool:
         """(Ownership C3-2b-4b-1, S2 to S4; under the runner lock) The stop of a supervised CLI that still runs, by
         command only. COMMITTED (True) in one step: the checkout FENCED (STOPPING), the stop-intent clock set
         (`stopping_since`: from it, nothing more is written to the session, as main's `_steps` writes nothing to a
-        stopping process) and the view's stdin cut off; then TERM is asked for (`_sup_deliver`). `wait`: the fence
-        as main's `_stop` makes it (`Groups.stopping`, on the loop); False (the deadline watchdog's path) only TRIES
-        the registry (`try_stopping`), which can be held across an ordinary spawn: BUSY commits NOTHING (no clock, no
-        settlement, no command; False), but its stdin is cut off at once, and the stop is asked again by its caller's
-        next pass. Already stopping: True, nothing changed. No pid, no group id, no `may_signal`, no veto (S4)."""
+        stopping process) and the view's stdin cut off; then TERM is asked for (`_sup_deliver`). (Review, findings 2
+        and 3) The fence only TRIES the registry (`try_stopping`), on the loop's path as on the watchdog's: it can be
+        held across an ordinary spawn, and the runner lock is held here. BUSY commits NOTHING (no clock, no
+        settlement, no command; False): its stdin is cut off at once and the stop request is KEPT (`sup_stop_wanted`),
+        retried by `_kill_if_due` on every pass of the loop and of the deadline watchdog, whatever the hub's contact.
+        Already stopping: True, nothing changed. No pid, no group id, no `may_signal`, no veto (S4)."""
         if s.stopping_since is not None:
             return True
-        if wait:
-            self.groups.stopping(s.group_token)
-        elif self.groups.try_stopping(s.group_token) == node_groups.Groups.BUSY:
+        if self.groups.try_stopping(s.group_token) == node_groups.Groups.BUSY:
             s.child.cut_writes()        # (nothing committed; nothing more reaches the CLI meanwhile)
+            s.sup_stop_wanted = True
             return False
+        s.sup_stop_wanted = False
         s.stopping_since = now
         s.child.cut_writes()
         s.sup_cmd = "TERM"
@@ -3567,7 +3573,7 @@ class SessionHost:
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
-        s.sup_pipe_broken = None
+        s.sup_stop_reason, s.sup_stop_wanted = None, False
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -4022,16 +4028,16 @@ class SessionHost:
             if not s.sup_read:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
                 s.sup_read = True
-            if s.sup_pipe_broken is not None and (s.in_flight is not None or s.writing is not None or s.inbox):
+            if s.sup_stop_reason is not None and (s.in_flight is not None or s.writing is not None or s.inbox):
                 # (C3-2b-4b-1) its stdin write failed and its stop was committed then: the turn fails now with that
                 # route's reason, as the ordinary route fails it (the message that made it start, during its handshake;
                 # else the turn), once; a native end read just above stands
                 s.outbuf.clear()
                 if (s.provider.waits_for_ready and not s.ready) or s.checking:
                     if not s.sup_start_failed and s.inbox:
-                        self._fail_start(s, s.sup_pipe_broken, out)
+                        self._fail_start(s, s.sup_stop_reason, out)
                 elif s.in_flight is not None or s.writing is not None:
-                    self._fail(s, s.sup_pipe_broken, out)
+                    self._fail(s, s.sup_stop_reason, out)
             if s.sup_seen == "lost":
                 if s.in_flight is not None or s.writing is not None:
                     s.outbuf.clear()
@@ -4106,7 +4112,7 @@ class SessionHost:
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
-            s.sup_commands, s.sup_cmd, s.sup_pipe_broken = None, None, None
+            s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
@@ -4239,10 +4245,10 @@ class SessionHost:
             if self._supervised(s):
                 # (C3-2b-4b-1) a supervised CLI that no longer reads: its stop is COMMITTED now, as the ordinary route
                 # stops its process (fence, stdin cut off, TERM), but the turn's failure is the settlement's, once its
-                # end is applied: with this route's reason for an exit or a loss (`sup_pipe_broken`), while a launch
+                # end is applied: with this route's reason for an exit or a loss (`sup_stop_reason`), while a launch
                 # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
                 # and retried (L5), never failed here
-                s.sup_pipe_broken = detail
+                s.sup_stop_reason = detail
                 self._sup_stop(s, now)
                 return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):
@@ -4315,6 +4321,10 @@ class SessionHost:
             # (C3-2b-4b-1, S1, S3, S4) never `may_signal`, a veto or a number: a command still owed is asked again, and
             # once the grace after the node's stop intent is over, KILL is owed (taking over a TERM still pending: the
             # shim attempts TERM first if it has not, and sends no KILL before its OWN first TERM attempt + the grace)
+            if (s.child is not None and s.sup_stop_wanted and s.stopping_since is None
+                    and s.child.shim_status is None):
+                self._sup_stop(s, now)      # (review, findings 2 and 3: a stop kept on a busy registry, retried)
+                return False
             # (Review, finding 1) gated on the SHIM's terminal status, never on the CLI's exit: a leader that exited
             # on TERM can leave a member of its group that ignores it, and the shim runs on until that group is gone
             if s.child is None or s.stopping_since is None or s.killed or s.child.shim_status is not None:
@@ -4372,8 +4382,13 @@ class SessionHost:
                         # only tried: BUSY commits nothing (its turn stays unsettled), and this self-stop, made on
                         # every watchdog pass and every loop pass past the deadline, asks again
                         try:
-                            if not s.child.over and self._sup_stop(s, now, wait=not own):
-                                self._fail(s, detail[:300], out)
+                            if not s.child.over:
+                                if self._sup_stop(s, now):
+                                    self._fail(s, detail[:300], out)
+                                else:
+                                    # (review, finding 3) BUSY: the kept stop is retried whatever the hub's contact,
+                                    # and its turn, still unsettled when its exit is settled, fails with this reason
+                                    s.sup_stop_reason = s.sup_stop_reason or detail[:300]
                         except Exception:
                             log.exception("session %s: could not stop its turn", s.session_id)
                         continue

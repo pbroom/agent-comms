@@ -3394,3 +3394,99 @@ def test_rv4_a_close_then_a_closed_channel_with_the_shim_running_is_promoted_hel
     finally:
         w.hold.write_text("")
         w.la.handle.close_commands()
+
+
+def test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibling_is_killed_on_time(
+        sup, tmp_path, monkeypatch):
+    """Review, finding 2 (the loop first): an ORDINARY start holds the registry across its spawn, and the LOOP cancels
+    the supervised session's live turn under the runner lock. The supervised stop only TRIES the registry: BUSY, so
+    nothing is committed (no intent clock, no command), its stdin is cut off, the stop request is kept, and the
+    runner lock is let go at once. The deadline watchdog meanwhile sends an ordinary sibling its due KILL in under a
+    second. Once the spawn returns, the watchdog's next pass commits the kept stop: TERM queued, the CLI stopped, the
+    launch released; the turn settled once, with the cancel's reason."""
+    reads = BlockedReads(monkeypatch)
+    w = _proof_pending_world(sup, tmp_path)
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    try:
+        w.child.exits_on_terminate = False
+        with w.runner.lock:                 # (the sibling's stop first: main's `_stop` waits for the registry)
+            w.host._stop(w.host.sessions[w.other], w.runner.clock())
+        stopped = w.host.sessions[w.other].stopping_since
+        spawner.start()
+        assert spawning.wait(WAIT), "an ordinary spawn holds the registry"
+        done = threading.Event()
+
+        def loop_cancel():
+            with w.runner.lock:
+                w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+            done.set()
+        loop = threading.Thread(target=loop_cancel, daemon=True)
+        loop.start()
+        assert done.wait(1.0), "the loop's stop never waited for the registry"
+        assert w.a.stopping_since is None and w.a.sup_cmd is None and w.a.child.cut, "BUSY: nothing committed"
+        assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        w.runner.enforce_deadlines()
+        assert w.child.killed == 1 and time.monotonic() - began < 1.0, "the sibling's KILL on time"
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.a.stopping_since is not None and w.a.sup_cmd is None, "the kept stop committed, TERM queued"
+        assert wait_for(lambda: w.la.handle.shim_poll() is not None), "stopped through its supervisor"
+        reads.gate.set()
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "released on its proof"
+        assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["detail"] == "cancelled by the test"
+    finally:
+        gate.set()
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
+    """Review, finding 3: the watchdog's self-stop meets a registry held by an ordinary spawn: BUSY, nothing
+    committed, stdin cut off. Hub contact then RETURNS (the self-stop is not asked again). The kept stop request is
+    retried all the same, by the watchdog's next pass (`kill_due`), independently of hub contact: committed, TERM
+    queued, the CLI stopped and released on its proof; its turn failed once, with the self-stop's reason (never left
+    attached with writes silently answering zero)."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "its turn runs"
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    real_silent = w.runner._silent
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        w.runner._silent = lambda now=None: True
+        detail = w.runner._self_stop_detail()[:300]
+        w.runner.enforce_deadlines()
+        assert w.s.in_flight is not None and w.s.stopping_since is None and w.s.child.cut, "BUSY: nothing committed"
+        w.runner._silent = lambda now=None: False       # (hub contact is back: no further self-stop)
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.s.stopping_since is not None and w.s.sup_cmd is None, "the kept stop committed, TERM queued"
+        assert w.until(lambda: w.s.launch is None), "stopped and released on its proof"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == detail, ends
+    finally:
+        w.runner._silent = real_silent
+        gate.set()
+        hold.write_text("")
