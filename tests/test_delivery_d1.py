@@ -349,7 +349,27 @@ def test_a_report_whose_transaction_fails_commits_no_receipt_and_its_repeat_is_a
     assert len(rows(denv, hosted_results.RESULT_PREFIX)) == 1
 
 
-@pytest.mark.parametrize("bad", ["not-a-uuid", RID.upper(), RID.replace("-", ""), "{" + RID + "}", 7])
+def test_a_receipt_that_cannot_be_written_takes_the_reports_effects_back_with_it(denv, monkeypatch):
+    """(R2) The receipt and the effects are one transaction: when writing the receipt fails, nothing of the report is
+    committed (no result, no settled message, no status), and the same request later is applied once."""
+    root, kid = a_child(denv)
+    body = dict(events=[{"kind": "turn_ended", "message": 1, "ok": True, "text": "k1", "answered": True}],
+                state="idle", pid=200, seq=21, report_id=RID)
+    before = state_rows(denv)
+
+    def broken(*a, **kw):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(hosted, "_commit_receipt", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        hosted.report(denv.board, denv.p["laptop"], kid, **body)
+    assert state_rows(denv) == before
+    monkeypatch.undo()
+    assert ok(post(denv, kid, **body))["outcome"] == "applied"
+    assert len(rows(denv, hosted_results.RESULT_PREFIX)) == 1
+
+
+@pytest.mark.parametrize("bad",["not-a-uuid", RID.upper(), RID.replace("-", ""), "{" + RID + "}", 7])
 def test_a_report_id_must_be_a_canonical_uuid(denv, bad):
     sid = opened(denv)
     before = state_rows(denv)
@@ -416,6 +436,21 @@ def test_a_pruned_session_takes_its_receipts_even_inside_the_retention(denv, mon
     with db.write_tx(denv.board.conn) as c:
         hosted._prune(c, denv.board.now())
     assert set(receipts(denv)) == {hosted._report_key("laptop", root, RID)}
+
+
+def test_every_d1_mutation_row_names_text_that_is_there_exactly_once():
+    """scripts/mutation_rows_delivery.py: each row's text is in its file once (else the script calls it STALE), and
+    the script loads the module in its main()."""
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("mutation_rows_delivery", root / "scripts" / "mutation_rows_delivery.py")
+    rows = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rows)
+    assert len({name for _, name, _, _ in rows.ROWS}) == len(rows.ROWS)
+    for key, name, old, new in rows.ROWS:
+        assert old != new and (root / rows.FILES[key]).read_text().count(old) == 1, name
+    assert "import mutation_rows_delivery" in (root / "scripts" / "steering-mutation-check.py").read_text()
 
 
 # ------------------------------------------------------------ the lost response and the crash, on a real server

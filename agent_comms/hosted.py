@@ -108,7 +108,6 @@ NODE_REPORT_FEATURES = ("answered", "restart", "report_id", "held", "steer")  # 
 REPORT_PREFIX = "host.report."     # <session id>.<key of (node, report id)>: one report's receipt
 REPORT_RECEIPT_SECONDS = 7 * 86400  # how long a receipt is kept: well past the node's 24 hours of retries
 REPORT_RECEIPTS_MAX = 10_000       # receipts kept per session at most; the oldest goes first past it
-REPORT_OUTCOMES = ("applied", "stale", "replayed")
 HUMAN_WAIT_MAX = 30                # ... and one of the human's CLI
 WAIT_POLL_SECONDS = 0.25           # how often a waiting call re-reads the database
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -1695,7 +1694,7 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                     raise ReportConflict(f"report {report_id} was already taken on session {r['session_id']} with a "
                                          "different payload: a changed report needs a new report id")
                 return _replayed(report_id, receipt)    # (R3) nothing applied, nothing written
-        removed =(any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
+        removed = (any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
                    and r.get("worktree_removed_at") is None)
         if r["state"] == "ended" and held is not None:
             from .core import Conflict
