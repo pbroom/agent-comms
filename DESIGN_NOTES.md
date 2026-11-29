@@ -22373,3 +22373,57 @@ proof read hung. At the deadline, m1 is failed once with PROOF_EXPIRED (`_fail_s
   - the expiry's settlement guard: unchanged;
   - two new nets with no row: `proof_deadlines`' `sup_expired` skip (doubled by `not s.ended`), and `active()`'s expiry
     clause (no runner state in the tests isolates it: their report queue is never drained).
+
+#### The reader is a lifecycle thread (found by the in-parallel run after the round-1 checkpoint)
+
+tests/test_hostlog.py requires every thread the host-side modules start to be on its reviewed list (`THREADS`) and to
+run its body inside `hostlog.enqueue_only()`, so that it only enqueues log records and never waits for the writer. The
+reader's body, `ProofReaders._proof_reader` (renamed from `_read`, because that test finds bodies by function name and
+shimjournal has a `_read`), now runs inside `hostlog.enqueue_only()`. That call only adds the thread's ident to a set
+and takes no host lock. The reader is on the reviewed list as `f'proof-reader-{key[2]}'`, and R2's pin (3) expects
+that call in the reader's body.
+
+### Review round 2 (Sol on 1e662f3: R1's reservation fix, R3, the reader's reach, the evidence paths and the lane confirmed; R4 blocker, R5 should)
+
+**Confirmed as built.**
+- R1's `Groups.hold` and R3's per-target close.
+- The reader reaches only its snapshot and the completion queue; the loop owns the dictionaries and the handle.
+- The application checks incarnation and launch, and the release retires each launch once.
+- The attached and sweep paths pass evidence explicitly and make no synchronous marker read.
+- The retired 3b row is redundant with the snapshot's terminal-status guard.
+- **The lane is `watched_steer`.** It reaches the report queue before the reconciliation, under the same runner lock.
+  The turn's failure comes before `ended`, earlier steer events keep their order, and the reconciliation sees the
+  queued outcome before it can make up a LOST. Acknowledgement and retry use the existing sender.
+
+#### R4: a reader whose thread could not start gives its slot back
+
+- **The flaw.** `ProofReaders.take` recorded the launch in `outstanding` before `Thread.start`. If the start raised
+  (the threads ran out for a while), no reader existed to post a completion, so that launch could never be read again.
+  Four such failures would disable proof reads for every launch until the node restarted.
+- **The fix.** The thread is built, the launch recorded, then the thread started. If the start raises, the entry is
+  removed and the exception re-raised: the caller (`prove`, or the sweep) logs a retry for the next pass. The launch
+  keeps aging toward its deadline meanwhile. `started` counts only threads that did start.
+- **Pins:**
+  - `test_rr2_r4_a_reader_that_could_not_start_is_retried_for_the_same_launch`: the start fails once; a later pass
+    starts a reader for the SAME launch, and its proof is read and it is released;
+  - `test_rr2_r4_four_failed_starts_do_not_disable_reads_for_another_launch`: four starts fail in a row (as many as
+    `PROOF_READERS_MAX`), for four other launches; none keeps a slot, and another launch is still read and released.
+- **Row:** "C3-2b-4a r2 R4 a reader that could not start gives its slot back". Its mutant drops the rollback, and the
+  first pin fails with "no slot kept for a reader that never started".
+
+#### R5: the expiry reports the checkout it actually left
+
+- **The flaw.** When the release won the race, `Groups.hold` correctly installed nothing, but the session's reason
+  still said its checkout "is held for a person to check".
+- **The fix.** `_expire_proof` uses `hold`'s answer.
+  - A reservation was promoted: `PROOF_EXPIRED`, unchanged ("… its checkout is held for a person to check").
+  - There was none: the new `PROOF_EXPIRED_RELEASED` ("the session reached its proof deadline as the end of its
+    process was being proved: the session is ended, and its checkout was released").
+  - The log line follows the same split. The failure of an unsettled turn keeps `PROOF_EXPIRED`: that branch is
+    reached only with something held, since a release is made only after the turn is settled.
+- **Pins:** the release-first pin asserts the released reason (it says "released" and not "held"); the expiry-first
+  pin asserts the held reason.
+- **Row:** "C3-2b-4a r2 R5 the expiry reports the checkout it actually left". Its mutant always gives `PROOF_EXPIRED`,
+  and the release-first pin fails on the `ended` detail.
+- **Re-anchored with it,** and re-applied by hand: "C3-2b-4a L4 an expired launch is HELD", "C3-2b-4a L4 an expired
+  session is ended", "C3-2b-4a r1 R1(a) the expiry never installs a reservation". All were killed.
