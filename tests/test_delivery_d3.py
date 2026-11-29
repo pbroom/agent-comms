@@ -224,9 +224,11 @@ def test_the_backoff_doubles_to_its_cap_survives_a_restart_and_ends_in_results_k
     [x] = results(env, a)
     assert x["state"] == "undelivered" and x["text"] == "for a"
     assert x["why"] == hosted_results.EXHAUSTED.format(count=hosted_results.FAILURES_MAX, kind="RuntimeError")
-    f = failures(env, a)
-    assert (f["count"], f["exhausted_at"], f["next_at"]) == (hosted_results.FAILURES_MAX, env.clock.t, None)
-    assert not hosted_results.due(env.board, env.board.conn, "laptop")
+    # (round 4) the terminal state is the boundary, stopping that result only; the retry count starts afresh
+    s = hosted._get(env.board.conn, hosted_results.OUTBOX_PREFIX + a)["stopped"]
+    assert (s["results"], s["count"], s["kind"], s["at"]) == ([1], hosted_results.FAILURES_MAX, "RuntimeError",
+                                                             env.clock.t)
+    assert failures(env, a) is None and not hosted_results.due(env.board, env.board.conn, "laptop")
     shown = ok(env.human.get(f"/api/hosted-sessions/{a}"))["results"]
     assert shown[0]["state"] == "undelivered" and shown[0]["why"] == x["why"] and shown[0]["text"] == "for a"
     assert sum(waits) < 3600, "about 37 minutes from the first failure to the last"
@@ -245,13 +247,15 @@ def test_success_after_a_failure_clears_the_count(env, monkeypatch):
     assert failures(env, a) is None and "failures" not in hosted._get(env.board.conn, hosted_results.OUTBOX_PREFIX + a)
 
 
-def exhaust(env, a) -> None:
-    """Listings, each at A's next try, until A's tenth failure."""
-    for _ in range(hosted_results.FAILURES_MAX):
+def exhaust(env, a) -> int:
+    """Listings, each at A's next try, until A's tenth failure (its pending results stopped, its count cleared).
+    Returns the listings it took."""
+    before = hosted_results.stopped(env.board.conn, a)
+    for k in range(1, hosted_results.FAILURES_MAX + 1):
         listing(env)
         f = failures(env, a)
-        if f.get("exhausted_at") is not None:
-            return
+        if f is None and hosted_results.stopped(env.board.conn, a) - before:
+            return k
         env.clock.t = f["next_at"]
     raise AssertionError("not exhausted")
 
@@ -265,7 +269,7 @@ def test_a_new_result_after_exhaustion_starts_the_count_again_and_is_delivered(e
     monkeypatch.undo()
     env.node.hello()                                # (37 minutes on: the node says it is there again)
     result(env, a, "two")
-    assert failures(env, a) is None, "a new result clears the exhausted state"
+    assert failures(env, a) is None, "a fresh cycle"
     out = listing(env)
     assert_delivered_some(env, a, out, ["two"])
 
@@ -290,12 +294,8 @@ def test_a_new_result_during_the_cooldown_keeps_the_backoff_and_the_first_result
     assert before["count"] == 1
     result(env, a, "two")
     assert failures(env, a) == before, "the new result kept the backoff"
-    tried = 1
-    while failures(env, a).get("exhausted_at") is None:
-        env.clock.t = failures(env, a)["next_at"]
-        listing(env)
-        tried += 1
-    assert tried == hosted_results.FAILURES_MAX
+    env.clock.t = before["next_at"]
+    assert 1 + exhaust(env, a) == hosted_results.FAILURES_MAX
     assert [x["state"] for x in results(env, a)] == ["undelivered", "undelivered"]
 
 
@@ -359,8 +359,8 @@ def test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_wi
         return real(c, key, value, by, now)
     monkeypatch.setattr(hosted_results, "_put", put)
     exhaust(env, a)
-    f = failures(env, a)
-    assert f["count"] == hosted_results.FAILURES_MAX and f["next_at"] is None
+    assert failures(env, a) is None and hosted_results.stopped(env.board.conn, a) == {1}
+    f = None
     attempts = []
     real_deliver = hosted_results._deliver
     monkeypatch.setattr(hosted_results, "_deliver", lambda c, r, now: (attempts.append(r["session_id"]),
@@ -442,10 +442,10 @@ def test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_re
 
 
 def test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_marked_repeat(env, monkeypatch):
-    """(Round 3, the neighbouring fault) Result 1 is in A's carrier, unconfirmed; result 2 waits; A's eligibility
-    check fails until exhaustion (stopped: result 2 only). The carrier then settles without confirmation: result 1
-    goes back to pending and, with the next result's fresh cycle, is sent once more, marked as a possible repeat;
-    result 2 never goes again."""
+    """(Rounds 3 and 4) Result 1 is in A's carrier, unconfirmed; result 2 waits; A's eligibility check fails until
+    exhaustion (stopped: result 2 only). The carrier then settles without confirmation: result 1 goes back to pending
+    and is sent once more, on its own, marked as a possible repeat (exhaustion stopped result 2, not the parent: no
+    other result is needed); result 2 never goes again."""
     a = parent(env, PROJECT)
     result(env, a, "one")
     out = listing(env)
@@ -461,11 +461,11 @@ def test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_m
     # (result 2, exhausted, was kept undelivered: its row could be written)
     assert [(x["n"], x["state"], x["attempts"]) for x in results(env, a)] == [(1, "pending", [m1["n"]]),
                                                                               (2, "undelivered", [])]
-    result(env, a, "three")
+    assert hosted_results.due(env.board, env.board.conn, "laptop"), "the repeat is due on its own"
     out = listing(env)
     [m2] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
-    assert m2["text"].count("This may repeat result 1") == 1 and "three" in m2["text"] and "\ntwo\n" not in m2["text"]
-    assert [x["state"] for x in results(env, a)] == ["queued", "undelivered", "queued"]
+    assert m2["text"].count("This may repeat result 1") == 1 and "\ntwo\n" not in m2["text"]
+    assert [x["state"] for x in results(env, a)] == ["queued", "undelivered"]
 
 
 def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):

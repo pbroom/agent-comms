@@ -203,11 +203,6 @@ def _add(c, child: dict, fields: dict, now: float, kept: bool = False) -> dict |
         # (D3, round 3) a result whose delivery stopped holds no place: it never goes again
         res |= _undelivered(f"{MAX_WAITING} results were already waiting for the parent session", now)
     box["next"] = k + 1
-    if isinstance(box.get("failures"), dict) and box["failures"].get("exhausted_at") is not None \
-            and res["state"] == "pending":
-        # (D3) delivery to this parent stopped after FAILURES_MAX failures; a new result is a new reason to try: the
-        # count starts again (a backoff still running is kept as it is, finding 1)
-        box.pop("failures")
     _put(c, _key(pid, k), res, HUB, now)
     _trim(c, box, held, now)
     _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
@@ -530,11 +525,11 @@ def _deliverable(conn, pid: str) -> bool:
 
 
 def _cooling(conn, pid: str, now: float) -> bool:
-    """(D3) The parent's last delivery failed and its next try is not due yet, or its delivery stopped after
-    FAILURES_MAX failures (until a new result for it arrives, `_add`): it is passed over, never polled hot."""
+    """(D3) The parent's last delivery failed and its next try is not due yet: it is passed over, never polled hot.
+    (Review round 4, finding 1) Exhaustion suppresses no parent: it stops the results then pending, one by one
+    (`_stopped`), and any other result (a new one, or one an unconfirmed carrier gives back) goes on its own."""
     f = _retry(_get(conn, OUTBOX_PREFIX + pid))
-    return f is not None and (f.get("exhausted_at") is not None
-                              or (isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]))
+    return f is not None and isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]
 
 
 def due(board: Board, conn, node: str) -> bool:
@@ -600,18 +595,18 @@ def _failed(c, pid: str, kind: str, now: float) -> None:
     next try waits RETRY_BASE_SECONDS doubled per failure, at most RETRY_MAX_SECONDS. After FAILURES_MAX in a row its
     waiting results are kept `undelivered` with the reason (shown to the human with the child's reply), and the
     count starts again for any later result. `kind` is the exception's type only: never its text."""
-    # (Review round 1, finding 3) the retry state first, alone in its savepoint: at FAILURES_MAX it is TERMINAL
-    # (`exhausted_at`, no next try), and it stands even if the rows below cannot be written
+    # (Review round 1, finding 3) the retry state first, alone in its savepoint: at FAILURES_MAX the TERMINAL state is
+    # the boundary (`stopped`), and it stands even if the rows below cannot be written
     c.execute("SAVEPOINT hosted_results_failed")
     try:
         box = _box(c, pid)
         count = int((_retry(box) or {}).get("count") or 0) + 1     # (round 2, finding 2) the box already read
         if count >= FAILURES_MAX:
-            box["failures"] = {"count": FAILURES_MAX, "kind": kind, "at": now, "next_at": None, "exhausted_at": now}
-            # (rounds 2 and 3) the boundary: the results pending now (and those stopped before that still are) are past
-            # their attempts, for good; one in an unconfirmed carrier is not among them
+            # (rounds 2 to 4) the results pending now are past their attempts, for good, each on its own (one in an
+            # unconfirmed carrier is not among them); the parent is not suppressed, and its next cycle starts afresh
             ids = sorted(x["n"] for x in _results(c, pid) if x.get("state") == "pending")
             box["stopped"] = {"results": ids, "count": FAILURES_MAX, "kind": kind, "at": now}
+            box.pop("failures", None)
         else:
             wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)
             box["failures"] = {"count": count, "kind": kind, "at": now, "next_at": now + wait}
