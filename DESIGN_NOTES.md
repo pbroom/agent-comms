@@ -22061,16 +22061,18 @@ tests/test_supervised_launch.py pin both, unchanged). With supervision off, whic
 this runs: `test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trust_checks` pins it.
 
 New: `agent_comms/shimtrust.py` and `tests/test_shim_trust.py`. Changed: `shimlaunch.py` (one call, its import and its
-docstring); `shimchild.py` (the bootstrap's origin check, `EXIT_ORIGIN` among the refused statuses, two docstring
-lines); a comment in board.toml's `[dispatch.sessions]` (NO key); the mutation rows. `session_host.py`,
+docstring); `shimchild.py` (the bootstrap's origin check, `EXIT_ORIGIN` among the refused statuses, and the docstring
+lines and comments that say so); a comment in board.toml's `[dispatch.sessions]` (NO key); the mutation rows. `session_host.py`,
 `node_sessions.py`, the journal and the marker directory's checks are not touched.
 
 ### The limit, stated
 
 - **One user.** The node, the shim and every supervised CLI run as the SAME macOS user.
-- **What the supervisor gives: protection against ACCIDENTS, for cleanup and admission.** A CLI's descendants are
-  stopped, and its checkout is not admitted to other work again until its process group is proved empty, **while
-  those descendants remain in the supervised process group.** (Sol) A descendant that leaves the group (its own
+- **What the supervisor gives: protection against ACCIDENTS, for cleanup and admission.** (Review round 1, R2) While a
+  supervised CLI runs normally, its checkout follows the same sharing rule as any direct start (C1): other work can
+  share it. ONCE FENCED (at a stop, at the CLI's exit, or when the supervisor is lost), the checkout stays blocked
+  until a verified release, and a group that cannot be proved gone stays held. When the shim stops a group, it reaches
+  a CLI's descendants **while those descendants remain in the supervised process group.** (Sol) A descendant that leaves the group (its own
   session or group: `setsid`, `setpgid`) is outside the guarantee. Claude Code runs each Bash-tool command that way
   (C3-1, observed 2026-11-27), so such a command can outlive the proof and still work in the checkout.
 - **What binds a release to a launch.** The authenticated marker (HMAC-SHA256 under the per-launch secret) and the shim
@@ -22107,22 +22109,35 @@ import from; the interpreter is the one it will run.
 **B1: the runtime outside the checkout** (Sol: "run the node and shim from a versioned install outside any checkout
 they supervise"). The realistic accident is a CLI told to edit the Agent Comms checkout or runtime while code loaded
 from that same tree supervises it.
-- **The paths compared** (all resolved real paths):
+- **The paths compared** (all resolved real paths; review round 1, R1: EVERY resolved runtime component,
+  `shimtrust.runtime_components`):
   - `c`: `realpath(abspath(cwd))`, the checkout the CLI runs in;
-  - `r`: `realpath(abspath(<package root>))`;
-  - `n`: the interpreter as named, its directory resolved but not its last component (where a venv's `python` symlink
-    itself sits);
-  - `t`: `realpath(<interpreter>)`, its resolved target.
+  - directories: `r`, `realpath(abspath(<package root>))`, and `p`, `realpath(<package root>/agent_comms)` (the package
+    directory at its resolved target);
+  - files: each package file the shim loads at its resolved target, `realpath(<package root>/agent_comms/<f>)` for
+    `__init__.py`, `groupshim.py`, `node_groups.py` and `hostlog.py` (`SHIM_PACKAGE_FILES`, pinned to what a child
+    run as the bootstrap runs actually loads); `n`, the interpreter as named, its directory resolved but not its last
+    component (where a venv's `python` symlink itself sits); `t`, `realpath(<interpreter>)`, its resolved target.
 - **Containment, `within(inner, outer)`,** is by path COMPONENTS (`PurePosixPath(inner).parts` starts with `outer`'s;
   `/a/bc` is not inside `/a/b`), never a string prefix. It is also by IDENTITY: some existing ancestor of `inner`
   (itself included) has `outer`'s (`st_dev`, `st_ino`). That catches another spelling of the same directory: a case
   variant on a case-insensitive volume, or the `/System/Volumes/Data` firmlinked path. An `outer` that cannot be
   stat'd is judged by its components alone, so a missing checkout is not refused for being missing: its CLI's `chdir`
   fails as before.
-- **Refused when:**
-  - `within(r, c)`: the checkout holds the package root, or is it;
-  - `within(c, r)`: the checkout is inside the package root;
-  - `within(n, c)` or `within(t, c)`: the checkout holds the interpreter.
+- **Refused when** (the first match, in this order; the reason code names the component):
+  - a directory, both ways: `within(r, c)` / `within(c, r)` (`checkout-holds-package-root` /
+    `checkout-inside-package-root`), then `within(p, c)` / `within(c, p)` (`checkout-holds-package-dir` /
+    `checkout-inside-package-dir`);
+  - a file, one way only (nothing can be inside a file): `within(<file>, c)`: `checkout-holds-shim-source` for
+    `groupshim.py`, `checkout-holds-package-file` (what: `package file <name>`) for the other three,
+    `checkout-holds-interpreter` for `n` (what: `interpreter`) and `t` (`interpreter target`).
+- **B1 and B5 agree on "the shim's file".** The bootstrap verifies `realpath(origin)` of `agent_comms` and
+  `agent_comms.groupshim` against `realpath(<root>/agent_comms/__init__.py | groupshim.py)`: a symlinked file passes
+  it, whatever it points to. Both resolved files are B1 components, so every origin the bootstrap accepts has been
+  examined by B1 (`test_r1_the_components_are_every_package_file_...` pins both). Not covered: a module that is not
+  one of these files appearing in the package directory (an extension module beside `node_groups.py`, say), which
+  only a same-user write to the runtime can put there (the stated limit), or B2 refuses when the directory is
+  group- or world-writable.
 - **What passes.** An installed runtime outside the checkout passes. So does this checkout's own test set-up: the
   package root is this worktree and the interpreter is `.venv/bin/python` (a symlink to a uv-managed CPython), and every
   shim test launches into a temporary directory. A separate git worktree of the Agent Comms repository is a different
@@ -22136,8 +22151,13 @@ from that same tree supervises it.
   `os.stat`.
 - **Refused:** a path that is missing or of the wrong kind (`UnresolvableRuntime`: `unresolvable`, `wrong-kind`), or
   one that is group- or world-writable (`mode & 0o022`; `WritableRuntime`).
-- **Not judged: the owner.** A trusted root-owned system interpreter passes, as do a uv-managed or Homebrew one and a
-  venv's `python` symlink to any of them.
+- **Not judged: the owner.** The owner is never asked: a root-owned system interpreter passes when it is not group- or
+  world-writable, and so does a venv's `python` symlink to it.
+- **Refused on purpose: group-write bits on the package.** A package directory or shim file with group-write bits (a
+  checkout unpacked or installed under umask 002, say) is refused. The operator sees the session end with `could not
+  start: WritableRuntime: ... group-or-world-writable (package directory)` (or `(shim source)`) and the host's log
+  line `WritableRuntime errno=1`; the fix is `chmod g-w,o-w` on that directory and its files, or a reinstall under
+  umask 022.
 - **Not judged: the directories above these objects,** the symlink's own directory (a venv's `bin/`) included. This is
   kept minimal on purpose, for two reasons. Some supported installs have a group-writable directory there by design
   (Homebrew's older `/usr/local/bin`, group `admin`, 0775), and they would be refused. And a writable ancestor can
@@ -22190,7 +22210,9 @@ import order").
    the one log line is the facts.
    `test_a_sibling_whose_name_extends_the_package_roots_passes` (components) and
    `test_another_spelling_of_the_same_directory_is_caught_by_identity` (the firmlinked spelling, and a case variant
-   where the volume allows it).
+   where the volume allows it). (Review round 1, R1)
+   `test_r1_every_resolved_runtime_component_is_checked_with_real_symlinks[package-dir-symlink|inside-resolved-package-dir|shim-file-symlink|init-symlink|node_groups-symlink|hostlog-symlink|unchanged]`
+   and `test_r1_the_components_are_every_package_file_the_shim_loads_and_every_origin_the_bootstrap_accepts`.
 3. **Ownership is not judged.** `test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink_pass`: a
    uid-0 target through a venv symlink (whose own directory is 0775) passes, simulated through the injectable `stat`;
    the paths B2 asks about are exactly the three resolved targets.
@@ -22213,8 +22235,36 @@ import order").
 
 ### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
 
-There are 20 rows, named "TRUST ...": 12 on the checks (B1 five, B2 seven), 2 on the one call, and 6 on B5 (the
-origin check, its refused status, and the command: append, `-S`, `-I`). The script was not run here. Each row was
-applied by hand and the file run with `-q -p no:cacheprovider -x`, and every one was caught (the assertions are in the
-hand-back). One is caught indirectly: "the package root is appended after the standard library" fails because the
-origin check then refuses every launch (exit 8, so GO's pipe is broken) before the path pin is reached.
+There are 26 rows, named "TRUST ...": 18 on the checks (B1 eleven, B2 seven), 2 on the one call, and 6 on B5 (the
+origin check, its refused status, and the command: append, `-S`, `-I`). Review round 1 (R1) removed the first three
+B1 rows, whose anchors are gone, and added nine ("TRUST B1 R1 ...": the holds check, the inside check, and one per
+component: the root, the resolved package directory, the shim source, `__init__.py`, the other two package files,
+the interpreter by name, by target). The script was not run here. Each row was applied by hand and the file run with
+`-q -p no:cacheprovider -x`, and every one was caught (the assertions are in the hand-backs). One is caught
+indirectly: "the package root is appended after the standard library" fails because the origin check then refuses
+every launch (exit 8, so GO's pipe is broken) before the path pin is reached.
+
+### Review round 1 (Sol on 9b60564: the three choices accepted; R1 and R2 blockers)
+
+- **Accepted:** an observed exit 8 is a pre-fork refusal; the interpreter symlink's containing directory stays
+  unchecked; a refusal raises and the session ends with an actionable reason. Confirmed: the intended B1 line (`/` and
+  a home directory holding the install refused; an Agent Comms checkout separate from the install passes; running
+  from the checkout being supervised refused), no filesystem check under a host lock, and nothing runs without a
+  supervised launch.
+- **R1, B1 missed resolved package components.** An installed `agent_comms` directory, or its `groupshim.py`, that is
+  a symlink into the supervised checkout passed B1, and the bootstrap then loaded code from inside the checkout.
+  Reproduced first: the six symlink layouts of `test_r1_every_resolved_runtime_component_...` all launched ("DID NOT
+  RAISE"). Fixed as described under B1 above, `__init__.py` (an origin the bootstrap accepts) and the shim's two other
+  package imports included.
+- **R2, both operator texts overstated checkout exclusivity.** Rewritten, here and in board.toml, to the ruling: while
+  a supervised CLI runs normally its checkout follows the same sharing rule as any direct start; once fenced it stays
+  blocked until a verified release, and a group that cannot be proved gone stays held.
+
+### Runs
+
+- **The orchestrator's check of the real layout on this Mac** (read-only, with this module): the installed runtime
+  (`~/Library/Application Support/Agent Comms/runtimes/<rev>`, the package at `<rev>/agent_comms`, a uv-managed
+  interpreter reached through the runtime's `.venv/bin/python`) PASSES for project checkouts and is REFUSED for the
+  home directory and `/`; `/usr/bin/python3` passes.
+- This build's runs are in the hand-backs (the targeted files, then the whole suite serially in three chunks, with the
+  known `AGENT_COMMS_MANAGED=1` failures only).
