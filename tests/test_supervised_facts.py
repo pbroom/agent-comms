@@ -508,17 +508,16 @@ def test_8_no_marker_read_waitpid_or_journal_sync_under_the_runner_lock_and_no_n
     assert la.lifecycle == shimlaunch.Launch.RELEASED
 
 
-# ---------------------------------------------------------------- D: still failing closed while its CLI runs
+# ---------------------------------------------------------------- D: (C3-2b-4b-1) its stop is built, by command
 
 
-def test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_settles_and_is_killed_on_time(
-        rsup, tmp_path):
-    """D, and N3 for real: a supervised session is BUSY; the node goes past its self-stop deadline. The pass's
-    self-stop (`stop_turns`, through `_served`) fails and stops the ordinary sibling's turn, refuses the supervised one
-    (its turn neither failed nor its process signalled) and keeps the refusal for the end of the pass, which raises it
-    once; the deadline watchdog then sends the sibling its due KILL on time, its own refusal for the supervised
-    session said after the sibling was served."""
-    from test_hosted_sessions import P2, start
+def test_d_a_busy_supervised_sessions_self_stop_is_made_by_command_as_an_ordinary_siblings(rsup, tmp_path):
+    """D, and N3 for real; rewritten by C3-2b-4b-1 (the stop of a running supervised CLI is built). A supervised
+    session and an ordinary sibling are BUSY; the node goes past its self-stop deadline. The pass's self-stop
+    (`stop_turns`, through `_served`) fails BOTH turns with the SAME reason and stops both processes: the sibling's
+    as on main, the supervised one's by COMMAND (fenced, its stdin cut off, TERM queued; never a number). Nothing is
+    refused. The deadline watchdog then sends the sibling its due KILL on time."""
+    from test_hosted_sessions import P2, msg, start
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
     hold = tmp_path / "hold"
     sib = start(senv, "sibling", project=P2)["session_id"]
@@ -530,29 +529,36 @@ def test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_
     child.exits_on_terminate = False
     sa, ss = host.sessions[a], host.sessions[sib]
     assert sa.supervised and sa.in_flight is not None and ss.in_flight is not None
+    la = sa.launch
     real = runner._silent
     runner._silent = lambda now=None: True
     try:
-        with pytest.raises(SupervisedRouteUnfinished) as e:
-            runner.pass_once()
-        assert a in str(e.value)
+        runner.pass_once()                  # (no refusal)
         assert ss.in_flight is None and child.terminated == 1, "the sibling's turn failed and its process stopped"
-        assert sa.in_flight is not None and not sa.ended, "the supervised turn neither failed nor stopped"
+        assert sa.in_flight is None and sa.stopping_since is not None and sa.child.cut and sa.sup_cmd is None, \
+            "the supervised turn failed and its stop committed, TERM queued"
+        runner._silent = real
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, a, 1)["state"] == msg(senv, sib, 1)["state"]
+                                 == "failed")[1]), "both turns' failures reach the hub"
+        assert msg(senv, a, 1)["detail"] == msg(senv, sib, 1)["detail"], (msg(senv, a, 1), msg(senv, sib, 1))
+        runner._silent = lambda now=None: True
         stopped = ss.stopping_since
         assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
         began = time.monotonic()
-        runner.enforce_deadlines()          # (its stop_turns refuses the supervised one, after the sibling: logged)
+        runner.enforce_deadlines()
         assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "the supervised CLI stopped by its supervisor"
     finally:
         runner._silent = real
         hold.write_text("")
 
 
-def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_path):
-    """D, at the host's own pass: an idle supervised session's binding changes, so its next message would need its
-    process restarted (a stop of a running CLI: C3-2b-4's). That route refuses for it ALONE, inside its pass; the
-    ordinary sibling after it in the same pass still gets its turn written; the pass raises once, at its end, naming
-    the supervised session; nothing of the supervised one changed."""
+def test_d_a_supervised_binding_restart_inside_the_hosts_pass_is_made_by_command(sup, tmp_path):
+    """D, at the host's own pass; rewritten by C3-2b-4b-1. An idle supervised session's binding changes, so its next
+    message needs its process restarted: its stop is made by COMMAND inside its pass (committed: fenced, stdin cut
+    off, TERM queued), the message waits in its inbox, and the ordinary sibling after it in the same pass still gets
+    its turn written. Nothing is refused. Once the stopped launch is released on proof, the next process takes the
+    message."""
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
     config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
@@ -562,8 +568,10 @@ def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_
                        group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
                        probe=lambda pid, start: "gone", start_of=lambda pid: None)
     runner = SessionRunner(None, config, sup.log_dir, host=host)
+    other = tmp_path / "sib-checkout"       # (its own checkout: the stop fences the supervised one's, as main's does)
+    other.mkdir()
     host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
-    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
     host.send(SID, "first", message_id="1")
     host.tick()
     runner._launch_phase()
@@ -571,15 +579,18 @@ def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_
     assert s.supervised
     host.tick()
     assert wait_for(lambda: (host.tick(), runner._launch_phase(), s.in_flight is None)[2]), "its first turn ended"
+    la = s.launch
     s.bind = "3" * 64                       # (a re-grant: its process now runs with a binding it no longer has)
     host.send(SID, "second", message_id="2")
     host.send(SIB, "hello", message_id="1")
-    with pytest.raises(SupervisedRouteUnfinished) as e:
-        host.tick()
-    assert SID in str(e.value) and SIB not in str(e.value)
+    host.tick()                             # (no refusal)
     [child] = spawner.children
     assert child.turns() == ["hello"], "the sibling after it was served in the same pass"
-    assert [m.id for m in s.inbox] == ["2"] and s.stopping_since is None and s.launch is not None
+    assert [m.id for m in s.inbox] == ["2"] and s.stopping_since is not None and s.child.cut and s.launch is la
+    assert host.groups.state(la.token) == node_groups.Groups.STOPPING
+    assert wait_for(lambda: (host.tick(), runner._launch_phase(), s.launch is not None and s.launch is not la)[2]), \
+        "released on proof, then a new process for the message"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
 
 
 # ---------------------------------------------------------------- 9: production cannot select it
@@ -1318,8 +1329,9 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
     fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
     ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
-    read before the exit is applied (there the host error's end would need a stop of a running CLI: refused once, as
-    D fails closed). On the supervised path that is, either way: exactly ONE failed turn with its stated reason;
+    read before the exit is applied (there the host error ENDS the session, as main's `_host_error` does for any
+    session: since C3-2b-4b-1 that end's stop is built, by command, where C3-2b-3b refused it). On the supervised path
+    that is, either way: exactly ONE failed turn with its stated reason (the exit's, or the host error's end's);
     nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
     is complete AND the proof is read; only then the release."""
     import errno
@@ -1359,10 +1371,13 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     if by == "final-reads":
         assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)
     else:
-        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [1], (fault, refusals)
+        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [], (fault, refusals)
     ends = w.reported("turn_ended")
     assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
-    assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    if by == "final-reads":
+        assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    else:
+        assert ends[0]["detail"] == "session ended: host error: OSError" and w.s.ended, ends
     assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
 

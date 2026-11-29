@@ -515,7 +515,9 @@ def test_the_watchdog_cancels_a_pending_start(rsup):
 def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reaches_a_supervised_process(
         sup, tmp_path, monkeypatch):
     """Until C3-2b-4, every route an attached supervised process would need next (its reads, its stops, the shutdown's
-    steps and watch) raises SupervisedRouteUnfinished, LOUDLY and before anything of that session is changed. An
+    steps and watch) raises SupervisedRouteUnfinished, LOUDLY and before anything of that session is changed.
+    (C3-2b-4b-1) Its stops are built now, by command: what still refuses is the shutdown's steps and watch (C3-2b-4b-2);
+    a cancel and a close are taken at the end, through its supervisor, under the same tripwires. An
     unsupervised sibling is still served by the same calls (its TERM and KILL at shutdown). And across every one of
     those routes: the test's own thread (which drives them all) makes no `os.kill`/`os.killpg` and asks for no group
     listing at all; NO thread signals or probes any number of the supervised process (the shim's pid, the CLI's pid
@@ -567,8 +569,9 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
     assert [(e.kind, e.message_id) for e in host.tick() if e.session_id == SID] == [("delivered", "1")], \
         "(C3-2b-3b) its reads and writes are built: its turn is written through its view"
     before = (list(s.inbox), s.in_flight, s.ended, s.stopping_since, host.groups.state(la.token))
-    routes = {"close": lambda: host.close(SID), "cancel of its live turn": lambda: host.cancel(SID, "1", "x"),
-              "runner.alive": runner.alive, "runner.unproved": lambda: runner.unproved(0.1)}
+    # (C3-2b-4b-1) a close and a cancel of its live turn are built now (its stop by command): they are taken at the
+    # end, below; the shutdown's steps and watch (C3-2b-4b-2) still refuse
+    routes = {"runner.alive": runner.alive, "runner.unproved": lambda: runner.unproved(0.1)}
     for name, route in routes.items():
         with pytest.raises(SupervisedRouteUnfinished):
             route()
@@ -583,6 +586,14 @@ def test_every_unfinished_route_fails_closed_and_no_numeric_signal_or_probe_reac
         host.stop_all()
     assert host.sessions[SIB].child is None, "the sibling was shut down as on main"
     assert s.launch is la and s.supervised and host.groups.state(la.token) == LIVE, "the supervised one untouched"
+    # (C3-2b-4b-1) the built routes: a cancel of its live turn fails it and stops the CLI by COMMAND (fenced, its stdin
+    # cut off, TERM queued to its supervisor); then a close ends the session. Still no number anywhere (checked below)
+    host.cancel(SID, "1", "x")
+    assert s.in_flight is None and s.stopping_since is not None and s.child.cut and s.sup_cmd is None
+    assert host.groups.state(la.token) == node_groups.Groups.STOPPING
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
+    host.close(SID)
+    assert s.ended
     monkeypatch.undo()
     mine = {k: [c for c in v if c[1]] for k, v in calls.items() if k in ("kill", "killpg", "absent", "members")}
     assert all(not v for v in mine.values()), f"a signal or a group listing from the test's own thread: {mine}"
@@ -715,56 +726,33 @@ def test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_
     assert s.supervised and host.groups.state(s.launch.token) == LIVE, "attached before the enumeration, seen by it"
 
 
-def test_r2_an_ordinary_sibling_is_served_while_a_supervised_session_stays_refused(rsup, tmp_path):
-    """R2 (C3-2b-3b: its reads are built now; what refuses is its STOP while its CLI runs): a supervised session is
-    busy with a long turn, and the human closes it at the hub: every pass refuses that close for it alone. Every pass
-    serves the ordinary sibling in full, in main's order (its process started, two turns written, read and settled,
-    then its close and its reap), and a second supervised session's launch phase still runs; each pass then raises
-    SupervisedRouteUnfinished ONCE, at its end, naming the supervised session, whose turn is never failed, signalled
-    or probed."""
-    from test_hosted_sessions import P2, P3, msg, send, show, start
-    from test_session_host import init, result
+def test_r2_a_close_of_a_busy_supervised_session_ends_it_as_an_ordinary_close_does(rsup, tmp_path):
+    """R2 (C3-2b-3b), rewritten by C3-2b-4b-1 (the close of a running supervised CLI is built now: its stop by
+    command). A supervised session and an ordinary one are each busy with a turn; the human closes both at the hub.
+    No pass refuses anything. Both sessions end; each turn fails ONCE with the SAME reason (the close's); the
+    supervised CLI is stopped through its supervisor (fenced, TERM queued; never a number) and its launch released
+    on the shim's proof; the ordinary one is stopped as on main."""
+    from test_hosted_sessions import P2, msg, show, start
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
     hold = tmp_path / "hold-a"
     a = start(senv, f"hold {hold}")["session_id"]
     rsup.chosen.add(a)
-    runner.pass_once()                      # (reserved, launched and attached at the end of this pass)
-    assert host.sessions[a].supervised
-    runner.pass_once()                      # (its turn written through its view)
-    assert host.sessions[a].in_flight is not None
-    assert senv.human.post(f"/api/hosted-sessions/{a}/close").status_code == 200
-    passes = []
-
-    def refused_pass():
-        with pytest.raises(SupervisedRouteUnfinished) as e:
-            runner.pass_once()
-        assert a in str(e.value)
-        passes.append(1)
-
-    def until(cond, n=12):
-        for _ in range(n):
-            if cond():
-                return True
-            refused_pass()
-        return cond()
     o = start(senv, "one", project=P2)["session_id"]
-    assert until(lambda: rsup.spawner.children and rsup.spawner.children[0].turns() == ["one"])
-    child = rsup.spawner.children[0]
-    child.emit(init(o), result(o, text="ONE"))
-    assert until(lambda: msg(senv, o, 1)["state"] == "done")
-    send(senv, o, "two")
-    assert until(lambda: child.turns() == ["one", "two"])
-    child.emit(init(o), result(o, text="TWO"))
-    assert until(lambda: msg(senv, o, 2)["state"] == "done")
-    assert senv.human.post(f"/api/hosted-sessions/{o}/close").status_code == 200
-    assert until(lambda: show(senv, o)["state"] == "ended" and o not in host.sessions)
-    b = start(senv, "b", project=P3)["session_id"]
-    rsup.chosen.add(b)
-    assert until(lambda: b in host.sessions and host.sessions[b].supervised), "a later launch phase still ran"
-    s = host.sessions[a]
-    assert s.in_flight is not None and not s.ended, "the supervised turn is neither failed nor its session ended"
-    assert passes and len(passes) < 40
-    hold.write_text("")                     # (its turn ends by itself; the test's cleanup lets its shim go)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[a].supervised and host.sessions[a].in_flight
+                                 is not None and host.sessions[o].in_flight is not None)[1])
+        la = host.sessions[a].launch
+        for sid in (a, o):
+            assert senv.human.post(f"/api/hosted-sessions/{sid}/close").status_code == 200
+        assert wait_for(lambda: (runner.pass_once(), show(senv, a)["state"] == "ended"
+                                 and show(senv, o)["state"] == "ended")[1]), "both ended, no pass refused"
+        ma, mo = msg(senv, a, 1), msg(senv, o, 1)
+        assert ma["state"] == mo["state"] == "failed" and ma["detail"] == mo["detail"], (ma, mo)
+        assert wait_for(lambda: (runner.pass_once(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), \
+            "released on the shim's proof"
+        assert la.handle.shim_poll() is not None and la.launch_id not in rsup.ids()
+    finally:
+        hold.write_text("")
 
 
 @pytest.mark.parametrize("how", ["never-runs", "raises"])
