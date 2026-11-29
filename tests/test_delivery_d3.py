@@ -430,6 +430,9 @@ def test_a_full_exhausted_backlog_holds_no_place_keeps_no_wake_back_and_a_new_re
     assert hosted_results.waiting(env.board, env.board.conn, a) and hosted_results.outstanding(env.board.conn, a)
     view = hosted_spawn._child_view(env.board.conn, hosted._session(env.board.conn, kid), a, env.board)
     assert view["results_waiting"] == [4]
+    gone = hosted_spawn._child_view(env.board.conn, hosted._session(env.board.conn, old_kids[0]), a, env.board)
+    assert gone["results_waiting"] == [], "a stopped result is not offered to the caller as coming"
+    assert "stopped" in gone["results_waiting_because"]["1"], "... but stays visible, with why"
     out = listing(env)
     [m] = [m for m in listed(out, a) if m["kind"] == hosted_results.KIND]
     assert "new" in m["text"] and not any(f"old {i}" in m["text"] for i in range(3))
