@@ -3020,15 +3020,36 @@ class Pair:
     (the default spawner: the test's own child, in its own checkout). A route is made on both, so its outcome and
     reason can be compared: any difference is the host's, never the CLI's."""
 
-    def __init__(self, sup, tmp: Path):
+    def __init__(self, sup, tmp: Path, codex: bool = False, store_files=()):
         other = tmp / "ordinary-checkout"
         other.mkdir()
         sup.supervision.select = lambda s: s.session_id == SID
-        self.config = host_config(tmp, install_stand_in(tmp / "bin"))
+        if codex:
+            # (C3-2b-4b-2, P1) both sessions on the Codex stand-in (a handshake: `waits_for_ready`); its control
+            # files (`store`) are shared, so a route's trigger reaches both alike
+            import test_providers_codex as cx
+            from agent_comms.dispatch import DispatchConfig
+            from test_session_host import install_codex_stand_in
+            exe = install_codex_stand_in(tmp / "bin")
+            self.store = tmp / "bin" / "stand-in-codex"
+            self.store.mkdir(parents=True, exist_ok=True)
+            for name in store_files:
+                (self.store / name).write_text("")
+            work = tmp / "checkout"
+            work.mkdir(exist_ok=True)
+            self.config = DispatchConfig.from_dict({
+                "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c",
+                                          cx.APPROVE, "{prompt}"]},
+                "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": 1, "sessions": {"codex": True}})
+            agent, runtime = "codex", "codex-cli"
+        else:
+            self.store = None
+            self.config = host_config(tmp, install_stand_in(tmp / "bin"))
+            agent, runtime = "claude", "claude-code"
         self.host = SessionHost(self.config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
         self.runner = SessionRunner(None, self.config, sup.log_dir, host=self.host)
-        self.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
-        self.host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+        self.host.open(SID, agent=agent, runtime=runtime, project=PROJECT)
+        self.host.open(SIB, agent=agent, runtime=runtime, project=PROJECT, cwd=str(other))
         self.n = {SID: 0, SIB: 0}
 
     def send(self, text: str) -> str:
@@ -3127,6 +3148,93 @@ def test_each_built_route_gives_a_supervised_session_the_ordinary_outcome_and_re
     finally:
         hold.write_text("")
         p.host.turn_gate = None
+
+
+MORE_ROUTES = ["handshake-limit", "refused-handshake", "own-turn-wait", "binding-stop", "binding-restart",
+               "no-progress-first", "no-progress-second"]
+
+
+@pytest.mark.parametrize("route", MORE_ROUTES)
+def test_each_handshake_and_binding_route_gives_a_supervised_session_the_ordinary_outcome(sup, tmp_path, route):
+    """(C3-2b-4b-2, P1) The 4b-1 routes the comparison above lacked, made the same way: one host, the same stand-in CLI
+    for a supervised and an ordinary session (Codex for the handshake and own-turn routes, Claude for the binding
+    ones). Once every launch has reached its terminal state, each turn's outcome and reason, and the session's end,
+    are the SAME; the supervised launch is released on its proof. A binding restart's waiting message survives and
+    runs on the next process, which carries the session's NEW binding."""
+    codex = route in ("handshake-limit", "refused-handshake", "own-turn-wait")
+    files = {"handshake-limit": ["hold-thread-start"], "refused-handshake": ["refuse-thread-start"]}.get(route, [])
+    p = Pair(sup, tmp_path, codex=codex, store_files=files)
+    try:
+        la = None
+        if route in ("handshake-limit", "refused-handshake"):
+            p.host.handshake_seconds = 0.5
+            p.send("one")
+            assert p.until(lambda: p.host.sessions[SID].launch is not None), "started, supervised"
+            la = p.host.sessions[SID].launch
+        elif route == "own-turn-wait":
+            p.send("one autonomous-turn")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+            la = p.host.sessions[SID].launch
+            p.host.timeout_minutes = 0.005        # (0.3 s: the next message waits past it behind Codex's own turn)
+            p.send("two")
+        elif route == "binding-stop":
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+            la = p.host.sessions[SID].launch
+            p.send("two " + "x" * (4 << 20))
+            assert p.until(lambda: all(p.host.sessions[s].writing is not None and len(p.host.sessions[s].outbuf) > 0
+                                       for s in (SID, SIB))), "both part written"
+            for sid in (SID, SIB):
+                p.host.sessions[sid].bind = "3" * 64
+        elif route.startswith("no-progress"):
+            # The budget's accounting is main's (counted time of a verified incarnation; pinned with fake processes
+            # and a fake clock by tests/test_claude_correlation.py): here it is CONSTRUCTED, spent on the message at
+            # the head of each idle session's inbox, and the route itself (`_spent`, as `_decide` calls it) is made
+            # on both: its first expiry stops the process (the message waits for the next one), its second fails it
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+            la = p.host.sessions[SID].launch
+            p.send("two")
+            with p.runner.lock:
+                for sid in (SID, SIB):
+                    s = p.host.sessions[sid]
+                    msg = s.inbox[0]
+                    msg.counted, msg.recovered = p.host.timeout_minutes * 60, route == "no-progress-second"
+                    assert p.host._spent(s, msg, p.host.clock(), p.host._outbox) is True
+                p.runner._emit([])
+        else:   # binding-restart
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+            la = p.host.sessions[SID].launch
+            for sid in (SID, SIB):
+                p.host.sessions[sid].bind = "3" * 64
+            p.send("two")
+        if route in ("binding-restart", "no-progress-first"):
+            assert p.until(lambda: all(len(p.outcome(s)[0]) == 2 for s in (SID, SIB))), "m2 ran on the next process"
+            assert all(not p.host.sessions[s].unbound for s in (SID, SIB)), "under the session's new binding"
+            assert p.host.sessions[SID].launch is not la, "a new supervised launch"
+        else:
+            assert p.until(lambda: p.gone(SID) and p.gone(SIB)), "both processes stopped and let go"
+        for _ in range(3):
+            p.step()
+        assert la.lifecycle == shimlaunch.Launch.RELEASED, "the supervised launch released on its proof"
+        sup_out, ord_out = p.outcome(SID), p.outcome(SIB)
+        assert sup_out == ord_out, (route, sup_out, ord_out)
+        assert sup_out[0], "a turn was settled (nothing compared otherwise)"
+        assert len({m for m, _, _ in sup_out[0]}) == len(sup_out[0]), "each turn settled once"
+        last = sup_out[0][-1]
+        expected = {"handshake-limit": lambda d: "not ready after" in d, "refused-handshake": lambda d: "thread" in d,
+                    "own-turn-wait": lambda d: "busy with a turn of its own" in d,
+                    "binding-stop": lambda d: d == session_host.BINDING_CHANGED[:300],
+                    "no-progress-second": lambda d: d == SessionHost.HELD.format(m=p.host.timeout_minutes)[:300]}
+        if route in ("binding-restart", "no-progress-first"):
+            assert last[1] is True, ("m2 ran", sup_out)
+        else:
+            assert last[1] is False and expected[route](last[2]), ("the route's own reason", route, sup_out)
+    finally:
+        if p.store is not None:
+            for name in files:
+                (p.store / name).unlink(missing_ok=True)
 
 
 def test_s1_command_lock_contention_during_a_close_is_pending_then_delivered(world):
