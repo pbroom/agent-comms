@@ -3427,10 +3427,21 @@ class SessionHost:
         if self.supervision is None:
             return {}
         sup = self.supervision
-        for la in sup.owners.parked():
+        parked = sup.owners.parked()
+        for la in parked:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
                 shimlaunch.let_go(la)
-        return shimlaunch.sweep_abandoned(self.groups, sup.journal, sup.owners)
+        swept = shimlaunch.sweep_abandoned(self.groups, sup.journal, sup.owners)
+        for la in parked:
+            if swept.get(la.launch_id) == shimlaunch.RELEASED and la.handle is not None:
+                # (C3-2b-3b, review round 4) a launch the sweep released has its handle's pipes closed now (its shim
+                # is over: that is its proof), as the proof phase closes a released launch's; never left to the
+                # garbage collector, nor open while anything still holds the launch
+                try:
+                    la.handle.close()
+                except Exception:
+                    log.exception("a released supervised start's pipes could not be closed")
+        return swept
 
     # ------------------------------------------------------------ (C3-2b-3b) the proof phase and the three facts
 

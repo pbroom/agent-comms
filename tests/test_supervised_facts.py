@@ -31,8 +31,8 @@ from agent_comms.node_sessions import SessionRunner   # noqa: E402
 from agent_comms.session_host import SessionHost, SupervisedRouteUnfinished, SupervisedView   # noqa: E402
 
 from conftest import PROJECT   # noqa: E402
-from test_supervised_launch import (SID, SIB, WAIT, Sup, blocked_in_go, host_config, install_stand_in,  # noqa
-                                    rsup, sup, wait_for)
+from test_supervised_launch import (SID, SIB, WAIT, Sup, blocked_in_go, host_config, hsup,  # noqa
+                                    install_stand_in, rsup, sup, wait_for)
 
 HELD, LIVE, STOPPING = node_groups.Groups.HELD, node_groups.Groups.LIVE, node_groups.Groups.STOPPING
 
@@ -523,6 +523,116 @@ def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_
 
 
 # ---------------------------------------------------------------- 9: production cannot select it
+
+
+def open_fds() -> int:
+    """The process's open descriptors, after a collection (what an unreachable object would have closed is closed)."""
+    import gc
+    gc.collect()
+    return len(os.listdir("/dev/fd"))
+
+
+def _life(w, text="two exit-after 0.2"):
+    """One whole supervised life through the seam: start, two turns, the exit, the release on proof."""
+    n = w.n
+    w.send("one")
+    la = attached(w) if w.s.launch is None else w.s.launch
+    assert w.until(lambda: w.reported("turn_ended", n + 1))
+    w.send(text)
+    assert w.until(lambda: w.reported("turn_ended", n + 2))
+    assert w.until(lambda: w.s.launch is None)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+    return la
+
+
+def test_fds_i_a_whole_supervised_life_leaves_no_descriptor_open(world):
+    """(Review round 4) A whole supervised life through the seam (start, two turns, exit, release on proof) leaves
+    no descriptor open in the node: the count after a second life equals the count after the first."""
+    w = world
+    _life(w)
+    first = open_fds()
+    _life(w)
+    second = open_fds()
+    assert second == first, (first, second)
+
+
+def test_fds_ii_a_refused_start_leaves_no_descriptor_open(sup, tmp_path):
+    """(Review round 4) A refused start (the shim exits 2 before any fork), released on that evidence, leaves no
+    descriptor open: the count after a second refused start equals the count after the first."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    w = World(sup, tmp_path, gate=str(gate))
+    _life(w)
+    counts = []
+    for n in range(2):
+        (gate / "fail-boot").write_text("")
+        sup.at["started"] = lambda la: la.handle._kill_shim(signal.SIGSTOP)
+        sup.at["went"] = lambda la: la.handle._kill_shim(signal.SIGCONT)
+        w.send(f"refused {n}")
+        w.step(tick=True)
+        la = w.s.launch
+        assert la is not None and w.until(lambda: w.s.launch is not la, tick=False)
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.handle.refused()
+        (gate / "fail-boot").unlink()
+        sup.at.clear()
+        assert w.until(lambda: not w.s.inbox and w.s.in_flight is None), "the message retried and answered"
+        assert w.until(lambda: (w.s.launch is not None) and w.s.child is not None)
+        _settle_idle(w)
+        counts.append(open_fds())
+    assert counts[1] == counts[0], counts
+
+
+def _settle_idle(w):
+    """End the session's current process the ordinary way (it exits by itself, released on proof), so a count is taken
+    with no process attached."""
+    w.send("bye exit-after 0.2")
+    assert w.until(lambda: w.s.launch is None)
+
+
+def test_fds_iii_a_start_withdrawn_after_go_and_swept_leaves_no_descriptor_open(hsup):
+    """(Review round 4) A start withdrawn after GO went, given up and released by the sweep on its proof, leaves no
+    descriptor open: the count after a second such start equals the count after the first."""
+    host = hsup.host
+    counts = []
+    for n in range(2):
+        host.send(SID, f"go {n}", message_id=str(10 + n))
+        host.tick()
+        hsup.at["went"] = lambda la: host.close(SID)
+        [a] = host.reserved_attempts()
+        host.run_attempt(a)
+        give_up = host.attach_attempts()
+        host.give_up(give_up)
+        la = a.launch
+        assert give_up == [la] and la.lifecycle == shimlaunch.Launch.ABANDONED
+        assert wait_for(lambda: la.handle.shim_poll() is not None)
+        assert wait_for(lambda: (host.sweep(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), "the host's sweep"
+        hsup.at.clear()
+        host.forget(SID)
+        host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        counts.append(open_fds())      # (the test still holds `a` and `la`: the product must close them itself)
+    assert counts[1] == counts[0], counts
+
+
+def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
+    """(Review round 4) A LOST launch, settled (HELD for a person), keeps its handle attached, so its descriptors stay
+    open: exactly FOUR per launch (DESIGN_NOTES): the command pipe's write end, the CLI's stdin and stdout pipe ends
+    (the view's I/O), and the session's transcript. The event pipe is closed (drained to its EOF); the marker, the
+    journal and the logs hold none open. Passes after it open nothing more."""
+    w = world
+    _life(w)
+    before = open_fds()
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", w.n))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.s.sup_seen == "lost" and w.s.sup_settled)
+    held = open_fds()
+    for _ in range(4):
+        w.step()
+    assert open_fds() == held, "nothing more opened by later passes"
+    assert held - before == 4, (before, held)
+    assert la.handle._evt is None and la.handle._cmd is not None and w.s.transcript_fd is not None
+    assert w.s.child._io is la.handle.piped_io
 
 
 def test_9_the_view_is_reachable_only_through_the_seam():

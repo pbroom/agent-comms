@@ -111,11 +111,32 @@ class Sup:
                     h._kill_shim()
             wait_for(lambda: h.shim_poll() is not None, 10)
             h.close()
+        # (Review round 4) every session host the test built: the transcripts of sessions it still holds (a raw
+        # descriptor each, closed by the host only when a process is released or reaped, never by the collector)
+        for host in getattr(self, "hosts", ()):
+            for s in list(host.sessions.values()):
+                if s.transcript_fd is not None:
+                    try:
+                        os.close(s.transcript_fd)
+                    except OSError:
+                        pass
+                    s.transcript_fd = None
+
+    def record_hosts(self, monkeypatch) -> None:
+        """(Review round 4) Record every SessionHost built during the test, for `cleanup`."""
+        self.hosts = []
+        real_init = SessionHost.__init__
+
+        def init(host, *a, **k):
+            real_init(host, *a, **k)
+            self.hosts.append(host)
+        monkeypatch.setattr(SessionHost, "__init__", init)
 
 
 @pytest.fixture
-def sup(tmp_path):
+def sup(tmp_path, monkeypatch):
     s = Sup(tmp_path)
+    s.record_hosts(monkeypatch)
     try:
         yield s
     finally:
@@ -339,7 +360,7 @@ def test_accept_refused_or_raising(hsup, monkeypatch, how):
 
 
 @pytest.fixture
-def rsup(tmp_path):
+def rsup(tmp_path, monkeypatch):
     """A real SessionRunner against the test hub; sessions named in `chosen` are supervised, the rest get the test's
     fake processes (fake pids, never asked of the OS: a fake group probe and signaller)."""
     from test_hosted_sessions import node_config, session_env
@@ -347,6 +368,7 @@ def rsup(tmp_path):
     chosen: set = set()
     (tmp_path / "sup").mkdir(exist_ok=True)
     sup = Sup(tmp_path / "sup", select=lambda s: s.session_id in chosen)
+    sup.record_hosts(monkeypatch)
     sup.chosen, sup.senv = chosen, senv
     config = node_config(senv, runners={"claude-code": install_stand_in(tmp_path / "bin", pad=256 * 1024)},
                          kill_grace_seconds=1)
