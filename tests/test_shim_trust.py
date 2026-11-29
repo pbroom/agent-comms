@@ -231,6 +231,79 @@ def test_evidence_2_through_the_session_host_the_refusal_ends_the_start_and_is_l
         sup.cleanup()
 
 
+R1_CASES = {
+    "package-dir-symlink": ("checkout-holds-package-dir", "package directory"),
+    "inside-resolved-package-dir": ("checkout-inside-package-dir", "package directory"),
+    "shim-file-symlink": ("checkout-holds-shim-source", "shim source"),
+    "init-symlink": ("checkout-holds-package-file", "package file __init__.py"),
+    "node_groups-symlink": ("checkout-holds-package-file", "package file node_groups.py"),
+    "hostlog-symlink": ("checkout-holds-package-file", "package file hostlog.py"),
+    "unchanged": None,
+}
+
+
+@pytest.mark.parametrize("case", list(R1_CASES))
+def test_r1_every_resolved_runtime_component_is_checked_with_real_symlinks(env, monkeypatch, tmp_path, case):
+    """(Review round 1, R1) An installed runtime whose package root and interpreter are OUTSIDE the supervised checkout,
+    but whose package directory is a symlink into it (or the checkout is inside that directory's resolved target), or
+    whose `groupshim.py`, `__init__.py`, `node_groups.py` or `hostlog.py` (every package file the shim loads) is a
+    symlink to a file inside it: REFUSED before anything exists, naming the component. Real symlinks in a temporary
+    tree, a real copy of the package. The same runtime with no symlink launches, runs and is released."""
+    work = tmp_path / "work"            # the supervised checkout
+    work.mkdir()
+    root = tmp_path / "runtime" / "root"
+    root.mkdir(parents=True)
+    pkg, cwd = root / "agent_comms", str(work)
+    copy = lambda dst: shutil.copytree(Path(ROOT) / "agent_comms", dst,      # noqa: E731
+                                       ignore=shutil.ignore_patterns("__pycache__"))
+    if case == "package-dir-symlink":
+        copy(work / "agent_comms")
+        os.symlink(work / "agent_comms", pkg)
+    elif case == "inside-resolved-package-dir":
+        copy(tmp_path / "elsewhere" / "agent_comms")
+        os.symlink(tmp_path / "elsewhere" / "agent_comms", pkg)
+        cwd = str(tmp_path / "elsewhere" / "agent_comms" / "sub")
+        os.mkdir(cwd)
+    else:
+        copy(pkg)
+        if case != "unchanged":
+            name = {"shim-file-symlink": "groupshim.py", "init-symlink": "__init__.py",
+                    "node_groups-symlink": "node_groups.py", "hostlog-symlink": "hostlog.py"}[case]
+            shutil.copy2(pkg / name, work / name)
+            (pkg / name).unlink()
+            os.symlink(work / name, pkg / name)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    spawns = Spawns(monkeypatch)
+    started = env.kit.path("started")
+    if R1_CASES[case] is None:
+        la = env.launch(env.kit.argv(exit=0, started=started), cwd=cwd)
+        assert la.outcome == shimlaunch.STARTED and la.accept(env.groups) is True, (la.outcome, la.error)
+        assert wait_for(lambda: Path(started).exists()), "the CLI ran"
+        assert shim_exit(la.handle) == groupshim.EXIT_EMPTY and env.release(la) == shimlaunch.RELEASED
+        return
+    with pytest.raises(shimtrust.SharesCheckout) as e:
+        env.launch(env.kit.argv(exit=0, started=started), cwd=cwd)
+    assert (e.value.reason, e.value.what) == R1_CASES[case]
+    assert spawns.calls == [] and not Path(started).exists(), "no shim spawned, no CLI started"
+    assert nothing_left(env), (env.ids(), env.groups.entries, env.owners.parked(), os.listdir(env.markers))
+
+
+def test_r1_the_components_are_every_package_file_the_shim_loads_and_every_origin_the_bootstrap_accepts():
+    """B1's package files are exactly the `agent_comms` modules the shim's own command loads (asked of a child run with
+    `-I -S` and the package root appended, as the bootstrap runs), and every origin the bootstrap verifies is one of
+    them, compared the same way (resolved)."""
+    probe = ("import sys, os; sys.path.append(sys.argv[1]); import agent_comms.groupshim; "
+             "print('\\n'.join(sorted(os.path.basename(m.__file__) for n, m in list(sys.modules.items()) "
+             "if n.split('.')[0] == 'agent_comms')))")
+    out = subprocess.run([sys.executable, "-I", "-S", "-c", probe, PACKAGE_ROOT], capture_output=True, text=True,
+                         timeout=30, cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    assert out.returncode == 0, out.stderr
+    assert sorted(out.stdout.split()) == sorted(shimtrust.SHIM_PACKAGE_FILES), out.stdout
+    for name in ("__init__.py", "groupshim.py"):
+        assert f"'{name}'" in shimchild._BOOT and name in shimtrust.SHIM_PACKAGE_FILES, name
+    assert "os.path.realpath(s.origin)" in shimchild._BOOT
+
+
 # ---------------------------------------------------------------- B2: the fixed runtime paths
 
 
@@ -435,8 +508,8 @@ def test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trus
     """Evidence 6 (the tripwire): every function of shimtrust is replaced by a recorder; an ordinary hosted session
     (no supervision: main's spawner) starts and its first message is delivered; nothing was called."""
     calls = []
-    for name in ("check", "require", "within", "shares_checkout", "writable_runtime", "runtime_paths", "resolved",
-                 "named"):
+    for name in ("check", "require", "within", "shares_checkout", "runtime_components", "writable_runtime",
+                 "runtime_paths", "resolved", "named"):
         real = getattr(shimtrust, name)
         monkeypatch.setattr(shimtrust, name, lambda *a, _n=name, _r=real, **k: (calls.append(_n), _r(*a, **k))[1])
     open_session(henv)

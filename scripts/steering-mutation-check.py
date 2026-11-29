@@ -557,9 +557,17 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SJ', "C3-2b-2 P0.5 Finder's .DS_Store is ignored", '            if name == FINDER_FILE:', '            if False:'),
     ('SJ', 'C3-2b-2 P0.5 only that exact name is ignored', '            if name == FINDER_FILE:', '            if name.startswith(".") or "DS_Store" in name:'),
     # (The supervisor's trust boundary, stated; cheap checks) B1, B2, the one call, and B5's pins and origin check
-    ('TR', 'TRUST B1 a checkout holding the package root is refused', '    if within(root, c, stat=stat):\n        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT', '    if False:\n        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT'),
-    ('TR', 'TRUST B1 a checkout inside the package root is refused', '    if within(c, root, stat=stat):\n        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT', '    if False:\n        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT'),
-    ('TR', 'TRUST B1 a checkout holding the interpreter (its name or its target) is refused', '        if within(path, c, stat=stat):\n            return HOLDS_INTERPRETER, what', '        if False:\n            return HOLDS_INTERPRETER, what'),
+    # (Review round 1, R1: B1 asks every resolved runtime component; the three first B1 rows' anchors are gone, these
+    # nine replace them)
+    ('TR', 'TRUST B1 R1 a checkout holding any runtime component is refused', '        if within(path, c, stat=stat):\n            return holds, what', '        if False:\n            return holds, what'),
+    ('TR', 'TRUST B1 R1 a checkout inside a runtime directory is refused', '        if inside is not None and within(c, path, stat=stat):', '        if False:'),
+    ('TR', 'TRUST B1 R1 the package root is a component', '    out = [(PACKAGE_ROOT, resolved(package_root), HOLDS_PACKAGE_ROOT, INSIDE_PACKAGE_ROOT),\n           (PACKAGE_DIR,', '    out = [(PACKAGE_DIR,'),
+    ('TR', 'TRUST B1 R1 the resolved package directory is a component', '),\n           (PACKAGE_DIR, resolved(pkg), HOLDS_PACKAGE_DIR, INSIDE_PACKAGE_DIR)]', ')]'),
+    ('TR', 'TRUST B1 R1 the resolved shim source is a component', 'SHIM_PACKAGE_FILES = ("__init__.py", "groupshim.py", "node_groups.py", "hostlog.py")', 'SHIM_PACKAGE_FILES = ("__init__.py", "node_groups.py", "hostlog.py")'),
+    ('TR', "TRUST B1 R1 the package's __init__.py, an origin the bootstrap accepts, is a component", 'SHIM_PACKAGE_FILES = ("__init__.py", "groupshim.py", "node_groups.py", "hostlog.py")', 'SHIM_PACKAGE_FILES = ("groupshim.py", "node_groups.py", "hostlog.py")'),
+    ('TR', "TRUST B1 R1 the shim's other package imports are components", 'SHIM_PACKAGE_FILES = ("__init__.py", "groupshim.py", "node_groups.py", "hostlog.py")', 'SHIM_PACKAGE_FILES = ("__init__.py", "groupshim.py")'),
+    ('TR', 'TRUST B1 R1 the interpreter by name is a component', '    out += [(INTERPRETER, named(interpreter), HOLDS_INTERPRETER, None),\n            (INTERPRETER_TARGET', '    out += [(INTERPRETER_TARGET'),
+    ('TR', "TRUST B1 R1 the interpreter's resolved target is a component", '),\n            (INTERPRETER_TARGET, resolved(interpreter), HOLDS_INTERPRETER, None)]', ')]'),
     ('TR', 'TRUST B1 containment is by path components, never a string prefix', '    if i[:len(o)] == o:\n        return True', '    if inner.startswith(outer):\n        return True'),
     ('TR', 'TRUST B1 containment by identity catches another spelling of the same directory', '        if st is not None and (st.st_dev, st.st_ino) == (ost.st_dev, ost.st_ino):\n            return True', '        if False:\n            return True'),
     ('TR', 'TRUST B2 a group- or world-writable runtime path is refused', '        if stat_mod.S_IMODE(st.st_mode) & 0o022:\n            return WRITABLE, what', '        if False:\n            return WRITABLE, what'),

@@ -5,9 +5,11 @@ catch ACCIDENTS (a CLI told to edit the very runtime that supervises it), and a 
 are a sanity check, not attestation: they look at the disk once, at the launch, and prove nothing about the bytes a
 later exec loads.
 
-- B1, the runtime outside the checkout: a launch whose checkout (the CLI's working directory, resolved) contains, or
-  is inside, the package root the shim will import from, or contains the interpreter the shim will run (the path it is
-  started by, with its directory resolved, and that path's resolved target), is refused (`SharesCheckout`).
+- B1, the runtime outside the checkout: a launch whose checkout (the CLI's working directory, resolved) holds, or is
+  inside, any runtime DIRECTORY (the package root the shim will import from; the package directory at its resolved
+  target), or holds any runtime FILE (each package file the shim loads, at its resolved target; the interpreter the
+  shim will run, by the path it is started by, with its directory resolved, and at that path's resolved target), is
+  refused (`SharesCheckout`), naming the component (`runtime_components`; review round 1, R1).
 - B2, a small FIXED set of runtime paths, each judged at its resolved target: the shim's source file
   (`<package root>/agent_comms/groupshim.py`), the package directory (`<package root>/agent_comms`) and the
   interpreter's resolved target. Any of them group- or world-writable is refused (`WritableRuntime`); missing, or not
@@ -34,10 +36,18 @@ from typing import Callable
 
 PACKAGE = "agent_comms"
 SHIM_SOURCE = "groupshim.py"
+# (Review round 1, R1) Every package file the shim's command loads (tests/test_shim_trust.py asks a child run as the
+# bootstrap runs, and pins this list to what it loads); `__init__.py` and `groupshim.py` are also the two origins the
+# bootstrap verifies. B1 examines each at its resolved target.
+SHIM_PACKAGE_FILES = ("__init__.py", "groupshim.py", "node_groups.py", "hostlog.py")
 
-# Reasons (facts: fixed codes, never a path)
+# Reasons (facts: fixed codes naming the component, never a path)
 HOLDS_PACKAGE_ROOT = "checkout-holds-package-root"
 INSIDE_PACKAGE_ROOT = "checkout-inside-package-root"
+HOLDS_PACKAGE_DIR = "checkout-holds-package-dir"
+INSIDE_PACKAGE_DIR = "checkout-inside-package-dir"
+HOLDS_SHIM_SOURCE = "checkout-holds-shim-source"
+HOLDS_PACKAGE_FILE = "checkout-holds-package-file"
 HOLDS_INTERPRETER = "checkout-holds-interpreter"
 WRITABLE = "group-or-world-writable"
 UNRESOLVABLE = "unresolvable"
@@ -109,17 +119,33 @@ def within(inner: str, outer: str, *, stat: StatFn = os.stat) -> bool:
         p = parent
 
 
+def runtime_components(package_root: str, interpreter: str) -> list[tuple[str, str, str, str | None]]:
+    """(Review round 1, R1) B1's components, each a resolved path: (what, path, the reason when the checkout holds
+    it, the reason when the checkout is inside it, or None). A DIRECTORY (the package root; the package directory at
+    its resolved target) is refused both ways; a FILE (each package file the shim loads, at its resolved target; the
+    interpreter by name and at its resolved target) only when the checkout holds it, since nothing can be inside a
+    file."""
+    pkg = os.path.join(package_root, PACKAGE)
+    out = [(PACKAGE_ROOT, resolved(package_root), HOLDS_PACKAGE_ROOT, INSIDE_PACKAGE_ROOT),
+           (PACKAGE_DIR, resolved(pkg), HOLDS_PACKAGE_DIR, INSIDE_PACKAGE_DIR)]
+    for name in SHIM_PACKAGE_FILES:
+        out.append((SHIM_FILE, resolved(os.path.join(pkg, name)), HOLDS_SHIM_SOURCE, None) if name == SHIM_SOURCE
+                   else (f"package file {name}", resolved(os.path.join(pkg, name)), HOLDS_PACKAGE_FILE, None))
+    out += [(INTERPRETER, named(interpreter), HOLDS_INTERPRETER, None),
+            (INTERPRETER_TARGET, resolved(interpreter), HOLDS_INTERPRETER, None)]
+    return out
+
+
 def shares_checkout(cwd: str, package_root: str, interpreter: str, *,
                     stat: StatFn = os.stat) -> tuple[str, str] | None:
-    """B1: (reason, what) when the checkout `cwd` and the runtime overlap, else None."""
-    c, root = resolved(cwd), resolved(package_root)
-    if within(root, c, stat=stat):
-        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT
-    if within(c, root, stat=stat):
-        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT
-    for path, what in ((named(interpreter), INTERPRETER), (resolved(interpreter), INTERPRETER_TARGET)):
+    """B1: (reason, what) for the first runtime component the checkout `cwd` holds, or (a directory) is inside;
+    else None."""
+    c = resolved(cwd)
+    for what, path, holds, inside in runtime_components(package_root, interpreter):
         if within(path, c, stat=stat):
-            return HOLDS_INTERPRETER, what
+            return holds, what
+        if inside is not None and within(c, path, stat=stat):
+            return inside, what
     return None
 
 
