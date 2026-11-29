@@ -1,0 +1,395 @@
+{
+ "answers": [
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 1,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "idle",
+    "stop": null,
+    "turns": 0
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": 1,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "running",
+    "stop": null,
+    "turns": 0
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": 1,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "waiting",
+    "stop": null,
+    "turns": 0
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "idle",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "waiting",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "waiting",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "idle",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10007",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": 1,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "running",
+    "stop": null,
+    "turns": 0
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "idle",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "idle",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 200
+  },
+  {
+   "body": {
+    "error": "not_found",
+    "message": "session 00000000-0000-0000-0000-000000d10008 is not hosted on this node"
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 404
+  },
+  {
+   "body": {
+    "error": "invalid",
+    "message": "message must be a message number"
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 400
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "ended",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 200
+  },
+  {
+   "body": {
+    "in_flight": null,
+    "queued": 0,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "ended",
+    "stop": null,
+    "turns": 1
+   },
+   "session": "00000000-0000-0000-0000-000000d10008",
+   "status": 200
+  }
+ ],
+ "rows": {
+  "host.msg.00000000-0000-0000-0000-000000d10007.1": {
+   "updated_at": 1800000005.0,
+   "updated_by": "laptop",
+   "value": {
+    "created_at": 1800000001.0,
+    "delivered_at": 1800000003.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": 1800000005.0,
+    "kind": "user",
+    "n": 1,
+    "ok": true,
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "done",
+    "text": "",
+    "updated_at": 1800000005.0
+   }
+  },
+  "host.msg.00000000-0000-0000-0000-000000d10008.1": {
+   "updated_at": 1800000011.0,
+   "updated_by": "laptop",
+   "value": {
+    "created_at": 1800000009.0,
+    "delivered_at": 1800000010.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": 1800000011.0,
+    "kind": "user",
+    "n": 1,
+    "ok": true,
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "done",
+    "text": "",
+    "updated_at": 1800000011.0
+   }
+  },
+  "host.node_loop.laptop": {
+   "updated_at": 1800000012.0,
+   "updated_by": "hub",
+   "value": {
+    "contact": 1800000012.0
+   }
+  },
+  "host.outbox.00000000-0000-0000-0000-000000d10007": {
+   "updated_at": 1800000015.0,
+   "updated_by": "hub",
+   "value": {
+    "dropped": {
+     "count": 0,
+     "last_at": null
+    },
+    "next": 3,
+    "parent": "00000000-0000-0000-0000-000000d10007"
+   }
+  },
+  "host.result.00000000-0000-0000-0000-000000d10007.1": {
+   "updated_at": 1800000011.0,
+   "updated_by": "hub",
+   "value": {
+    "agent": "claude",
+    "attempts": [],
+    "carrier": null,
+    "child": "00000000-0000-0000-0000-000000d10008",
+    "created_at": 1800000011.0,
+    "denials": [],
+    "detail": "",
+    "message": 1,
+    "n": 1,
+    "name": "general-1",
+    "ok": true,
+    "outcome": "completed",
+    "parent": "00000000-0000-0000-0000-000000d10007",
+    "settled_at": null,
+    "started_by": "human",
+    "state": "pending",
+    "text": "k1",
+    "title": null,
+    "updated_at": 1800000011.0,
+    "why": null
+   }
+  },
+  "host.result.00000000-0000-0000-0000-000000d10007.2": {
+   "updated_at": 1800000015.0,
+   "updated_by": "hub",
+   "value": {
+    "agent": "claude",
+    "attempts": [],
+    "carrier": null,
+    "child": "00000000-0000-0000-0000-000000d10008",
+    "created_at": 1800000015.0,
+    "denials": [],
+    "detail": "done",
+    "message": null,
+    "n": 2,
+    "name": "general-1",
+    "ok": false,
+    "outcome": "ended",
+    "parent": "00000000-0000-0000-0000-000000d10007",
+    "settled_at": null,
+    "started_by": null,
+    "state": "pending",
+    "text": "",
+    "title": null,
+    "updated_at": 1800000015.0,
+    "why": null
+   }
+  },
+  "host.session.00000000-0000-0000-0000-000000d10007": {
+   "updated_at": 1800000009.0,
+   "updated_by": "human",
+   "value": {
+    "access": "workspace",
+    "agent": "claude",
+    "ceiling": null,
+    "checkout": "/private/var/folders/9b/7w9djy9j5dlfjn79khk4l92h0000gn/T/pytest-of-peterbroomfield/pytest-4027/test_record0/checkout",
+    "child_counts": {
+     "general": 1
+    },
+    "created_at": 1800000001.0,
+    "created_by": "human",
+    "denials": [
+     "Bash"
+    ],
+    "depth": 0,
+    "ended_at": null,
+    "error": null,
+    "in_flight": null,
+    "last_result": {
+     "at": 1800000005.0,
+     "denials": [],
+     "detail": "",
+     "message": 1,
+     "meta": {},
+     "ok": true
+    },
+    "model": null,
+    "modes": [
+     "restart"
+    ],
+    "next_n": 2,
+    "node": "laptop",
+    "node_reported_at": 1800000008.0,
+    "parent": null,
+    "pid": 100,
+    "project": "/work/repo",
+    "queued": 0,
+    "reply": "r1",
+    "reply_for": 1,
+    "resume": true,
+    "root": "00000000-0000-0000-0000-000000d10007",
+    "runtime": "claude-code",
+    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "state": "idle",
+    "status_seq": 14,
+    "stop": null,
+    "turns": 1,
+    "updated_at": 1800000008.0
+   }
+  },
+  "host.session.00000000-0000-0000-0000-000000d10008": {
+   "updated_at": 1800000015.0,
+   "updated_by": "laptop",
+   "value": {
+    "access": "workspace",
+    "agent": "claude",
+    "child_no": 1,
+    "created_at": 1800000009.0,
+    "created_by": "human",
+    "denials": [],
+    "depth": 1,
+    "effort": null,
+    "ended_at": 1800000015.0,
+    "ended_by": "node",
+    "error": "done",
+    "in_flight": null,
+    "isolation": "shared",
+    "last_result": {
+     "at": 1800000011.0,
+     "denials": [],
+     "detail": "",
+     "message": 1,
+     "meta": {},
+     "ok": true
+    },
+    "model": null,
+    "name": "general-1",
+    "next_n": 2,
+    "node": "laptop",
+    "node_reported_at": 1800000015.0,
+    "parent": "00000000-0000-0000-0000-000000d10007",
+    "pid": null,
+    "project": "/work/repo",
+    "queued": 0,
+    "reply": "k1",
+    "reply_for": 1,
+    "request_id": null,
+    "resume": true,
+    "role": "general",
+    "root": "00000000-0000-0000-0000-000000d10007",
+    "runtime": "claude-code",
+    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "state": "ended",
+    "status_seq": 22,
+    "stop": null,
+    "title": null,
+    "turns": 1,
+    "updated_at": 1800000015.0
+   }
+  },
+  "host.wake.00000000-0000-0000-0000-000000d10007": {
+   "updated_at": 1800000001.0,
+   "updated_by": "hub",
+   "value": {
+    "claimed": {},
+    "closing": [],
+    "grace": 120.0,
+    "handed": {},
+    "hour_ack": null,
+    "items": [],
+    "mark": 0,
+    "pending": {},
+    "post": 0,
+    "read": {},
+    "sealed": [],
+    "sent": [],
+    "threads": {},
+    "woken": {}
+   }
+  }
+ }
+}
