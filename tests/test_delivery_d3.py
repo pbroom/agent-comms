@@ -468,6 +468,66 @@ def test_a_result_queued_in_an_unconfirmed_carrier_at_exhaustion_keeps_its_one_m
     assert [x["state"] for x in results(env, a)] == ["queued", "undelivered"]
 
 
+def test_repeated_exhaustion_keeps_stopped_results_within_the_retention_cap(env, monkeypatch):
+    """(Review round 4, finding 2) New results are made (inserts succeed) but every UPDATE of A's result rows fails,
+    so each cycle ends in exhaustion with the result left pending, stopped. Over six cycles with MAX_KEPT at 4, the
+    stopped rows are retained and dropped as undelivered ones are: never more than MAX_KEPT rows, each drop counted
+    on the outbox, the stopped ids only ever those of rows still there, and every stopped row listed with its reply."""
+    monkeypatch.setattr(hosted_results, "MAX_KEPT", 4)
+    a = parent(env, PROJECT)
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key.startswith(f"{hosted_results.RESULT_PREFIX}{a}.") and value.get("state") != "pending":
+            raise RuntimeError("disk on fire")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    kid = None
+    for cycle in range(6):
+        env.node.hello()
+        if kid is None:
+            kid = result(env, a, "cycle 0")             # (one child; each of its turns is a new result)
+        else:
+            ok(env.human.post(f"/api/hosted-sessions/{kid}/messages", json={"message": "again"}))
+            n = cycle + 1
+            ok(post(env, kid, events=[{"kind": "delivered", "message": n}, {"kind": "turn_started", "message": n},
+                                      {"kind": "turn_ended", "message": n, "ok": True, "text": f"cycle {cycle}",
+                                       "answered": True}], state="idle", pid=200))
+        assert hosted_results.stopped(env.board.conn, a) <= {x["n"] for x in results(env, a)}, \
+            "a dropped stopped row's id left the boundary with it"
+        assert exhaust(env, a) == hosted_results.FAILURES_MAX, "each cycle starts afresh: all its attempts"
+        rows = results(env, a)
+        assert len(rows) <= hosted_results.MAX_KEPT, cycle
+        assert all(x["state"] == "pending" for x in rows)
+        assert hosted_results.stopped(env.board.conn, a) == {x["n"] for x in rows}, "ids only of rows still there"
+    box = hosted._get(env.board.conn, hosted_results.OUTBOX_PREFIX + a)
+    assert box["dropped"]["count"] == 6 - hosted_results.MAX_KEPT
+    assert [x["text"] for x in results(env, a)] == [f"cycle {k}" for k in range(2, 6)]
+    shown = ok(env.human.get(f"/api/hosted-sessions/{a}"))["results"]
+    assert sorted(x["text"] for x in shown) == [f"cycle {k}" for k in range(2, 6)], "listed with the reply"
+
+
+def test_an_old_stopped_result_is_listed_like_an_undelivered_one(env, monkeypatch):
+    """(Round 4, the neighbouring path) `show` lists the SHOW_RESULTS most recent results and every undelivered one:
+    a stopped result older than those is listed too, with its reply."""
+    monkeypatch.setattr(hosted_results, "SHOW_RESULTS", 1)
+    a = parent(env, PROJECT)
+    result(env, a, "old")
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key == f"{hosted_results.RESULT_PREFIX}{a}.1":
+            raise RuntimeError("disk on fire")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    exhaust(env, a)
+    monkeypatch.setattr(hosted_results, "_put", real)
+    env.node.hello()
+    result(env, a, "new")
+    listed, _ = hosted_results.view(env.board.conn, a, env.board)
+    assert [(x["n"], x.get("text")) for x in listed] == [(1, "old"), (2, None)]
+
+
 def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):
     """(Review round 2, finding 2) `_failures` raises every time for A (here, where A's turn is made and its earlier
     failures would be cleared). The failure is recorded from the outbox already read, and the cooldown honoured from

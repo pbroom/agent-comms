@@ -220,9 +220,12 @@ def _holds_a_place(x: dict) -> bool:
 def _trim(c, box: dict, kept: list[dict], now: float) -> None:
     """Delivered and claimed results go after a day (as a settled message does). Beyond MAX_KEPT records the oldest
     settled ones go, delivered and claimed before undelivered; an undelivered one that goes is counted on the outbox
-    (`dropped`), which `show` reports. A result that is still waiting is never dropped."""
+    (`dropped`), which `show` reports. A result that is still waiting is never dropped. (D3, review round 4,
+    finding 2) A pending result whose delivery stopped is not waiting: it is retained and dropped as an undelivered
+    one is (counted on `dropped`), and its id leaves the stopped boundary with its row."""
+    ids = _stopped(box)
     done = [x for x in kept if x.get("state") in ("delivered", "claimed", "kept")]
-    lost = [x for x in kept if x.get("state") == "undelivered"]
+    lost = [x for x in kept if x.get("state") == "undelivered" or (x.get("state") == "pending" and x["n"] in ids)]
     drop = {x["n"] for x in done if float(x.get("updated_at") or 0) < now - hosted.KEEP_SETTLED_SECONDS}
     over = len(kept) + 1 - len(drop) - MAX_KEPT
     for x in [x for x in done if x["n"] not in drop] + lost:
@@ -230,10 +233,12 @@ def _trim(c, box: dict, kept: list[dict], now: float) -> None:
             break
         drop.add(x["n"])
         over -= 1
-        if x.get("state") == "undelivered":
+        if x.get("state") == "undelivered" or x["n"] in ids:
             box["dropped"] = {"count": int(box["dropped"].get("count") or 0) + 1, "last_at": now}
     for k in drop:
         c.execute("DELETE FROM board_state WHERE key = ?", (_key(box["parent"], k),))
+    if ids & drop:
+        box["stopped"] = box["stopped"] | {"results": sorted(ids - drop)}
 
 
 def outcome(ok: bool, delivered: bool, detail: str) -> str:
@@ -849,11 +854,15 @@ def is_interactive_parent(conn, x: dict) -> bool:
 def view(conn, parent_id: str, board: Board | None = None) -> tuple[list[dict], dict | None]:
     """The results for this session as `show` lists them: the most recent SHOW_RESULTS, and every undelivered one
     besides, with the child's reply; and how many undelivered ones the retention limit dropped (None: none). With
-    `board`, each one that waits says why (`waiting_because`)."""
+    `board`, each one that waits says why (`waiting_because`). (D3, review round 4) A result whose delivery stopped is
+    listed as an undelivered one is: always, with the child's reply."""
     rows = _results(conn, parent_id)
     recent = {x["n"] for x in rows[-SHOW_RESULTS:]}
-    listed = [view_one(x, text=x.get("state") == "undelivered") for x in rows
-              if x["n"] in recent or x.get("state") == "undelivered"]
+    ids = stopped(conn, parent_id)
+
+    def lost(x: dict) -> bool:
+        return x.get("state") == "undelivered" or (x.get("state") == "pending" and x["n"] in ids)
+    listed = [view_one(x, text=lost(x)) for x in rows if x["n"] in recent or lost(x)]
     if board is not None:
         for v in listed:
             why = waiting_because(board, conn, v | {"parent": parent_id})
