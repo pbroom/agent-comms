@@ -528,6 +528,45 @@ def test_an_old_stopped_result_is_listed_like_an_undelivered_one(env, monkeypatc
     assert [(x["n"], x.get("text")) for x in listed] == [(1, "old"), (2, None)]
 
 
+def test_a_parent_with_only_stopped_results_is_never_checked_while_a_sibling_is_delivered(env, monkeypatch):
+    """(Review round 5) A's result is stopped (its row could not be rewritten) and A's eligibility check would still
+    raise. B, due, takes the listing's write transaction: B is delivered; A's eligibility check is never called and
+    A's retry state stays clear, listing after listing."""
+    first, second = sorted([parent(env, PROJECT), parent(env, P2)])
+    a, b = first, second                            # (A looked at first)
+    result(env, a, "for a")
+    real_put = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key == f"{hosted_results.RESULT_PREFIX}{a}.1":
+            raise RuntimeError("disk on fire")
+        return real_put(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    exhaust(env, a)
+    assert hosted_results.stopped(env.board.conn, a) == {1} and results(env, a)[0]["state"] == "pending"
+    checked = []
+    real_free = hosted_results._free
+
+    def free(r, node, board=None):
+        if isinstance(r, dict) and r.get("session_id") == a:
+            checked.append(a)
+            raise ValueError("corrupt record")
+        return real_free(r, node, board)
+    monkeypatch.setattr(hosted_results, "_free", free)
+    for k in range(3):
+        env.clock.advance(hosted_results.RETRY_MAX_SECONDS * 2)
+        env.node.hello()
+        result(env, b, f"for b {k}")
+        out = listing(env)                          # (B due: the write transaction, and `deliver`, run)
+        [m] = [m for m in listed(out, b) if m["kind"] == hosted_results.KIND]
+        assert f"for b {k}" in m["text"]
+        ok(post(env, b, events=[{"kind": "delivered", "message": m["n"]}, {"kind": "turn_started", "message": m["n"]},
+                                {"kind": "turn_ended", "message": m["n"], "ok": True, "text": "x", "answered": True}],
+                state="idle"))
+        assert checked == [] and failures(env, a) is None, "A is never checked, and no retry cycle starts for it"
+    assert [x["state"] for x in results(env, b)] == ["delivered"] * 3
+
+
 def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):
     """(Review round 2, finding 2) `_failures` raises every time for A (here, where A's turn is made and its earlier
     failures would be cleared). The failure is recorded from the outbox already read, and the cooldown honoured from

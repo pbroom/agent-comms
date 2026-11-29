@@ -582,7 +582,9 @@ def deliver(board: Board, c, node: str, now: float) -> None:
         # savepoint and handler: no parent-local exception reaches the listing's transaction
         c.execute("SAVEPOINT hosted_results_parent")
         try:
-            if not _cooling(c, pid, now):
+            # (Review round 5) as `due`: a parent with nothing deliverable (only stopped results) is not looked at, so
+            # its eligibility check never runs and can never start another retry cycle for it
+            if not _cooling(c, pid, now) and _deliverable(c, pid):
                 r = _get(c, hosted.SESSION_PREFIX + pid)
                 made = _deliver(c, r, now) if _free(r, node, board) else None
                 if made is not None and _failures(c, pid) is not None:
