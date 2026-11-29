@@ -505,7 +505,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Ownership C3-2b-3b, review round 2)
     ('HSF', 'C3-2b-3b R5 every observation of a batch is fenced before any bookkeeping starts', '                self.apply_observation(s, obs, rel, now)\n            except Exception:', '                self.apply_observation(s, obs, rel, now)\n                self.finish_observation(s, rel, now)\n            except Exception:'),
     # (Ownership C3-2b-3b, review round 4)
-    ('HSF', "C3-2b-3b round 4 a launch the sweep released has its pipes closed", '            if swept.get(la.launch_id) == shimlaunch.RELEASED and la.handle is not None:', '            if False:'),
+    ('HSF', "C3-2b-3b round 4 a launch the sweep released has its pipes closed (re-anchored: C3-2b-4a L6)", '            if swept[la.launch_id] in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None:', '            if False:'),
     # (Ownership C3-2b-3b, review round 3 addendum: R8, N5, N6)
     ('HSF', 'C3-2b-3b R8 no steer slot for a supervised session', '        if self._supervised(s):\n            # (C3-2b-3b, review round 3, R8) no steer slot', '        if False:\n            # (C3-2b-3b, review round 3, R8) no steer slot'),
     ('HSF', "C3-2b-3b R8 the watchdog's steer deadlines serve every other session before a refusal", '                except SupervisedRouteUnfinished as e:\n                    refused = e     # (C3-2b-3b, review round 3, R8', '                except SupervisedRouteUnfinished as e:\n                    raise\n                    refused = e     # (C3-2b-3b, review round 3, R8'),
@@ -514,7 +514,12 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-3b N6 a settled LOST launch is no longer a proof target', '                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]', '                if s.launch is not None and self._supervised(s)]'),
     ('NSF', 'C3-2b-3b N6 a settled LOST launch does not keep the node active', '                    or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (', '                    or any(True and ('),
     # (Ownership C3-2b-3b, review round 3)
-    ('HSF', 'C3-2b-3b R7 a handshake message is failed once when the supervisor is lost', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif False:'),
+    ('HSF', 'C3-2b-3b R7 a handshake message is failed once when the supervisor is lost (re-anchored: C3-2b-4a L1)', '                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif False:'),
+    # (Ownership C3-2b-4a)
+    ('NSF', 'C3-2b-4a L6 a release that raises still has its launch closed', '            released += [la for la in host.released_launches(results) if la not in released]', '            pass'),
+    ('HSF', "C3-2b-4a L1 a failed start's lost settlement takes no handshake branch", '                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):'),
+    ('HSF', "C3-2b-4a L1 a failed start's exit settlement takes no handshake branch", '                handshake = not s.sup_start_failed\n', '                handshake = True\n'),
+    ('HSF', 'C3-2b-4a L1 a supervised start that failed is recorded', '                s.sup_start_failed = True       # (C3-2b-4a, L1', '                pass       # (C3-2b-4a, L1'),
     ('HSF', "C3-2b-3b R6 a shim's observed end stops every write while its proof is pending", '        return self.leader_code is not None or self.proof is not None or self.shim_status is not None', '        return self.leader_code is not None or self.proof is not None'),
     ('NSF', 'C3-2b-3b R2 terminal observations are fenced before any blocking proof work', '                    host.apply_proofs(quick)\n                    self._emit([])', '                    pass'),
     ('HSF', 'C3-2b-3b R2 the first observation makes no marker read', '                results.append((sid, gen, la, observe_quickly(la), None))', '                results.append((sid, gen, la, observe(la), None))'),

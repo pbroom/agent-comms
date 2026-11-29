@@ -649,6 +649,10 @@ class Session:
     sup_seen: str | None = None
     sup_read: bool = False
     sup_settled: bool = False
+    # (C3-2b-4a, L1) this launch's start already failed (its handshake refused: `start_failed`, its message failed
+    # through `_fail_start`); `_settle` then takes neither handshake branch, so no later message is failed with it.
+    # Per launch: reset with `sup_seen`
+    sup_start_failed: bool = False
 
     @property
     def supervised(self) -> bool:
@@ -1910,6 +1914,8 @@ class SessionHost:
             self._unfinished(s, "a refused handshake's stop")      # (C3-2b-3b: before anything is recorded or failed)
             self._correct_start_mode(s)
             self._save_state()
+            if self._supervised(s):
+                s.sup_start_failed = True       # (C3-2b-4a, L1: the settlement's handshake branches are not taken)
             self._fail_start(s, ev.detail or "the agent process refused to start the session", out)
             self._stop(s, now)
 
@@ -3394,6 +3400,7 @@ class SessionHost:
         view (`SupervisedView`) over the handle's stdio pipes; the full handle stays on `s.launch`."""
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
+        s.sup_start_failed = False      # (C3-2b-4a, L1: per launch, reset with `sup_seen`)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3659,14 +3666,18 @@ class SessionHost:
                 if s.in_flight is not None or s.writing is not None:
                     s.outbuf.clear()
                     self._fail(s, self.LOST_DETAIL, out)
-                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):
+                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):
                     # (Review round 3, R7) lost during its handshake (never ready, nothing in flight or being written):
                     # the message that made it start fails once with the loss, as main's `_went_by_itself` fails it for
-                    # a process that goes before it is ready (`_fail_start`); a later message stays in the inbox
+                    # a process that goes before it is ready (`_fail_start`); a later message stays in the inbox.
+                    # (C3-2b-4a, L1) Not when this launch's start already failed (its message failed then): main's
+                    # stop mark makes its reap skip that branch; a supervised `_stop` leaves no mark, this flag does
                     s.outbuf.clear()
                     self._fail_start(s, self.LOST_DETAIL, out)
             else:
-                self._went_by_itself(s, s.child.leader_code, s.ready, s.checking, out)   # (THEN: settled, once)
+                # (C3-2b-4a, L1) a start that already failed takes no handshake branch here either
+                handshake = not s.sup_start_failed
+                self._went_by_itself(s, s.child.leader_code, s.ready or not handshake, s.checking and handshake, out)
         s.sup_settled = True
         self._save_state()
 
@@ -3700,6 +3711,7 @@ class SessionHost:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
+            s.sup_start_failed = False
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None

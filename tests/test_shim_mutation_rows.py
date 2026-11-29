@@ -17,7 +17,7 @@ _spec.loader.exec_module(check)
 
 MINE = [r for r in check.ROWS if "C3-2b-1" in r[1]]
 # (Ownership C3-2b-2, C3-2b-3) The later PRs' own rows: their Parts 0 ("P0.") and the wiring
-NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1]) and r not in MINE]
+NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1] or "C3-2b-4" in r[1]) and r not in MINE]
 # Rows anchored on text in the files these PRs change: they must not have gone stale with them
 TOUCHED = [r for r in check.ROWS if r[0] in ("G", "N", "GS", "SC", "H", "NS", "D") and r not in MINE and r not in NEXT]
 

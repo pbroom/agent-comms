@@ -1560,6 +1560,83 @@ def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, 
         hold.unlink()
 
 
+def _codex_host(sup, tmp_path, store_files=()):
+    """(C3-2b-4a) A supervised Codex session (`waits_for_ready`): the stand-in, its store's control files created."""
+    import test_providers_codex as cx
+    from agent_comms.dispatch import DispatchConfig
+    from test_session_host import install_codex_stand_in
+    exe = install_codex_stand_in(tmp_path / "bin")
+    store = tmp_path / "bin" / "stand-in-codex"
+    store.mkdir(parents=True, exist_ok=True)
+    for name in store_files:
+        (store / name).write_text("")
+    work = tmp_path / "checkout"
+    work.mkdir(exist_ok=True)
+    config = DispatchConfig.from_dict({
+        "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c", cx.APPROVE,
+                                  "{prompt}"]},
+        "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": 1, "sessions": {"codex": True}})
+    sup.supervision.select = lambda s: s.session_id == SID
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="codex", runtime="codex-cli", project=PROJECT)
+    return host, runner, store
+
+
+@pytest.mark.parametrize("branch", ["exit", "lost"])
+def test_l1_a_handshake_failure_settles_only_its_starting_message(sup, tmp_path, branch):
+    """L1 (Sol's pin): a supervised Codex session; m1 starts its process, m2 is queued. The stand-in refuses
+    `thread/start` and exits at once; that frame is read by the exit's (or the loss's) settlement, not by a pass. It
+    fails m1 ONCE (the refused handshake, `_fail_start`). m2 is NOT failed by the settlement's handshake branch (lost's
+    or the exit's `_went_by_itself` "before it was ready"). On the exit branch (recoverable), m2 stays queued and is
+    run by the respawn after the release; on the lost branch the session is ended with its checkout HELD (L3) and m2 is
+    answered by that end, once."""
+    host, runner, store = _codex_host(sup, tmp_path, ["refuse-thread-start"])
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def tick_only():
+        with runner.lock:
+            runner._emit(host.tick())
+
+    def step():
+        tick_only()
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+    la = s.launch
+    written, real_write = [], s.child.write
+    s.child.write = lambda data: (written.append(bytes(data)), real_write(data))[1]
+    assert wait_for(lambda: (tick_only(), any(b"thread/start" in d for d in written))[1]), "the handshake written"
+    if branch == "lost":
+        la.handle._kill_shim()
+    assert wait_for(lambda: (store / "thread-start-refused").exists()), "refused, the frame unread"
+    assert not s.ready and s.in_flight is None and s.writing is None and [m.id for m in s.inbox] == ["1", "2"]
+    if branch == "exit":
+        assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its shim is gone"
+        (store / "refuse-thread-start").unlink()        # (the respawn's handshake is taken)
+        assert wait_for(lambda: (runner._launch_phase(), s.sup_settled or s.launch is not la)[1]), \
+            "the exit settled (and perhaps released), no pass read"
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "thread" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [] and [m.id for m in s.inbox] == ["2"], "m2 stays queued"
+        assert wait_for(lambda: (step(), ends(2) != [])[1]), "the respawn after the release runs m2"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and s.launch is not la
+        assert len(ends(1)) == 1 and len(ends(2)) == 1 and ends(2)[0]["ok"], ends()
+    else:
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+        assert wait_for(lambda: (runner._launch_phase(), s.sup_settled)[1]), "the loss settled, no pass read"
+        assert host.groups.state(la.token) == HELD
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "thread" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [], "m2 is not failed by the handshake branch"
+        for _ in range(3):
+            runner._launch_phase()
+        assert len(ends(1)) == 1 and ends(2) == [] and host.groups.state(la.token) == HELD
+
+
 @pytest.mark.parametrize("how", ["fresh", "staged"])
 def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monkeypatch, how):
     """R6: the shim is killed through its handle before any LEADER_EXIT, while its stand-in CLI still reads stdin; the
