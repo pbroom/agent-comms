@@ -22131,15 +22131,15 @@ from that same tree supervises it.
   - a file, one way only (nothing can be inside a file): `within(<file>, c)`: `checkout-holds-shim-source` for
     `groupshim.py`, `checkout-holds-package-file` (what: `package file <name>`) for the other three,
     `checkout-holds-interpreter` for `n` (what: `interpreter`) and `t` (`interpreter target`).
-- **B1 and B5 agree on "the shim's file".** The bootstrap verifies `realpath(origin)` of `agent_comms` and
-  `agent_comms.groupshim` against `realpath(<root>/agent_comms/__init__.py | groupshim.py)`: a symlinked file passes
-  it, whatever it points to. Both resolved files are B1 components, so every origin the bootstrap accepts has been
-  examined by B1 (`test_r1_the_components_are_every_package_file_...` pins both). (Review round 2, R3) And the bytes
-  executed are those source files' own: the bootstrap turns module caching off before its first package import (B5),
-  so no `__pycache__` entry, wherever it points, is ever loaded. Not covered: a module that is not
-  one of these files appearing in the package directory (an extension module beside `node_groups.py`, say), which
-  only a same-user write to the runtime can put there (the stated limit), or B2 refuses when the directory is
-  group- or world-writable.
+- **The node side and the bootstrap examine the same four files** (review round 3, R5: one list,
+  `shimtrust.SHIM_PACKAGE_FILES`, embedded in the bootstrap). The bootstrap requires each of the four package modules
+  to be a source file whose `realpath(origin)` is `realpath(<root>/agent_comms/<file>)`: a symlinked file passes it,
+  whatever it points to. All four resolved files are B1 components, and B2 requires them to exist, so every origin
+  the bootstrap accepts has been examined node-side (`test_r1_the_components_are_every_package_file_...` pins the
+  list against what a child loads, and the bootstrap's copy of it). (Review round 2, R3) And the bytes executed are
+  those source files' own: module caching is off before the first package import (B5), so no `__pycache__` entry,
+  wherever it points, is ever loaded; and (R5) no sourceless `.pyc`, extension module or namespace package can stand in
+  for one of the four.
 - **What passes.** An installed runtime outside the checkout passes. So does this checkout's own test set-up: the
   package root is this worktree and the interpreter is `.venv/bin/python` (a symlink to a uv-managed CPython), and every
   shim test launches into a temporary directory. A separate git worktree of the Agent Comms repository is a different
@@ -22149,8 +22149,11 @@ from that same tree supervises it.
 
 **B2: a small FIXED set of runtime paths** (Sol: judge "change", not ownership).
 - **The set:** the shim's source file (`<package root>/agent_comms/groupshim.py`), the package directory
-  (`<package root>/agent_comms`) and the interpreter's resolved target. Each is judged at its resolved target, by
-  `os.stat`.
+  (`<package root>/agent_comms`), the interpreter's resolved target, and (review round 3, R5) the other three package
+  files the shim loads (`__init__.py`, `node_groups.py`, `hostlog.py`). Each is judged at its resolved target, by
+  `os.stat`. A MISSING source among the four (a partial deploy that left only a `.pyc`, say) is
+  `UnresolvableRuntime` (`unresolvable`, what `package file <name>.py`, or `shim source`): refused node-side, before
+  anything exists, and so before the bootstrap could see it.
 - **Refused:** a path that is missing or of the wrong kind (`UnresolvableRuntime`: `unresolvable`, `wrong-kind`), or
   one that is group- or world-writable (`mode & 0o022`; `WritableRuntime`).
 - **Not judged: the owner.** The owner is never asked: a root-owned system interpreter passes when it is not group- or
@@ -22181,23 +22184,39 @@ repaired, otherwise:
 import order").
 - **The command** (C3-2b-1, E, unchanged): `<interpreter> -I -S -c <boot> <package root> ...`, cwd `/`, with only
   `LC_ALL` and `PATH` in the environment. The boot APPENDS the package root to `sys.path`, after the standard library.
-- **The ORIGIN check (new), in the bootstrap, before the shim module's top-level code runs.**
-  - `importlib.util.find_spec` locates a module without running it. The resolved origins of `agent_comms` and of
-    `agent_comms.groupshim` must be `<package root>/agent_comms/__init__.py` and `.../groupshim.py`.
-  - The first lookup runs nothing. The second imports the package itself, whose `__init__.py` the first lookup has
-    just verified and which is empty.
-  - **Anything else exits `EXIT_ORIGIN` (8) before any fork:** a namespace package (no `__init__.py`); an extension
-    module that would shadow `groupshim.py` (the import system prefers extensions to source); a copy found earlier on
-    the path (an `agent_comms` planted in a writable standard-library directory, say); or the check itself raising.
+- **The SOURCE check, in the bootstrap, before ANY package code runs** (review round 3, R5; it replaces the first
+  build's origin check of `agent_comms` and `agent_comms.groupshim` only).
+  - **For each of the four package modules** (`agent_comms`, `.groupshim`, `.node_groups`, `.hostlog`): (i) its spec
+    is found; (ii) its loader is exactly `SourceFileLoader` (never sourceless, extension, frozen, zip or namespace);
+    (iii) its resolved origin is that file under the package root given (`sys.path[-1]`).
+  - **The order, so that nothing unchecked runs:** the package itself first, by a top-level `importlib.util.
+    find_spec('agent_comms')`, which imports nothing. Then each submodule by `importlib.machinery.PathFinder.
+    find_spec('agent_comms.<name>', <the verified package's submodule_search_locations>)`. That is the same search the
+    real import makes once the package is imported (the package's `__path__` is that list, and `__init__.py` is
+    empty), and it does not import the parent: `__init__.py` has not run either. Only when all four pass does
+    `from agent_comms.groupshim import entry` run.
+  - **(ii) and (iii) together.** A spec whose origin is the expected `.py` file can only come from the source loader,
+    so the loader clause has no mutation row of its own (its mutant would be equivalent); it is kept as written in
+    the ruling.
+  - **Anything else exits `EXIT_ORIGIN` (8) before any package code and any fork:** a module missing; a bare `.pyc`
+    (here, or linked into a checkout) standing in for a missing source; an extension module beside or instead of a
+    source (the import system prefers extensions to source); a namespace package (a directory, no `__init__.py`);
+    a copy found earlier on the path (an `agent_comms` planted in a writable standard-library directory, say); or
+    the check itself raising.
+  - **Which layer fires first:** for a missing source, the node side (B2, above), before a shim exists. An extension
+    module BESIDE an existing source passes every node-side check, and the bootstrap alone refuses it.
   - 8 is one of `shimchild.REFUSED_EXITS`, so `refused()` holds, nothing was started, and the release takes it as for
     exit 2 or 7. groupshim itself never returns 8.
   - The check compares against `sys.path[-1]`, the root just appended. So a bootstrap that inserted the root FIRST
     instead would refuse every launch: fail closed.
 - **No bytecode cache (review round 2, R3).** The bootstrap's FIRST line is `sys.implementation.cache_tag = None`,
   Python's documented switch for "module caching should be disabled": the source loader then neither reads nor
-  writes a cache. So every import after it, the package's four files and everything they import, runs from its
-  source file, and a launch writes nothing into the installed runtime. `-I -S` alone leave cache loading on, and
-  `-B` only stops writing; no environment variable is involved (`-I` ignores them).
+  writes a cache. So caches are off for every import after that line, and a launch writes no cache into the
+  installed runtime. The four package modules are, in addition, required to be source files at their expected
+  origins (the source check, above). The standard library is outside the check: it is the interpreter's own,
+  trusted. `-I -S` alone leave cache loading on, and `-B` only stops writing; no environment variable is involved
+  (`-I` ignores them). The cache switch does NOT disable sourceless, frozen or zip imports: that is the source
+  check's job, for the four.
   - **Why this option, not a check of the cache directory:** it removes the component instead of examining it once;
     a cache written after the launch's check would otherwise be loaded by a later import.
   - **Its cost, measured** (`test_r3_the_start_cost_of_loading_from_source_is_bounded`, the shim's whole import in a
@@ -22248,9 +22267,11 @@ import order").
 
 ### Mutation rows (keys TR, SLT, SCT; each run against tests/test_shim_trust.py only)
 
-There are 27 rows, named "TRUST ...": 18 on the checks (B1 eleven, B2 seven), 2 on the one call, and 7 on B5 (the
-origin check, its refused status, the command: append, `-S`, `-I`, and since review round 2, R3, the bootstrap's
-cache switch). Review round 1 (R1) removed the first three
+There are 29 rows, named "TRUST ...": 19 on the checks (B1 eleven, B2 eight), 2 on the one call, and 8 on B5 (the
+source check's refusal, its refused status, the command: append, `-S`, `-I`; since review round 2, R3, the
+bootstrap's cache switch; since review round 3, R5, "every package submodule is required as source" and "the package
+itself is checked, first", replacing "the shim module's own origin is compared", whose anchor went with the check).
+Review round 1 (R1) removed the first three
 B1 rows, whose anchors are gone, and added nine ("TRUST B1 R1 ...": the holds check, the inside check, and one per
 component: the root, the resolved package directory, the shim source, `__init__.py`, the other two package files,
 the interpreter by name, by target). The script was not run here. Each row was applied by hand and the file run with
@@ -22309,6 +22330,33 @@ groupshim's comment on the reset says the same.
   `test_r3_in_the_child_caching_is_off_before_the_first_package_import`, and the measurement. Row: "TRUST B5 R3 the
   bootstrap loads no bytecode cache and writes none".
 - **R4, the SIGCHLD conclusion scoped to macOS** (above).
+
+### Review round 3 (Sol on d29da3e: one blocker)
+
+- **Accepted:** `cache_tag = None` closes the cache-symlink case on the supported CPython 3.12 line; about 55 ms per
+  start; R4's macOS scoping.
+- **R5, sourceless package imports were still permitted.** A partial deploy can leave `node_groups.py` missing and a
+  bare `node_groups.pyc` in the package directory, or linked into a checkout. The running node already has the
+  module loaded, so it notices nothing. At the next launch B1 did not require the source to exist, the bootstrap's
+  origin check covered only `__init__.py` and `groupshim.py`, and the shim imported the bytecode through the
+  sourceless loader (`cache_tag = None` does not disable sourceless, frozen or zip imports).
+  - **Reproduced first:** the bare `.pyc` code ran (exit 42, its mark written) for `node_groups` and for `hostlog`,
+    here and linked into a checkout. An extension module beside `node_groups.py`, and a namespace package for
+    `hostlog`, crashed the shim (exit 1) after `__init__.py` had run. The node side refused none of them.
+  - **Fixed:** the source check (B5) and the four files in B2 (above).
+  - **Pinned, each layer alone:**
+    - `test_r5_the_bootstrap_requires_all_four_package_modules_as_source_before_any_package_code_runs[node_groups:bare-pyc|hostlog:bare-pyc|node_groups:pyc-symlink|hostlog:pyc-symlink|node_groups:extension|hostlog:namespace|unchanged]`
+      starts the shim through `ShimChild` directly, so the node side never runs. Each case exits 8; `refused()`; no
+      package code ran (not even `__init__.py`, which notes every run); no log, no marker. The unchanged layout runs
+      to its proof.
+    - `test_r5_the_node_side_refuses_a_missing_package_source_before_anything[...]`: refused before any shim exists,
+      so the bootstrap never runs; `UnresolvableRuntime`, `package file <name>.py`. Except `node_groups:extension`,
+      which passes the node side; there the shim exits 8 and the launch is released on that refusal, with no CLI.
+  - **Rows:** "TRUST B5 R5 every package submodule is required as source, not only the shim", "TRUST B5 R5 the
+    package itself is checked, first", "TRUST B2 R5 a missing source among the four package files is refused".
+- **Wording:** the bootstrap's comment now says what is true: caches are off for imports after its first line; the
+  four package modules are, in addition, required to be source files at their expected origins; the standard
+  library is outside the check. board.toml's source-only sentence is kept: all four now enforce it.
 
 ### Runs
 
