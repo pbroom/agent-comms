@@ -610,7 +610,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # observed int status), so no reader is ever asked for it; re-applied by hand, it survives for that reason)
     ('HSF', 'C3-2b-3b R2 decision 1 a fact the second sub-phase first sees is applied before any proof read', '                if obs.shim_status is not None and not self._new(obs, known):', '                if obs.shim_status is not None:'),
     ('HSF', "C3-2b-3b R2 decision 1 a shim's end is fenced before its proof is read", '                self.groups.stopping(s.group_token)\n            return False', '                pass\n            return False'),
-    ('HSF', "C3-2b-3b D a stop is refused only while the supervised CLI runs", '        if self._supervised(s) and not s.child.over:\n            raise SupervisedRouteUnfinished', '        if self._supervised(s):\n            raise SupervisedRouteUnfinished'),
+    # (C3-2b-4b-1: "C3-2b-3b D a stop is refused only while the supervised CLI runs" retired with its clause: the stops
+    # are built, and `_unfinished` is called only by routes no supervised session reaches (steering's stops; a steering
+    # or shutdown `_stop`), so "only while it runs" was dead; removed, those routes refuse any supervised session)
     ('HSF', 'C3-2b-3b C the launch stays attached until its release is applied', '        return s.child is not None and self._supervised(s) and s.child.over', '        return False'),
     ('SLV', 'C3-2b-3 B.3 a launch given up is fenced', '            groups.stopping(launch.token)\n        finally:\n            launch.lifecycle = Launch.ABANDONED', '            pass\n        finally:\n            launch.lifecycle = Launch.ABANDONED'),
     ('SLV', "C3-2b-3 B.3 a launch given up has its writer closed", '            launch.handle.close_commands()\n    except Exception:\n        pass        # (the pipe is gone already', '            pass\n    except Exception:\n        pass        # (the pipe is gone already'),

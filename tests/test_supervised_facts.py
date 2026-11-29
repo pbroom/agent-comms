@@ -3667,6 +3667,67 @@ def test_rv10_a_handshake_limit_then_a_loss_answers_the_next_message_only_by_the
         (store / "hold-thread-start").unlink()
 
 
+def test_s5_a_binding_restart_during_the_handshake_keeps_the_starting_message(sup, tmp_path):
+    """S5, the stop mark where no route settles anything: a supervised Codex session is in its handshake (never ready),
+    m1 its starting message. Its binding changes, so its process is restarted (the binding change's restart: a stop
+    that settles nothing; the message stays for the next process). When the exit is applied, the committed stop is
+    the stop mark: m1 is NOT failed as "exited before it was ready" (as main's reap takes no `_went_by_itself` for a
+    stopped process); once the stopped launch is released, the next process (with the new binding) runs m1."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.send(SID, "one", message_id="1")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        for _ in range(3):
+            step()
+        assert not s.ready and [m.id for m in s.inbox] == ["1"], "in its handshake, m1 waiting"
+        s.bind = "3" * 64                   # (a re-grant: its process runs with a binding it no longer has)
+        assert wait_for(lambda: (step(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), \
+            "restarted by command, released on its proof"
+        assert ends(1) == [] and [m.id for m in s.inbox] == ["1"], ("m1 is not failed: it waits", ends())
+    finally:
+        (store / "hold-thread-start").unlink()
+    assert wait_for(lambda: (step(), ends(1) != [])[1]), "the next process runs m1"
+    assert len(ends(1)) == 1 and ends(1)[0]["ok"], ends()
+
+
+def test_r2_a_refusal_in_the_hosts_pass_serves_every_other_session_first(sup, tmp_path, monkeypatch):
+    """(C3-2b-3 R2, re-pinned by C3-2b-4b-1) The pass's refusal machinery, kept for the routes a supervised session
+    still refuses (steering's stops, the shutdown): none is reachable by a supervised session now, so the refusal is
+    CONSTRUCTED here, a real `_unfinished` call put into the supervised session's own step (its take-back). One host,
+    the supervised session first and an ordinary one after it, both idle with a message each: the pass refuses for the
+    supervised session ALONE, the ordinary one after it still gets its turn written in the same pass, and the pass
+    raises once, at its end, naming only the supervised session."""
+    p = Pair(sup, tmp_path)
+    p.send("one")
+    assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+    real = p.host._take_back
+
+    def take_back(s, now, out):
+        if s.session_id == SID:
+            p.host._unfinished(s, "a constructed route")
+        return real(s, now, out)
+    monkeypatch.setattr(p.host, "_take_back", take_back)
+    p.send("two")
+    with pytest.raises(SupervisedRouteUnfinished) as e:
+        p.host.tick()
+    assert SID in str(e.value) and SIB not in str(e.value), str(e.value)
+    o = p.host.sessions[SIB]
+    assert o.in_flight is not None and o.in_flight.id == "2", "the ordinary session after it was served"
+    assert [m.id for m in p.host.sessions[SID].inbox] == ["2"], "nothing of the supervised one changed"
+    monkeypatch.undo()
+
+
 def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
     """Review, finding 3: the watchdog's self-stop meets a registry held by an ordinary spawn: BUSY, nothing
     committed, stdin cut off. Hub contact then RETURNS (the self-stop is not asked again). The kept stop request is

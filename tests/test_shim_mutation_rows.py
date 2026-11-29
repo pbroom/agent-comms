@@ -55,8 +55,9 @@ def test_c3_2b3b_rows_exist():
     assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
     assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
     # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6;
-    # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now)
-    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 19, names
+    # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now;
+    # C3-2b-4b-1: D's "refused only while the supervised CLI runs" retired with its dead clause)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 18, names
     assert len([n for n in names if n.startswith(("C3-2b-3b N5 ", "C3-2b-3b N6 "))]) == 3, names
     for key in ("HSF", "NSF", "SCV"):
         assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]

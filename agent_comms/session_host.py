@@ -3496,8 +3496,12 @@ class SessionHost:
         the reads of its child) is refused LOUDLY, before anything is changed, and never falls through to a numeric
         signal or a numeric probe. (C3-2b-3b) Its reads are built now: what still refuses is a STOP of a supervised
         process whose CLI is still running (no exit, no proof result applied to its view); once its CLI is over there
-        is nothing to stop, and its release comes by proof alone."""
-        if self._supervised(s) and not s.child.over:
+        is nothing to stop, and its release comes by proof alone. (C3-2b-4b-1) Its stops are built now, by command:
+        what still calls this is a route no supervised session reaches (steering's stops: supervised steering is
+        refused at the offer; a steering or shutdown `_stop`: the shutdown refuses supervised sessions before it), and
+        each refuses ANY supervised session; the "only while its CLI runs" clause was removed as dead (an over CLI never
+        reaches these routes), so none of them can ever pass a supervised session on to its numeric preparation."""
+        if self._supervised(s):
             raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} of a supervised process is not built "
                                             f"yet (C3-2b-4)")
 

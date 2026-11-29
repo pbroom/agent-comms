@@ -23098,3 +23098,26 @@ session. `SupervisedView` and `ShimCommands` exist only for supervised launches.
   - For finding 1: `_restart_pass`, `_write`'s staging, the steering pass (unreachable), the timers, spawning (none
     while a process is attached).
 - **Re-anchored:** the S2 and S5 broken-pipe rows and the rv3 reason row; each re-applied by hand and killed.
+
+### Four rows the mutation script missed on 5fbf9a1
+
+Each was missed in a parallel shard and again alone. Each is now caught, or retired with its code:
+
+- **"C3-2b-4b-1 S5 a committed stop is the stop mark".**
+  - Its pin was the handshake-limit stop. Review 3 made the limit mark the start answered, so `_went_by_itself` had
+    nothing left to fail there.
+  - The stop mark still matters for a stop that settles NOTHING during a handshake: the binding change's restart.
+  - New pin: `test_s5_a_binding_restart_during_the_handshake_keeps_the_starting_message`. Under the mutant, m1 is
+    failed as "exited before it was ready"; main keeps it for the next process.
+- **"C3-2b-3b D a stop is refused only while the supervised CLI runs": retired with its clause.**
+  - Since this PR, `_unfinished` is called only by routes no supervised session reaches: steering's stops, and a
+    steering or shutdown `_stop`. `stop_all` leaves supervised sessions out of `live`, and the node refuses first.
+  - So the "only while its CLI runs" clause was dead, and was removed. Those routes now refuse any supervised session,
+    which never passes an over session on to steering's numeric preparation.
+- **"C3-2b-3 R2 the pass serves every other session before the refusal".**
+  - Its pin was the D binding-restart test, rewritten by this PR once that stop was built.
+  - The refusal machinery stays for the routes still refused, so it is pinned with a CONSTRUCTED refusal (a real
+    `_unfinished` call put into the supervised session's own step): `test_r2_a_refusal_in_the_hosts_pass_serves_every_other_session_first`.
+- **"C3-2b-3 R2 the runner's pass completes before the refusal"** (NSV, the launch tests only): the same construction
+  through the runner's pass and a real hub, `test_r2_the_runners_pass_completes_before_a_refusal`. Under the mutant,
+  the ordinary session's delivery has not reached the hub when the pass raises (`'queued' == 'delivered'`).

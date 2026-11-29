@@ -726,6 +726,43 @@ def test_r1_an_attachment_committed_before_the_shutdowns_enumeration_is_seen_by_
     assert s.supervised and host.groups.state(s.launch.token) == LIVE, "attached before the enumeration, seen by it"
 
 
+def test_r2_the_runners_pass_completes_before_a_refusal(rsup, tmp_path, monkeypatch):
+    """(C3-2b-3 R2, re-pinned by C3-2b-4b-1) The runner's refusal machinery, kept for the routes a supervised session
+    still refuses (steering's stops, the shutdown), none of which a supervised session reaches now: the refusal is
+    CONSTRUCTED, a real `_unfinished` call put into the supervised session's own step (its take-back). A supervised
+    session busy with a held turn, and an ordinary one started after it: the pass in which the ordinary one's message
+    is handed over and written COMPLETES (`_served` keeps the refusal: the tick's events, its `delivered` included, are
+    reported to the hub in that same pass) and raises once, at its end, naming the supervised session."""
+    from test_hosted_sessions import P2, msg, start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold-a"
+    a = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(a)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[a].supervised
+                                 and host.sessions[a].in_flight is not None)[1])
+        real = host._take_back
+
+        def take_back(s, now, out):
+            if s.session_id == a:
+                host._unfinished(s, "a constructed route")
+            return real(s, now, out)
+        monkeypatch.setattr(host, "_take_back", take_back)
+        o = start(senv, "one", project=P2)["session_id"]
+        for _ in range(6):
+            with pytest.raises(SupervisedRouteUnfinished) as e:
+                runner.pass_once()
+            assert a in str(e.value) and o not in str(e.value)
+            if o in host.sessions and host.sessions[o].in_flight is not None:
+                break
+        assert host.sessions[o].in_flight is not None, "the ordinary session's turn was written"
+        assert msg(senv, o, 1)["state"] == "delivered", \
+            "its delivery reached the hub in the very pass that refused (the pass completed before the refusal)"
+        monkeypatch.undo()
+    finally:
+        hold.write_text("")
+
+
 def test_r2_a_close_of_a_busy_supervised_session_ends_it_as_an_ordinary_close_does(rsup, tmp_path):
     """R2 (C3-2b-3b), rewritten by C3-2b-4b-1 (the close of a running supervised CLI is built now: its stop by
     command). A supervised session and an ordinary one are each busy with a turn; the human closes both at the hub.
