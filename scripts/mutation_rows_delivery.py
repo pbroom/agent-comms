@@ -159,17 +159,17 @@ ROWS = [
      '            _failed(c, pid, type(e).__name__, now)\n',
      '            pass\n'),
     ('RD', 'D3 a backing-off parent is passed over',
-     '            if not _cooling(c, pid, now):\n',
-     '            if True:\n'),
+     '            if not _cooling(c, pid, now) and _deliverable(c, pid):\n',
+     '            if _deliverable(c, pid):\n'),
     # (Review round 1) finding 1: the backoff survives a new result; finding 2: the backoff's lookups are the
     # parent's own; finding 3: exhaustion is terminal apart from the rows
     ('RD', 'D3 every outbox writer keeps the backoff',
      '        out["failures"] = box["failures"]',
      '        pass'),
     ('RD', 'D3 the cooldown lookup is inside the parent\'s savepoint',
-     '        c.execute("SAVEPOINT hosted_results_parent")\n        try:\n            if not _cooling(c, pid, now):\n',
+     '        c.execute("SAVEPOINT hosted_results_parent")\n        try:\n',
      '        if _cooling(c, pid, now):\n            continue\n'
-     '        c.execute("SAVEPOINT hosted_results_parent")\n        try:\n            if True:\n'),
+     '        c.execute("SAVEPOINT hosted_results_parent")\n        try:\n'),
     ('RD', 'D3 clearing the failures is inside the parent\'s savepoint',
      '                if made is not None and _failures(c, pid) is not None:\n'
      '                    _recovered(c, pid, now)\n            c.execute("RELEASE hosted_results_parent")\n',
@@ -185,6 +185,10 @@ ROWS = [
      '    return f is not None and isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]',
      '    return bool(stopped(conn, pid)) or (f is not None and isinstance(f.get("next_at"), (int, float))\n'
      '                                        and now < f["next_at"])'),
+    # (Review round 5) deliver, as due, looks only at a parent with something deliverable
+    ('RD', 'D3 deliver never checks a parent with only stopped results',
+     '            if not _cooling(c, pid, now) and _deliverable(c, pid):',
+     '            if not _cooling(c, pid, now):'),
     ('RD', 'D3 the next cycle starts afresh',
      '            box.pop("failures", None)',
      '            box["failures"] = {"count": FAILURES_MAX - 1, "kind": kind, "at": now, "next_at": None}'),
