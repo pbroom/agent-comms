@@ -1,0 +1,165 @@
+"""(Ownership: the supervisor's trust boundary, stated; cheap checks) The checks a supervised launch passes before
+anything of it exists. DESIGN_NOTES "The supervisor's trust boundary (stated; cheap checks)" has the limit they sit
+under: the node, the shim and every supervised CLI run as the SAME user, so nothing here is a security boundary. These
+catch ACCIDENTS (a CLI told to edit the very runtime that supervises it), and a runtime other users could change. They
+are a sanity check, not attestation: they look at the disk once, at the launch, and prove nothing about the bytes a
+later exec loads.
+
+- B1, the runtime outside the checkout: a launch whose checkout (the CLI's working directory, resolved) contains, or
+  is inside, the package root the shim will import from, or contains the interpreter the shim will run (the path it is
+  started by, with its directory resolved, and that path's resolved target), is refused (`SharesCheckout`).
+- B2, a small FIXED set of runtime paths, each judged at its resolved target: the shim's source file
+  (`<package root>/agent_comms/groupshim.py`), the package directory (`<package root>/agent_comms`) and the
+  interpreter's resolved target. Any of them group- or world-writable is refused (`WritableRuntime`); missing, or not
+  a regular file (a directory for the package), is refused too (`UnresolvableRuntime`). Ownership is NOT judged: a
+  root-owned system interpreter, or a venv's `python` symlink to an interpreter owned by someone else, passes. The
+  directories ABOVE these objects are not judged (the symlink's own directory included): see DESIGN_NOTES.
+
+Containment (`within`) is exact: on resolved real paths (`os.path.realpath`), by path COMPONENTS (`/a/bc` is not
+inside `/a/b`), and also by identity, so another spelling of the same directory is caught (a case variant on a
+case-insensitive volume, or the Data volume's firmlinked path): some existing ancestor of the inner path (itself
+included) is the same file (`st_dev`, `st_ino`) as the outer one.
+
+Pure functions over paths (`stat` injectable). No lock, no logging, no import of the package: `shimlaunch.launch`
+calls `require` once, first, with no host lock held. The refusal is an exception whose `reason` and `what` are FACTS
+(fixed short codes, never a path), and whose text carries no path either.
+"""
+from __future__ import annotations
+
+import errno
+import os
+import stat as stat_mod
+from pathlib import PurePosixPath
+from typing import Callable
+
+PACKAGE = "agent_comms"
+SHIM_SOURCE = "groupshim.py"
+
+# Reasons (facts: fixed codes, never a path)
+HOLDS_PACKAGE_ROOT = "checkout-holds-package-root"
+INSIDE_PACKAGE_ROOT = "checkout-inside-package-root"
+HOLDS_INTERPRETER = "checkout-holds-interpreter"
+WRITABLE = "group-or-world-writable"
+UNRESOLVABLE = "unresolvable"
+WRONG_KIND = "wrong-kind"
+
+# What a reason is about (facts: fixed names, never a path)
+PACKAGE_ROOT = "package root"
+PACKAGE_DIR = "package directory"
+SHIM_FILE = "shim source"
+INTERPRETER = "interpreter"
+INTERPRETER_TARGET = "interpreter target"
+
+StatFn = Callable[[str], os.stat_result]
+
+
+class Untrusted(PermissionError):
+    """A supervised launch refused before anything of it exists. `reason` and `what` are facts (fixed codes)."""
+
+    def __init__(self, reason: str, what: str):
+        super().__init__(errno.EPERM, f"supervised launch refused: {reason} ({what})")
+        self.reason, self.what = reason, what
+
+
+class SharesCheckout(Untrusted):
+    """B1: the checkout and the runtime overlap."""
+
+
+class WritableRuntime(Untrusted):
+    """B2: a runtime path is group- or world-writable."""
+
+
+class UnresolvableRuntime(Untrusted):
+    """B2: a runtime path is missing, or not the kind of file it must be."""
+
+
+def resolved(path: str) -> str:
+    """The resolved real path (every symlink followed)."""
+    return os.path.realpath(os.path.abspath(path))
+
+
+def named(path: str) -> str:
+    """The path as named, its directory resolved but not its last component: where a symlink itself sits."""
+    p = os.path.abspath(path)
+    return os.path.join(resolved(os.path.dirname(p)), os.path.basename(p))
+
+
+def within(inner: str, outer: str, *, stat: StatFn = os.stat) -> bool:
+    """Whether `inner` is `outer` or below it. Both are resolved real paths. By path components; else by identity: some
+    existing ancestor of `inner` (itself included) is the same file as `outer`. An `outer` that cannot be stat'd is
+    judged by its components alone."""
+    i, o = PurePosixPath(inner).parts, PurePosixPath(outer).parts
+    if i[:len(o)] == o:
+        return True
+    try:
+        ost = stat(outer)
+    except OSError:
+        return False
+    p = inner
+    while True:
+        try:
+            st = stat(p)
+        except OSError:
+            st = None
+        if st is not None and (st.st_dev, st.st_ino) == (ost.st_dev, ost.st_ino):
+            return True
+        parent = os.path.dirname(p)
+        if parent == p:
+            return False
+        p = parent
+
+
+def shares_checkout(cwd: str, package_root: str, interpreter: str, *,
+                    stat: StatFn = os.stat) -> tuple[str, str] | None:
+    """B1: (reason, what) when the checkout `cwd` and the runtime overlap, else None."""
+    c, root = resolved(cwd), resolved(package_root)
+    if within(root, c, stat=stat):
+        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT
+    if within(c, root, stat=stat):
+        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT
+    for path, what in ((named(interpreter), INTERPRETER), (resolved(interpreter), INTERPRETER_TARGET)):
+        if within(path, c, stat=stat):
+            return HOLDS_INTERPRETER, what
+    return None
+
+
+def runtime_paths(package_root: str, interpreter: str) -> list[tuple[str, str, Callable[[int], bool]]]:
+    """B2's fixed set: (what, resolved path, the kind it must be)."""
+    return [(SHIM_FILE, resolved(os.path.join(package_root, PACKAGE, SHIM_SOURCE)), stat_mod.S_ISREG),
+            (PACKAGE_DIR, resolved(os.path.join(package_root, PACKAGE)), stat_mod.S_ISDIR),
+            (INTERPRETER_TARGET, resolved(interpreter), stat_mod.S_ISREG)]
+
+
+def writable_runtime(package_root: str, interpreter: str, *,
+                     stat: StatFn = os.stat) -> tuple[str, str] | None:
+    """B2: (reason, what) for the first path of the fixed set that is missing, of the wrong kind, or group- or
+    world-writable; else None. The owner is not judged."""
+    for what, path, kind in runtime_paths(package_root, interpreter):
+        try:
+            st = stat(path)
+        except OSError:
+            return UNRESOLVABLE, what
+        if not kind(st.st_mode):
+            return WRONG_KIND, what
+        if stat_mod.S_IMODE(st.st_mode) & 0o022:
+            return WRITABLE, what
+    return None
+
+
+def check(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat) -> Untrusted | None:
+    """B1, then B2: the refusal (not raised), or None when the launch may go on."""
+    found = shares_checkout(cwd, package_root, interpreter, stat=stat)
+    if found is not None:
+        return SharesCheckout(*found)
+    found = writable_runtime(package_root, interpreter, stat=stat)
+    if found is not None:
+        cls = WritableRuntime if found[0] == WRITABLE else UnresolvableRuntime
+        return cls(*found)
+    return None
+
+
+def require(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat) -> None:
+    """`check`, raising its refusal."""
+    refusal = check(cwd, package_root, interpreter, stat=stat)
+    if refusal is not None:
+        raise refusal

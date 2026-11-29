@@ -18,11 +18,12 @@ its release and its `accept` (review round 2, R6). No logging: results are retur
 """
 from __future__ import annotations
 
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Hashable
 
-from . import hostlog, node_groups, shimjournal
+from . import hostlog, node_groups, shimchild, shimjournal, shimtrust
 from .dispatch import process_start
 from .shimchild import ABANDON_SECONDS, STATUS_UNKNOWN, ShimChild
 from .shimjournal import Journal, Record
@@ -176,6 +177,10 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
            proceed: Callable[[Launch], bool] | None = None) -> Launch:
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
+    0. (The trust boundary's cheap checks, DESIGN_NOTES "The supervisor's trust boundary") `shimtrust.require`, before
+       anything else: a checkout that holds or is inside the package root the shim imports from, or holds the
+       interpreter it runs, or a group- or world-writable shim file, package or interpreter, RAISES
+       `shimtrust.Untrusted` (its `reason` and `what` are facts) with nothing done: no shim, no record, no entry.
     1. A first look (`groups.blocked`): a fenced checkout (or closed admission) gets NOT_ADMITTED, nothing done.
     2. The owner (the returned `Launch`) is parked in `owners`; then `ShimChild.start` hands it the handle the moment
        the handle exists (`adopt`): the shim, its cwd "/" (outside every checkout), a fresh marker in the node's
@@ -214,6 +219,7 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
 
     `pause(step, launch)`: TEST-ONLY (the node never passes it), at "started", "committed", "admitted", "go", "went"
     and "handed"."""
+    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)
     k = node_groups.key(cwd)
     lid = shimjournal.new_launch_id()
     out = Launch(launch_id=lid, token=shimjournal.token_of(lid), key=k, cwd=cwd, owners=owners)

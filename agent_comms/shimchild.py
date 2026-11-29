@@ -20,7 +20,7 @@ hold in place of the CLI's `Popen` once the wiring PRs wire it in. NOT used by a
   is said by `UNSYNCED`): a marker lost in a crash leaves the checkout held at the next start, the conservative
   direction. A LOST shim (`lost()`) leaves `poll()` at None forever: callers must ask `lost()` on their own, before
   they read None as "still running" (every reap and shutdown path). `refused()`: the shim exited before any fork
-  (an OBSERVED exit 2 or 7), so nothing was ever started. An UNKNOWN status is never proof and never a refusal: LOST.
+  (an OBSERVED exit 2, 7 or 8), so nothing was ever started. An UNKNOWN status is never proof and never a refusal: LOST.
 - `terminate()`/`kill()` write `TERM`/`KILL`: one non-blocking write each, under the handle's own lock, which also
   guards closing the pipe, so a concurrent retirement cannot close the fd and have its number reused for another
   shim's pipe mid-write. A closed or broken pipe raises `BrokenPipeError`; a full one `BlockingIOError` (both
@@ -140,8 +140,24 @@ MARKER_MAX = groupshim.MARKER_MAX   # bytes a marker may have (4096; the shim's 
 # library and `agent_comms`). What remains is the owner's (DESIGN_NOTES C3-2b-1): the node's code, virtualenv and
 # interpreter are writable by the same user as the supervised CLI.
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(groupshim.__file__)))
-_BOOT = ("import sys; sys.path.append(sys.argv.pop(1)); from agent_comms.groupshim import entry; "
-         "entry(sys.argv[1:])")
+# (The trust boundary, B5) The ORIGIN check, in the bootstrap, before the shim module's top-level code runs: the
+# resolved origins of `agent_comms` and `agent_comms.groupshim` (`find_spec`, which does not run the shim's module)
+# must be the package root's own `__init__.py` and `groupshim.py`. Anything else (a namespace package, a module that
+# shadows the file, a copy elsewhere on the path, or the check itself failing) exits EXIT_ORIGIN before any fork: a
+# refusal (`REFUSED_EXITS`), nothing started. A sanity check against accidents, not attestation (DESIGN_NOTES).
+EXIT_ORIGIN = 8
+_BOOT = ("import sys, os, importlib.util as u; sys.path.append(sys.argv.pop(1))\n"
+         "def origin_is(name, file):\n"
+         "    s = u.find_spec(name)\n"
+         "    return s is not None and s.origin is not None and "
+         "os.path.realpath(s.origin) == os.path.realpath(os.path.join(sys.path[-1], 'agent_comms', file))\n"
+         "try:\n"
+         "    ok = origin_is('agent_comms', '__init__.py') and origin_is('agent_comms.groupshim', 'groupshim.py')\n"
+         "except Exception:\n"
+         "    ok = False\n"
+         "if not ok:\n"
+         "    os._exit(%d)\n"
+         "from agent_comms.groupshim import entry; entry(sys.argv[1:])" % EXIT_ORIGIN)
 EVENTS_PER_PUMP = 256 * 1024        # bytes one pump takes at most (non-blocking: never waits)
 # (C3-2b-1) A launch given up before GO: the bound on waiting for its shim to exit on EOF (`abandon_before_go`), twice
 # at most (the second after a SIGKILL of the node's own unreaped, pinned child)
@@ -162,8 +178,9 @@ _HEX = frozenset("0123456789abcdef")
 # that belongs with it. Every other pair proves nothing.
 PROOF_PAIRS = frozenset({(groupshim.EXIT_EMPTY, "empty"), (groupshim.EXIT_NOGO, "never_started"),
                          (groupshim.EXIT_UNSYNCED, "empty"), (groupshim.EXIT_UNSYNCED, "never_started")})
-# The statuses the shim returns only before any fork, with no marker: nothing was ever started.
-REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET})
+# The statuses the shim returns only before any fork, with no marker: nothing was ever started. (EXIT_ORIGIN: its
+# bootstrap refused before the shim's module ran.)
+REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET, EXIT_ORIGIN})
 
 
 def check_marker_dir(path: str) -> None:
@@ -641,7 +658,8 @@ class ShimChild:
 
     def refused(self) -> bool:
         """(C3-2a) The shim exited before any fork, publishing nothing: no single valid NONCE frame (exit 7) or bad
-        arguments, an unreadable or foreign boot identity (exit 2). Its own exit status (the node's unreaped child)
+        arguments, an unreadable or foreign boot identity (exit 2), or (the trust boundary, B5) its bootstrap refused
+        the shim module's origin (EXIT_ORIGIN, 8). Its own exit status (the node's unreaped child)
         says nothing was ever started; no file is trusted for it. Only an OBSERVED status: a signal exit or
         STATUS_UNKNOWN is never a refusal. Neither `empty()` nor `lost()`."""
         status = self._drained_exit()

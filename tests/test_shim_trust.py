@@ -1,0 +1,480 @@
+"""The supervisor's trust boundary, stated, and its cheap checks (agent_comms/shimtrust.py, called once by
+`shimlaunch.launch`; the bootstrap's origin check in agent_comms/shimchild.py). DESIGN_NOTES "The supervisor's trust
+boundary (stated; cheap checks)".
+
+REAL processes where a process is involved (macOS): the shims are this test's own children, through
+tests/test_shim_launch.py's `Env` and tests/test_groupshim.py's `Kit`; nothing is signalled but through its own handle,
+every wait is bounded, every shim is stopped and reaped through its handle in the fixtures' `finally`. Ownership and
+modes are simulated through the checks' injectable `stat` (no real chown)."""
+from __future__ import annotations
+
+import ast
+import importlib.machinery
+import json
+import logging
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("the shim is macOS-only (kqueue, libproc)", allow_module_level=True)
+
+from agent_comms import groupshim, hostlog, shimchild, shimlaunch, shimtrust   # noqa: E402
+
+from test_groupshim import ROOT, shim_exit, wait_for   # noqa: E402
+from test_session_host import SID as HSID, henv, open_session   # noqa: E402,F401 (the fixture)
+from test_shim_launch import Env, kit  # noqa: E402,F401 (the fixture)
+from test_shim_static import _imports, _modules   # noqa: E402
+
+PACKAGE_ROOT = shimchild._PACKAGE_ROOT
+STDLIB_NAMES = ("json", "hmac", "hashlib", "select", "threading", "ctypes", "signal")   # (each imported by the shim)
+
+
+@pytest.fixture
+def env(kit):
+    return Env(kit)
+
+
+class Spawns:
+    """Every shim spawn `ShimChild._launch` makes (it still makes them: a mutant that skips the check is seen)."""
+
+    def __init__(self, monkeypatch):
+        self.calls = []
+        real = shimchild.ShimChild._launch.__func__
+
+        def launch(cls, **kw):
+            self.calls.append(kw)
+            return real(cls, **kw)
+        monkeypatch.setattr(shimchild.ShimChild, "_launch", classmethod(launch))
+
+
+def nothing_left(env) -> bool:
+    return env.ids() == [] and env.groups.entries == {} and env.owners.parked() == [] and \
+        os.listdir(env.markers) == []
+
+
+def fake_runtime(base: Path) -> tuple[Path, Path]:
+    """A package root holding `agent_comms/groupshim.py` (0644, its directory 0755) and an interpreter target
+    (0755) beside it, under `base`: what B2 looks at, nothing that runs."""
+    root = base / "root"
+    (root / "agent_comms").mkdir(parents=True)
+    (root / "agent_comms").chmod(0o755)
+    src = root / "agent_comms" / "groupshim.py"
+    src.write_text("")
+    src.chmod(0o644)
+    target = base / "system" / "python3.12"
+    target.parent.mkdir(parents=True)
+    target.write_text("")
+    target.chmod(0o755)
+    return root, target
+
+
+def with_stat(changes: dict):
+    """A `stat` that answers as os.stat does, with (uid, mode) replaced for the RESOLVED paths in `changes`; every
+    path it was asked about is in `.asked`."""
+    asked = []
+
+    def fake(path):
+        asked.append(path)
+        st = os.stat(path)
+        if path not in changes:
+            return st
+        uid, mode = changes[path]
+        t = list(st)
+        t[stat.ST_MODE], t[stat.ST_UID] = mode, uid
+        return os.stat_result(t)
+    fake.asked = asked
+    return fake
+
+
+# ---------------------------------------------------------------- B1: the runtime outside the checkout
+
+
+def test_evidence_1_a_launch_from_this_checkouts_runtime_into_a_temporary_checkout_succeeds(env):
+    """Evidence 1. The interpreter and the package as this checkout runs them (`sys.executable`, the package root the
+    shim imports from): the checkout is a temporary directory, outside both, so the default passes and nothing has to
+    be arranged. The launch starts, is accepted, its CLI runs and exits, and it is released on its proof."""
+    assert shimtrust.check(env.cwd, PACKAGE_ROOT, sys.executable) is None, (PACKAGE_ROOT, sys.executable)
+    la = env.launch(env.kit.argv(exit=0, started=env.kit.path("started")))
+    assert la.outcome == shimlaunch.STARTED and la.accept(env.groups) is True, (la.outcome, la.error)
+    assert wait_for(lambda: Path(env.kit.path("started")).exists()), "the CLI ran"
+    assert shim_exit(la.handle) == groupshim.EXIT_EMPTY, la.handle.events
+    assert env.release(la) == shimlaunch.RELEASED
+    assert env.ids() == [] and env.groups.entries == {} and env.owners.parked() == []
+
+
+def test_evidence_1_the_check_runs_once_first_and_with_no_host_lock_held(env, monkeypatch):
+    """The one call is made before anything else of the launch (no shim, no record, no entry yet), on a thread inside
+    no host-lock boundary (`hostlog.depth()` 0) and not holding the registry lock."""
+    seen, real = [], shimtrust.require
+
+    def require(*a, **k):
+        seen.append((hostlog.depth(), env.groups.lock._is_owned(), env.ids(), dict(env.groups.entries),
+                     env.owners.parked()))
+        return real(*a, **k)
+    monkeypatch.setattr(shimtrust, "require", require)
+    spawns = Spawns(monkeypatch)
+    la = env.launch(env.kit.argv(exit=0))
+    assert la.outcome == shimlaunch.STARTED
+    assert seen == [(0, False, [], {}, [])] and len(spawns.calls) == 1, seen
+
+
+def test_a_sibling_whose_name_extends_the_package_roots_passes():
+    """Path components, never a string prefix: `<root>-sibling` is neither inside the package root nor holds it."""
+    assert shimtrust.within("/a/bc", "/a/b") is False and shimtrust.within("/a/b/c", "/a/b") is True
+    assert shimtrust.within("/a/b", "/a/b") is True and shimtrust.within("/a", "/a/b") is False
+    sibling = PACKAGE_ROOT + "-sibling"
+    assert shimtrust.within(sibling, PACKAGE_ROOT) is False and shimtrust.within(PACKAGE_ROOT, sibling) is False
+    assert shimtrust.shares_checkout(sibling, PACKAGE_ROOT, sys.executable) is None
+
+
+def test_another_spelling_of_the_same_directory_is_caught_by_identity(tmp_path):
+    """Containment by identity: the Data volume's firmlinked spelling of a directory, and a case variant on a
+    case-insensitive volume, are the same directory as the resolved path, although no component matches."""
+    real = shimtrust.resolved(str(tmp_path))
+    spellings = ["/System/Volumes/Data" + real, real.swapcase()]
+    tried = [s for s in spellings if os.path.exists(s) and s != real]
+    if not tried:
+        pytest.skip("no second spelling of a directory exists on this volume")
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    for s in tried:
+        assert shimtrust.within(str(inner), s) is True, s
+        assert shimtrust.shares_checkout(s, str(inner), sys.executable) == (shimtrust.HOLDS_PACKAGE_ROOT,
+                                                                            shimtrust.PACKAGE_ROOT), s
+
+
+@pytest.mark.parametrize("case", ["holds-package-root", "is-package-root", "inside-package-root",
+                                  "symlink-to-package-root", "holds-interpreter", "holds-interpreter-target"])
+def test_evidence_2_a_checkout_sharing_the_runtime_is_refused_before_anything(env, monkeypatch, tmp_path, case):
+    """Evidence 2. A supervised launch whose checkout holds the package root the shim imports from (its parent; the
+    root itself), is inside it, reaches it through a symlink, or holds the interpreter the shim will run (the path it is
+    started by; that path's resolved target) is REFUSED before anything of it exists: no shim spawned, no CLI started,
+    no journal record, no registry entry, no owner parked, no marker; the refusal's reason is a fact (codes, no path)."""
+    python = None
+    reason, what = shimtrust.HOLDS_PACKAGE_ROOT, shimtrust.PACKAGE_ROOT
+    if case == "holds-package-root":
+        cwd = str(Path(PACKAGE_ROOT).parent)
+    elif case == "is-package-root":
+        cwd = PACKAGE_ROOT
+    elif case == "inside-package-root":
+        cwd, reason = str(Path(PACKAGE_ROOT) / "tests"), shimtrust.INSIDE_PACKAGE_ROOT
+    elif case == "symlink-to-package-root":
+        cwd = str(tmp_path / "link")
+        os.symlink(Path(PACKAGE_ROOT) / "tests", cwd)
+        reason = shimtrust.INSIDE_PACKAGE_ROOT
+    elif case == "holds-interpreter":
+        work = tmp_path / "work"
+        (work / "bin").mkdir(parents=True)
+        os.symlink(shimtrust.resolved(sys.executable), work / "bin" / "python")
+        cwd, python = str(work), str(work / "bin" / "python")
+        reason, what = shimtrust.HOLDS_INTERPRETER, shimtrust.INTERPRETER
+    else:
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "python3").write_text("")       # (never run: refused before anything)
+        (work / "python3").chmod(0o755)
+        outside = tmp_path / "venv" / "bin"
+        outside.mkdir(parents=True)
+        os.symlink(work / "python3", outside / "python")
+        cwd, python = str(work), str(outside / "python")
+        reason, what = shimtrust.HOLDS_INTERPRETER, shimtrust.INTERPRETER_TARGET
+    spawns = Spawns(monkeypatch)
+    started = env.kit.path("started")
+    with pytest.raises(shimtrust.SharesCheckout) as e:
+        env.launch(env.kit.argv(exit=0, started=started), cwd=cwd, python=python)
+    assert (e.value.reason, e.value.what) == (reason, what)
+    assert e.value.errno == 1 and "/" not in str(e.value), str(e.value)
+    assert spawns.calls == [] and not Path(started).exists(), "no shim spawned, no CLI started"
+    assert nothing_left(env), (env.ids(), env.groups.entries, env.owners.parked(), os.listdir(env.markers))
+
+
+def test_evidence_2_through_the_session_host_the_refusal_ends_the_start_and_is_logged_as_facts(tmp_path,
+                                                                                            monkeypatch, caplog):
+    """The session host's supervised start (its test-only seam) into a checkout that holds the package root: the
+    launch raises before anything exists, the session ends as main ends one whose spawn failed, and the host logs
+    the refusal as facts (the type's name and the errno; no path). No record, no entry, nothing parked."""
+    from conftest import PROJECT
+    from agent_comms.dispatch import DispatchConfig
+    from agent_comms.session_host import SessionHost
+    from test_supervised_launch import SID, Sup, install_stand_in
+    work = tmp_path / "checkout"
+    root, _ = fake_runtime(work / "runtime")
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    sup = Sup(tmp_path)
+    try:
+        config = DispatchConfig.from_dict({"runners": {"claude-code": install_stand_in(tmp_path / "bin")},
+                                           "worktrees": {PROJECT: str(work)}, "timeout_minutes": 30,
+                                           "kill_grace_seconds": 1})
+        host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+        host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        host.send(SID, "hello", message_id="1")
+        caplog.set_level(logging.WARNING, logger="agent_comms")
+        host.tick()
+        [a] = host.reserved_attempts()
+        host.run_attempt(a)
+        assert a.launch is None and isinstance(a.error, shimtrust.SharesCheckout), (a.launch, a.error)
+        assert a.error.reason == shimtrust.HOLDS_PACKAGE_ROOT
+        host.attach_attempts()
+        host.tick()
+        hostlog.flush(5)
+        assert host.sessions[SID].ended and sup.seen == []
+        assert sup.ids() == [] and host.groups.entries == {} and sup.owners.parked() == []
+        lines = [r.getMessage() for r in caplog.records if "could not start session" in r.getMessage()]
+        assert lines == [f"could not start session {SID}: SharesCheckout errno=1"], lines
+    finally:
+        sup.cleanup()
+
+
+# ---------------------------------------------------------------- B2: the fixed runtime paths
+
+
+def test_evidence_3_a_system_owned_interpreter_target_and_an_interpreter_symlink_pass(tmp_path):
+    """Evidence 3. Ownership is not judged: a root-owned (uid 0), not group- or world-writable interpreter target,
+    reached through a venv's `python` symlink, passes; so do a root-owned package and shim file. The interpreter is
+    judged at its RESOLVED target (that is the path asked about, never the symlink). The symlink's own directory is
+    not judged (here 0775, group-writable): DESIGN_NOTES says why."""
+    root, target = fake_runtime(tmp_path)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_bin.chmod(0o775)
+    os.symlink(target, venv_bin / "python")
+    r = shimtrust.resolved
+    fake = with_stat({r(str(target)): (0, stat.S_IFREG | 0o755),
+                      r(str(root / "agent_comms")): (0, stat.S_IFDIR | 0o755),
+                      r(str(root / "agent_comms" / "groupshim.py")): (0, stat.S_IFREG | 0o644)})
+    work = tmp_path / "work"
+    work.mkdir()
+    assert shimtrust.check(str(work), str(root), str(venv_bin / "python"), stat=fake) is None
+    fake.asked.clear()
+    assert shimtrust.writable_runtime(str(root), str(venv_bin / "python"), stat=fake) is None
+    assert fake.asked == [r(str(root / "agent_comms" / "groupshim.py")), r(str(root / "agent_comms")),
+                          r(str(target))], fake.asked
+    assert shimtrust.check(str(work), PACKAGE_ROOT, sys.executable) is None, "this checkout's own runtime passes"
+
+
+@pytest.mark.parametrize("bits", [0o020, 0o002], ids=["group-writable", "world-writable"])
+@pytest.mark.parametrize("which", [shimtrust.SHIM_FILE, shimtrust.PACKAGE_DIR, shimtrust.INTERPRETER_TARGET])
+def test_evidence_4_each_fixed_path_group_or_world_writable_is_refused(tmp_path, which, bits):
+    """Evidence 4. Each path of the fixed set, with a group- or world-write bit (and owned by root, so the owner is no
+    excuse either way), is refused, naming which (the interpreter reached through a symlink: judged at its target)."""
+    root, target = fake_runtime(tmp_path)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    os.symlink(target, venv_bin / "python")
+    path = {shimtrust.SHIM_FILE: root / "agent_comms" / "groupshim.py", shimtrust.PACKAGE_DIR: root / "agent_comms",
+            shimtrust.INTERPRETER_TARGET: target}[which]
+    kind = stat.S_IFDIR if which == shimtrust.PACKAGE_DIR else stat.S_IFREG
+    fake = with_stat({shimtrust.resolved(str(path)): (0, kind | 0o755 | bits)})
+    work = tmp_path / "work"
+    work.mkdir()
+    refusal = shimtrust.check(str(work), str(root), str(venv_bin / "python"), stat=fake)
+    assert isinstance(refusal, shimtrust.WritableRuntime), refusal
+    assert (refusal.reason, refusal.what) == (shimtrust.WRITABLE, which)
+
+
+@pytest.mark.parametrize("how", ["missing-shim-file", "package-is-a-file", "missing-interpreter",
+                                 "interpreter-is-a-directory"])
+def test_a_missing_or_wrong_kind_runtime_path_is_refused(tmp_path, how):
+    """Missing, or not the kind it must be: refused (`UnresolvableRuntime`), naming which."""
+    root, target = fake_runtime(tmp_path)
+    python = str(target)
+    if how == "missing-shim-file":
+        (root / "agent_comms" / "groupshim.py").unlink()
+        want = (shimtrust.UNRESOLVABLE, shimtrust.SHIM_FILE)
+    elif how == "package-is-a-file":
+        shutil.rmtree(root / "agent_comms")
+        (root / "agent_comms").write_text("")
+        want = (shimtrust.UNRESOLVABLE, shimtrust.SHIM_FILE)       # (no shim file can be under a file)
+    elif how == "missing-interpreter":
+        python = str(tmp_path / "nowhere" / "python")
+        want = (shimtrust.UNRESOLVABLE, shimtrust.INTERPRETER_TARGET)
+    else:
+        python = str(target.parent)
+        want = (shimtrust.WRONG_KIND, shimtrust.INTERPRETER_TARGET)
+    work = tmp_path / "work"
+    work.mkdir()
+    refusal = shimtrust.check(str(work), str(root), python)
+    assert isinstance(refusal, shimtrust.UnresolvableRuntime) and (refusal.reason, refusal.what) == want, refusal
+
+
+def test_evidence_4_through_the_launch_a_group_writable_shim_file_starts_nothing(env, monkeypatch, tmp_path):
+    """The launch refuses a runtime whose shim file is really group-writable (a real chmod, on a runtime of this
+    test's own under its directory): no shim spawned, nothing left."""
+    root, _ = fake_runtime(tmp_path / "rt")
+    (root / "agent_comms" / "groupshim.py").chmod(0o664)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    spawns = Spawns(monkeypatch)
+    with pytest.raises(shimtrust.WritableRuntime) as e:
+        env.launch(env.kit.argv(exit=0))
+    assert (e.value.reason, e.value.what) == (shimtrust.WRITABLE, shimtrust.SHIM_FILE)
+    assert spawns.calls == [] and nothing_left(env)
+
+
+# ---------------------------------------------------------------- B5: the launch command and the import order
+
+
+class _SpyPopen:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    def Popen(self, argv, **kw):    # noqa: N802 (subprocess's own name)
+        self.calls.append((list(argv), kw))
+        return subprocess.Popen(argv, **kw)
+
+
+def test_evidence_5_the_launch_command_is_isolated_without_site_with_the_package_root_appended(env, monkeypatch):
+    """Evidence 5 (the command): the shim the launch helper starts is exactly `<interpreter> -I -S -c <boot>
+    <package root> ...`, cwd "/", with only LC_ALL and PATH in its environment; the boot APPENDS the package root."""
+    spy = _SpyPopen()
+    monkeypatch.setattr(shimchild, "subprocess", spy)
+    la = env.launch(env.kit.argv(exit=0))
+    assert la.outcome == shimlaunch.STARTED
+    [(argv, kw)] = spy.calls
+    assert argv[:6] == [sys.executable, "-I", "-S", "-c", shimchild._BOOT, PACKAGE_ROOT], argv[:6]
+    assert kw["cwd"] == "/" and kw["env"] == {"LC_ALL": "C", "PATH": "/usr/bin:/bin"} and kw["close_fds"] is True
+    assert "sys.path.append(sys.argv.pop(1))" in shimchild._BOOT and "insert" not in shimchild._BOOT
+    assert shim_exit(la.handle) == groupshim.EXIT_EMPTY
+
+
+STUB = r'''
+import json, os, sys
+def entry(argv):
+    import json as j
+    with open({out!r}, "w") as f:
+        f.write(json.dumps({{"path": sys.path, "isolated": sys.flags.isolated, "no_site": sys.flags.no_site,
+                             "safe_path": sys.flags.safe_path, "os": os.__file__, "json": j.__file__,
+                             "site": "site" in sys.modules, "cwd": os.getcwd()}}))
+    os._exit(2)
+'''
+
+
+def test_evidence_5_the_childs_path_has_the_standard_library_before_the_package_root(kit, tmp_path, monkeypatch):
+    """Evidence 5 (the order, in the child): the real command, with a package root whose `groupshim.entry` reports
+    the child's `sys.path` and flags. The standard library's directory comes before the package root, which is last;
+    no current directory (`""`) and no site-packages are on it; `-I` (isolated, safe path) and `-S` (no site) hold;
+    `json` is the standard library's."""
+    root = tmp_path / "stub"
+    (root / "agent_comms").mkdir(parents=True)
+    (root / "agent_comms" / "__init__.py").write_text("")
+    out = tmp_path / "child.json"
+    (root / "agent_comms" / "groupshim.py").write_text(STUB.format(out=str(out)))
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    c = kit.start()
+    assert shim_exit(c) == 2 and wait_for(out.exists), c.events
+    got = json.loads(out.read_text())
+    path, stdlib = got["path"], os.path.dirname(got["os"])
+    assert path[-1] == str(root) and path.index(stdlib) < path.index(str(root)), path
+    assert "" not in path and not any("site-packages" in p for p in path), path
+    assert (got["isolated"], got["no_site"], got["safe_path"], got["site"]) == (1, 1, True, False), got
+    assert os.path.dirname(got["json"]) == os.path.join(stdlib, "json"), got["json"]
+
+
+def test_evidence_5_a_module_named_like_the_standard_librarys_in_the_roots_parent_or_the_cwd_is_never_imported(
+        kit, tmp_path, monkeypatch):
+    """Evidence 5 (planted modules): a copy of the package; modules named like those the shim imports from the
+    standard library are planted in the package root's PARENT and in the shim's own working directory, each noting
+    its import and failing it. None is imported; the shim proves an exit-0 CLI empty."""
+    parent, here = tmp_path / "parent", tmp_path / "shim-cwd"
+    root = parent / "root"
+    shutil.copytree(Path(ROOT) / "agent_comms", root / "agent_comms", ignore=shutil.ignore_patterns("__pycache__"))
+    here.mkdir()
+    noted = tmp_path / "shadowed"
+    for d in (parent, here):
+        for name in STDLIB_NAMES:
+            (d / f"{name}.py").write_text(f"open({str(noted)!r}, 'a').write({name!r} + ' ')\n"
+                                          f"raise ImportError('a planted {name}')\n")
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    c = kit.run(["/bin/sh", "-c", "exit 0"], cwd=str(here))
+    assert shim_exit(c) == groupshim.EXIT_EMPTY and c.empty(), (c.events, noted.exists() and noted.read_text())
+    assert not noted.exists(), noted.read_text()
+
+
+@pytest.mark.parametrize("how", ["extension-shadows-the-shim", "namespace-package"])
+def test_evidence_5_the_bootstrap_refuses_a_shim_module_from_anywhere_else_before_its_code_runs(kit, tmp_path,
+                                                                                               monkeypatch, how):
+    """The ORIGIN check, in the bootstrap, before the shim module's top-level code: the resolved origin of
+    `agent_comms` and of `agent_comms.groupshim` (`importlib.util.find_spec`) must be the package root's own
+    `__init__.py` and `groupshim.py`. An extension module that would shadow `groupshim.py`, or a package root whose
+    `agent_comms` is a namespace package (no `__init__.py`), is refused: the distinct status EXIT_ORIGIN, before any
+    fork; the copy's `groupshim.py` (which notes its top-level run) never ran; no log, no marker; `refused()` (nothing
+    was started), never `empty()` or `lost()`."""
+    root = tmp_path / "root"
+    shutil.copytree(Path(ROOT) / "agent_comms", root / "agent_comms", ignore=shutil.ignore_patterns("__pycache__"))
+    ran = tmp_path / "ran"
+    src = root / "agent_comms" / "groupshim.py"
+    src.write_text(f"open({str(ran)!r}, 'a').write('ran')\n" + src.read_text())
+    if how == "extension-shadows-the-shim":
+        (root / "agent_comms" / ("groupshim" + importlib.machinery.EXTENSION_SUFFIXES[0])).write_text("")
+    else:
+        (root / "agent_comms" / "__init__.py").unlink()
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(root))
+    c = kit.start()
+    assert shim_exit(c) == shimchild.EXIT_ORIGIN, (shim_exit(c), c.events)
+    assert c.refused() is True and c.empty() is False and c.lost() is False
+    assert not ran.exists() and not (c.dir / "shim.log").exists() and not os.path.exists(c.marker)
+
+
+def test_the_origin_status_is_distinct_and_a_refusal():
+    assert shimchild.EXIT_ORIGIN not in {getattr(groupshim, n) for n in dir(groupshim) if n.startswith("EXIT_")}
+    assert shimchild.EXIT_ORIGIN in shimchild.REFUSED_EXITS
+
+
+# ---------------------------------------------------------------- the switch-off path: nothing of this runs
+
+
+def test_evidence_6_an_ordinary_hosted_session_start_makes_no_call_into_the_trust_checks(henv, monkeypatch):
+    """Evidence 6 (the tripwire): every function of shimtrust is replaced by a recorder; an ordinary hosted session
+    (no supervision: main's spawner) starts and its first message is delivered; nothing was called."""
+    calls = []
+    for name in ("check", "require", "within", "shares_checkout", "writable_runtime", "runtime_paths", "resolved",
+                 "named"):
+        real = getattr(shimtrust, name)
+        monkeypatch.setattr(shimtrust, name, lambda *a, _n=name, _r=real, **k: (calls.append(_n), _r(*a, **k))[1])
+    open_session(henv)
+    first = henv.host.send(HSID, "go")
+    assert [(e.kind, e.message_id) for e in henv.host.tick()] == [("delivered", first)]
+    assert len(henv.spawner.calls) == 1 and calls == [], (henv.spawner.calls, calls)
+
+
+def test_evidence_6_the_trust_checks_are_imported_only_by_the_launch_helper_and_import_nothing_of_the_package():
+    importers = {rel for rel, src in _modules() if any(m == "shimtrust" for m, _ in _imports(src))}
+    assert importers == {"shimlaunch.py"}, importers
+    src = (Path(shimtrust.__file__)).read_text()
+    assert _imports(src) == [], _imports(src)
+    tree = ast.parse(src)
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
+        n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert not names & {"logging", "hostlog", "Lock", "RLock", "Condition"}, names & {"logging", "hostlog"}
+
+
+def test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step():
+    """Static: exactly one call into shimtrust in the package, `shimtrust.require(...)`, and it is the first
+    statement of `shimlaunch.launch` after its docstring (before the first look, the owner, the shim and the commit)."""
+    calls = []
+    for rel, src in _modules():
+        for n in ast.walk(ast.parse(src)):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
+                    isinstance(n.func.value, ast.Name) and n.func.value.id == "shimtrust":
+                calls.append((rel, n.func.attr))
+    assert calls == [("shimlaunch.py", "require")], calls
+    tree = ast.parse((Path(shimlaunch.__file__)).read_text())
+    [fn] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "launch"]
+    first = fn.body[1]
+    assert isinstance(first, ast.Expr) and ast.unparse(first.value) == \
+        "shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)", ast.unparse(first)
+
+
+def test_evidence_6_the_static_pins_still_hold():
+    """tests/test_shim_static.py's tripwire and journal pin, unchanged, on this tree (also run in their own file)."""
+    import test_shim_static
+    test_shim_static.test_nothing_in_the_product_can_start_a_shim_in_this_pr()
+    test_shim_static.test_node_uses_nothing_of_the_journal_but_its_restore()
