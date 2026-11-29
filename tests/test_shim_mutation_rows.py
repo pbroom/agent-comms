@@ -97,12 +97,13 @@ def test_c3_2b4a_rows_exist():
 
 
 def test_c3_2b4b1_rows_exist():
-    """(C3-2b-4b-1) This PR's rows: Part 0 (P1 one, P2 three, P3 four); each on a key that runs the supervised facts
+    """(C3-2b-4b-1) This PR's rows: Part 0 (P1 one, P2 three, P3 four) and Part 1 (S1 five, S2 six, S3 two, S4 one, S5 two); each on a key that runs the supervised facts
     tests."""
     rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-1 ")]
     names = [r[1] for r in rows]
     assert len(names) == len(set(names)), names
-    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1)):
+    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
+                      ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2)):
         assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 

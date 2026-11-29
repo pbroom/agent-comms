@@ -3062,7 +3062,7 @@ class Pair:
         return s is None or s.child is None
 
 
-ROUTES = ["close", "cancel", "turn-timeout", "park", "withdrawn-turn", "host-error"]
+ROUTES = ["close", "cancel", "turn-timeout", "park", "withdrawn-turn", "host-error", "broken-pipe"]
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -3079,6 +3079,16 @@ def test_each_built_route_gives_a_supervised_session_the_ordinary_outcome_and_re
             assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both turns ended"
             la = p.host.sessions[SID].launch
             p.both(lambda sid: (p.host.park(sid), None)[1])
+        elif route == "broken-pipe":
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both turns ended"
+            la = p.host.sessions[SID].launch
+
+            def broken(data):
+                raise BrokenPipeError(32, "injected: the process no longer reads")
+            for sid in (SID, SIB):
+                p.host.sessions[sid].child.write = broken
+            p.send("two")
         elif route == "withdrawn-turn":
             p.send("one")
             assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB)))
@@ -3297,3 +3307,36 @@ def test_s5_a_native_end_competing_with_a_pending_stop_publishes_one_outcome_as_
         hold.write_text("")
         if t is not None:
             t.join(WAIT)
+
+
+def test_s5_a_handshake_limit_stop_fails_only_its_starting_message(sup, tmp_path):
+    """S5, the double settlement Sol blocks on: a supervised Codex session held in its handshake (never ready), m1 its
+    starting message and m2 queued. The handshake limit fails m1 ONCE (main's `_fail_start`) and stops the CLI by
+    command. When its exit is applied, the committed stop is the stop mark: m2 is NOT failed as a handshake's ("exited
+    before it was ready"), as main's reap takes no `_went_by_itself` for a stopped process. m2 stays queued; once the
+    handshake is let through, the next process runs it."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.handshake_seconds = 0.5
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        assert wait_for(lambda: (step(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), \
+            "the handshake limit stopped it by command; released on its proof"
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "ready" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [] and [m.id for m in s.inbox] == ["2"], ("m2 not failed: it waits", ends())
+    finally:
+        (store / "hold-thread-start").unlink()
+    assert wait_for(lambda: (step(), ends(2) != [])[1]), "the next process runs m2"
+    assert len(ends(1)) == 1 and len(ends(2)) == 1 and ends(2)[0]["ok"], ends()

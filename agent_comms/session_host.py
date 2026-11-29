@@ -756,6 +756,10 @@ class Session:
     # QUEUED or CLOSED). Delivery is apart from the node's stop-intent clock (`stopping_since`). Per launch
     sup_commands: Any = None
     sup_cmd: str | None = None
+    # (C3-2b-4b-1) its stdin write failed (the ordinary route's reason): its stop is committed at once, and the turn
+    # is failed with this reason by the settlement, unless the launch was REFUSED (L5: the turn never reached a
+    # process, and is put back). Per launch
+    sup_pipe_broken: str | None = None
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -3560,6 +3564,7 @@ class SessionHost:
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
+        s.sup_pipe_broken = None
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -4003,6 +4008,16 @@ class SessionHost:
             if not s.sup_read:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
                 s.sup_read = True
+            if s.sup_pipe_broken is not None and (s.in_flight is not None or s.writing is not None or s.inbox):
+                # (C3-2b-4b-1) its stdin write failed and its stop was committed then: the turn fails now with that
+                # route's reason, as the ordinary route fails it (the message that made it start, during its handshake;
+                # else the turn), once; a native end read just above stands
+                s.outbuf.clear()
+                if (s.provider.waits_for_ready and not s.ready) or s.checking:
+                    if not s.sup_start_failed and s.inbox:
+                        self._fail_start(s, s.sup_pipe_broken, out)
+                elif s.in_flight is not None or s.writing is not None:
+                    self._fail(s, s.sup_pipe_broken, out)
             if s.sup_seen == "lost":
                 if s.in_flight is not None or s.writing is not None:
                     s.outbuf.clear()
@@ -4077,7 +4092,7 @@ class SessionHost:
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
-            s.sup_commands, s.sup_cmd = None, None
+            s.sup_commands, s.sup_cmd, s.sup_pipe_broken = None, None, None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
@@ -4207,8 +4222,15 @@ class SessionHost:
                 n = e
         if isinstance(n, OSError):
             detail = f"could not write to the process: {type(n).__name__}"
-            # (C3-2b-3b) a supervised CLI that no longer reads: its stop is C3-2b-4's; nothing is changed (the buffer
-            # stays), and once its exit is applied (the proof phase) the turn is settled there, once
+            if self._supervised(s):
+                # (C3-2b-4b-1) a supervised CLI that no longer reads: its stop is COMMITTED now, as the ordinary route
+                # stops its process (fence, stdin cut off, TERM), but the turn's failure is the settlement's, once its
+                # end is applied: with this route's reason for an exit or a loss (`sup_pipe_broken`), while a launch
+                # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
+                # and retried (L5), never failed here
+                s.sup_pipe_broken = detail
+                self._sup_stop(s, now)
+                return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):
                 # (Enabling PR, rulings S1 and S2) The steer frame's own write failed (a Claude attempt, steering on):
                 # the reserved stop. Its preparation changes nothing: the buffer is read across (a native end behind
