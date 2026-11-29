@@ -763,6 +763,9 @@ class Session:
     # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
     # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
     sup_stop_wanted: bool = False
+    # (Review 2, finding 1) a session END a route asked (a close, a fatal frame, a host error) whose stop met a BUSY
+    # registry: nothing was settled; the end is made (`_end`) once the kept stop commits, or at the exit's settlement
+    sup_end_wanted: str | None = None
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -2043,9 +2046,12 @@ class SessionHost:
             # try the same resume again.
             self._correct_start_mode(s)
             self._save_state()
+            refused = ev.detail or "the agent process refused to start the session"
+            if not self._sup_fence_first(s, now, reason=refused):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             if self._supervised(s):
                 s.sup_start_failed = True       # (C3-2b-4a, L1: the settlement's handshake branches are not taken)
-            self._fail_start(s, ev.detail or "the agent process refused to start the session", out)
+            self._fail_start(s, refused, out)
             self._stop(s, now)
 
     def _check_access(self, s: Session, ev: Event, now: float, out: list[HostEvent]) -> bool:
@@ -2295,6 +2301,8 @@ class SessionHost:
                     # (ruling T; enabling PR, ruling S1: the cause and the session's state decide the path)
                     self._cutoff_stop(s, self._timeout_detail(), now, out, live=live, cause=CAUSE_TIMEOUT)
                     return
+                if not self._sup_fence_first(s, now, reason=self._timeout_detail()):
+                    return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
                 self._fail(s, self._timeout_detail(), out)
                 self._stop_from(s, now, live)
             return
@@ -2309,7 +2317,10 @@ class SessionHost:
                 log.warning("session %s: %s", s.session_id, session_access.SEAL_UNVERIFIED)
                 self._end(s, session_access.SEAL_UNVERIFIED, now, out)
                 return
-            self._fail_start(s, f"the agent process was not ready after {self.handshake_seconds:g} seconds", out)
+            limit = f"the agent process was not ready after {self.handshake_seconds:g} seconds"
+            if not self._sup_fence_first(s, now, reason=limit):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
+            self._fail_start(s, limit, out)
             self._stop(s, now)
             return
         if now - s.busy_since < self.timeout_minutes * 60:
@@ -2338,6 +2349,8 @@ class SessionHost:
             # attempt's included), is main's)
             self._cutoff_stop(s, detail, now, out, live=live, cause=CAUSE_TIMEOUT)
             return
+        if not self._sup_fence_first(s, now, reason=detail):
+            return      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
         self._fail(s, detail, out)
         self._stop_from(s, now, live)
 
@@ -2399,8 +2412,12 @@ class SessionHost:
             s.held_since = now
         if now - s.held_since >= self.timeout_minutes * 60:
             s.writing, s.held_since = s.inbox.popleft(), None
-            self._fail(s, f"the agent was busy with a turn of its own for {self.timeout_minutes:g} minutes; the "
-                          "message was not written", out)
+            busy = (f"the agent was busy with a turn of its own for {self.timeout_minutes:g} minutes; the message "
+                    "was not written")
+            if not self._sup_fence_first(s, now, reason=busy):
+                return True     # (review 2, finding 1: BUSY: nothing settled; the stop kept; the message, being
+                #                 written, is failed with this reason by the exit's settlement; its stdin is cut off)
+            self._fail(s, busy, out)
             self._stop(s, now)
         return True
 
@@ -2540,6 +2557,8 @@ class SessionHost:
         log.warning("session %s: message %s made no progress for a second %g minutes (not one byte of it accepted "
                     "on stdin); it fails, never written", s.session_id, msg.id, self.timeout_minutes)
         s.writing = s.inbox.popleft()
+        if not self._sup_fence_first(s, now, reason=self.HELD.format(m=self.timeout_minutes)):
+            return True     # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
         self._fail(s, self.HELD.format(m=self.timeout_minutes), out)
         self._stop(s, now)
         return True
@@ -2630,6 +2649,24 @@ class SessionHost:
         self._sup_deliver(s, now)
         return True
 
+    def _sup_fence_first(self, s: Session, now: float, reason: str | None = None, end: str | None = None) -> bool:
+        """(C3-2b-4b-1, review 2, finding 1; under the runner lock) A route that SETTLES and then stops (a cancel, a
+        timeout, a session's end...) calls this first, before anything is settled. True: nothing to stop (not
+        supervised, no process, its CLI over, or already stopping) or the stop is COMMITTED now (fenced): the route
+        goes on as for an ordinary session, its own stop then a no-op. False: the registry was BUSY: NOTHING is settled
+        or published; the stop request is kept (`_sup_stop`), with what the route would settle: `reason`, the turn's
+        failure, made by the exit's settlement if the turn is still unsettled then; `end`, a session end, made once
+        the kept stop commits (`_kill_if_due`) or at the exit's settlement."""
+        if not self._supervised(s) or s.child is None or s.child.over or s.stopping_since is not None:
+            return True
+        if self._sup_stop(s, now):
+            return True
+        if reason is not None:
+            s.sup_stop_reason = s.sup_stop_reason or reason[:300]
+        if end is not None:
+            s.sup_end_wanted = s.sup_end_wanted or end
+        return False
+
     def _sup_deliver(self, s: Session, now: float) -> None:
         """(C3-2b-4b-1, S1 and S3) ONE attempt to deliver the command still owed (`sup_cmd`) through the capability,
         which never waits. QUEUED: delivered (it proves only that it was enqueued); a queued KILL ends the node's part,
@@ -2662,6 +2699,8 @@ class SessionHost:
 
     def _end(self, s: Session, detail: str, now: float, out: list[HostEvent], at_signal: bool = False) -> None:
         self._withdraw(s, "ended")      # (C3-2b-3, B.3: a pending supervised start never attaches to an ended session)
+        if not self._sup_fence_first(s, now, end=detail):
+            return      # (C3-2b-4b-1, review 2, finding 1: BUSY: nothing decided or published; the end is kept)
 
         def decide():
             s.ended, s.error, s.waiting = True, detail[:300], False
@@ -2741,6 +2780,8 @@ class SessionHost:
                 self._claim(s, lambda: (s.outbuf.clear() if s.writing is not None else None,
                                         self._fail(s, detail, out)), lambda: self._stop_from(s, now, drained))
                 return self._take_outbox()
+            if not self._sup_fence_first(s, now, reason=detail):
+                return self._take_outbox()      # (review 2, finding 1: BUSY: nothing settled; the stop kept)
             if s.writing is not None:
                 s.outbuf = bytearray()
             self._fail(s, detail, out)
@@ -3573,7 +3614,7 @@ class SessionHost:
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
-        s.sup_stop_reason, s.sup_stop_wanted = None, False
+        s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -4028,6 +4069,11 @@ class SessionHost:
             if not s.sup_read:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
                 s.sup_read = True
+            if s.sup_end_wanted is not None and not s.ended:
+                # (review 2, finding 1) a session end asked while its stop met a busy registry, the exit come first:
+                # made now (its CLI is over, so its stop is a no-op), answering its turn and queue once
+                end, s.sup_end_wanted = s.sup_end_wanted, None
+                self._end(s, end, now, out)
             if s.sup_stop_reason is not None and (s.in_flight is not None or s.writing is not None or s.inbox):
                 # (C3-2b-4b-1) its stdin write failed and its stop was committed then: the turn fails now with that
                 # route's reason, as the ordinary route fails it (the message that made it start, during its handshake;
@@ -4036,6 +4082,9 @@ class SessionHost:
                 if (s.provider.waits_for_ready and not s.ready) or s.checking:
                     if not s.sup_start_failed and s.inbox:
                         self._fail_start(s, s.sup_stop_reason, out)
+                        # (review 2, finding 2) the start's failure is answered: no handshake branch below (a loss's)
+                        # takes the next message for it
+                        s.sup_start_failed = True
                 elif s.in_flight is not None or s.writing is not None:
                     self._fail(s, s.sup_stop_reason, out)
             if s.sup_seen == "lost":
@@ -4113,6 +4162,7 @@ class SessionHost:
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
             s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
+            s.sup_end_wanted = None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
@@ -4209,6 +4259,8 @@ class SessionHost:
             # half-written line is not completed, the process is stopped, and the message fails as never delivered
             # (BINDING_CHANGED), for its sender to send again; it is not replayed, since part of it reached a process.
             log.warning("session %s: its binding changed while a turn was being written", s.session_id)
+            if not self._sup_fence_first(s, now, reason=BINDING_CHANGED):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             s.outbuf.clear()
             self._fail(s, BINDING_CHANGED, out)
             self._stop(s, now)
@@ -4220,6 +4272,8 @@ class SessionHost:
             # message fails as never delivered. The session stays, with no process; it starts another for its next
             # message, when it may take one again.
             log.warning("session %s: a turn was withdrawn while it was being written", s.session_id)
+            if not self._sup_fence_first(s, now, reason=TURN_WITHDRAWN):
+                return      # (review 2, finding 1: BUSY: nothing settled; the stop kept, with its reason)
             s.outbuf.clear()
             self._fail(s, TURN_WITHDRAWN, out)
             self._stop(s, now)
@@ -4324,6 +4378,9 @@ class SessionHost:
             if (s.child is not None and s.sup_stop_wanted and s.stopping_since is None
                     and s.child.shim_status is None):
                 self._sup_stop(s, now)      # (review, findings 2 and 3: a stop kept on a busy registry, retried)
+                if s.stopping_since is not None and s.sup_end_wanted is not None and not s.ended:
+                    end, s.sup_end_wanted = s.sup_end_wanted, None
+                    self._end(s, end, now, self._outbox)    # (review 2, finding 1: the kept end, now fenced)
                 return False
             # (Review, finding 1) gated on the SHIM's terminal status, never on the CLI's exit: a leader that exited
             # on TERM can leave a member of its group that ignores it, and the shim runs on until that group is gone

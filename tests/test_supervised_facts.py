@@ -3432,10 +3432,15 @@ def test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibl
         loop.start()
         assert done.wait(1.0), "the loop's stop never waited for the registry"
         assert w.a.stopping_since is None and w.a.sup_cmd is None and w.a.child.cut, "BUSY: nothing committed"
+        # (Review 2, finding 1) nothing settled before the fence: no turn outcome published while the registry is held
+        assert w.a.in_flight is not None and _turn_ends(w) == [], ("no outcome while the registry is held",
+                                                                   _turn_ends(w))
+        # (the registry's state is not read here: reading it takes the registry, held by the spawn)
         assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
         began = time.monotonic()
         w.runner.enforce_deadlines()
         assert w.child.killed == 1 and time.monotonic() - began < 1.0, "the sibling's KILL on time"
+        assert _turn_ends(w) == [], "still none, the registry still held"
         gate.set()
         spawner.join(WAIT)
         w.runner.enforce_deadlines()
@@ -3448,6 +3453,114 @@ def test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibl
         gate.set()
         reads.gate.set()
         w.hold.write_text("")
+
+
+def test_rv5_a_close_with_the_registry_held_publishes_nothing_until_the_kept_stop_is_fenced(world, tmp_path):
+    """Review 2, finding 1, a session's END: the loop closes a busy supervised session while an ORDINARY spawn holds the
+    registry. Nothing is decided or published (not ended, no `ended`, its turn unsettled, the checkout LIVE); the end
+    is kept with the stop. Once the spawn returns, the watchdog's next pass commits the kept stop and makes the end:
+    one `ended` (the close's reason), the turn failed once with it; the CLI stopped and released on its proof."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "its turn runs"
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        done = threading.Event()
+
+        def loop_close():
+            with w.runner.lock:
+                w.runner._emit(w.host.close(SID))
+            done.set()
+        threading.Thread(target=loop_close, daemon=True).start()
+        assert done.wait(1.0), "the close never waited for the registry"
+        assert not w.s.ended and w.s.in_flight is not None and w.s.stopping_since is None and w.s.child.cut
+        assert w.reported("ended") == [] and w.reported("turn_ended") == [], "nothing published"
+        gate.set()                          # (the registry's state is read only once the spawn lets it go)
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        with w.runner.lock:
+            w.runner._emit([])
+        assert w.s.ended and w.s.stopping_since is not None, "the kept stop committed, then the end made"
+        ended, ends = w.reported("ended"), w.reported("turn_ended", 1)
+        assert len(ended) == 1 and ended[0]["detail"] == "closed", ended
+        assert len(ends) == 1 and ends[0]["detail"] == "session ended: closed", ends
+        assert w.until(lambda: w.s.launch is None), "stopped and released on its proof"
+        assert len(w.reported("ended")) == 1 and len(w.reported("turn_ended", 1)) == 1
+    finally:
+        gate.set()
+        hold.write_text("")
+
+
+def test_rv6_a_handshake_broken_pipe_then_a_loss_answers_the_next_message_only_by_the_end(sup, tmp_path):
+    """Review 2, finding 2: a supervised Codex session in its handshake (never ready), m1 its starting message and m2
+    queued. Its stdin write fails (a broken pipe): the stop is committed and the failure deferred to the settlement,
+    with that route's reason; its TERM is held PENDING (the command lock taken), and the shim is killed (LOST). The
+    settlement fails m1 ONCE with the broken pipe's reason, and the loss takes NO handshake branch for m2: m2 is
+    answered only by the session's terminal outcome (the `ended` of a LOST session, L3)."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    held, release = threading.Event(), threading.Event()
+    t = None
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+
+        def broken(data):
+            raise BrokenPipeError(32, "injected: the process no longer reads")
+        s.child.write = broken
+
+        def lock():
+            with la.handle._wlock:
+                held.set()
+                release.wait(WAIT)
+        t = threading.Thread(target=lock, daemon=True)
+        t.start()
+        assert held.wait(WAIT)
+        with runner.lock:
+            runner._emit(host.tick())       # (its handshake write fails: the stop committed, TERM pending)
+        assert s.stopping_since is not None and s.sup_stop_reason is not None and s.sup_cmd == "TERM"
+        assert not s.ready and [m.id for m in s.inbox] == ["1", "2"]
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is gone: LOST"
+        release.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (step(), s.ended)[1]), "LOST: ended"
+        for _ in range(3):
+            step()
+        assert len(ends(1)) == 1 and ends(1)[0]["detail"] == s.sup_stop_reason or \
+            ends(1)[0]["detail"].startswith("could not write to the process"), ends()
+        assert ends(2) == [], ("m2 is never failed by a handshake branch", ends())
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+        assert host.groups.state(la.token) == HELD
+    finally:
+        release.set()
+        if t is not None:
+            t.join(WAIT)
+        (store / "hold-thread-start").unlink()
 
 
 def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
