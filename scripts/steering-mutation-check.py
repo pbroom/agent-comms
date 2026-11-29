@@ -29,6 +29,9 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          "HSF": "agent_comms/session_host.py", "NSF": "agent_comms/node_sessions.py",
          # (Ownership C3-2b-3b, review round 3, N5) the handle's I/O-only pipe object, run against the view's tests
          "SCV": "agent_comms/shimchild.py",
+         # (Ownership C3-2b-4a, review round 1, R2) the release's evidence and the readers' registry operation, run
+         # against the supervised facts tests
+         "SLF": "agent_comms/shimlaunch.py", "GF": "agent_comms/node_groups.py",
          # (The supervisor's trust boundary) the cheap checks, their one call, and the bootstrap's origin check
          "TR": "agent_comms/shimtrust.py", "SLT": "agent_comms/shimlaunch.py", "SCT": "agent_comms/shimchild.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
@@ -427,8 +430,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SL', 'C3-2b-1 a failure before the commit reaps the shim (re-anchored: C3-2b-1 r1)', '        if handle is None or handle.abandon_before_go(ABANDON_SECONDS) is not None:\n            owners.unpark(out)', '        if True:\n            owners.unpark(out)'),
     ('SL', 'C3-2b-1 a failed or ambiguous GO keeps the reservation, fenced (re-anchored: C3-2b-1 r1)', '            out.handle.close_commands()\n            groups.stopping(out.token)', '            out.handle.close_commands()'),
     ('SL', 'C3-2b-1 the record is removed before the reservation is lifted (re-anchored: C3-2b-1 r1)', '            journal.remove(launch.launch_id)\n            return True\n\n        def forget() -> None:\n            _pause(pause, "record-removed", launch)\n        if not groups.release(launch.token, proof, forget, fence=(launch.key, launch.cwd)):\n            return KEPT\n', '            return True\n\n        def forget() -> None:\n            _pause(pause, "record-removed", launch)\n        if not groups.release(launch.token, proof, forget, fence=(launch.key, launch.cwd)):\n            return KEPT\n        journal.remove(launch.launch_id)\n'),
-    ('SL', 'C3-2b-1 release only on evidence: lost() is none', '        if not (handle.empty() or handle.refused()):', '        if not (handle.empty() or handle.refused() or handle.lost()):'),
-    ('SL', 'C3-2b-1 release only on evidence: an exit alone is none', '        if not (handle.empty() or handle.refused()):', '        if handle.shim_poll() is None:'),
+    ('SL', 'C3-2b-1 release only on evidence: lost() is none (re-anchored: C3-2b-4a review round 1, R2)', '                proved = handle.empty() or handle.refused()\n', '                proved = handle.empty() or handle.refused() or handle.lost()\n'),
+    ('SL', 'C3-2b-1 release only on evidence: an exit alone is none (re-anchored: C3-2b-4a review round 1, R2)', '                proved = handle.empty() or handle.refused()\n', '                proved = handle.shim_poll() is not None\n'),
     # (Ownership C3-2b-1, review round 1) DESIGN_NOTES "Ownership C3-2b-1: review round 1", its mutation rows
     ('GR', 'C3-2b-1 r1 R1 the entry is provisional before GO', '            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]', '            self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]'),
     ('GR', 'C3-2b-1 r1 R1 a PROVISIONAL entry fences admission', '    _FENCE = ("stopping", "held", "fenced", "provisional")', '    _FENCE = ("stopping", "held", "fenced")'),
@@ -496,9 +499,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-3b A the predicate is the narrow view', '        return isinstance(self.child, SupervisedView)', '        return isinstance(self.child, ShimChild)'),
     ('HSF', 'C3-2b-3b A a session holds the view, never the full handle', '        view = SupervisedView(la.handle.piped_io)', '        view = la.handle'),
     ('HSF', 'C3-2b-3b A the view has no process identity', '    pid = None\n\n    def __init__(self, io: Any):', '    pid = 1\n\n    def __init__(self, io: Any):'),
-    ('NSF', 'C3-2b-3b B the proof is read with the runner lock let go (re-anchored: review round 1, decision 1)', '            results = host.prove([target])\n            with hostlog.BOUNDARY, self.lock:\n                released += host.apply_proofs(results)', '            with hostlog.BOUNDARY, self.lock:\n                results = host.prove([target])\n                released += host.apply_proofs(results)'),
+    ('NSF', 'C3-2b-3b B the proof is read with the runner lock let go (re-anchored: review round 1, decision 1)', '                results = host.prove([target])\n                with hostlog.BOUNDARY, self.lock:\n                    released += host.apply_proofs(results)', '                with hostlog.BOUNDARY, self.lock:\n                    results = host.prove([target])\n                    released += host.apply_proofs(results)'),
     ('HSF', 'C3-2b-3b B a result is applied only to its own session, incarnation and launch', '            if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):', '            if s is None or not self._supervised(s):'),
-    ('HSF', 'C3-2b-3b B a release only once its bookkeeping is done (re-anchored: review round 1, and decision 1)', '        return [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),', '        return [(s.session_id, s.gen, s.launch, True,'),
+    ('HSF', 'C3-2b-3b B a release only once its bookkeeping is done (re-anchored: review round 1, and decision 1)', '        targets = [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),', '        targets = [(s.session_id, s.gen, s.launch, True,'),
     ('HSF', 'C3-2b-3b C an exit fences first (re-anchored: review round 1)', '            self.groups.stopping(s.group_token)     # (FIRST: the fence, at the observation)\n', ''),
     ('HSF', "C3-2b-3b C the exit's final output is read before it is settled (re-anchored: review round 1)", '                self._final_reads(s, now, out)          # (THEN: what arrived with the exit)\n', ''),
     ('HSF', 'C3-2b-3b C LOST holds the checkout (re-anchored: review round 1)', '                self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only, first)\n', ''),
@@ -510,7 +513,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Ownership C3-2b-3b, review round 2)
     ('HSF', 'C3-2b-3b R5 every observation of a batch is fenced before any bookkeeping starts', '                self.apply_observation(s, obs, rel, now)\n            except Exception:', '                self.apply_observation(s, obs, rel, now)\n                self.finish_observation(s, rel, now)\n            except Exception:'),
     # (Ownership C3-2b-3b, review round 4)
-    ('HSF', "C3-2b-3b round 4 a launch the sweep released has its pipes closed", '            if swept.get(la.launch_id) == shimlaunch.RELEASED and la.handle is not None:', '            if False:'),
+    ('HSF', "C3-2b-3b round 4 a launch the sweep released has its pipes closed (re-anchored: C3-2b-4a L6)", '            if swept[la.launch_id] in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None:', '            if False:'),
     # (Ownership C3-2b-3b, review round 3 addendum: R8, N5, N6)
     ('HSF', 'C3-2b-3b R8 no steer slot for a supervised session', '        if self._supervised(s):\n            # (C3-2b-3b, review round 3, R8) no steer slot', '        if False:\n            # (C3-2b-3b, review round 3, R8) no steer slot'),
     ('HSF', "C3-2b-3b R8 the watchdog's steer deadlines serve every other session before a refusal", '                except SupervisedRouteUnfinished as e:\n                    refused = e     # (C3-2b-3b, review round 3, R8', '                except SupervisedRouteUnfinished as e:\n                    raise\n                    refused = e     # (C3-2b-3b, review round 3, R8'),
@@ -519,18 +522,53 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-3b N6 a settled LOST launch is no longer a proof target', '                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]', '                if s.launch is not None and self._supervised(s)]'),
     ('NSF', 'C3-2b-3b N6 a settled LOST launch does not keep the node active', '                    or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (', '                    or any(True and ('),
     # (Ownership C3-2b-3b, review round 3)
-    ('HSF', 'C3-2b-3b R7 a handshake message is failed once when the supervisor is lost', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif False:'),
+    ('HSF', 'C3-2b-3b R7 a handshake message is failed once when the supervisor is lost (re-anchored: C3-2b-4a L1)', '                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif False:'),
+    # (Ownership C3-2b-4a)
+    ('NSF', 'C3-2b-4a L6 a release that raises still has its launch closed (re-anchored: review round 1, R3)', '                released += [la for la in host.released_launches(results) if la not in released]', '                pass'),
+    ('HSF', "C3-2b-4a L1 a failed start's lost settlement takes no handshake branch", '                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):'),
+    ('HSF', "C3-2b-4a L1 a failed start's exit settlement takes no handshake branch", '                handshake = not s.sup_start_failed\n', '                handshake = True\n'),
+    ('HSF', 'C3-2b-4a L2 a supervised session advertises no steering', '        if self._supervised(s) or (self.supervision is not None and self.supervision.selects(s)):\n            # (C3-2b-4a, L2)', '        if False:\n            # (C3-2b-4a, L2)'),
+    ('HSF', 'C3-2b-4a L3 a settled LOST session is ended, its checkout held', '        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)', '        if False:\n            self._end_held(s, self.LOST_ENDED, now)'),
+    ('NSF', 'C3-2b-4a L4 the watchdog enforces the proof-pending deadline (re-anchored: review round 1)', '                self.host.proof_deadlines(into=self.watched_steer)', '                pass'),
+    ('NSF', 'C3-2b-4a r1 the expiry is reported ahead of a reconciliation', '                self.host.proof_deadlines(into=self.watched_steer)', '                self.host.proof_deadlines(into=self.watched)'),
+    ('NSF', 'C3-2b-4a L4 the deadline is the shutdown budget', '        self.host.proof_deadline = self.shutdown_bound', '        self.host.proof_deadline = None'),
+    ('HSF', 'C3-2b-4a L4 the deadline counts from the first observation, never reset', '            if s.sup_over_since is None:\n                s.sup_over_since = now', '            if True:\n                s.sup_over_since = now'),
+    ('HSF', 'C3-2b-4a L4 an expired launch is HELD (re-anchored: review rounds 1, R1, and 2, R5)', '        held = self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)\n', '        held = True\n'),
+    ('HSF', "C3-2b-4a L4 an expired launch's unsettled turn is failed", '                self._fail(s, self.PROOF_EXPIRED, out)', '                pass'),
+    ('HSF', 'C3-2b-4a L4 an expired session is ended (re-anchored: review round 2, R5)', '        self._end_held(s, reason, now, out)', '        pass'),
+    ('HSF', 'C3-2b-4a L5 a refused start is counted', '            self._refused_start(s, now, out)\n        else:', '            pass\n        else:'),
+    ('HSF', 'C3-2b-4a L5 refused starts are bounded per starting message', '        if n >= REFUSED_STARTS_MAX:', '        if False:'),
+    ('HSF', 'C3-2b-4a L5 the next start after a refusal waits its backoff', '                and now < s.refused_starts[2]):', '                and False):'),
+    ('HSF', 'C3-2b-4a L1 a supervised start that failed is recorded', '                s.sup_start_failed = True       # (C3-2b-4a, L1', '                pass       # (C3-2b-4a, L1'),
+    # (C3-2b-4a, review round 1)
+    ('HSF', 'C3-2b-4a r1 R1(a) the expiry never installs a reservation (re-anchored: review round 2, R5)', '        held = self.groups.hold(s.group_token)      # (fenced', '        held = self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced'),
+    # (C3-2b-4a, review round 2)
+    ('HSF', 'C3-2b-4a r2 R4 a reader that could not start gives its slot back', '                del self.outstanding[key[2]]\n                raise', '                raise'),
+    ('HSF', 'C3-2b-4a r2 R5 the expiry reports the checkout it actually left', '        reason = self.PROOF_EXPIRED if held else self.PROOF_EXPIRED_RELEASED', '        reason = self.PROOF_EXPIRED'),
+    ('GF', 'C3-2b-4a r1 R1(a) hold promotes only an existing entry', '            if found:\n                self.held.add(token)\n            return found', '            self.held.add(token)\n            return found'),
+    ('HSF', 'C3-2b-4a r1 R1(b) a release authorized before the expiry stays authorized', '        if not (s.sup_settled and s.sup_seen == "exit"):\n            s.sup_seen = "lost"', '        if True:\n            s.sup_seen = "lost"'),
+    ('HSF', 'C3-2b-4a r1 R2 the marker is read by a reader, never on the loop', '                        evidence = self._proof_read(sid, gen, la)', '                        evidence = shimchild.read_proof(la.handle.proof_snapshot())'),
+    ('HSF', 'C3-2b-4a r1 R2 one outstanding read per launch', '        if key[2] not in self.outstanding and len(self.outstanding) < self.cap:', '        if len(self.outstanding) < self.cap:'),
+    ('HSF', 'C3-2b-4a r1 R2 the readers are capped', '        if key[2] not in self.outstanding and len(self.outstanding) < self.cap:', '        if key[2] not in self.outstanding:'),
+    ('SLF', 'C3-2b-4a r1 R2 the release reads no marker when given evidence', '            if evidence is not None:\n                # (C3-2b-4a, R2)', '            if False:\n                # (C3-2b-4a, R2)'),
+    ('SLF', "C3-2b-4a r1 R2 the release takes a reader's result only through take_proof", '                          else isinstance(evidence, ProofRead) and handle.take_proof(evidence))', '                          else evidence != NO_EVIDENCE)'),
+    ('SCV', "C3-2b-4a r1 R2 a result made with another secret is refused", '                and hmac.compare_digest(snap.key, self._key) and snap.boot == self.boot', '                and snap.boot == self.boot'),
+    ('SCV', "C3-2b-4a r1 R2 a result for another observed status is refused", '                and type(self._status) is int and snap.status == self._status', '                and type(self._status) is int'),
+    ('NSF', 'C3-2b-4a r1 R3 each released handle is closed in its own target', '                for la in released:\n                    try:\n                        la.handle.close()', '                for la in (released if target is targets[-1] else []):\n                    try:\n                        la.handle.close()'),
+    ('HSF', "C3-2b-4a r1 a handshake's starting message fails once at the expiry", '                self._fail_start(s, self.PROOF_EXPIRED, out)', '                pass'),
     ('HSF', "C3-2b-3b R6 a shim's observed end stops every write while its proof is pending", '        return self.leader_code is not None or self.proof is not None or self.shim_status is not None', '        return self.leader_code is not None or self.proof is not None'),
     ('NSF', 'C3-2b-3b R2 terminal observations are fenced before any blocking proof work', '                    host.apply_proofs(quick)\n                    self._emit([])', '                    pass'),
-    ('HSF', 'C3-2b-3b R2 the first observation makes no marker read', '                results.append((sid, gen, la, observe_quickly(la), None))', '                results.append((sid, gen, la, observe(la), None))'),
+    ('HSF', 'C3-2b-3b R2 the first observation makes no marker read', '                results.append((sid, gen, la, observe_quickly(la), None))', '                results.append((sid, gen, la, (la.handle.empty(), observe_quickly(la))[1], None))'),
     ('HSF', 'C3-2b-3b R3 a loss after an exit makes the checkout HELD', '            if s.sup_seen != "lost":\n', '            if s.sup_seen is None:\n'),
-    ('HSF', 'C3-2b-3b R3 no release once the proof no longer supports it (re-anchored: decision 1)', '                           if authorized and obs.proof not in ("lost", "unknown") else None)', '                           if authorized else None)'),
+    ('HSF', 'C3-2b-3b R3 no release once the proof no longer supports it (re-anchored: C3-2b-4a review round 1, R2)', '                    if authorized and evidence is not None and obs.proof in ("empty", "refused"):', '                    if authorized and evidence is not None:'),
     ('HSF', 'C3-2b-3b R3 the settlement guard: the bookkeeping is made once', '        if not s.sup_settled:\n            self._settle(s, now)', '        if True:\n            self._settle(s, now)'),
     ('HSF', 'C3-2b-3b R3 LOST is asked before the exit', '        if v.proof in ("lost", "unknown"):\n            return "lost"\n        if v.proof == "refused":', '        if v.leader_code is not None:\n            return "exit"\n        if v.proof in ("lost", "unknown"):\n            return "lost"\n        if v.proof == "refused":'),
     # (Ownership C3-2b-3b, review round 1, decision 1: no terminal observation is followed by a blocking call before
     # it is applied and fenced)
-    ('NSF', "C3-2b-3b R2 decision 1 each target's result is applied before the next target is proven", '        released = []\n        for target in targets:\n            results = host.prove([target])\n', '        released, results = [], host.prove(targets)\n        for target in targets[:1]:\n'),
-    ('HSF', "C3-2b-3b R2 decision 1 a running shim's marker is never read", '                if obs.shim_status is not None and not self._new(obs, known):', '                if not self._new(obs, known):'),
+    ('NSF', "C3-2b-3b R2 decision 1 each target's result is applied before the next target is proven", '        for target in targets:\n            results, released = [], []\n            try:\n                results = host.prove([target])\n', '        results = host.prove(targets)\n        for target in targets[:1]:\n            released = []\n            try:\n'),
+    # (C3-2b-4a review round 1, R2: "C3-2b-3b R2 decision 1 a running shim's marker is never read" retired, an
+    # equivalent mutant now: without prove's gate, a running shim still has no snapshot (`proof_snapshot` needs an
+    # observed int status), so no reader is ever asked for it; re-applied by hand, it survives for that reason)
     ('HSF', 'C3-2b-3b R2 decision 1 a fact the second sub-phase first sees is applied before any proof read', '                if obs.shim_status is not None and not self._new(obs, known):', '                if obs.shim_status is not None:'),
     ('HSF', "C3-2b-3b R2 decision 1 a shim's end is fenced before its proof is read", '                self.groups.stopping(s.group_token)\n            return False', '                pass\n            return False'),
     ('HSF', "C3-2b-3b D a stop is refused only while the supervised CLI runs", '        if self._supervised(s) and not s.child.over:\n            raise SupervisedRouteUnfinished', '        if self._supervised(s):\n            raise SupervisedRouteUnfinished'),
@@ -619,6 +657,8 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         "HSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "NSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "SCV": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
+        "SLF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
+        "GF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         # (The supervisor's trust boundary) every row is pinned by the one test file
         "TR": ["tests/test_shim_trust.py"], "SLT": ["tests/test_shim_trust.py"], "SCT": ["tests/test_shim_trust.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",

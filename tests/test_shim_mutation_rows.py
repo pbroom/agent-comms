@@ -17,7 +17,7 @@ _spec.loader.exec_module(check)
 
 MINE = [r for r in check.ROWS if "C3-2b-1" in r[1]]
 # (Ownership C3-2b-2, C3-2b-3) The later PRs' own rows: their Parts 0 ("P0.") and the wiring
-NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1]) and r not in MINE]
+NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1] or "C3-2b-4" in r[1]) and r not in MINE]
 # Rows anchored on text in the files these PRs change: they must not have gone stale with them
 TOUCHED = [r for r in check.ROWS if r[0] in ("G", "N", "GS", "SC", "H", "NS", "D") and r not in MINE and r not in NEXT]
 # (The supervisor's trust boundary) its rows: the cheap checks (TR), their one call (SLT), the bootstrap (SCT)
@@ -55,8 +55,8 @@ def test_c3_2b3b_rows_exist():
     assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
     assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
     # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6;
-    # review round 3: R7; its addendum: R8 three)
-    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 20, names
+    # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 19, names
     assert len([n for n in names if n.startswith(("C3-2b-3b N5 ", "C3-2b-3b N6 "))]) == 3, names
     for key in ("HSF", "NSF", "SCV"):
         assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
@@ -77,6 +77,23 @@ def test_the_trust_boundary_rows_exist():
     assert len([n for n in names if n.startswith("TRUST B1 R1 ")]) == 9, names
     for key in ("TR", "SLT", "SCT"):
         assert check.ONLY[key] == ["tests/test_shim_trust.py"] and (ROOT / check.ONLY[key][0]).exists()
+
+
+def test_c3_2b4a_rows_exist():
+    """(C3-2b-4a) This PR's rows: L1 three, L2 one, L3 one, L4 six, L5 three, L6 one; each on a key that runs the
+    supervised facts tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4a ")]
+    names = [r[1] for r in rows]
+    # (review round 1: 13 new, "r1 ": R1 three, R2 seven, R3 one, the expiry's lane one, the handshake expiry one;
+    # 3 of the 15 re-anchored)
+    # (review round 2: 2 new, "r2 ": R4, R5; 3 re-anchored)
+    assert len(names) == len(set(names)) == 30, names
+    for prefix, n in (("L1 ", 3), ("L2 ", 1), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1), ("r1 ", 13), ("r2 ", 2)):
+        assert len([x for x in names if x.startswith("C3-2b-4a " + prefix)]) == n, (prefix, names)
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+    for key in ("SLF", "GF"):
+        assert check.FILES[key] in ("agent_comms/shimlaunch.py", "agent_comms/node_groups.py")
+        assert check.ONLY[key] == ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]
 
 
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])

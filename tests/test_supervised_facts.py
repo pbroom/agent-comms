@@ -249,6 +249,55 @@ def test_5_refused_never_started_is_released_and_its_message_waits(sup, tmp_path
     assert w.reported("turn_ended", 1)[0]["ok"] and w.s.launch is not la
 
 
+def test_l5_a_refusing_supervisor_is_retried_with_a_bound(sup, tmp_path):
+    """L5: a shim that refuses EVERY start (exits 2 before any fork, after GO went). The starting message is retried
+    a bounded number of times (REFUSED_STARTS_MAX starts in all), each start only after the previous refusal's
+    release (never beside an unproved group), with a growing backoff between them; at the bound the message fails
+    ONCE with the stated reason (a start that could not be made). When the shim stops refusing, the session runs its
+    next message as usual."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "fail-boot").write_text("")
+    w = World(sup, tmp_path, gate=str(gate))
+    starts = []
+
+    def started(la):
+        starts.append((time.monotonic(), [x.lifecycle for x in sup.seen if x is not la]))
+        la.handle._kill_shim(signal.SIGSTOP)
+    sup.at["started"] = started
+    sup.at["went"] = lambda la: la.handle._kill_shim(signal.SIGCONT)
+    def step(tick=True):
+        if tick:
+            try:
+                with w.runner.lock:
+                    w.runner._emit(w.host.tick())
+            except SupervisedRouteUnfinished:
+                pass    # (a write into a refused shim's pipe before its refusal is observed: the pass refuses that
+                #         stop loudly, C3-2b-4b's, and completes, as the runner's own pass does)
+        w.runner._launch_phase()
+    w.step = step
+    w.send("one")
+    assert w.until(lambda: w.reported("turn_ended", 1), timeout=WAIT), (
+        len(starts), w.s.inbox, w.s.writing, w.s.in_flight, w.s.launch and w.s.launch.lifecycle, w.s.sup_seen,
+        w.s.sup_settled, w.s.child and (w.s.child.leader_code, w.s.child.shim_status, w.s.child.proof), w.s.ended,
+        w.s.attempt, [e["kind"] for _, e in w.runner.pending])
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and not ends[0]["ok"] and ends[0]["detail"] == SessionHost.REFUSED_STARTS[:300], ends
+    assert len(starts) == session_host.REFUSED_STARTS_MAX, starts
+    assert all(all(state == shimlaunch.Launch.RELEASED for state in prior) for _, prior in starts), \
+        "each start only after every earlier refusal's release"
+    gaps = [b[0] - a[0] for a, b in zip(starts, starts[1:])]
+    assert all(gap >= backoff for gap, backoff in zip(gaps, session_host.REFUSED_BACKOFF_SECONDS)), gaps
+    for _ in range(3):
+        w.step()
+    assert len(w.reported("turn_ended", 1)) == 1 and len(starts) == session_host.REFUSED_STARTS_MAX, "no more"
+    (gate / "fail-boot").unlink()
+    sup.at.clear()
+    w.send("two")
+    assert w.until(lambda: w.reported("turn_ended", 2))
+    assert w.reported("turn_ended", 2)[0]["ok"], "usable again once the shim stops refusing"
+
+
 def test_5_start_unknown_is_a_run_that_may_have_touched_the_checkout(sup, tmp_path):
     """Pin 5: the child exits after RELEASE and before its exec (test gate `pause.after-release` with an exit):
     START_UNKNOWN. It is the EXIT path (fenced, settled, released on the proof), never REFUSED's "never started"."""
@@ -309,13 +358,33 @@ def test_6_a_stale_result_is_never_applied(world, monkeypatch):
 # ---------------------------------------------------------------- 7: a blocked proof read delays no sibling's KILL
 
 
+class BlockedReads:
+    """(C3-2b-4a, review round 1, R2) Every marker read made on a proof READER thread blocks until `gate` is set (a
+    read on any other thread, the loop's included, is recorded in `elsewhere`: there must be none from the host's
+    proof phase). `started` counts the reads begun by readers, per marker path."""
+
+    def __init__(self, monkeypatch):
+        self.gate, self.inside, self.elsewhere, self.started = threading.Event(), threading.Event(), [], {}
+        real = shimchild.read_marker
+
+        def read_marker(path, *args, **kw):
+            if threading.current_thread().name.startswith("proof-reader-"):
+                self.started[path] = self.started.get(path, 0) + 1
+                self.inside.set()
+                assert self.gate.wait(WAIT * 3)
+            else:
+                self.elsewhere.append((threading.current_thread().name, path))
+            return real(path, *args, **kw)
+        monkeypatch.setattr(shimchild, "read_marker", read_marker)
+
+
 def test_7_a_blocked_proof_read_never_delays_a_siblings_due_kill(rsup, monkeypatch, tmp_path):
-    """Pin 7: the proof phase's marker read is made to block (on the loop thread, off the runner lock). Meanwhile an
-    ordinary sibling's grace runs out: the deadline watchdog takes the runner lock and sends its KILL in under a
-    second, and its turn's result, written meanwhile, is settled natively by the next pass once the read is let go
-    (nothing about it is failed or changed by the wait). Stated limit: the loop's own next pass waits for the read.
-    (Review round 1, decision 1) A marker is read only for a launch whose shim's end is applied (none can be proved
-    while it runs), so the read blocked here is that of a launch whose CLI exited and whose shim is gone."""
+    """Pin 7: the marker read is made to block, ON ITS PROOF READER THREAD (C3-2b-4a review round 1, R2: no marker
+    is read on the loop thread any more). The loop's passes go on meanwhile; an ordinary sibling's grace runs out: the
+    deadline watchdog takes the runner lock and sends its KILL in under a second, and the loop's NEXT passes reap it
+    while the read is still blocked (the limit that the loop's next pass waits for the read is retired for marker
+    reads); exactly one read was started for the launch across those passes. (Review round 1, decision 1) A marker is read only for
+    a launch whose shim's end is applied, so the read blocked here is that of a launch whose shim is gone."""
     from test_hosted_sessions import P2, msg, start
     from test_session_host import init, result
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
@@ -329,36 +398,27 @@ def test_7_a_blocked_proof_read_never_delays_a_siblings_due_kill(rsup, monkeypat
     la = host.sessions[a].launch
     (tmp_path / "quit").write_text("")
     assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its shim is gone"
-    gate, inside = threading.Event(), threading.Event()
-    real = shimchild.read_marker
-    loop = []
-
-    def read_marker(*args, **kw):
-        if threading.current_thread() is loop[0]:
-            inside.set()
-            assert gate.wait(WAIT)
-        return real(*args, **kw)
-    monkeypatch.setattr(shimchild, "read_marker", read_marker)
-    errors = []
-    t = threading.Thread(target=lambda: _run(runner.pass_once, errors), daemon=True)
-    loop.append(t)
-    t.start()
+    reads = BlockedReads(monkeypatch)
     try:
-        assert inside.wait(WAIT), "the proof read is blocked, on the loop thread"
+        for _ in range(3):
+            runner.pass_once()              # (each returns: the loop thread never waits for the read)
+        assert reads.inside.wait(WAIT), "the proof read is blocked, on its reader thread"
         child.exits_on_terminate = False
-        child.emit(init(sib), result(sib, text="SIBLING"))      # (its result, written while the loop is blocked)
-        with runner.lock:                   # (taken at once: the loop thread holds no lock while it reads)
+        child.emit(init(sib), result(sib, text="SIBLING"))      # (its result, written while the read is blocked)
+        with runner.lock:
             runner.host._stop(host.sessions[sib], runner.clock())
         stopped = host.sessions[sib].stopping_since
         assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
         began = time.monotonic()
         runner.enforce_deadlines()
         assert child.killed == 1 and time.monotonic() - began < 1.0
-        assert t.is_alive(), "the read was still blocked when the KILL went"
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sib].child is None)[1]), \
+            "the killed sibling reaped by the loop's passes, the read still blocked"
+        assert host.readers.outstanding and reads.started == {la.handle.marker: 1}, "one read, still outstanding"
+        assert reads.elsewhere == [], reads.elsewhere
     finally:
-        gate.set()
-        t.join(WAIT)
-    assert errors == [], errors
+        reads.gate.set()
+    assert wait_for(lambda: (runner.pass_once(), host.sessions[a].launch is None)[1]), "released once it returns"
     monkeypatch.undo()
 
 
@@ -635,6 +695,35 @@ def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
     assert w.s.child._io is la.handle.piped_io
 
 
+def test_l6_a_release_whose_bookkeeping_raises_still_closes_the_launchs_pipes(world):
+    """(C3-2b-4a, L6(a)) The release is applied and `_released` raises after it cleared the attachment (its state save
+    fails once). The launch phase still closes that released launch's handle (its command pipe's raw descriptor
+    among them): a whole life with that failure leaves no descriptor open."""
+    import errno
+    w = world
+    _life(w)
+    before = open_fds()
+    real_save, real_released, armed = w.host._save_state, w.host._released, {"on": False, "n": 0}
+
+    def released(s):
+        armed["on"] = True
+        try:
+            return real_released(s)
+        finally:
+            armed["on"] = False
+
+    def save():
+        if armed["on"] and armed["n"] == 0:
+            armed["n"] = 1
+            raise OSError(errno.ENOSPC, "injected: the state save failed")
+        return real_save()
+    w.host._released, w.host._save_state = released, save
+    la = _life(w)
+    assert armed["n"] == 1, "the failure was injected"
+    assert la.handle._cmd is None, "its command pipe closed"
+    assert open_fds() == before, (before, open_fds())
+
+
 def test_9_the_view_is_reachable_only_through_the_seam():
     """Pin 9 (beside test_supervised_launch's static pins, kept): nothing under agent_comms/ constructs the view but
     the session host's attach, and nothing passes the seam."""
@@ -731,6 +820,41 @@ def test_r1_an_exits_bookkeeping_that_raises_keeps_the_fence_and_is_finished_onc
         assert len(reads) == 1, "the final reads were made once: a later pass finished only the settlement"
 
 
+def test_rr1_bookkeeping_still_failing_when_the_proof_result_arrives_keeps_the_release_back(world, monkeypatch):
+    """(C3-2b-4a review round 1, R2) The proof read is now a reader's, so its result arrives a pass or more after the
+    exit is applied: R1's fault-once above is healed before it. Here the exit's settlement keeps raising until twice
+    AFTER the reader's result has been collected, so a proof step meets a proving result with its bookkeeping
+    unfinished: no release is made then (only completed bookkeeping authorizes one); a later pass settles the turn
+    once, then releases."""
+    w = world
+    w.send("crash")
+    la = attached(w)
+    calls, _ = releases_spy(monkeypatch, w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its CLI and its shim are gone"
+    real = w.host._went_by_itself
+    state = {"raised": 0, "after": 0}
+
+    def went(*a, **k):
+        present = any(key[2] == la.launch_id for key in w.host.readers.results)
+        if not present or state["after"] < 2:
+            state["raised"] += 1
+            state["after"] += present
+            raise RuntimeError("injected: the settlement raises until twice after the proof result is in")
+        return real(*a, **k)
+    w.host._went_by_itself = went
+    assert w.until(lambda: w.s.launch is not la)
+    assert state["raised"] >= 1
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and not ends[0]["ok"] and "code 3" in ends[0]["detail"], ends
+    assert calls and all(seen == 1 for _, seen, _ in calls), "every release came after the turn was settled once"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+
+
 def test_r1_lost_bookkeeping_that_raises_keeps_the_checkout_held_and_fails_the_turn_once_next_pass(world,
                                                                                                   monkeypatch,
                                                                                                   tmp_path):
@@ -824,7 +948,9 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
     launch WITHOUT blocking first (events, the shim's status), and applies and FENCES every terminal observation
     under the runner lock before any marker read: so while B's read is blocked, a start in A's checkout is REFUSED,
     and the watchdog still sends the sibling its due KILL in under a second. (Decision 1: a marker is read only for a
-    launch whose shim's end is applied, so B's blocked read is that of B's ended launch.)"""
+    launch whose shim's end is applied, so B's blocked read is that of B's ended launch.) (C3-2b-4a, review round 1,
+    R2: B's read now blocks on its proof READER thread, and the launch phase itself RETURNS while it is blocked: before,
+    the loop thread was what blocked, and this asserted it was still inside the read.)"""
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
     other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
@@ -891,7 +1017,10 @@ def test_r2_a_known_exit_is_fenced_before_another_launchs_proof_read_can_block(s
         began = time.monotonic()
         runner.enforce_deadlines()
         assert child.killed == 1 and time.monotonic() - began < 1.0
-        assert t.is_alive()
+        t.join(WAIT)
+        assert not t.is_alive() and not gate.is_set(), "the launch phase returned, B's read still blocked"
+        assert host.readers.outstanding == {
+            la_b.launch_id: (SIB, b.gen, la_b.launch_id)}, "B's one read, outstanding on its reader"
     finally:
         gate.set()
         t.join(WAIT)
@@ -904,14 +1033,19 @@ def fds(request):
     """(Review round 4) "high-fds": about 1100 descriptors held for the whole test, so every descriptor it opens (the
     shims' pipes among them) is numbered above FD_SETSIZE (1024), as in a whole-suite run whose earlier tests left
     that many open. Nothing the test waits on may depend on a descriptor's number (`select.select` refuses one past
-    FD_SETSIZE: `poll` does not)."""
+    FD_SETSIZE: `poll` does not). (C3-2b-4a, L6(b)) Skipped where the soft descriptor limit is too low to hold that
+    many (macOS shells default to 256); every descriptor is opened inside the `try`, so one that fails to open leaks
+    none of those already opened."""
+    import resource
     held = []
-    if request.param == "high-fds":
-        r, w = os.pipe()
-        held = [r, w]
-        while held[-1] < 1100:
-            held.append(os.dup(w))
+    if request.param == "high-fds" and resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1200:
+        pytest.skip("the soft RLIMIT_NOFILE is below 1200: descriptors past FD_SETSIZE cannot be held")
     try:
+        if request.param == "high-fds":
+            r, w = os.pipe()
+            held += [r, w]
+            while held[-1] < 1100:
+                held.append(os.dup(w))
         yield request.param
     finally:
         for fd in held:
@@ -925,7 +1059,10 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
     gone); A's runs on. A's CLI exits, leaving a member of its group alive, AFTER the first sub-phase observed A still
     running: the second sub-phase's own observation of A is what sees it. B's proof read (its marker) is made to block.
     While it blocks, A is fenced (a start in A's checkout is refused) and the watchdog sends an ordinary sibling its
-    due KILL in under a second. (Review round 4) Run with the shims' descriptors numbered low and above FD_SETSIZE."""
+    due KILL in under a second. (Review round 4) Run with the shims' descriptors numbered low and above FD_SETSIZE.
+    (C3-2b-4a, review round 1, R2) B's read blocks on its proof READER thread; the launch phase returns while it is
+    blocked (before, the loop thread blocked in it, and this asserted the loop was still inside), and the proof reads
+    requested are recorded (`full`) in place of the loop's former full observations."""
     import select
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
@@ -982,7 +1119,7 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
             assert ready.poll(WAIT * 1000), "A's exit event is there (not read)"
         return got
     host.observe_targets = observe_targets
-    proved, full, real_prove, real_observe = [], [], host.prove, session_host.observe
+    proved, full, real_prove, real_take = [], [], host.prove, host.readers.take
 
     def prove(targets):
         got = real_prove(targets)
@@ -991,10 +1128,10 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
         return got
     host.prove = prove
 
-    def observe(launch):
-        full.append("A" if launch is la_a else "B" if launch is la_b else "?")
-        return real_observe(launch)
-    monkeypatch.setattr(session_host, "observe", observe)
+    def take(key, snapshot):
+        full.append("A" if key[2] == la_a.launch_id else "B" if key[2] == la_b.launch_id else "?")
+        return real_take(key, snapshot)
+    host.readers.take = take
     gate, inside = threading.Event(), threading.Event()
     real = shimchild.read_marker
 
@@ -1009,7 +1146,7 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
     def why():
         """What the pass under test did, when B's proof read was not reached."""
         return {"errors": [repr(e) for e in errors], "thread alive": t.is_alive(), "first sub-phase": sub1,
-                "prove calls (targets, then results)": proved, "full observations (marker path)": full,
+                "prove calls (targets, then results)": proved, "proof reads requested": full,
                 "A": (a.sup_seen, a.sup_read, a.sup_settled, a.child and (a.child.leader_code, a.child.shim_status,
                                                                          a.child.proof)),
                 "B": (b.sup_seen, b.sup_read, b.sup_settled, b.child and (b.child.leader_code, b.child.shim_status,
@@ -1033,7 +1170,9 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
         began = time.monotonic()
         runner.enforce_deadlines()
         assert child.killed == 1 and time.monotonic() - began < 1.0
-        assert t.is_alive()
+        t.join(WAIT)
+        assert not t.is_alive() and not gate.is_set(), ("the launch phase returned, B's read still blocked", why())
+        assert "A" not in full, "no proof read was requested for A, its member alive (its shim runs)"
     finally:
         gate.set()
         t.join(WAIT)
@@ -1359,7 +1498,7 @@ def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_or
         real_modes = providers.modes
         monkeypatch.setattr(providers, "modes",
                             lambda p: ("steer", "held") if p is w.sv.provider else real_modes(p))
-        assert "steer" in w.host.modes(SIB), "its CLI says it steers"
+        assert "steer" in providers.modes(w.sv.provider), "its CLI says it steers (a hub's stale view could offer)"
         S2 = "5e7e7e7e-0000-4000-8000-0000000000b2"
         assert w.host.steer_offer(SIB, "1", S2, "change of plan", authorized=True) is None
         assert w.sv.steer is None and S2 not in w.sv.steered, "no slot for a supervised session"
@@ -1368,6 +1507,105 @@ def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_or
         assert w.od.steer is not None and w.od.held is not None, "the ordinary sibling's steer as on main"
     finally:
         w.hold.write_text("")
+
+
+def test_l2_a_supervised_session_advertises_no_steering_before_or_after_attachment(sup, tmp_path, monkeypatch):
+    """L2: a supervised session advertises neither `steer` nor `held`, whatever its CLI says it can do (made to say
+    both here): before its process is attached (a reserved start: no process, no modes) and after (the view
+    attached). The ordinary sibling's modes are as on main."""
+    from agent_comms import providers
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        real = providers.modes
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p is w.sv.provider else real(p))
+        assert w.sv.supervised and not ({"steer", "held"} & set(w.host.modes(SIB))), w.host.modes(SIB)
+        assert "steer" in w.host.modes(SID), "the ordinary sibling's modes are main's"
+        later = "7c1e0d2b-3a4f-4b5c-8d6e-9f0a1b2c3d4e"
+        sup.supervision.select = lambda s: s.session_id in (SIB, later)
+        (tmp_path / "later").mkdir()
+        w.host.open(later, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(tmp_path / "later"))
+        p_later = w.host.sessions[later].provider
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p in (w.sv.provider, p_later) else real(p))
+        w.host.send(later, "one", message_id="1")
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+        assert w.host.sessions[later].attempt is not None, "its start is reserved, not yet attached"
+        assert not ({"steer", "held"} & set(w.host.modes(later))), w.host.modes(later)
+    finally:
+        w.hold.write_text("")
+
+
+def test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session(rsup, monkeypatch, tmp_path):
+    """L2, at the hub: a supervised session (its CLI made to say it steers) reports modes without `steer` and
+    `held`, so the hub refuses a steer for its running turn UP FRONT (`cli`: the session's modes do not name it),
+    instead of accepting one the node then declines."""
+    from agent_comms import hosted, hosted_steer, providers
+    from test_hosted_sessions import start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    real = providers.modes
+
+    def modes(p):
+        s = host.sessions.get(sid)
+        return ("steer", "held") if s is not None and p is s.provider else real(p)
+    monkeypatch.setattr(providers, "modes", modes)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
+        assert "steer" in providers.modes(host.sessions[sid].provider), "its CLI says it steers"
+        for _ in range(2):
+            runner.pass_once()
+        reported = hosted._session(senv.board.conn, sid).get("modes") or []
+        assert "steer" not in reported and "held" not in reported, reported
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change", "mode": "steer"})
+        assert hosted_steer.REFUSED["cli"] in r.text, r.text
+    finally:
+        hold.write_text("")
+
+
+def test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held(rsup, tmp_path):
+    """L3, through the hub's own handling: a supervised session's turn runs and a second message waits behind it; the
+    shim is killed through its handle (LOST). The session is ENDED with a stated reason through the existing terminal
+    report: the hub shows it ended with that reason (the checkout held); the turn in flight failed once (the loss), the
+    queued message failed once (the session's end), a further message is refused as for any ended session. The
+    checkout stays HELD (registry entry and journal record untouched), nothing respawns, and the launch's handle stays
+    findable on the ended session (`host.sessions[sid].launch`) for a later proof or restart path."""
+    from agent_comms import hosted
+    from test_hosted_sessions import start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "two"})
+        assert r.status_code == 200, r.text
+        s = host.sessions[sid]
+        assert wait_for(lambda: (runner.pass_once(), [m["n"] for m in runner.queue.get(sid, [])] == [2])[1]), \
+            "m2 waits at the node (handed over only once the session is idle)"
+        la = s.launch
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None)
+        assert wait_for(lambda: (runner.pass_once(), s.ended)[1]), "the LOST session is ended"
+        for _ in range(2):
+            runner.pass_once()
+        rec = hosted._session(senv.board.conn, sid)
+        assert rec["state"] == "ended" and "held" in rec["error"], rec
+        msgs = {m["n"]: m for m in hosted._messages(senv.board.conn, sid)}
+        assert msgs[1]["state"] == "failed" and msgs[1]["detail"] == SessionHost.LOST_DETAIL[:300], msgs[1]
+        assert msgs[2]["state"] == "failed" and msgs[2]["detail"].startswith("session ended:"), msgs[2]
+        again = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "three"})
+        assert again.status_code != 200, again.text
+        assert host.groups.state(la.token) == HELD and la.launch_id in rsup.ids(), "the checkout held, the record kept"
+        assert host.sessions[sid].launch is la and la.lifecycle != shimlaunch.Launch.RELEASED
+        assert s.attempt is None, "no respawn"
+    finally:
+        hold.write_text("")
 
 
 def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
@@ -1445,8 +1683,9 @@ def test_n5_nothing_under_agent_comms_reaches_a_popen_through_the_view():
 def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(world, monkeypatch):
     """N6: once a LOST is applied and its bookkeeping complete (the shim killed through its handle after the turn's
     native result), the launch's proof is never waited for: it is no longer a proof target, so its marker is not read
-    again on every pass; and it does not keep the node on its short cadence, also with a message waiting in its inbox
-    (it waits, as behind any held checkout). HELD stays."""
+    again on every pass; and it does not keep the node on its short cadence. HELD stays. (C3-2b-4a, L3) The session is
+    ENDED (a further message is refused as for any ended session), and an ended session whose launch stays attached
+    keeps the node on its short cadence no more than before."""
     w = world
     w.send("one")
     la = attached(w)
@@ -1458,14 +1697,16 @@ def test_n6_a_lost_launch_is_neither_a_proof_target_nor_keeps_the_node_active(wo
     monkeypatch.setattr(shimchild, "read_marker",
                         lambda path, *a, **k: (reads.append(path) if path == la.handle.marker else None,
                                                real(path, *a, **k))[1])
-    w.send("two")
+    assert w.s.ended
+    with pytest.raises(ValueError):
+        w.send("two")
     for _ in range(4):
         w.step()
     assert reads == [], f"its marker read again on {len(reads)} passes"
     assert [t for t in w.host.proof_targets() if t[2] is la] == []
     w.runner.pending.clear()                # (no hub here: what a hub would have taken)
     assert not w.runner.active(), "a LOST launch does not keep the node on its short cadence"
-    assert [m.id for m in w.s.inbox] == ["2"] and w.host.groups.state(la.token) == HELD and w.s.launch is la
+    assert w.host.groups.state(la.token) == HELD and w.s.launch is la
 
 
 def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, tmp_path):
@@ -1519,11 +1760,247 @@ def test_r7_a_handshake_message_is_failed_once_when_the_supervisor_is_lost(sup, 
         got = ends()
         assert len(got) == 1 and got[0]["message"] == 1 and not got[0]["ok"], got
         assert got[0]["detail"] == SessionHost.LOST_DETAIL[:300], got
-        assert [m.id for m in s.inbox] == ["2"], "the later message waits, not failed"
+        # (C3-2b-4a, L3) the LOST session is then ended: the later message is not failed as a handshake's, it is
+        # answered once by the session's end (the hub fails every message it had not settled with the reason)
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert s.ended and not s.inbox and len(ended) == 1, ended
+        assert ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
         assert host.groups.state(la.token) == HELD and s.launch is la, "held, attached"
         assert la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in sup.ids(), "nothing released"
     finally:
         hold.unlink()
+
+
+def _codex_host(sup, tmp_path, store_files=()):
+    """(C3-2b-4a) A supervised Codex session (`waits_for_ready`): the stand-in, its store's control files created."""
+    import test_providers_codex as cx
+    from agent_comms.dispatch import DispatchConfig
+    from test_session_host import install_codex_stand_in
+    exe = install_codex_stand_in(tmp_path / "bin")
+    store = tmp_path / "bin" / "stand-in-codex"
+    store.mkdir(parents=True, exist_ok=True)
+    for name in store_files:
+        (store / name).write_text("")
+    work = tmp_path / "checkout"
+    work.mkdir(exist_ok=True)
+    config = DispatchConfig.from_dict({
+        "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c", cx.APPROVE,
+                                  "{prompt}"]},
+        "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": 1, "sessions": {"codex": True}})
+    sup.supervision.select = lambda s: s.session_id == SID
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.open(SID, agent="codex", runtime="codex-cli", project=PROJECT)
+    return host, runner, store
+
+
+@pytest.mark.parametrize("branch", ["exit", "lost"])
+def test_l1_a_handshake_failure_settles_only_its_starting_message(sup, tmp_path, branch):
+    """L1 (Sol's pin): a supervised Codex session; m1 starts its process, m2 is queued. The stand-in refuses
+    `thread/start` and exits at once; that frame is read by the exit's (or the loss's) settlement, not by a pass. It
+    fails m1 ONCE (the refused handshake, `_fail_start`). m2 is NOT failed by the settlement's handshake branch (lost's
+    or the exit's `_went_by_itself` "before it was ready"). On the exit branch (recoverable), m2 stays queued and is
+    run by the respawn after the release; on the lost branch the session is ended with its checkout HELD (L3) and m2 is
+    answered by that end, once."""
+    host, runner, store = _codex_host(sup, tmp_path, ["refuse-thread-start"])
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def tick_only():
+        with runner.lock:
+            runner._emit(host.tick())
+
+    def step():
+        tick_only()
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+    la = s.launch
+    written, real_write = [], s.child.write
+    s.child.write = lambda data: (written.append(bytes(data)), real_write(data))[1]
+    assert wait_for(lambda: (tick_only(), any(b"thread/start" in d for d in written))[1]), "the handshake written"
+    if branch == "lost":
+        la.handle._kill_shim()
+    assert wait_for(lambda: (store / "thread-start-refused").exists()), "refused, the frame unread"
+    assert not s.ready and s.in_flight is None and s.writing is None and [m.id for m in s.inbox] == ["1", "2"]
+    if branch == "exit":
+        assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its shim is gone"
+        (store / "refuse-thread-start").unlink()        # (the respawn's handshake is taken)
+        assert wait_for(lambda: (runner._launch_phase(), s.sup_settled or s.launch is not la)[1]), \
+            "the exit settled (and perhaps released), no pass read"
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "thread" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [] and [m.id for m in s.inbox] == ["2"], "m2 stays queued"
+        assert wait_for(lambda: (step(), ends(2) != [])[1]), "the respawn after the release runs m2"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and s.launch is not la
+        assert len(ends(1)) == 1 and len(ends(2)) == 1 and ends(2)[0]["ok"], ends()
+    else:
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is over"
+        assert wait_for(lambda: (runner._launch_phase(), s.sup_settled)[1]), "the loss settled, no pass read"
+        assert host.groups.state(la.token) == HELD
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "thread" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [], "m2 is not failed by the handshake branch"
+        for _ in range(3):
+            runner._launch_phase()
+        assert len(ends(1)) == 1 and ends(2) == [] and host.groups.state(la.token) == HELD
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert s.ended and not s.inbox and len(ended) == 1, "m2 answered by the session's end, once"
+        assert ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+
+
+def _proof_pending_world(sup, tmp_path, deadline=1.5, text=None):
+    """(C3-2b-4a, L4) A supervised session (SID, a real shim, its turn "1" held open) and an ordinary sibling (OTHER,
+    a fake process with its turn in flight), one host and runner; the proof-pending deadline shortened to `deadline`
+    (production derives it from the runner's `shutdown_bound`). (Review round 1) `text`: SID's first message instead
+    (its turn is then not waited for)."""
+    from types import SimpleNamespace
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    third = tmp_path / "sib-checkout"
+    third.mkdir()
+    other = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id == SID
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    assert host.proof_deadline == runner.shutdown_bound, "derived from the shutdown budget"
+    host.proof_deadline = deadline
+    hold = tmp_path / "hold"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(other, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SID, text or f"hold {hold}", message_id="1")
+    host.send(other, "sibling", message_id="1")
+    a = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    if text is not None:
+        assert wait_for(lambda: (step(), a.supervised and a.launch is not None
+                                 and host.sessions[other].in_flight is not None)[1])
+        [child] = spawner.children
+        return SimpleNamespace(host=host, runner=runner, a=a, la=a.launch, other=other, child=child, hold=hold,
+                               step=step)
+    assert wait_for(lambda: (step(), a.supervised and a.in_flight is not None
+                             and host.sessions[other].in_flight is not None)[1])
+    assert wait_for(lambda: (step(), a.begun)[1]), "its turn began (held open by the stand-in)"
+    [child] = spawner.children
+    return SimpleNamespace(host=host, runner=runner, a=a, la=a.launch, other=other, child=child, hold=hold,
+                           step=step)
+
+
+def _kill_due_sibling_and_watch(w):
+    """The ordinary sibling's stop, its grace run out; then ONE watchdog pass (`enforce_deadlines`), timed."""
+    w.child.exits_on_terminate = False
+    with w.runner.lock:
+        w.host._stop(w.host.sessions[w.other], w.runner.clock())
+    stopped = w.host.sessions[w.other].stopping_since
+    assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+    began = time.monotonic()
+    w.runner.enforce_deadlines()
+    took = time.monotonic() - began
+    with w.runner.lock:
+        w.runner._emit([])
+    assert w.child.killed == 1 and took < 1.0, (w.child.killed, took)
+
+
+def _turn_ends(w, n="1"):
+    return [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "turn_ended" and e.get("message") == int(n)]
+
+
+def test_l4_a_classifier_that_raises_forever_is_bounded_by_the_watchdog(sup, tmp_path, monkeypatch):
+    """L4: the shim is killed through its handle while the turn runs; its classification raises on EVERY pass, so no
+    proof result is ever applied. The deadline starts at the FIRST observation of the shim's terminal status and is
+    not reset by the repeated exceptions; at its expiry the WATCHDOG (under the runner lock, from memory) fails the
+    turn ONCE with the stated reason, makes the checkout HELD and ends the session, and the sibling's due KILL is still
+    sent in under a second in that same pass. A classifier that later works changes nothing: no second failure, no
+    release, no respawn. (C3-2b-4a, review round 1, R2) The classification is the proof READER's (`shimchild.
+    read_proof`, off the loop thread): it raises there, the reader answers FAILED, and a later pass asks again (one
+    read at a time for the launch)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        real_read = shimchild.read_proof
+        broken = {"on": True, "calls": 0}
+
+        def read_proof(snapshot):
+            if snapshot.marker == w.la.handle.marker and broken["on"]:
+                broken["calls"] += 1
+                raise RuntimeError("injected: the classification keeps failing")
+            return real_read(snapshot)
+        monkeypatch.setattr(shimchild, "read_proof", read_proof)
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        assert wait_for(lambda: (w.step(), w.a.child.shim_status is not None)[1]), "its end observed"
+        first = w.a.sup_over_since
+        assert first is not None
+        assert wait_for(lambda: (w.step(), broken["calls"] >= 3)[1]), "the classification raised again and again"
+        assert w.a.sup_over_since == first, "repeated exceptions never reset the deadline"
+        assert not w.a.ended and _turn_ends(w) == [], "nothing settled while the proof is pending"
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        ends = _turn_ends(w)
+        assert len(ends) == 1 and not ends[0]["ok"] and ends[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ends
+        assert w.a.ended and w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids()
+        broken["on"] = False                # (the classifier works again)
+        for _ in range(4):
+            w.step()
+        assert len(_turn_ends(w)) == 1, "no second failure"
+        assert w.host.groups.state(w.la.token) == HELD and w.a.launch is w.la and w.a.attempt is None
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED
+    finally:
+        w.hold.write_text("")
+
+
+def test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing(sup, tmp_path, monkeypatch):
+    """L4: the classification HANGS (C3-2b-4a review round 1, R2: on its proof READER thread; the loop's passes go
+    on). The watchdog crosses the deadline: one failure, HELD, ended, the sibling's due KILL in under a second. The
+    classifier then returns a late result, made "empty" here (a proof of the group gone, as a reader would answer
+    it): nothing changes (no reopening, no release, HELD kept, no respawn, no second failure): the launch's turn was
+    unsettled at the expiry, so its release was never authorized, and it is no proof target again (UNSETTLED AT
+    EXPIRY: the late result is rejected; review round 1, R1)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        real_read = shimchild.read_proof
+        gate, inside, calls = threading.Event(), threading.Event(), []
+
+        def read_proof(snapshot):
+            if snapshot.marker == w.la.handle.marker:
+                calls.append(threading.current_thread().name)
+                inside.set()
+                assert gate.wait(WAIT)
+                return shimchild.ProofRead(snapshot, "empty", {"outcome": "empty", "leader_exit": 0})
+            return real_read(snapshot)
+        monkeypatch.setattr(shimchild, "read_proof", read_proof)
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        try:
+            assert wait_for(lambda: (w.step(), inside.is_set())[1]), "the classification hangs, on its reader"
+            first = w.a.sup_over_since
+            assert first is not None
+            assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02), \
+                "the loop's passes go on while it hangs"
+            _kill_due_sibling_and_watch(w)
+            assert not gate.is_set() and len(calls) == 1 and calls[0].startswith("proof-reader-"), calls
+            ends = _turn_ends(w)
+            assert len(ends) == 1 and ends[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ends
+            assert w.a.ended and w.host.groups.state(w.la.token) == HELD
+        finally:
+            gate.set()
+        assert wait_for(lambda: (w.step(), not w.host.readers.outstanding)[1]), "the late result came back"
+        for _ in range(4):
+            w.step()
+        assert len(_turn_ends(w)) == 1, "no second failure from the late result"
+        assert w.a.ended and w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids()
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED and w.a.launch is w.la and w.a.attempt is None
+    finally:
+        w.hold.write_text("")
 
 
 @pytest.mark.parametrize("how", ["fresh", "staged"])
@@ -1544,13 +2021,13 @@ def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monk
         w.send("two " + "x" * (4 << 20))
         assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), \
             "a turn part written, the rest staged"
-    real_observe = session_host.observe
+    real_read = shimchild.read_proof
 
-    def observe(launch):
-        if launch is la:
+    def read_proof(snapshot):              # (C3-2b-4a, review round 1, R2: the classification is the reader's)
+        if snapshot.marker == la.handle.marker:
             raise RuntimeError("injected: the proof's classification failed")
-        return real_observe(launch)
-    monkeypatch.setattr(session_host, "observe", observe)
+        return real_read(snapshot)
+    monkeypatch.setattr(shimchild, "read_proof", read_proof)
     la.handle._kill_shim()
     assert wait_for(lambda: la.handle._observe() is not None), "the shim is over (no LEADER_EXIT)"
     assert la.handle.leader_code is None
@@ -1569,3 +2046,511 @@ def test_r6_a_shims_end_stops_every_write_while_its_proof_is_pending(world, monk
             assert [m.id for m in w.s.inbox] == ["2"], "the fresh turn waits"
     finally:
         w.s.child.close()
+
+
+# ---------------------------------------------------------------- C3-2b-4a, review round 1
+
+
+def _exited_with_a_pending_proof(sup, tmp_path, monkeypatch):
+    """(Review round 1, R1) A supervised session whose CLI answers its turn natively and then exits by itself (its
+    group empty: the shim writes a GENUINE marker and exits EXIT_EMPTY); every marker read made by a proof reader
+    blocks (`BlockedReads`). Returned once the exit is applied and settled (the release AUTHORIZED) and the proof read
+    is outstanding: proof-pending, its deadline running from the shim's observed end."""
+    reads = BlockedReads(monkeypatch)
+    quit_ = tmp_path / "quit"
+    w = _proof_pending_world(sup, tmp_path, text=f"one exit-on {quit_}")
+    assert wait_for(lambda: (w.step(), len(_turn_ends(w)) == 1)[1]), "its turn answered"
+    quit_.write_text("")
+    assert wait_for(lambda: (w.step(), w.a.sup_settled and w.a.child.shim_status is not None
+                             and reads.inside.is_set())[1]), "exit applied and settled; the proof read outstanding"
+    assert w.a.sup_seen == "exit" and w.a.child.proof is None and w.host.groups.state(w.la.token) == STOPPING
+    assert w.la.handle.shim_poll() == groupshim.EXIT_EMPTY and _turn_ends(w)[0]["ok"]
+    return w, reads
+
+
+def _closed(handle) -> bool:
+    """Every pipe of the handle closed (`ShimChild.close`): the command pipe (closed by nothing else once the shim is
+    over), the event pipe (closed by the drain at its EOF too) and the CLI's stdio (by the view's close too)."""
+    io = handle.piped_io
+    return handle._cmd is None and handle._evt is None and (
+        io is None or ((io._stdout is None or io._stdout.closed) and (io._stdin is None or io._stdin.closed)))
+
+
+def _released_spy(monkeypatch):
+    answers = []
+    real = shimlaunch.release
+
+    def release(*a, **k):
+        got = real(*a, **k)
+        answers.append(got)
+        return got
+    monkeypatch.setattr(shimlaunch, "release", release)
+    return answers
+
+
+def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detaches(sup, tmp_path, monkeypatch):
+    """R1, RELEASE FIRST: the genuine proof comes and the authorized release is made (the journal record removed, the
+    registry entry lifted) on the loop; BEFORE its result is applied under the runner lock, the deadline watchdog
+    expires the launch. The expiry only PROMOTES an existing reservation (`Groups.hold`): there is none, so NOTHING is
+    installed (no entry, not in the HELD index, the checkout not blocked). The release result is then APPLIED all the
+    same: the launch detached (attachment cleared, pipes closed). Final state: the session ENDED (the expiry's reason),
+    its turn answered once (natively, never resettled), no registry entry, no journal record, the launch RELEASED,
+    nothing respawned."""
+    w, reads = _exited_with_a_pending_proof(sup, tmp_path, monkeypatch)
+    answers = _released_spy(monkeypatch)
+    at_expiry, real_prove = [], w.host.prove
+
+    def prove(targets):
+        got = real_prove(targets)
+        if any(r[2] is w.la and r[4] == shimlaunch.RELEASED for r in got) and not at_expiry:
+            w.runner.enforce_deadlines()        # (the watchdog, between the release and its application)
+            at_expiry.append((w.a.ended, w.a.sup_expired, w.host.groups.state(w.la.token), w.la.token in
+                              w.host.groups.held, w.host.groups.blocked(w.a.cwd), w.a.launch is w.la))
+        return got
+    w.host.prove = prove
+    try:
+        first = w.a.sup_over_since
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        reads.gate.set()
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release result applied: detached"
+        assert at_expiry == [(True, True, None, False, False, True)], \
+            "expired (ended) with NO entry installed, still attached until the release is applied"
+        for _ in range(3):
+            w.step()
+        assert answers.count(shimlaunch.RELEASED) == 1 and w.la.lifecycle == shimlaunch.Launch.RELEASED
+        assert w.host.groups.state(w.la.token) is None and w.la.token not in w.host.groups.held
+        assert not w.host.groups.blocked(w.a.cwd) and w.la.launch_id not in sup.ids(), "no entry, no record"
+        assert w.a.ended and w.a.child is None and w.a.attempt is None, "ended, detached, nothing respawned"
+        assert _closed(w.la.handle), "its pipes closed"
+        assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["ok"], "answered once, never resettled"
+        ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
+        # (Review round 2, R5) the reason says what happened to the checkout: released, not held
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_RELEASED[:300], ended
+        assert "released" in ended[0]["detail"] and "held" not in ended[0]["detail"], ended
+    finally:
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_respawns(sup, tmp_path, monkeypatch):
+    """R1, EXPIRY FIRST (the ruled exception): the release is AUTHORIZED (the exit settled), the proof read hangs, and
+    the deadline watchdog expires the launch: its existing reservation PROMOTED to HELD, the session ended. The proof
+    read then returns GENUINE: the late release is made on it and applied; the journal record and the fence cleared
+    EXACTLY ONCE (one RELEASED answer, one record removal); the session stays ENDED; nothing is resettled (the turn
+    answered once, natively; no settlement after the expiry) and nothing respawns."""
+    w, reads = _exited_with_a_pending_proof(sup, tmp_path, monkeypatch)
+    answers = _released_spy(monkeypatch)
+    removed, real_remove = [], sup.journal.remove
+    sup.journal.remove = lambda launch_id: (removed.append(launch_id), real_remove(launch_id))[1]
+    settles, real_settle = [], w.host._settle
+    w.host._settle = lambda s, now: (settles.append(s.launch), real_settle(s, now))[1]
+    try:
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        w.runner.enforce_deadlines()
+        assert w.a.ended and w.a.sup_expired and w.a.sup_seen == "exit", "expired; its release still authorized"
+        assert w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids(), "HELD: promoted, not installed"
+        assert w.a.launch is w.la and answers == [] and removed == []
+        with w.runner.lock:
+            w.runner._emit([])
+        ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
+        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        assert "held" in ended[0]["detail"], ended
+        reads.gate.set()
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the late genuine proof released and applied"
+        for _ in range(3):
+            w.step()
+        assert answers.count(shimlaunch.RELEASED) == 1 and removed == [w.la.launch_id], (answers, removed)
+        assert w.host.groups.state(w.la.token) is None and not w.host.groups.blocked(w.a.cwd)
+        assert w.la.launch_id not in sup.ids() and w.la.lifecycle == shimlaunch.Launch.RELEASED
+        assert w.a.ended and w.a.attempt is None and w.a.child is None, "still ended; nothing respawned"
+        assert settles == [] and len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["ok"], "nothing resettled"
+        assert _closed(w.la.handle), "detached: its pipes closed"
+    finally:
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_rr1_r2_1_a_hung_marker_read_never_keeps_the_hub_waiting(rsup, tmp_path, monkeypatch):
+    """R2 pin (1), through a real hub: a supervised session's turn runs and m2 waits behind it; its shim is killed
+    (no LEADER_EXIT, no marker) and its proof read HANGS on its reader thread. Meanwhile an ordinary sibling completes
+    a turn (the hub shows it done); at the deadline the watchdog expires the launch, and the hub RECEIVES the turn's
+    failure (the expiry's reason) and m2's outcome (failed by the session's end) while the read is still blocked.
+    Exactly ONE reader was started for that launch across every pass. Then the read returns: the launch, unsettled at
+    its expiry, stays ended and fenced (HELD, its record kept, attached), nothing released or respawned."""
+    from agent_comms import hosted
+    from test_hosted_sessions import P2, msg, start
+    from test_session_host import init, result
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    host.proof_deadline = 1.5
+    hold = tmp_path / "hold"
+    sib = start(senv, "sibling", project=P2)["session_id"]
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    reads = BlockedReads(monkeypatch)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None
+                                 and host.sessions[sib].in_flight is not None)[1])
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "two"})
+        assert r.status_code == 200, r.text
+        assert wait_for(lambda: (runner.pass_once(), [m["n"] for m in runner.queue.get(sid, [])] == [2])[1])
+        s = host.sessions[sid]
+        la = s.launch
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None)
+        assert wait_for(lambda: (runner.pass_once(), reads.inside.is_set())[1]), "its proof read hangs"
+        [child] = rsup.spawner.children
+        child.emit(init(sib), result(sib, text="SIBLING"))
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, sib, 1)["state"] == "done")[1]), \
+            "the sibling completed a turn meanwhile"
+        first = s.sup_over_since
+        assert wait_for(lambda: (runner.pass_once(), runner.clock() - first >= host.proof_deadline)[1], WAIT, 0.02)
+        runner.enforce_deadlines()
+
+        def answered():
+            m = {x["n"]: x for x in hosted._messages(senv.board.conn, sid)}
+            return m[1]["state"] == "failed" and m.get(2, {}).get("state") == "failed"
+        assert wait_for(lambda: (runner.pass_once(), answered())[1]), "the hub has every outcome"
+        m = {x["n"]: x for x in hosted._messages(senv.board.conn, sid)}
+        assert m[1]["detail"] == SessionHost.PROOF_EXPIRED[:300], m[1]
+        assert m[2]["detail"].startswith("session ended:"), m[2]
+        assert hosted._session(senv.board.conn, sid)["state"] == "ended"
+        assert not reads.gate.is_set() and reads.started == {la.handle.marker: 1} and host.readers.started == 1, \
+            "the read still blocked; ONE reader for the launch across every pass"
+        assert reads.elsewhere == [], reads.elsewhere
+    finally:
+        reads.gate.set()
+    try:
+        assert wait_for(lambda: (runner.pass_once(), not host.readers.outstanding)[1]), "the read returned"
+        for _ in range(3):
+            runner.pass_once()
+        assert s.ended and host.groups.state(la.token) == HELD and la.launch_id in rsup.ids()
+        assert s.launch is la and la.lifecycle != shimlaunch.Launch.RELEASED and s.attempt is None
+        assert len([x for x in hosted._messages(senv.board.conn, sid) if x["state"] == "failed"]) == 2
+    finally:
+        hold.write_text("")
+
+
+def test_rr1_r2_2_exhausted_reader_capacity_never_stalls_the_loop_and_a_waiting_launch_still_expires(
+        sup, tmp_path, monkeypatch):
+    """R2 pin (2): every reader is taken by a hung read (the cap made 1 here: PROOF_READERS_MAX is the production
+    constant, 4). A second supervised launch whose shim then ends needs a read and finds no capacity: it WAITS (no
+    reader started for it), while the loop's passes go on and flush (an ordinary sibling's turn is settled and
+    reported meanwhile); and its proof-pending deadline still expires ON TIME (the watchdog, from its first
+    observation), with its checkout HELD and its session ended."""
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild, init, result
+    assert session_host.PROOF_READERS_MAX == 4
+    reads = BlockedReads(monkeypatch)
+    other, third = tmp_path / "b-checkout", tmp_path / "sib-checkout"
+    other.mkdir()
+    third.mkdir()
+    OTHER = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    spawner = FakeSpawner(child=FakeSessionChild)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1, spawner=spawner,
+                       group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
+                       probe=lambda pid, start: "gone", start_of=lambda pid: None)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.proof_deadline = 1.5
+    host.readers.cap = 1
+    hold_a, hold_b = tmp_path / "hold-a", tmp_path / "hold-b"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.open(OTHER, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(third))
+    host.send(SID, f"hold {hold_a}", message_id="1")
+    host.send(SIB, f"hold {hold_b}", message_id="1")
+    host.send(OTHER, "sibling", message_id="1")
+    a, b, o = host.sessions[SID], host.sessions[SIB], host.sessions[OTHER]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    try:
+        assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None and o.in_flight is not None
+                                 and a.in_flight is not None and b.in_flight is not None)[1])
+        la_a, la_b = a.launch, b.launch
+        la_a.handle._kill_shim()
+        assert wait_for(lambda: la_a.handle._observe() is not None)
+        assert wait_for(lambda: (step(), reads.inside.is_set())[1]), "A's read hangs: the one reader taken"
+        la_b.handle._kill_shim()
+        assert wait_for(lambda: la_b.handle._observe() is not None)
+        assert wait_for(lambda: (step(), b.sup_over_since is not None)[1]), "B's end observed"
+        first_b = b.sup_over_since
+        for _ in range(3):
+            step()
+        assert host.readers.outstanding == {la_a.launch_id: (SID, a.gen, la_a.launch_id)}, "B waits for capacity"
+        assert reads.started == {la_a.handle.marker: 1}, reads.started
+        [child] = spawner.children
+        child.emit(init(OTHER), result(OTHER, text="SIBLING"))
+        assert wait_for(lambda: (step(), any(sid == OTHER and e["kind"] == "turn_ended" and e["ok"]
+                                             for sid, e in runner.pending))[1]), "the loop runs and flushes"
+        assert wait_for(lambda: (step(), runner.clock() - first_b >= host.proof_deadline)[1], WAIT, 0.02)
+        began = time.monotonic()
+        runner.enforce_deadlines()
+        assert time.monotonic() - began < 1.0
+        assert b.ended and b.sup_expired and host.groups.state(la_b.token) == HELD, "B expired on time, waiting"
+        assert runner.clock() - first_b < host.proof_deadline + 1.0
+        assert la_b.launch_id not in host.readers.outstanding and not reads.gate.is_set()
+    finally:
+        reads.gate.set()
+        hold_a.write_text("")
+        hold_b.write_text("")
+
+
+class _Recording:
+    """A host lock, instrumented: the same lock, each acquirer's thread name recorded."""
+
+    def __init__(self, real, seen, name):
+        self._real, self._seen, self._name = real, seen, name
+
+    def acquire(self, *a, **k):
+        self._seen.append((self._name, threading.current_thread().name))
+        return self._real.acquire(*a, **k)
+
+    def release(self):
+        self._real.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_rr1_r2_3_a_reader_takes_no_host_lock_and_calls_no_stateful_handle_api(world, monkeypatch):
+    """R2 pin (3), by instrumentation: across a supervised session's life to its release on a proof READ BY A READER
+    (the exit, the read, the release), no proof reader thread takes a host lock (the launch's `state_lock`, the runner
+    lock, the registry lock) or calls a stateful handle API (`_pump`, `_observe`, `shim_poll`, `empty`, `refused`,
+    `lost`, `poll`, `take_proof`, `proof_snapshot`). And statically: the reader's function reaches nothing but the
+    marker reader and the result type, and the reader thread's body nothing but that function and its queue."""
+    import ast
+    import inspect
+    import textwrap
+    w = world
+    seen = []
+    w.runner.lock = _Recording(w.runner.lock, seen, "runner lock")
+    w.host.groups.lock = _Recording(w.host.groups.lock, seen, "registry lock")
+    for name in ("_pump", "_observe", "shim_poll", "empty", "refused", "lost", "poll", "take_proof",
+                 "proof_snapshot"):
+        real = getattr(shimchild.ShimChild, name)
+        monkeypatch.setattr(shimchild.ShimChild, name,
+                            (lambda n, r: lambda self, *a, **k: (seen.append((n, threading.current_thread().name)),
+                                                                r(self, *a, **k))[1])(name, real))
+    reader_ran = []
+    real_read = shimchild.read_proof
+    monkeypatch.setattr(shimchild, "read_proof",
+                        lambda snap: (reader_ran.append(threading.current_thread().name), real_read(snap))[1])
+    w.send("one")
+    la = attached(w)
+    la.state_lock = _Recording(la.state_lock, seen, "launch state_lock")
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    w.send("two exit-after 0.2")
+    assert w.until(lambda: w.s.launch is None)
+    monkeypatch.undo()
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+    assert reader_ran and all(n.startswith("proof-reader-") for n in reader_ran), reader_ran
+    assert [x for x in seen if x[1].startswith("proof-reader-")] == [], "a reader took a lock or a stateful API"
+    assert any(x[0] == "launch state_lock" for x in seen), "the instrumentation saw the release's lock"
+    fn = ast.parse(textwrap.dedent(inspect.getsource(shimchild.read_proof)))
+    called = {n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+              for n in ast.walk(fn) if isinstance(n, ast.Call)}
+    assert called == {"read_marker", "ProofRead"}, called
+    body = ast.parse(textwrap.dedent(inspect.getsource(session_host.ProofReaders._proof_reader)))
+    called = {ast.unparse(n.func) for n in ast.walk(body) if isinstance(n, ast.Call)}
+    assert called == {"hostlog.enqueue_only", "shimchild.read_proof", "self._done.put"}, called
+    snap = la.handle.proof_snapshot()
+    assert set(vars(snap)) == {"marker", "key", "boot", "status"}, "the snapshot holds no handle"
+
+
+def test_rr1_r2_the_release_takes_only_its_own_handles_genuine_result(world):
+    """R2, how the evidence is carried: the reader's result goes into the serialized release as `evidence`, and the
+    release reads NO marker; it accepts a result only through the handle that made the snapshot (`take_proof`: that
+    handle's marker, secret and boot, and the exit status IT observed, with a pair in PROOF_PAIRS). A result for
+    another launch's marker, a forged secret, another status, a lost result, or no evidence: KEPT, nothing removed,
+    nothing lifted. Its own genuine result: RELEASED, once."""
+    from dataclasses import replace
+    w = world
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    real_take = w.host.readers.take
+    w.host.readers.take = lambda key, snap: None        # (no result is ever collected: the test feeds them)
+    assert w.until(lambda: w.s.sup_settled and w.s.child.shim_status is not None), "exit applied and settled"
+    snap = la.handle.proof_snapshot()
+    assert snap is not None and snap.status == groupshim.EXIT_EMPTY
+    genuine = shimchild.read_proof(snap)
+    assert genuine.kind == "empty"
+    sup = w.sup.supervision
+    forged = [shimchild.ProofRead(replace(snap, marker=snap.marker + ".other"), "empty", genuine.record),
+              shimchild.ProofRead(replace(snap, key=b"x" * len(snap.key)), "empty", genuine.record),
+              shimchild.ProofRead(replace(snap, status=groupshim.EXIT_UNSYNCED), "empty", genuine.record),
+              shimchild.ProofRead(snap, "lost", None), shimlaunch.NO_EVIDENCE]
+    reads = []
+    real_marker = shimchild.read_marker
+    shimchild.read_marker = lambda *a, **k: (reads.append(a), real_marker(*a, **k))[1]
+    try:
+        for ev in forged:
+            assert shimlaunch.release(w.host.groups, sup.journal, sup.owners, la, evidence=ev) == shimlaunch.KEPT, ev
+            assert la.launch_id in w.sup.ids() and la.lifecycle != shimlaunch.Launch.RELEASED
+        assert shimlaunch.release(w.host.groups, sup.journal, sup.owners, la, evidence=genuine) == shimlaunch.RELEASED
+        assert shimlaunch.release(w.host.groups, sup.journal, sup.owners, la,
+                                  evidence=genuine) == shimlaunch.ALREADY_RELEASED
+    finally:
+        shimchild.read_marker = real_marker
+        w.host.readers.take = real_take
+    assert reads == [], "the release read no marker"
+    assert la.launch_id not in w.sup.ids() and w.host.groups.state(la.token) is None
+
+
+def test_rr1_r3_a_released_handle_is_closed_before_the_next_targets_step(sup, tmp_path):
+    """R3: two supervised sessions, A's target first; A's release succeeds in the pass under test (its proof read's
+    result held back until then); the SECOND target's step (B's) then raises. At that moment A's pipes are ALREADY
+    closed: each released handle is closed off the lock in its own target's `finally`, before the next target is
+    proven (before, they were closed after the loop over every target, which B's step never let it reach)."""
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    hold = tmp_path / "hold"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, "one exit-after 0.2", message_id="1")
+    host.send(SIB, f"hold {hold}", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+    try:
+        armed, real_take = [], host.readers.take
+        host.readers.take = lambda key, snap: real_take(key, snap) if armed else None
+        assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None)[1])
+        la_a, la_b = a.launch, b.launch
+        assert wait_for(lambda: (step(), a.sup_settled and a.child.shim_status is not None)[1]), "A authorized"
+        key = (SID, a.gen, la_a.launch_id)
+        assert real_take(key, la_a.handle.proof_snapshot()) is None
+        assert wait_for(lambda: (host.readers.collect(), key in host.readers.results)[1]), "A's proof read done"
+        armed.append(1)
+        at_b, real_prove = [], host.prove
+
+        def prove(targets):
+            if any(t[2] is la_b for t in targets):
+                at_b.append((la_a.lifecycle, _closed(la_a.handle)))
+                raise RuntimeError("injected: the next target's step raises")
+            return real_prove(targets)
+        host.prove = prove
+        assert list(host.sessions)[:2] == [SID, SIB], "A's target first, then B's"
+        with pytest.raises(RuntimeError):
+            runner._launch_phase()
+        assert at_b == [(shimlaunch.Launch.RELEASED, True)], ("A's pipes closed before B's step", at_b)
+    finally:
+        hold.write_text("")
+
+
+def test_rr1_handshake_expiry_with_two_queued_messages(sup, tmp_path, monkeypatch):
+    """(Sol's pin) A supervised Codex session held in its handshake (never ready), m1 its starting message and m2
+    queued behind it. Its shim is killed and its proof read hangs; at the deadline the watchdog expires it: m1 is
+    failed ONCE with the expiry's reason (main's `_fail_start`), and m2 is answered ONCE by the session's end (the
+    `ended` report, with the same reason; the hub fails every message it had not settled with it), never failed as a
+    handshake's. Later passes, the read returned, add nothing."""
+    reads = BlockedReads(monkeypatch)
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.proof_deadline = 1.5
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        for _ in range(5):
+            step()
+        assert not s.ready and s.in_flight is None and [m.id for m in s.inbox] == ["1", "2"], "in its handshake"
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None)
+        assert wait_for(lambda: (step(), reads.inside.is_set())[1]), "its proof read hangs"
+        first = s.sup_over_since
+        assert wait_for(lambda: (step(), runner.clock() - first >= host.proof_deadline)[1], WAIT, 0.02)
+        runner.enforce_deadlines()
+        with runner.lock:
+            runner._emit([])
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"], ends()
+        assert ends(1)[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ends()
+        assert ends(2) == [], "m2 is never failed as a handshake's"
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert s.ended and not s.inbox and len(ended) == 1, "m2 answered once, by the session's end"
+        assert ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        reads.gate.set()
+        for _ in range(4):
+            step()
+        assert len(ends()) == 1 and len([e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]) == 1
+        assert host.groups.state(la.token) == HELD and s.launch is la and la.launch_id in sup.ids()
+    finally:
+        reads.gate.set()
+        (store / "hold-thread-start").unlink()
+
+
+# ---------------------------------------------------------------- C3-2b-4a, review round 2
+
+
+def _failing_reader_starts(monkeypatch, n: int) -> list:
+    """The next `n` starts of a proof reader thread raise (temporary thread exhaustion: `Thread.start`'s own
+    RuntimeError); every other thread starts as usual. Returns the launch ids whose start failed, in order."""
+    failed = []
+    real = threading.Thread.start
+
+    def start(self):
+        if self.name.startswith("proof-reader-") and len(failed) < n:
+            failed.append(self.name[len("proof-reader-"):])
+            raise RuntimeError("can't start new thread")
+        return real(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    return failed
+
+
+def test_rr2_r4_a_reader_that_could_not_start_is_retried_for_the_same_launch(world, monkeypatch):
+    """R4: the proof reader's thread fails to START once (`Thread.start` raises). Its slot is not kept: the launch is
+    not left "outstanding" with no reader to complete it. A later pass starts a reader for the SAME launch; its proof
+    is read and it is released."""
+    w = world
+    failed = _failing_reader_starts(monkeypatch, 1)
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: failed == [la.launch_id]), "the first reader's start failed"
+    assert la.launch_id not in w.host.readers.outstanding, "no slot kept for a reader that never started"
+    assert w.until(lambda: w.s.launch is None), "retried on a later pass: read and released"
+    assert failed == [la.launch_id] and la.lifecycle == shimlaunch.Launch.RELEASED
+    assert la.launch_id not in w.sup.ids() and w.host.readers.outstanding == {}
+
+
+def test_rr2_r4_four_failed_starts_do_not_disable_reads_for_another_launch(world, monkeypatch, tmp_path):
+    """R4: four reader starts fail in a row (as many as PROOF_READERS_MAX), for four other launches' reads. None of
+    them keeps a slot, so another launch's proof is still read (a reader starts for it) and it is released."""
+    w = world
+    assert w.host.readers.cap == session_host.PROOF_READERS_MAX == 4
+    failed = _failing_reader_starts(monkeypatch, 4)
+    snap = shimchild.ProofSnapshot(str(tmp_path / "no-marker"), b"k" * 32, "boot", 0)
+    for i in range(4):
+        with pytest.raises(RuntimeError):
+            w.host.readers.take(("other", 1, f"other-{i}"), snap)
+    assert failed == [f"other-{i}" for i in range(4)] and w.host.readers.outstanding == {}, "no slot kept"
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.launch is None), "another launch's proof still read, and it is released"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and len(failed) == 4
