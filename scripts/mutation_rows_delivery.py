@@ -126,9 +126,10 @@ ROWS = [
     ('AD', 'D1 API without a report id the route makes main\'s call',
      'extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": sent}',
      'extra = {"report_id": body.report_id, "sent": sent}'),
-    ('AD', 'D1 API a replay records no contact',
-     'if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):',
-     'if body.held is None:'),
+    ('AD', 'D3 P2 a replay records the node loop\'s contact',
+     '        if body.held is None:\n            # whatever path it took',
+     '        if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):\n'
+     '            # whatever path it took'),
     ('AD', 'D1 API the route passes the report id',
      'held=body.held, **extra)',
      'held=body.held)'),

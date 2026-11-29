@@ -954,10 +954,11 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
                             checkout=body.checkout, modes=body.modes, held=body.held, **extra)
-        if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):
+        if body.held is None:
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
-            # ruling K): its own sender's call never counts as the node's contact. Nor is a replayed report (Delivery
-            # D1, R3: a replay writes nothing), so a node must not count a replayed answer as contact either.
+            # ruling K): its own sender's call never counts as the node's contact. A replayed report is one (Delivery
+            # D3, P2, superseding D1's round 1): the node renews its self-stop clock on every 2xx, so the hub records
+            # the same contact (throttled as always), and never frees a checkout before the process is sure to stop.
             hosted.note_contact(board, p)
         return out
 

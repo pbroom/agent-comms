@@ -51,6 +51,43 @@ def d1_receipt(env, sid) -> None:
                      "at": now}, "laptop", now)
 
 
+# ------------------------------------------------------------ P2: a replay records the node loop's contact
+
+
+def test_a_replay_records_contact_so_an_ended_sessions_checkout_stays_held_through_the_shutdown_bound(denv):
+    """(P2, Sol's ruling) A node of the spawn protocol (its session loop states a 30 s shutdown bound) commits a report
+    with an id; it is then cut off; the human closes the session, which the hub ends at once (its node not connected)
+    and whose checkout it frees once the last contact plus the bound has passed. The node, back, sends the report
+    again: the node renews its own self-stop clock on the 2xx, so the replay records the loop's contact (only that
+    row moves) and the checkout is held again, until that contact plus the bound. The answer carries no session or
+    turn evidence."""
+    from agent_comms import hosted_tree, nodes
+    from test_delivery_d1 import only_contact_moved
+    sid = opened(denv)
+    body = dict(events=[], state="running", pid=100, seq=21, report_id=RID)
+    ok(post(denv, sid, **body))
+    assert hosted_tree.node_spawns(denv.board.conn, "laptop"), "the node speaks the spawn protocol"
+    bound = 30.0
+    ok(denv.laptop.get("/api/nodes/sessions", params={"tree": 2, "bound": bound}))
+    earlier = hosted.last_able(denv.board.conn, "laptop")
+    denv.clock.advance(nodes.NODE_STALE_SECONDS + 1)        # cut off
+    hosted.close_session(denv.board, "human", sid)
+    r = hosted._session(denv.board.conn, sid)
+    assert r["state"] == "ended" and r.get("ended_by") != "node"
+    assert not hosted.holds_slot(denv.board.conn, r, denv.clock.t), "freed: past the earlier contact plus the bound"
+    before = rows(denv)
+    answer = ok(post(denv, sid, **body))
+    assert set(answer) == {"report_id", "outcome", "receipt"} and answer["outcome"] == "replayed"
+    assert set(answer["receipt"]) == {"outcome", "committed_at", "ignored"}
+    only_contact_moved(before, rows(denv), denv.clock.t)
+    heard = hosted.last_able(denv.board.conn, "laptop")
+    assert heard == denv.clock.t + hosted.LOOP_CONTACT_EVERY > earlier
+    r = hosted._session(denv.board.conn, sid)
+    for t in (denv.clock.t, heard + bound - 0.5):
+        assert hosted.holds_slot(denv.board.conn, r, t), f"held at {t}: the replay's contact counts"
+    assert not hosted.holds_slot(denv.board.conn, r, heard + bound + 0.5), "and bounded by it"
+
+
 # ------------------------------------------------------------ P1: the digest is of what the node sent
 
 
