@@ -69,8 +69,9 @@ def test_c3_2b4a_rows_exist():
     names = [r[1] for r in rows]
     # (review round 1: 13 new, "r1 ": R1 three, R2 seven, R3 one, the expiry's lane one, the handshake expiry one;
     # 3 of the 15 re-anchored)
-    assert len(names) == len(set(names)) == 28, names
-    for prefix, n in (("L1 ", 3), ("L2 ", 1), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1), ("r1 ", 13)):
+    # (review round 2: 2 new, "r2 ": R4, R5; 3 re-anchored)
+    assert len(names) == len(set(names)) == 30, names
+    for prefix, n in (("L1 ", 3), ("L2 ", 1), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1), ("r1 ", 13), ("r2 ", 2)):
         assert len([x for x in names if x.startswith("C3-2b-4a " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
     for key in ("SLF", "GF"):

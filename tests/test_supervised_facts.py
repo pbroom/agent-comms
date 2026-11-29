@@ -2124,7 +2124,9 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         assert _closed(w.la.handle), "its pipes closed"
         assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["ok"], "answered once, never resettled"
         ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
-        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        # (Review round 2, R5) the reason says what happened to the checkout: released, not held
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_RELEASED[:300], ended
+        assert "released" in ended[0]["detail"] and "held" not in ended[0]["detail"], ended
     finally:
         reads.gate.set()
         w.hold.write_text("")
@@ -2149,6 +2151,12 @@ def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_resp
         assert w.a.ended and w.a.sup_expired and w.a.sup_seen == "exit", "expired; its release still authorized"
         assert w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids(), "HELD: promoted, not installed"
         assert w.a.launch is w.la and answers == [] and removed == []
+        with w.runner.lock:
+            w.runner._emit([])
+        ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
+        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        assert "held" in ended[0]["detail"], ended
         reads.gate.set()
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the late genuine proof released and applied"
         for _ in range(3):
@@ -2496,3 +2504,53 @@ def test_rr1_handshake_expiry_with_two_queued_messages(sup, tmp_path, monkeypatc
     finally:
         reads.gate.set()
         (store / "hold-thread-start").unlink()
+
+
+# ---------------------------------------------------------------- C3-2b-4a, review round 2
+
+
+def _failing_reader_starts(monkeypatch, n: int) -> list:
+    """The next `n` starts of a proof reader thread raise (temporary thread exhaustion: `Thread.start`'s own
+    RuntimeError); every other thread starts as usual. Returns the launch ids whose start failed, in order."""
+    failed = []
+    real = threading.Thread.start
+
+    def start(self):
+        if self.name.startswith("proof-reader-") and len(failed) < n:
+            failed.append(self.name[len("proof-reader-"):])
+            raise RuntimeError("can't start new thread")
+        return real(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    return failed
+
+
+def test_rr2_r4_a_reader_that_could_not_start_is_retried_for_the_same_launch(world, monkeypatch):
+    """R4: the proof reader's thread fails to START once (`Thread.start` raises). Its slot is not kept: the launch is
+    not left "outstanding" with no reader to complete it. A later pass starts a reader for the SAME launch; its proof
+    is read and it is released."""
+    w = world
+    failed = _failing_reader_starts(monkeypatch, 1)
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: failed == [la.launch_id]), "the first reader's start failed"
+    assert la.launch_id not in w.host.readers.outstanding, "no slot kept for a reader that never started"
+    assert w.until(lambda: w.s.launch is None), "retried on a later pass: read and released"
+    assert failed == [la.launch_id] and la.lifecycle == shimlaunch.Launch.RELEASED
+    assert la.launch_id not in w.sup.ids() and w.host.readers.outstanding == {}
+
+
+def test_rr2_r4_four_failed_starts_do_not_disable_reads_for_another_launch(world, monkeypatch, tmp_path):
+    """R4: four reader starts fail in a row (as many as PROOF_READERS_MAX), for four other launches' reads. None of
+    them keeps a slot, so another launch's proof is still read (a reader starts for it) and it is released."""
+    w = world
+    assert w.host.readers.cap == session_host.PROOF_READERS_MAX == 4
+    failed = _failing_reader_starts(monkeypatch, 4)
+    snap = shimchild.ProofSnapshot(str(tmp_path / "no-marker"), b"k" * 32, "boot", 0)
+    for i in range(4):
+        with pytest.raises(RuntimeError):
+            w.host.readers.take(("other", 1, f"other-{i}"), snap)
+    assert failed == [f"other-{i}" for i in range(4)] and w.host.readers.outstanding == {}, "no slot kept"
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: w.s.launch is None), "another launch's proof still read, and it is released"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and len(failed) == 4

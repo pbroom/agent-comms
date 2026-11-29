@@ -382,10 +382,17 @@ class ProofReaders:
         if key in self.results:
             return self.results[key]
         if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
+            reader = threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
+                                      name=f"proof-reader-{key[2]}")
             self.outstanding[key[2]] = key
+            try:
+                reader.start()
+            except BaseException:
+                # (C3-2b-4a, review round 2, R4) no reader exists to complete it: its slot is rolled back, so a later
+                # pass retries (the caller says it); the launch keeps aging toward its deadline meanwhile
+                del self.outstanding[key[2]]
+                raise
             self.started += 1
-            threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
-                             name=f"proof-reader-{key[2]}").start()
         return None
 
     def _proof_reader(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> None:
@@ -3825,6 +3832,9 @@ class SessionHost:
 
     PROOF_EXPIRED = ("the supervisor of the session's process ended and its exit could not be proved in time: the "
                      "turn is failed, and its checkout is held for a person to check")
+    # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
+    PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
+                              "session is ended, and its checkout was released")
 
     def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """(C3-2b-4a, L4; review round 1, R1) The expiry PROMOTES the launch's existing reservation to HELD
@@ -3833,12 +3843,19 @@ class SessionHost:
         bookkeeping was complete) stays authorized: its genuine proof may still clear the journal and the fence, once,
         and is applied as a release (detached, the session still ended); anything else is LOST from now on (held for
         good: no proof target, a late result dropped)."""
-        self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)
+        held = self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)
         s.sup_expired = True
         if not (s.sup_settled and s.sup_seen == "exit"):
             s.sup_seen = "lost"
-        log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout stays "
-                    "held (nothing is released)", s.session_id)
+        # (Review round 2, R5) the reason says what became of the checkout: HELD only when a reservation was promoted;
+        # with none, its group was already released on proof (the release won the race)
+        reason = self.PROOF_EXPIRED if held else self.PROOF_EXPIRED_RELEASED
+        if held:
+            log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout "
+                        "stays held (nothing is released)", s.session_id)
+        else:
+            log.warning("session %s: ended at its proof deadline; its checkout was already released on proof",
+                        s.session_id)
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
             if s.in_flight is not None or s.writing is not None:
                 s.outbuf.clear()
@@ -3847,7 +3864,7 @@ class SessionHost:
                 s.outbuf.clear()
                 self._fail_start(s, self.PROOF_EXPIRED, out)
             s.sup_read = s.sup_settled = True
-        self._end_held(s, self.PROOF_EXPIRED, now, out)
+        self._end_held(s, reason, now, out)
 
     @staticmethod
     def _terminal(v: SupervisedView) -> str | None:
