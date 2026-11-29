@@ -124,6 +124,16 @@ def test_the_quota_counts_live_receipts_only_and_a_report_deletes_a_bounded_batc
 # ------------------------------------------------------------ P1: the digest is of what the node sent
 
 
+def test_a_malformed_report_without_an_id_gets_the_legacy_validation_answer(denv):
+    """(D3 review round 1, finding 4) A body that is not JSON, sent without a report id, is answered by the body's
+    validation (422 with its `detail`), as before: the route reads the body's bytes and parses them only for a report
+    with an id."""
+    sid = opened(denv)
+    for content, ctype in (("{not json", "application/json"), ("{not json", "text/plain"), ("[]", "text/plain")):
+        r = denv.laptop.post(f"/api/nodes/sessions/{sid}", content=content, headers={"Content-Type": ctype})
+        assert r.status_code == 422 and "detail" in r.json(), (content, ctype, r.status_code)
+
+
 def test_the_frozen_d1_rule_gives_the_digest_d1s_code_stored():
     assert hosted._digest_d1(FIXTURE["body"]) == FIXTURE["digest"]
     assert len(FIXTURE["digest"]) == 64 and ":" not in FIXTURE["digest"], "D1's digests carry no version"

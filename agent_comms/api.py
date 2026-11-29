@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -939,17 +940,19 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
             await run_in_threadpool(hosted.note_contact, board, p)
         return out
 
-    async def sent_json(request: Request) -> Any:
-        # (Delivery D3, P1) the request object as the node sent it, parsed (Starlette reads and caches the body once)
-        return await request.json()
+    async def sent_bytes(request: Request) -> bytes:
+        # (Delivery D3, P1) the request's body as the node sent it (Starlette reads and caches it once). Bytes only:
+        # parsing waits for a report with an id (review round 1, finding 4), so any other request is answered by the
+        # body's own validation, as before.
+        return await request.body()
 
     @app.post("/api/nodes/sessions/{session_id}")
     def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P,
-                            sent: Any = Depends(sent_json)):
+                            raw: bytes = Depends(sent_bytes)):
         from . import hosted
         # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
-        # (D3, P1) and with it, what the node sent, for the receipt's digest
-        extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": sent}
+        # (D3, P1) and with it, what the node sent, for the receipt's digest (the body validated as JSON already)
+        extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": json.loads(raw)}
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,

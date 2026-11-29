@@ -224,13 +224,15 @@ def test_the_backoff_doubles_to_its_cap_survives_a_restart_and_ends_in_results_k
     [x] = results(env, a)
     assert x["state"] == "undelivered" and x["text"] == "for a"
     assert x["why"] == hosted_results.EXHAUSTED.format(count=hosted_results.FAILURES_MAX, kind="RuntimeError")
-    assert failures(env, a) is None and not hosted_results.due(env.board, env.board.conn, "laptop")
+    f = failures(env, a)
+    assert (f["count"], f["exhausted_at"], f["next_at"]) == (hosted_results.FAILURES_MAX, env.clock.t, None)
+    assert not hosted_results.due(env.board, env.board.conn, "laptop")
     shown = ok(env.human.get(f"/api/hosted-sessions/{a}"))["results"]
     assert shown[0]["state"] == "undelivered" and shown[0]["why"] == x["why"] and shown[0]["text"] == "for a"
     assert sum(waits) < 3600, "about 37 minutes from the first failure to the last"
 
 
-def test_a_new_result_after_exhaustion_is_tried_again_and_success_clears_the_count(env, monkeypatch):
+def test_success_after_a_failure_clears_the_count(env, monkeypatch):
     a = parent(env, PROJECT)
     result(env, a, "one")
     fail_reservation_of(monkeypatch, a)
@@ -241,6 +243,137 @@ def test_a_new_result_after_exhaustion_is_tried_again_and_success_clears_the_cou
     out = listing(env)
     assert_delivered(env, a, out, ["one"])
     assert failures(env, a) is None and "failures" not in hosted._get(env.board.conn, hosted_results.OUTBOX_PREFIX + a)
+
+
+def exhaust(env, a) -> None:
+    """Listings, each at A's next try, until A's tenth failure."""
+    for _ in range(hosted_results.FAILURES_MAX):
+        listing(env)
+        f = failures(env, a)
+        if f.get("exhausted_at") is not None:
+            return
+        env.clock.t = f["next_at"]
+    raise AssertionError("not exhausted")
+
+
+def test_a_new_result_after_exhaustion_starts_the_count_again_and_is_delivered(env, monkeypatch):
+    a = parent(env, PROJECT)
+    result(env, a, "one")
+    fail_reservation_of(monkeypatch, a)
+    exhaust(env, a)
+    assert [x["state"] for x in results(env, a)] == ["undelivered"]
+    monkeypatch.undo()
+    env.node.hello()                                # (37 minutes on: the node says it is there again)
+    result(env, a, "two")
+    assert failures(env, a) is None, "a new result clears the exhausted state"
+    out = listing(env)
+    assert_delivered_some(env, a, out, ["two"])
+
+
+def assert_delivered_some(env, pid, out, texts) -> None:
+    [m] = [m for m in listed(out, pid) if m["kind"] == hosted_results.KIND]
+    assert all(t in m["text"] for t in texts)
+    assert sorted(x["n"] for x in results(env, pid) if x["state"] == "queued" and x["carrier"] == m["n"]) == [
+        x["n"] for x in results(env, pid) if x.get("text") in texts]
+
+
+def test_a_new_result_during_the_cooldown_keeps_the_backoff_and_the_first_result_still_reaches_the_cap(
+        env, monkeypatch):
+    """(Review round 1, finding 1) A new result for A arrives while A backs off: A's count and next try stand (the
+    outbox it writes keeps them), and A's results reach the cap after FAILURES_MAX failures in all, not more."""
+    a = parent(env, PROJECT)
+    result(env, a, "one")
+    fail_reservation_of(monkeypatch, a)
+    listing(env)
+    listing(env)                                    # (A cooling: not tried)
+    before = failures(env, a)
+    assert before["count"] == 1
+    result(env, a, "two")
+    assert failures(env, a) == before, "the new result kept the backoff"
+    tried = 1
+    while failures(env, a).get("exhausted_at") is None:
+        env.clock.t = failures(env, a)["next_at"]
+        listing(env)
+        tried += 1
+    assert tried == hosted_results.FAILURES_MAX
+    assert [x["state"] for x in results(env, a)] == ["undelivered", "undelivered"]
+
+
+@pytest.mark.parametrize("ordered", ["cooldown lookup", "after success"])
+def test_a_parent_local_lookup_failure_after_another_parent_reserved_never_undoes_that_reservation(
+        env, monkeypatch, ordered):
+    """(Review round 1, finding 2) B, looked at first, reserves its carrier; then A's own lookup fails: its cooldown
+    check, or the clearing of its earlier failures after its turn was made. B's turn stands, listed and confirmed;
+    A's failure is A's alone (its partial turn undone)."""
+    first, second = two_parents(env)
+    b, a = first, second
+    text = {first: "for a", second: "for b"}
+    if ordered == "cooldown lookup":
+        real = hosted_results._cooling
+
+        def cooling(conn, pid, now):
+            if pid == a:
+                raise KeyError("broken read")
+            return real(conn, pid, now)
+        monkeypatch.setattr(hosted_results, "_cooling", cooling)
+    else:
+        with hosted.db.write_tx(env.board.conn) as c:          # A failed once before; its next try is due now
+            box = hosted_results._box(c, a) | {"failures": {"count": 1, "kind": "RuntimeError", "at": 0.0,
+                                                            "next_at": 1.0}}
+            hosted._put(c, hosted_results.OUTBOX_PREFIX + a, box, "test", env.clock.t)
+
+        def recovered(c, pid, now):
+            raise KeyError("broken write")
+        monkeypatch.setattr(hosted_results, "_recovered", recovered)
+    before = session(env, a)
+    out = listing(env)
+    assert_delivered(env, b, out, [text[b]])
+    assert_untouched(env, a, before, [text[a]])
+    assert failures(env, a)["kind"] == "KeyError"
+
+
+def test_an_outbox_that_is_not_an_object_never_breaks_a_delivery(env):
+    """(Finding 2) A's outbox holds a JSON value that is not an object: reading its failures never raises, and both
+    parents' turns are made."""
+    a, b = two_parents(env)
+    with hosted.db.write_tx(env.board.conn) as c:
+        c.execute("UPDATE board_state SET value = '[1]' WHERE key = ?", (hosted_results.OUTBOX_PREFIX + a,))
+    assert hosted_results._failures(env.board.conn, a) is None
+    out = listing(env)
+    assert_delivered(env, a, out, ["for a"])
+    assert_delivered(env, b, out, ["for b"])
+
+
+def test_a_persistent_result_row_write_failure_still_ends_in_a_terminal_state_with_no_hot_retries(env, monkeypatch):
+    """(Review round 1, finding 3) Every write of A's result rows fails, the reservation's and the exhaustion's alike.
+    At the tenth failure the terminal state is recorded all the same (apart from the rows), so A is never tried
+    again: later listings at any time attempt nothing. Its result stays visible, pending with its text, and the human
+    is told delivery stopped."""
+    a = parent(env, PROJECT)
+    result(env, a, "for a")
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key.startswith(f"{hosted_results.RESULT_PREFIX}{a}."):
+            raise RuntimeError("disk on fire")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    exhaust(env, a)
+    f = failures(env, a)
+    assert f["count"] == hosted_results.FAILURES_MAX and f["next_at"] is None
+    attempts = []
+    real_deliver = hosted_results._deliver
+    monkeypatch.setattr(hosted_results, "_deliver", lambda c, r, now: (attempts.append(r["session_id"]),
+                                                                       real_deliver(c, r, now))[1])
+    for _ in range(3):
+        env.clock.advance(hosted_results.RETRY_MAX_SECONDS * 2)
+        listing(env)
+    assert attempts == [] and failures(env, a) == f
+    assert not hosted_results.due(env.board, env.board.conn, "laptop")
+    [x] = results(env, a)
+    assert (x["state"], x["text"]) == ("pending", "for a")
+    why = hosted_results.waiting_because(env.board, env.board.conn, x)
+    assert "stopped" in why and str(hosted_results.FAILURES_MAX) in why
 
 
 # ------------------------------------------------------------ busy, closed, ambiguous
