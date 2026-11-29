@@ -38,30 +38,45 @@ denials again: verified, the golden recording below shows it.)
 - `stale`: committed, but its status was not taken, because a status with a higher `seq` was applied already, or the
   session had ended before it (then only the facts an ended session takes, as on main, were applied). Its events
   were applied as always (they only move a message forward).
-- `replayed`: `{"report_id", "outcome": "replayed", "receipt": {"outcome": <applied|stale>, "committed_at": <time>}}`
+- `replayed`: `{"report_id", "outcome": "replayed", "receipt": {"outcome": <applied|stale>, "committed_at": <time>,
+  "ignored": [...]}}` (the receipt's facts about the report; `ignored` below)
   and nothing else: no `session_id`, `state`, `stop`, `turns`, `queued` or `in_flight`. node_sessions' `_ack_report`
   takes an answer naming its session and an integer turn in flight as fresh evidence for the steer write authority,
   dated by the call's send time; a replay must not renew it, so it carries nothing it could read that way, and no
   old session state a node could act on as current.
 
-The one write a replayed call still makes is api.py's `note_contact` (the node loop's contact time, at most every 5 s),
-which main makes for every successful call of the session loop whatever path it took. It is the node's liveness, not
-the session's state; leaving it out would make the hub take a live loop for a silent one and free a checkout early
-(`may_still_run`). Pinned as the only change (`test_a_replay_moves_only_the_node_loops_contact_time`).
+A replayed call writes no row at all: api.py skips `note_contact` (the node loop's contact time) for it, as it does
+for a checkpoint; legacy reports and newly accepted reports with an id still record it, as on main (review round 1,
+finding 1). The hub's shutdown bound (`may_still_run`) counts from the node loop's last recorded contact, so **D2's
+node must not count a replayed answer as contact for its own self-stop clock** either; otherwise the hub's bound
+could end before the node actually stops.
 
-**R5. Retention and bounds.** `REPORT_RECEIPT_SECONDS` = 7 days (the node retries for 24 hours);
-`REPORT_RECEIPTS_MAX` = 10,000 per session. Pruning happens in two places, both inside write transactions:
-- at every report with an id, for that session: receipts older than the retention, then the oldest past the cap;
-- in `hosted._prune` (run at every session start, with main's other hosted pruning): every receipt older than the
-  retention whatever its session (by key range and the `updated_at` column, no JSON read), and all receipts of an
-  ended session whose record is pruned (`KEEP_ENDED_SECONDS`).
+Every taken report with an id also answers (and its receipt keeps) `ignored`: each `turn_ended` in it that settled
+nothing, by its place in the report, with `why`: `settled` (its message was already settled, e.g. the hub failed the
+turn as node_lost; the turn is never reopened and its reply and result are not taken), `unknown` (no such message),
+or `ended` (the session had ended before it: on arrival, or earlier in the same report). So `applied` never stands for
+a turn end the hub dropped, and D2 can tell such an end from one that was taken. A replay's `receipt` carries the same
+list. (Review round 1, finding 3; main answers 200 for the same report and drops the end the same way.)
 
-So a receipt lives at most 7 days past its write (counting from the next start or the session's next report), and a
-session never holds more than 10,000. A repeat after its receipt was pruned: if the session record is still there, it
-is a new report to the hub and is taken as main takes it (events only move forward; an older `seq` is `stale`), which
-is outside the node's 24-hour retry window by construction; if the session record is gone, main's 404. A receipt
-evicted by the cap inside the window behaves the same way (it would take 10,000 newer reports with ids on one session
-within the window). Each receipt is about 400 bytes.
+**R5. Retention and bounds** (as changed by review round 1, finding 2). `REPORT_RECEIPT_SECONDS` = 48 hours, and
+every receipt is replayable for all of it. The node retries for 24 hours from its first send and the hub commits after
+that send, so every retry reaches the hub within 24 hours of the commit. `REPORT_RECEIPTS_MAX` = 20,000 live receipts
+per session (about seven a minute, sustained for 48 hours). No live receipt is ever evicted:
+- before a report with a NEW id is applied (`_receipt_room`, in its transaction, right after the receipt lookup):
+  the session's receipts past the retention are deleted, and if 20,000 live ones remain the report is refused with
+  **429 `report_receipts_full`** (`ReceiptsFull`), nothing of it applied. A node takes any status but 400, 404 and 422
+  as "try again later", which is right here: room comes back as receipts expire.
+- in `hosted._prune` (at every session start): every receipt past the retention whatever its session (key range and
+  the `updated_at` column, no JSON read); an ended session due for pruning (`KEEP_ENDED_SECONDS`) is kept while it
+  holds a live receipt, since a report into an ended session writes its receipt without touching the session record.
+  It is pruned once its receipts have expired, and the same pass's sweep takes them.
+
+So a receipt is replayable for its whole 48 hours, then goes at the session's next report with an id or the next
+start, and a session holds at most 20,000 live ones (about 400 bytes each, so 8 MB at worst). A node can keep an
+ended session's record alive only by reporting into it with new ids, bounded the same way. A repeat after its
+receipt expired: if the session record is still there, it is a new report and is taken as main takes it (events
+only move forward; an older `seq` is `stale`), which is outside the node's retry window; if the record is gone,
+main's 404.
 
 **R6. Compatibility.** The hub names `report_id` in the listing's `features` (`NODE_REPORT_FEATURES`, right after
 `restart`, so `held` and `steer` stay last as the existing golden tests read them). A node from main ignores a feature
@@ -109,9 +124,14 @@ those past the retention.
 - `test_without_a_report_id_every_answer_and_stored_row_is_mains` (the golden);
   `test_the_listing_names_report_id_and_that_is_the_one_change_in_the_schema_free_recording`.
 - Retention: `test_receipts_older_than_the_retention_go_at_the_sessions_next_report_and_a_repeat_after_is_taken_anew`,
-  `test_a_sessions_receipts_are_capped_and_the_oldest_go_first`,
+  `test_a_full_quota_refuses_a_new_id_before_its_effects_and_every_accepted_id_stays_replayable` (quota 2; the
+  approval report sent again is still replayed, its denials not written again),
   `test_starting_a_session_prunes_old_receipts_of_every_session_and_those_of_a_pruned_session`,
-  `test_a_pruned_session_takes_its_receipts_even_inside_the_retention`.
+  `test_an_ended_session_due_for_pruning_is_kept_while_a_fresh_receipt_of_it_is_replayable`.
+- Contact: `test_a_replay_writes_no_row_at_all_not_even_the_node_loops_contact` (past the contact interval),
+  `test_a_newly_applied_report_with_an_id_still_records_the_contact`; the real-server pins compare every row.
+- Ignored ends: `test_a_childs_turn_end_after_the_hub_failed_it_as_node_lost_is_said_ignored_and_never_reopens_it`,
+  `test_in_a_mixed_report_only_the_turn_ends_that_settle_nothing_are_said_ignored`.
 - Validation: `test_a_report_id_must_be_a_canonical_uuid`, `test_a_checkpoint_carries_no_report_id` (a checkpoint is
   write-once already and is not the session loop's report).
 - `tests/test_delivery_d1_rows.py`: every mutation row's text is present exactly once (kept out of the rows' own test
@@ -125,7 +145,7 @@ that, from all three listings. No assertion of the existing tests changed.
 
 ### Mutation rows (scripts/mutation_rows_delivery.py; loaded at the top of the script's `main()`)
 
-Twenty-one rows, keys HD (hosted.py) and AD (api.py), each run against tests/test_delivery_d1.py only. Each was
+Twenty-seven rows after review round 1, keys HD (hosted.py) and AD (api.py), each run against tests/test_delivery_d1.py only. Each was
 re-applied by hand (its literal text, exactly its file, `-q -p no:cacheprovider -x`) and caught; the failing pins are
 listed in the hand-back of this PR. The script itself was not run (the scoped shell cannot run it).
 
