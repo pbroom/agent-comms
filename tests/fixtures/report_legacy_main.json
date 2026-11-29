@@ -4,128 +4,128 @@
    "body": {
     "in_flight": null,
     "queued": 1,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "idle",
     "stop": null,
     "turns": 0
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": 1,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "running",
     "stop": null,
     "turns": 0
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": 1,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "waiting",
     "stop": null,
     "turns": 0
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "idle",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "waiting",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "waiting",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "idle",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10007",
+   "session": "00000000-0000-0000-0000-000000d10001",
    "status": 200
   },
   {
    "body": {
     "in_flight": 1,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "running",
     "stop": null,
     "turns": 0
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "idle",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "idle",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 200
   },
   {
    "body": {
     "error": "not_found",
-    "message": "session 00000000-0000-0000-0000-000000d10008 is not hosted on this node"
+    "message": "session 00000000-0000-0000-0000-000000d10002 is not hosted on this node"
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 404
   },
   {
@@ -133,36 +133,36 @@
     "error": "invalid",
     "message": "message must be a message number"
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 400
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "ended",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 200
   },
   {
    "body": {
     "in_flight": null,
     "queued": 0,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "ended",
     "stop": null,
     "turns": 1
    },
-   "session": "00000000-0000-0000-0000-000000d10008",
+   "session": "00000000-0000-0000-0000-000000d10002",
    "status": 200
   }
  ],
  "rows": {
-  "host.msg.00000000-0000-0000-0000-000000d10007.1": {
+  "host.msg.00000000-0000-0000-0000-000000d10001.1": {
    "updated_at": 1800000005.0,
    "updated_by": "laptop",
    "value": {
@@ -174,13 +174,13 @@
     "kind": "user",
     "n": 1,
     "ok": true,
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "done",
     "text": "",
     "updated_at": 1800000005.0
    }
   },
-  "host.msg.00000000-0000-0000-0000-000000d10008.1": {
+  "host.msg.00000000-0000-0000-0000-000000d10002.1": {
    "updated_at": 1800000011.0,
    "updated_by": "laptop",
    "value": {
@@ -192,7 +192,7 @@
     "kind": "user",
     "n": 1,
     "ok": true,
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "done",
     "text": "",
     "updated_at": 1800000011.0
@@ -205,7 +205,7 @@
     "contact": 1800000012.0
    }
   },
-  "host.outbox.00000000-0000-0000-0000-000000d10007": {
+  "host.outbox.00000000-0000-0000-0000-000000d10001": {
    "updated_at": 1800000015.0,
    "updated_by": "hub",
    "value": {
@@ -214,17 +214,17 @@
      "last_at": null
     },
     "next": 3,
-    "parent": "00000000-0000-0000-0000-000000d10007"
+    "parent": "00000000-0000-0000-0000-000000d10001"
    }
   },
-  "host.result.00000000-0000-0000-0000-000000d10007.1": {
+  "host.result.00000000-0000-0000-0000-000000d10001.1": {
    "updated_at": 1800000011.0,
    "updated_by": "hub",
    "value": {
     "agent": "claude",
     "attempts": [],
     "carrier": null,
-    "child": "00000000-0000-0000-0000-000000d10008",
+    "child": "00000000-0000-0000-0000-000000d10002",
     "created_at": 1800000011.0,
     "denials": [],
     "detail": "",
@@ -233,7 +233,7 @@
     "name": "general-1",
     "ok": true,
     "outcome": "completed",
-    "parent": "00000000-0000-0000-0000-000000d10007",
+    "parent": "00000000-0000-0000-0000-000000d10001",
     "settled_at": null,
     "started_by": "human",
     "state": "pending",
@@ -243,14 +243,14 @@
     "why": null
    }
   },
-  "host.result.00000000-0000-0000-0000-000000d10007.2": {
+  "host.result.00000000-0000-0000-0000-000000d10001.2": {
    "updated_at": 1800000015.0,
    "updated_by": "hub",
    "value": {
     "agent": "claude",
     "attempts": [],
     "carrier": null,
-    "child": "00000000-0000-0000-0000-000000d10008",
+    "child": "00000000-0000-0000-0000-000000d10002",
     "created_at": 1800000015.0,
     "denials": [],
     "detail": "done",
@@ -259,7 +259,7 @@
     "name": "general-1",
     "ok": false,
     "outcome": "ended",
-    "parent": "00000000-0000-0000-0000-000000d10007",
+    "parent": "00000000-0000-0000-0000-000000d10001",
     "settled_at": null,
     "started_by": null,
     "state": "pending",
@@ -269,14 +269,14 @@
     "why": null
    }
   },
-  "host.session.00000000-0000-0000-0000-000000d10007": {
+  "host.session.00000000-0000-0000-0000-000000d10001": {
    "updated_at": 1800000009.0,
    "updated_by": "human",
    "value": {
     "access": "workspace",
     "agent": "claude",
     "ceiling": null,
-    "checkout": "/private/var/folders/9b/7w9djy9j5dlfjn79khk4l92h0000gn/T/pytest-of-peterbroomfield/pytest-4027/test_record0/checkout",
+    "checkout": "<tmp>/checkout",
     "child_counts": {
      "general": 1
     },
@@ -311,9 +311,9 @@
     "reply": "r1",
     "reply_for": 1,
     "resume": true,
-    "root": "00000000-0000-0000-0000-000000d10007",
+    "root": "00000000-0000-0000-0000-000000d10001",
     "runtime": "claude-code",
-    "session_id": "00000000-0000-0000-0000-000000d10007",
+    "session_id": "00000000-0000-0000-0000-000000d10001",
     "state": "idle",
     "status_seq": 14,
     "stop": null,
@@ -321,7 +321,7 @@
     "updated_at": 1800000008.0
    }
   },
-  "host.session.00000000-0000-0000-0000-000000d10008": {
+  "host.session.00000000-0000-0000-0000-000000d10002": {
    "updated_at": 1800000015.0,
    "updated_by": "laptop",
    "value": {
@@ -351,7 +351,7 @@
     "next_n": 2,
     "node": "laptop",
     "node_reported_at": 1800000015.0,
-    "parent": "00000000-0000-0000-0000-000000d10007",
+    "parent": "00000000-0000-0000-0000-000000d10001",
     "pid": null,
     "project": "/work/repo",
     "queued": 0,
@@ -360,9 +360,9 @@
     "request_id": null,
     "resume": true,
     "role": "general",
-    "root": "00000000-0000-0000-0000-000000d10007",
+    "root": "00000000-0000-0000-0000-000000d10001",
     "runtime": "claude-code",
-    "session_id": "00000000-0000-0000-0000-000000d10008",
+    "session_id": "00000000-0000-0000-0000-000000d10002",
     "state": "ended",
     "status_seq": 22,
     "stop": null,
@@ -371,7 +371,7 @@
     "updated_at": 1800000015.0
    }
   },
-  "host.wake.00000000-0000-0000-0000-000000d10007": {
+  "host.wake.00000000-0000-0000-0000-000000d10001": {
    "updated_at": 1800000001.0,
    "updated_by": "hub",
    "value": {

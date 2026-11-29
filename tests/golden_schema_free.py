@@ -211,10 +211,26 @@ def _run(tmp_path: Path, logs: list, allow: bool, named: bool = False) -> dict:
     # Review round 3, the parity rule: with no steer attempt live, a cancel, a shutdown and a flush overlapping it are
     # main's, event for event and report for report.
     out["zz_parity"] = _parity(tmp_path)     # (named to sort last: the ids before it keep their placeholders)
+    d1_named(out)
     NAMED.clear()
     if named:
         step2_named(out)
     return normalized(out, tmp_path)
+
+
+D1_NAMED: list = []     # what the last run's `d1_named` took out: (kind, where)
+
+
+def d1_named(out: dict) -> None:
+    """Delivery D1 (DESIGN_NOTES_DELIVERY.md, R6): the hub names `report_id` among a listing's features, right after
+    `restart`. Taken out of every run, in place, and recorded in D1_NAMED (tests/test_delivery_d1.py checks it is
+    there in every listing and is all that was taken); anything else in the features stays, and differs."""
+    D1_NAMED.clear()
+    for key in ("listing", "seq_listing", "listing_p5"):
+        features = (out.get(key) or {}).get("features")
+        if isinstance(features, list) and features[1:3] == ["restart", "report_id"]:
+            del features[2]
+            D1_NAMED.append(("features_report_id", key))
 
 
 TOLD = re.compile(r"Claude session \S+: this process reports Claude Code (2\.1\.329|no version); turn correlation is "

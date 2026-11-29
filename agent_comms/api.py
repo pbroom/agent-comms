@@ -96,6 +96,7 @@ class NodeSessionReportIn(Body):
     checkout: str | None = None     # a root: the directory it runs in on the node
     modes: list[str] | None = None  # what the session's adapter can do with a turn in flight (restart)
     held: Any = None    # Claude steering: the checkpoint of N's held native end (hosted_steer.checkpoint)
+    report_id: str | None = None    # Delivery D1: the report's id, a UUID the node chose (hosted.report: its receipt)
 
 
 class HostedStartIn(Body):
@@ -944,7 +945,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
-                            checkout=body.checkout, modes=body.modes, held=body.held)
+                            checkout=body.checkout, modes=body.modes, held=body.held, report_id=body.report_id)
         if body.held is None:
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
             # ruling K): its own sender's call never counts as the node's contact.

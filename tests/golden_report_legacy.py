@@ -31,12 +31,16 @@ def _rows(env) -> dict:
 
 
 def record(tmp_path: Path) -> dict:
+    # Imported before the ids are made deterministic, so that what their import makes never takes from the counter:
+    # the run's ids are the same whatever was imported before it.
+    import conftest, test_hosted_sessions, test_hosted_tree  # noqa: F401,E401
     counter = itertools.count(0xD1_0000)
     real_hex, real_uuid4 = secrets.token_hex, uuid.uuid4
     secrets.token_hex = lambda n=32: format(next(counter), "x").rjust(2 * n, "0")[-2 * n:]
     uuid.uuid4 = lambda: uuid.UUID(int=next(counter))
     try:
-        return _run(tmp_path)
+        # the temporary directory (the checkout a report names) made a placeholder
+        return json.loads(json.dumps(_run(tmp_path)).replace(str(tmp_path), "<tmp>"))
     finally:
         secrets.token_hex, uuid.uuid4 = real_hex, real_uuid4
 
