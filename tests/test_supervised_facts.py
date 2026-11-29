@@ -2113,7 +2113,7 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
         reads.gate.set()
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release result applied: detached"
-        assert at_expiry == [(True, True, None, False, False, True)], \
+        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_RELEASED, None, False, False, True)], \
             "expired (ended) with NO entry installed, still attached until the release is applied"
         for _ in range(3):
             w.step()
@@ -2154,9 +2154,10 @@ def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_resp
         with w.runner.lock:
             w.runner._emit([])
         ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
-        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held
-        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
-        assert "held" in ended[0]["detail"], ended
+        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held. (C3-2b-4b-1, P1) And
+        # its turn had already ended (the release authorized, not applied): never "the turn is failed"
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_SETTLED[:300], ended
+        assert "held" in ended[0]["detail"] and "turn is failed" not in ended[0]["detail"], ended
         reads.gate.set()
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the late genuine proof released and applied"
         for _ in range(3):

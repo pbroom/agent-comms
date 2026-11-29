@@ -695,6 +695,12 @@ class ShimChild:
             return None
         return ProofSnapshot(self.marker, self._key, self.boot, status)
 
+    @property
+    def proved(self) -> bool:
+        """(C3-2b-4b-1, P2) Whether this handle holds its release pair (taken by `take_proof` or `_release_pair`): a
+        read of memory only, no I/O and no lock, so the deadline watchdog may ask it."""
+        return self._proof is not None
+
     def take_proof(self, read: ProofRead) -> bool:
         """(C3-2b-4a, R2; the loop thread, non-blocking) Take a reader's validated result as this handle's release
         pair, without reading the marker again: only if it was made from THIS handle's snapshot (its marker, its

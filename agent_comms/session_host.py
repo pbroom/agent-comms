@@ -356,11 +356,14 @@ class ProofReaders:
 
     FAILED = object()
 
-    def __init__(self, cap: int = PROOF_READERS_MAX):
-        self.cap = cap
+    def __init__(self, cap: int = PROOF_READERS_MAX, clock: Callable[[], float] = time.monotonic):
+        self.cap, self.clock = cap, clock
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self.outstanding: dict[str, tuple] = {}     # launch id -> key, while its reader runs
         self.results: dict[tuple, Any] = {}         # key -> its ProofRead (FAILED is never kept)
+        # (C3-2b-4b-1, P3(d)) key -> (reads FAILED in a row, when the next may start): a read that keeps failing waits
+        # REFUSED_BACKOFF_SECONDS (1 s, then 2 s) before its next reader, never one every pass
+        self.failed: dict[tuple, tuple[int, float]] = {}
         self.started = 0                            # reads started (for the tests: one per launch, no more)
 
     def collect(self) -> None:
@@ -374,13 +377,21 @@ class ProofReaders:
                 del self.outstanding[key[2]]
             if res is not self.FAILED:
                 self.results[key] = res
+                self.failed.pop(key, None)
+            else:
+                n = self.failed.get(key, (0, 0.0))[0] + 1
+                wait = REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1]
+                self.failed[key] = (n, self.clock() + wait)
 
     def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
         """This key's completed result, or None: then a read is started for it, unless one is outstanding for its
-        launch or every reader is busy (the next pass asks again). Never waits."""
+        launch, every reader is busy, or its last read failed less than its backoff ago (the next pass asks again).
+        Never waits."""
         self.collect()
         if key in self.results:
             return self.results[key]
+        if key in self.failed and self.clock() < self.failed[key][1]:
+            return None
         if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
             reader = threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
                                       name=f"proof-reader-{key[2]}")
@@ -409,6 +420,8 @@ class ProofReaders:
         """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
         for key in [k for k in self.results if (k[0] is None) == sweep and k not in keys]:
             del self.results[key]
+        for key in [k for k in self.failed if (k[0] is None) == sweep and k not in keys]:
+            del self.failed[key]
 
 
 def group_alive(pgid: int) -> bool:
@@ -728,8 +741,9 @@ class Session:
     # proof-pending deadline counts from here, and nothing resets it but a new launch (reset with `sup_seen`)
     sup_over_since: float | None = None
     # (C3-2b-4a, review round 1, R1) its proof-pending deadline expired (`_expire_proof`): ended, its checkout held;
-    # a release AUTHORIZED before the expiry may still be applied on a genuine proof (once), nothing else. Per launch
-    sup_expired: bool = False
+    # a release AUTHORIZED before the expiry may still be applied on a genuine proof (once), nothing else. Per launch.
+    # (C3-2b-4b-1, P3(a)) The expiry's reason (None: not expired), kept so an ending step that raised is finished with it
+    sup_expired: str | None = None
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -3494,7 +3508,7 @@ class SessionHost:
         assert isinstance(la.handle, ShimChild)
         view = SupervisedView(la.handle.piped_io)
         s.sup_start_failed, s.sup_over_since = False, None      # (C3-2b-4a, L1 and L4: per launch, as `sup_seen`)
-        s.sup_expired = False                                   # (and review round 1, R1)
+        s.sup_expired = None                                    # (and review round 1, R1)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3658,7 +3672,14 @@ class SessionHost:
                     if authorized and evidence is not None and obs.proof in ("empty", "refused"):
                         # (R3: never on a result that no longer supports it; and the release itself takes a reader's
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
-                        rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
+                        try:
+                            rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
+                        except Exception:
+                            # (C3-2b-4b-1, P2) a release that raised (its journal removal failing): said, and retried
+                            # next pass; the observation is still returned, so its proof is applied (and the deadline,
+                            # which runs until a release is applied, bounds the retries)
+                            log.exception("session %s: its release on proof could not be completed; the next pass "
+                                          "retries", sid)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
@@ -3808,8 +3829,14 @@ class SessionHost:
         is bounded: `proof_deadline` after that FIRST observation, it is HELD (`restore_held`: fenced, proof-only), its
         turn still unsettled is failed ONCE with PROOF_EXPIRED (a pending handshake message included; a turn already
         settled is left alone), its bookkeeping is complete, and the session is ended (`_end_held`). Nothing here reads
-        a pipe, a marker or a file: output written after the shim's end is not read. What this boundary publishes goes
-        into `into` (the node's `watched`), as `steer_deadlines` does."""
+        a pipe, a marker or a file: nothing still in the CLI's pipe at the expiry is read, whenever it was written. What
+        this boundary publishes goes into `into` (the node's `watched_steer`).
+
+        (C3-2b-4b-1, P2) The deadline runs until the release is APPLIED (`_released` detaches the launch and resets
+        `sup_over_since`), not until a proof is read: a valid proof whose journal removal keeps failing, or whose sync
+        hangs on the loop, is bounded too. (P3(a)) Each session is handled on its own (one that raises is said and skips
+        no other), and a supervised session held for good (its LOST settled, or its deadline expired) that is not yet
+        ended, because an earlier ending step raised, is ended here with its reason."""
         if self.proof_deadline is None or self.supervision is None:
             return []
         kept, own = self._outbox, _Outbox(self)
@@ -3817,10 +3844,17 @@ class SessionHost:
         self._defer_save = True     # (as the steer deadlines: on the watchdog's path nothing is persisted here)
         try:
             for s in list(self.sessions.values()):
-                if (self._supervised(s) and not s.ended and not s.sup_expired and s.sup_over_since is not None
-                        and s.child.proof is None and not self.held_for_good(s)
-                        and now - s.sup_over_since >= self.proof_deadline):
-                    self._expire_proof(s, now, own)
+                try:
+                    if not self._supervised(s) or s.ended or s.launch is None:
+                        continue
+                    if s.sup_expired is not None or self.held_for_good(s):
+                        # (P3(a)) an ending step that raised before: the session is ended now, with its reason
+                        self._end_held(s, s.sup_expired or self.LOST_ENDED, now, own)
+                    elif s.sup_over_since is not None and now - s.sup_over_since >= self.proof_deadline:
+                        self._expire_proof(s, now, own)
+                except Exception:
+                    log.exception("session %s: its proof deadline could not be enforced; the next pass retries",
+                                  s.session_id)
         finally:
             self._defer_save = False
             self._outbox = kept
@@ -3835,6 +3869,15 @@ class SessionHost:
     # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
     PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
                               "session is ended, and its checkout was released")
+    # (C3-2b-4b-1, P1) its turn had already ended (the release AUTHORIZED, not yet applied) and no proof came: the turn
+    # is not failed, and a genuine proof may still release the checkout later
+    PROOF_EXPIRED_SETTLED = ("the supervisor of the session's process ended and its exit could not be proved in time: "
+                             "the session is ended (its turn had already ended), and its checkout is held until its "
+                             "exit is proved")
+    # (P2) the exit WAS proved, but the release's journal record could not be removed (its removal failing, or not
+    # finished) by the deadline
+    PROOF_EXPIRED_UNREMOVED = ("the supervisor of the session's process ended and its exit was proved, but its record "
+                               "could not be removed in time: the session is ended, and its checkout is held")
 
     def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """(C3-2b-4a, L4; review round 1, R1) The expiry PROMOTES the launch's existing reservation to HELD
@@ -3842,20 +3885,37 @@ class SessionHost:
         released on proof, its result not applied yet) nothing is held. A release AUTHORIZED before now (an exit whose
         bookkeeping was complete) stays authorized: its genuine proof may still clear the journal and the fence, once,
         and is applied as a release (detached, the session still ended); anything else is LOST from now on (held for
-        good: no proof target, a late result dropped)."""
-        held = self.groups.hold(s.group_token)      # (fenced, proof-only: HELD is kept; promote only, never install)
-        s.sup_expired = True
-        if not (s.sup_settled and s.sup_seen == "exit"):
-            s.sup_seen = "lost"
-        # (Review round 2, R5) the reason says what became of the checkout: HELD only when a reservation was promoted;
-        # with none, its group was already released on proof (the release won the race)
-        reason = self.PROOF_EXPIRED if held else self.PROOF_EXPIRED_RELEASED
-        if held:
-            log.warning("session %s: the proof of its supervised process's end did not come in time: its checkout "
-                        "stays held (nothing is released)", s.session_id)
+        good: no proof target, a late result dropped).
+
+        (C3-2b-4b-1, P3(b)) The promotion never waits for the registry (`Groups.try_hold`): BUSY changes nothing, and
+        the expiry is made on a later pass. (P1, P2) The reason says what became of the checkout and the turn:
+        - no reservation left (the release won the race): PROOF_EXPIRED_RELEASED;
+        - promoted, the exit proved (the view's proof, or the handle's release pair taken on the loop, which a hung
+          journal sync keeps from being applied) but its record not removed: PROOF_EXPIRED_UNREMOVED;
+        - promoted, no proof, the release authorized (the turn had ended): PROOF_EXPIRED_SETTLED;
+        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED."""
+        promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
+        if promoted == node_groups.Groups.BUSY:
+            return                  # (nothing changed: the registry is held, maybe across a spawn; asked again)
+        authorized = s.sup_settled and s.sup_seen in ("exit", "refused")
+        proved = s.child.proof in ("empty", "refused") or bool(getattr(s.launch.handle, "proved", False))
+        if promoted == node_groups.Groups.MISSING:
+            reason = self.PROOF_EXPIRED_RELEASED
+        elif proved:
+            reason = self.PROOF_EXPIRED_UNREMOVED
+        elif authorized:
+            reason = self.PROOF_EXPIRED_SETTLED
         else:
+            reason = self.PROOF_EXPIRED
+        s.sup_expired = reason
+        if not authorized:
+            s.sup_seen = "lost"
+        if promoted == node_groups.Groups.MISSING:
             log.warning("session %s: ended at its proof deadline; its checkout was already released on proof",
                         s.session_id)
+        else:
+            log.warning("session %s: its supervised process's release did not complete in time: its checkout stays "
+                        "held", s.session_id)
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
             if s.in_flight is not None or s.writing is not None:
                 s.outbuf.clear()
@@ -3966,7 +4026,7 @@ class SessionHost:
             s.child, s.launch, s.proc_start, s.ready = None, None, None, False
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, False
+            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
             if s.transcript_fd is not None:
                 os.close(s.transcript_fd)
                 s.transcript_fd = None
