@@ -939,11 +939,17 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
             await run_in_threadpool(hosted.note_contact, board, p)
         return out
 
+    async def sent_json(request: Request) -> Any:
+        # (Delivery D3, P1) the request object as the node sent it, parsed (Starlette reads and caches the body once)
+        return await request.json()
+
     @app.post("/api/nodes/sessions/{session_id}")
-    def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P):
+    def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P,
+                            sent: Any = Depends(sent_json)):
         from . import hosted
         # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
-        extra = {} if body.report_id is None else {"report_id": body.report_id}
+        # (D3, P1) and with it, what the node sent, for the receipt's digest
+        extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": sent}
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,

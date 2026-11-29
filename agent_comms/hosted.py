@@ -1573,10 +1573,46 @@ def _report_id(report_id: Any) -> str | None:
 
 
 def _report_digest(payload: dict) -> str:
-    """The digest of everything a report carries but its id, as it arrived (the events before they are checked and
-    capped): an exact repeat has the same one; anything changed (a new `seq` included) does not."""
+    """The canonical JSON digest, FROZEN (Delivery D3, P1): keys sorted, no whitespace, non-ASCII kept. Key order and
+    whitespace in what the node sent do not matter; every value, and whether a key is there at all, does."""
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
+
+
+REPORT_DIGEST_VERSION = "v2"    # (D3, P1) a receipt's digest is "v2:<hex>"; one without a version is D1's
+
+
+def _digest_v2(sent: dict) -> str:
+    """(D3, P1) The digest of the report AS THE NODE SENT IT: the parsed request object with only its top-level
+    `report_id` removed, before the hub's model fills in a default or coerces anything. A later hub release that adds
+    a field with a default to the report model changes nothing here, so a byte-identical retry is still `replayed`."""
+    return f"{REPORT_DIGEST_VERSION}:" + _report_digest({k: v for k, v in sent.items() if k != "report_id"})
+
+
+# (D3, P1) D1's digest rules, frozen, for receipts written before the digest was versioned: D1 hashed each event as
+# its model dumped it (these fields and defaults) and these top-level fields, None when not sent.
+D1_EVENT_DEFAULTS = {"message": None, "restarted_by": None, "ok": None, "delivered": True, "denials": [], "meta": {},
+                     "detail": "", "text": "", "answered": False, "steer": None}
+D1_TOP_FIELDS = ("state", "pid", "resume", "seq", "provider_id", "access", "worktree", "ceiling", "checkout", "modes")
+
+
+def _digest_d1(sent: dict) -> str | None:
+    """What D1's code would have stored for this request, or None for one D1's code could not have taken (a field it
+    did not know: refused there, so no D1 receipt can be for it)."""
+    events = sent.get("events", [])
+    if (set(sent) - {"events", "report_id", *D1_TOP_FIELDS} or not isinstance(events, list)
+            or any(not isinstance(e, dict) or set(e) - {"kind", *D1_EVENT_DEFAULTS} for e in events)):
+        return None
+    return _report_digest({"events": [{"kind": e.get("kind")} | {k: e.get(k, d) for k, d in D1_EVENT_DEFAULTS.items()}
+                                      for e in events],
+                           **{k: sent.get(k) for k in D1_TOP_FIELDS}})
+
+
+def _same_report(stored: Any, sent: dict) -> bool:
+    """An exact repeat: compared by the rules the stored digest was made with."""
+    if isinstance(stored, str) and stored.startswith(f"{REPORT_DIGEST_VERSION}:"):
+        return stored == _digest_v2(sent)
+    return stored is not None and stored == _digest_d1(sent)
 
 
 def _report_key(node: str, session_id: str, report_id: str) -> str:
@@ -1652,7 +1688,7 @@ def _commit_receipt(c, node: str, session_id: str, report_id: str, digest: str, 
 def report(board: Board, p: Principal, session_id: Any, events: Any = None, state: Any = None, pid: Any = None,
            resume: Any = None, seq: Any = None, provider_id: Any = None, access: Any = None,
            worktree: Any = None, ceiling: Any = None, checkout: Any = None, modes: Any = None,
-           held: Any = None, report_id: Any = None) -> dict:
+           held: Any = None, report_id: Any = None, sent: dict | None = None) -> dict:
     """`modes`: what the session's adapter on the node can do with a turn in flight (providers.MODES: restart, and
     steer, which no adapter says yet), as the node says; `restart_target` reads it, and nothing else decides it.
     The node reports what happened in one of its sessions, in order (`events`: delivered, turn_started,
@@ -1679,7 +1715,9 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
     changes nothing; the same id with anything else changed is refused (ReportConflict, 409). Otherwise the report is
     taken as below, and its receipt (digest, outcome, answer) is committed with its effects; the answer adds the id
     and `outcome`: `applied`, or `stale` when its status was not taken (the session had ended, or a status with a
-    higher `seq` was applied already). Without an id, nothing here changes. A checkpoint carries none."""
+    higher `seq` was applied already). Without an id, nothing here changes. A checkpoint carries none.
+    `sent` (with `report_id` only): the request object as the node sent it, parsed (the API passes it); its digest is
+    the receipt's (`_digest_v2`). A direct caller without it is taken to have sent the arguments it gave."""
     nodes._require_node(board, p)
     raw_events = [] if events is None else events
     events = _events(raw_events)
@@ -1713,9 +1751,14 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
         if path is not None and (not isinstance(path, str) or not path.startswith("/") or len(path) > 1024
                                  or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)):
             raise Invalid(f"{what} must be an absolute path")
-    digest = None if report_id is None else _report_digest({
-        "events": raw_events, "state": state, "pid": pid, "resume": resume, "seq": seq, "provider_id": provider_id,
-        "access": access, "worktree": worktree, "ceiling": ceiling, "checkout": checkout, "modes": modes})
+    if report_id is not None and sent is None:
+        sent = {"events": raw_events} | {k: v for k, v in (
+            ("state", state), ("pid", pid), ("resume", resume), ("seq", seq), ("provider_id", provider_id),
+            ("access", access), ("worktree", worktree), ("ceiling", ceiling), ("checkout", checkout),
+            ("modes", modes)) if v is not None}
+    if report_id is not None and (not isinstance(sent, dict) or sent.get("report_id", report_id) != report_id):
+        raise Invalid("the request sent must be the report's own")
+    digest = None if report_id is None else _digest_v2(sent)
     with db.write_tx(board.conn) as c:
         now = board.now()       # read under the write lock
         r = _get(c, SESSION_PREFIX + _sid(session_id))
@@ -1725,12 +1768,12 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
             # (R1) Under the write lock, once the node is known to be the session's, before any event is applied.
             receipt = _get(c, _report_key(p.name, r["session_id"], report_id))
             if isinstance(receipt, dict):
-                if receipt.get("digest") != digest:
+                if not _same_report(receipt.get("digest"), sent):
                     raise ReportConflict(f"report {report_id} was already taken on session {r['session_id']} with a "
                                          "different payload: a changed report needs a new report id")
                 return _replayed(report_id, receipt)    # (R3) nothing applied, nothing written
             _receipt_room(c, r["session_id"], now)      # (R5) a new id: refused here when the session's quota is full
-        removed =(any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
+        removed = (any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
                    and r.get("worktree_removed_at") is None)
         if r["state"] == "ended" and held is not None:
             from .core import Conflict

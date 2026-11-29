@@ -1,0 +1,125 @@
+"""Delivery D3, Part 0: the follow-ups from Delivery D1's independent review (DESIGN_NOTES_DELIVERY.md, the D1
+section's "Part 0 (D3)" notes). A real hub app on its real database in a fresh temporary directory."""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_comms import api, db, hosted
+from agent_comms.api import create_app
+
+from test_delivery_d1 import (APPROVAL, END_1, RID, RID2, denv, ok, opened, post, receipts,  # noqa: F401
+                              rows, state_rows)
+
+FIXTURE = json.loads((__import__("pathlib").Path(__file__).parent / "fixtures" / "d1_receipt.json").read_text())
+
+
+class _Later:
+    """The hub's report model as a later release might have it: every event gains a field with a default."""
+
+    @staticmethod
+    def models():
+        from pydantic import Field  # noqa: F401
+
+        class LaterEventIn(api.HostedEventIn):
+            priority: int = 0       # a field D1's model did not have, with a default the model fills in
+
+        class LaterReportIn(api.NodeSessionReportIn):
+            events: list[LaterEventIn] = []
+        return LaterEventIn, LaterReportIn
+
+
+def later_hub(env, monkeypatch, who="laptop") -> TestClient:
+    """The same database served by an app built with the later model (the hub restarted on the new release)."""
+    _, later = _Later.models()
+    monkeypatch.setattr(api, "NodeSessionReportIn", later)
+    app = create_app(env.board)
+    return TestClient(app, base_url="http://127.0.0.1:8787", headers={"Authorization": "Bearer " + env.tokens[who]})
+
+
+def d1_receipt(env, sid) -> None:
+    """The receipt D1's code wrote for FIXTURE's request (its digest as recorded), stored for this session."""
+    now = env.board.now()
+    with db.write_tx(env.board.conn) as c:
+        hosted._put(c, hosted._report_key("laptop", sid, FIXTURE["body"]["report_id"]),
+                    {"node": "laptop", "session_id": sid, "report_id": FIXTURE["body"]["report_id"],
+                     "digest": FIXTURE["digest"], "outcome": "applied", "answer": FIXTURE["answer"] | {"session_id": sid},
+                     "at": now}, "laptop", now)
+
+
+# ------------------------------------------------------------ P1: the digest is of what the node sent
+
+
+def test_the_frozen_d1_rule_gives_the_digest_d1s_code_stored():
+    assert hosted._digest_d1(FIXTURE["body"]) == FIXTURE["digest"]
+    assert len(FIXTURE["digest"]) == 64 and ":" not in FIXTURE["digest"], "D1's digests carry no version"
+
+
+def test_a_d1_receipt_is_replayed_after_the_model_gains_a_default_and_a_changed_payload_is_still_409(denv, monkeypatch):
+    """(P1) D1's code committed the report and stored its digest (tests/fixtures/d1_receipt.json, recorded on main
+    c994053); the answer was lost; the hub restarts on a release whose report model has one more defaulted field; the
+    node sends the same request again. D1's rule applied to the new model's dump would differ (that was the defect);
+    the frozen D1 rule matches: `replayed`. A valid changed payload under the id is still 409."""
+    sid = opened(denv)
+    d1_receipt(denv, sid)
+    before = state_rows(denv)
+    event_in, _ = _Later.models()
+    dumped = {"events": [event_in(**e).model_dump() for e in FIXTURE["body"]["events"]],
+              **{k: FIXTURE["body"].get(k) for k in hosted.D1_TOP_FIELDS}}
+    assert hosted._report_digest(dumped) != FIXTURE["digest"], "the old rule under the new model: a false 409"
+    hub = later_hub(denv, monkeypatch)
+    r = hub.post(f"/api/nodes/sessions/{sid}", json=FIXTURE["body"])
+    assert r.status_code == 200 and r.json()["outcome"] == "replayed", r.text
+    assert {k: v for k, v in state_rows(denv).items() if not k.startswith(hosted.LOOP_PREFIX)} == {
+        k: v for k, v in before.items() if not k.startswith(hosted.LOOP_PREFIX)}
+    # (D1's own rule hashed the model's dump, where an omitted field and an explicit null are one value: a D1 receipt
+    # cannot tell them apart. The v2 rule does: test_key_order_..._an_explicit_value_differs_from_an_omitted_one.)
+    for changed in (FIXTURE["body"] | {"seq": 13}, FIXTURE["body"] | {"pid": 101},
+                    FIXTURE["body"] | {"events": [dict(FIXTURE["body"]["events"][0], priority=0)]
+                                                  + FIXTURE["body"]["events"][1:]}):
+        r = hub.post(f"/api/nodes/sessions/{sid}", json=changed)
+        assert r.status_code == 409 and r.json()["error"] == "report_conflict", (changed, r.text)
+
+
+def test_a_new_receipt_is_versioned_and_replayed_under_the_later_model(denv, monkeypatch):
+    sid = opened(denv)
+    body = APPROVAL | {"seq": 12, "report_id": RID}
+    ok(post(denv, sid, **body))
+    [row] = receipts(denv).values()
+    assert row["value"]["digest"].startswith("v2:")
+    hub = later_hub(denv, monkeypatch)
+    r = hub.post(f"/api/nodes/sessions/{sid}", json=body)
+    assert r.status_code == 200 and r.json()["outcome"] == "replayed", r.text
+
+
+def test_key_order_and_whitespace_do_not_matter_and_an_explicit_value_differs_from_an_omitted_one(denv):
+    """(P1) The digest is of the parsed object, canonicalized: the same request with its keys in another order and
+    other whitespace is `replayed`; one that says `"provider_id": null` where the first said nothing is a changed
+    payload (409), as is one that sends a field's default explicitly."""
+    sid = opened(denv)
+    body = {"events": [{"kind": "approval_requested", "denials": ["Bash"]}], "state": "waiting", "pid": 100,
+            "seq": 12, "report_id": RID}
+    ok(post(denv, sid, **body))
+    shuffled = '{ "report_id" : "%s",\n  "seq": 12, "pid":100, "state":"waiting",' \
+               ' "events":[ {"denials":["Bash"], "kind":"approval_requested"} ] }' % RID
+    r = denv.laptop.post(f"/api/nodes/sessions/{sid}", content=shuffled, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200 and r.json()["outcome"] == "replayed", r.text
+    for changed in (body | {"provider_id": None},
+                    body | {"events": [{"kind": "approval_requested", "denials": ["Bash"], "delivered": True}]}):
+        r = post(denv, sid, **changed)
+        assert r.status_code == 409, (changed, r.text)
+
+
+def test_the_d1_rule_never_matches_a_request_d1_could_not_have_taken(denv, monkeypatch):
+    """A field D1's model did not know: D1 refused such a request, so a D1 receipt is never for it (409)."""
+    sid = opened(denv)
+    d1_receipt(denv, sid)
+    hub = later_hub(denv, monkeypatch)
+    extra = FIXTURE["body"] | {"events": [dict(e, priority=1) for e in FIXTURE["body"]["events"]]}
+    r = hub.post(f"/api/nodes/sessions/{sid}", json=extra)
+    assert r.status_code == 409, r.text
+    assert hosted._digest_d1(extra) is None

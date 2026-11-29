@@ -199,10 +199,8 @@ def test_the_receipt_holds_the_digest_and_the_answer_given_and_nothing_of_the_me
     v = row["value"]
     assert (v["node"], v["session_id"], v["report_id"], v["outcome"], v["answer"]) == ("laptop", sid, RID, "applied",
                                                                                          answer)
-    from agent_comms.api import HostedEventIn
-    assert v["digest"] == hosted._report_digest(
-        {k: None for k in ("provider_id", "access", "worktree", "ceiling", "checkout", "modes", "resume")}
-        | {"state": "idle", "pid": 100, "seq": 13, "events": [HostedEventIn(**e).model_dump() for e in END_1["events"]]})
+    # (D3, P1) the digest is of the request as sent, without its id: no default the hub's model fills in
+    assert v["digest"] == "v2:" + hosted._report_digest(json.loads(json.dumps(END_1 | {"seq": 13})))
     assert "r1" not in json.dumps(v), "no reply text in a receipt"
     assert row["updated_at"] == v["at"] == denv.clock.t
 

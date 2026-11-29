@@ -1,15 +1,17 @@
 """Delivery D1's mutation rows (DESIGN_NOTES_DELIVERY.md, "Delivery D1: hub receipts"), in steering-mutation-check.py's
 style: (file key, name, the exact text, what replaces it), one row per decision. The script loads them in its main()
-(FILES, ONLY and ROWS are extended there). Every row runs tests/test_delivery_d1.py only."""
+(FILES, ONLY and ROWS are extended there). The D1 and D3 Part 0 rows run tests/test_delivery_d1.py and
+tests/test_delivery_d3_part0.py only."""
 
 FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py"}
-ONLY = {"HD": ["tests/test_delivery_d1.py"], "AD": ["tests/test_delivery_d1.py"]}
+ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
+        "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
     ('HD', 'D1 R1 an exact repeat finds its receipt',
-     '            if isinstance(receipt, dict):\n                if receipt.get("digest") != digest:',
-     '            if False:\n                if receipt.get("digest") != digest:'),
+     '            if isinstance(receipt, dict):\n                if not _same_report(receipt.get("digest"), sent):',
+     '            if False:\n                if not _same_report(receipt.get("digest"), sent):'),
     ('HD', 'D1 R1 the receipt is read inside the write transaction',
      '    with db.write_tx(board.conn) as c:\n        now = board.now()       # read under the write lock\n'
      '        r = _get(c, SESSION_PREFIX + _sid(session_id))\n'
@@ -54,11 +56,24 @@ ROWS = [
      '                _put(c, SESSION_PREFIX + r["session_id"], r | {"node_reported_at": now}, p.name, now)\n'
      '                return _replayed(report_id, receipt)    # (R3) nothing applied, nothing written'),
     ('HD', 'D1 R3 a changed payload under the same id is a conflict',
-     '                if receipt.get("digest") != digest:',
+     '                if not _same_report(receipt.get("digest"), sent):',
      '                if False:'),
     ('HD', 'D1 R3 the digest covers the seq',
-     '"resume": resume, "seq": seq, "provider_id": provider_id,',
-     '"resume": resume, "provider_id": provider_id,'),
+     '_report_digest({k: v for k, v in sent.items() if k != "report_id"})',
+     '_report_digest({k: v for k, v in sent.items() if k not in ("report_id", "seq")})'),
+    # (Delivery D3, P1) the digest is of what the node sent; D1's receipts keep D1's frozen rule
+    ('AD', 'D3 P1 the route passes what the node sent',
+     '{"report_id": body.report_id, "sent": sent}',
+     '{"report_id": body.report_id}'),
+    ('HD', 'D3 P1 an unversioned receipt is compared by the frozen D1 rule',
+     '    return stored is not None and stored == _digest_d1(sent)',
+     '    return stored is not None and stored == _digest_v2(sent)'),
+    ('HD', 'D3 P1 the D1 rule keeps D1\'s defaults',
+     '"delivered": True, "denials": [], "meta": {},',
+     '"delivered": False, "denials": [], "meta": {},'),
+    ('HD', 'D3 P1 the D1 rule never matches a field D1 did not know',
+     'set(e) - {"kind", *D1_EVENT_DEFAULTS} for e in events',
+     'False for e in events'),
     # R4: the outcome, and a replay carries nothing of the session
     ('HD', 'D1 R4 a replay carries no session state',
      '    return {"report_id": report_id, "outcome": "replayed",',
@@ -109,8 +124,8 @@ ROWS = [
      '    if held is not None and report_id is not None:',
      '    if False:'),
     ('AD', 'D1 API without a report id the route makes main\'s call',
-     'extra = {} if body.report_id is None else {"report_id": body.report_id}',
-     'extra = {"report_id": body.report_id}'),
+     'extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": sent}',
+     'extra = {"report_id": body.report_id, "sent": sent}'),
     ('AD', 'D1 API a replay records no contact',
      'if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):',
      'if body.held is None:'),
