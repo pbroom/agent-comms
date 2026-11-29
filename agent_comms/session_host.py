@@ -384,16 +384,19 @@ class ProofReaders:
         if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
             self.outstanding[key[2]] = key
             self.started += 1
-            threading.Thread(target=self._read, args=(key, snapshot), daemon=True,
+            threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
                              name=f"proof-reader-{key[2]}").start()
         return None
 
-    def _read(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> None:
-        try:
-            res = shimchild.read_proof(snapshot)
-        except BaseException:
-            res = self.FAILED
-        self._done.put((key, res))
+    def _proof_reader(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> None:
+        # (a lifecycle thread, as every thread the host starts: it only enqueues, never waits for the log writer;
+        # `enqueue_only` marks the thread in a set and takes no host lock)
+        with hostlog.enqueue_only():
+            try:
+                res = shimchild.read_proof(snapshot)
+            except BaseException:
+                res = self.FAILED
+            self._done.put((key, res))
 
     def retain(self, keys: set, sweep: bool) -> None:
         """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""

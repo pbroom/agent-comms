@@ -22123,7 +22123,7 @@ first (or by putting the old code back through its row's mutant), with real shim
   `proof_deadlines`), under the runner lock, from memory only. The loop thread may be blocked in the classifier; this
   path is not that thread.
 - **At expiry:**
-  - the checkout becomes HELD (`restore_held`);
+  - the checkout becomes HELD (`restore_held`; since review round 1, `Groups.hold`, which installs nothing: see there);
   - an unsettled turn is failed ONCE with PROOF_EXPIRED: the pending handshake message is included, and a turn already
     settled is left alone;
   - the bookkeeping is complete, and the session is ended as in L3;
@@ -22228,3 +22228,148 @@ Sol's rulings for it are with the orchestrator. From this PR's side:
   - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, the known 3 tests/test_hosted_spawn.py failures;
   - `tests/test_[i-z]*.py`: 3249 passed, the known 5 `wait.sh` failures;
   - in all, 6454 passed, 10 skipped, the known 8 failed.
+
+### Review round 1 (Sol on 61f477f: R1 and R2 blockers, R3 should; the L4 question ruled)
+
+**The ruling on L4.** The exception is accepted: a release AUTHORIZED before the expiry, on a GENUINE proof that comes
+after it, clears the journal record and the fence exactly once, and leaves the session ended (no resettlement, no
+respawn). A launch unsettled at the expiry keeps rejecting its late result. The deadline still starts at the first
+APPLIED terminal status.
+
+#### R1: the expiry never recreates a reservation
+
+- **(a) `Groups.hold(token)`, a new operation.** Under the registry lock it PROMOTES an existing entry (every key it
+  has, and the HELD index) to HELD and answers True; with no entry it installs NOTHING and answers False. The entry
+  goes only through `release`, so "no entry" means the group was already released on proof. `restore_held`, which
+  installs, is no longer used by the expiry. `_expire_proof` calls `hold`.
+- **(b) A successful late release is applied.** `_expire_proof` sets `sup_expired`; it sets `sup_seen` to "lost" only
+  when the release was NOT authorized (an exit settled). An authorized expired launch therefore stays a proof target
+  (`held_for_good` is false for it). Its genuine result is released on the loop and applied by `finish_observation`
+  (`_released`: attachment cleared, pipes closed). `s.ended` is untouched, and an ended session never starts a process.
+  `apply_proofs` also lets a RELEASED or ALREADY_RELEASED result through for a launch held for good (defensive; no
+  current path makes one). `proof_deadlines` skips an expired launch, and `active()` does not count one.
+- **Both orders, pinned with real shims and a controllable read (`BlockedReads`):**
+  - *release first:* `test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detaches`. The watchdog
+    runs between the release and its application. At the expiry: ended, expired, no entry, not in the HELD index, the
+    checkout not blocked, still attached. Final state: ended with PROOF_EXPIRED, detached, its pipes closed, one
+    RELEASED, no entry, no record, the turn answered once (natively), no respawn.
+  - *expiry first:* `test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_respawns`. HELD by
+    promotion, then the genuine proof: one RELEASED, one `journal.remove`, no `_settle` after the expiry, ended, no
+    respawn.
+  - *unsettled at expiry:* `test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing` (its late
+    result is made "empty") and the end of R2's pin (1): still ended, HELD, the record kept, attached.
+
+#### R2: marker reads off the loop thread
+
+- **`ProofSnapshot` (shimchild).** A frozen value taken by the loop with `ShimChild.proof_snapshot()`, and only once the
+  handle has OBSERVED an int exit status: the marker's path, the secret, the boot and that status. It holds no handle.
+- **`read_proof(snapshot) -> ProofRead`.** The marker read (`read_marker`) and the release pair's rule, as a pure
+  function. Its result is "empty" with the authenticated record, or "lost".
+- **`ProofReaders` (session_host).**
+  - The loop requests a read (`take(key, snapshot)`) and a daemon thread named `proof-reader-<launch id>` runs
+    `read_proof`, putting `(key, result)` on a `queue.SimpleQueue`; a read that raises answers FAILED and is asked
+    again on a later pass.
+  - The loop collects results with `get_nowait`, so it never waits; `proof_targets` collects every pass, so a finished
+    reader frees its slot even if nobody wants its result.
+  - Results are keyed by (session id, incarnation, launch id), or (None, None, launch id) for the sweep. They are kept
+    until the key is no longer a target (`retain`), so taking one again is idempotent.
+  - At most ONE outstanding read per launch, and at most `PROOF_READERS_MAX` = 4 in all. The cap is small because
+    every reader blocks on the same local marker directory: a hung filesystem hangs them all alike, so more threads add
+    no progress, only threads stuck in the kernel; a few let slow reads overlap. A launch that finds no capacity is
+    asked again next pass, and its deadline (`sup_over_since`) keeps running.
+- **What a reader can reach:** the snapshot and the queue, nothing else. No handle, so no `_pump`, `_observe`,
+  `shim_poll`, `empty()` or pipe; no host lock (no launch `state_lock`, runner lock or registry lock); no registry, no
+  journal, no decision.
+- **The evidence, fed into the serialized release.** `shimlaunch.release(..., evidence=)` stays on the loop thread,
+  under the launch's lock, with `journal.remove` and its sync. When given evidence it reads NO marker:
+  - `REFUSED_EVIDENCE`: the handle's observed `refused()` (its status alone);
+  - a `ProofRead`: accepted only through `ShimChild.take_proof`;
+  - `NO_EVIDENCE`, or anything else: no proof (KEPT; the fence as before).
+  Without evidence, `release` behaves as it did before this PR (`empty()`), for its other callers.
+- **Why the evidence cannot be forged or go stale.** `take_proof` takes a result only if its snapshot is THIS handle's:
+  the same marker path, the same secret (`hmac.compare_digest`), the same boot, and the exit status THIS handle
+  observed, with the (status, outcome) pair in `PROOF_PAIRS`. The record itself was authenticated by `read_marker`
+  with that secret. The status is the node's own unreaped child's and is reaped once, so it cannot change; the
+  marker is written before the shim exits, so after its observed end it is final. A result for another launch,
+  secret or status, or a lost one, proves nothing: `test_rr1_r2_the_release_takes_only_its_own_handles_genuine_result`
+  (each of those KEPT, no marker read, then its own result RELEASED once and ALREADY_RELEASED after).
+- **`prove()` now:** a refusal goes to the release with `REFUSED_EVIDENCE`; an int status with no proof yet asks the
+  reader; a completed result is taken (`take_proof`) and is the observation's "empty" or "lost"; an unknown status
+  reads nothing. `observe()` (the loop's marker read) is removed. The sweep does the same (`_sweep_evidence`), and
+  skips a launch whose read is still outstanding.
+- **What the loop still owns:** event pumping, shim-status observation (`observe_quickly`, `shim_poll`), snapshots,
+  collecting results, `take_proof`, every release (journal removal and sync included), and all of 2b-3b's ordering:
+  fence, settle, then release; the first sub-phase before any blocking work; one target at a time.
+- **Limit (i) is retired for marker reads.** A stalled marker read blocks only its reader. A stalled JOURNAL SYNC in
+  the release still stalls the loop: limit (i) stays for it, and "move the release's journal removal and sync off the
+  loop" is in the list to land before the switch.
+- **Pins:**
+  - (1) `test_rr1_r2_1_a_hung_marker_read_never_keeps_the_hub_waiting`, through a real hub. While the read is
+    blocked, an ordinary sibling's turn is shown done, then the hub shows m1 failed with PROOF_EXPIRED and m2 failed
+    "session ended: …". One reader for the launch across every pass. After the read returns: ended, HELD, record kept.
+  - (2) `test_rr1_r2_2_exhausted_reader_capacity_never_stalls_the_loop_and_a_waiting_launch_still_expires` (cap 1
+    here). B waits, with no reader started for it; the loop settles and reports a sibling's turn; B expires on time.
+  - (3) `test_rr1_r2_3_a_reader_takes_no_host_lock_and_calls_no_stateful_handle_api`. The three locks and nine handle
+    methods are instrumented across a life ending in a release on a reader's proof, and no reader thread appears.
+    Statically, `read_proof` calls only `read_marker` and `ProofRead`, and the reader thread's body only
+    `hostlog.enqueue_only` (a lifecycle thread, as tests/test_hostlog.py requires of every host thread: it marks the
+    thread in a set and takes no lock), `shimchild.read_proof` and the queue's `put`.
+  - (4) The 2b-3b pins keep their meaning. What changed is where they block the read:
+    - pin 7 and both R2 pins block it on its READER thread and now assert the loop's pass RETURNS while it is blocked
+      (before, they asserted the loop thread was still inside the read). Pin 7 also asserts one read was started;
+    - R6 and the two L4 tests patch `shimchild.read_proof` (the classification is the reader's now) instead of
+      `session_host.observe`;
+    - pin 8 (nothing under the runner lock) and R5 are unchanged and pass.
+  - `test_rr1_bookkeeping_still_failing_when_the_proof_result_arrives_keeps_the_release_back` is new. A reader's
+    result comes a pass or more after the exit is applied, which healed R1's fault-once before any release. Here the
+    settlement fails until twice after the result is in, so no release happens before the bookkeeping is complete.
+
+#### The L4 lane bug (found by R2's pin (1))
+
+The watchdog put the expiry's events in `watched`, the lane that waits through a listing's reconciliation (ruling
+S5(c), meant for the hub-silent self-stop). With the hub reachable, the next pass reconciled first; the expired turn
+was no longer held, so the node reported a synthetic LOST ("the node restarted while this turn was in flight"), and
+the real PROOF_EXPIRED end came after it and was dropped. The events now go into `watched_steer`, the lane handed to
+the report queue BEFORE the reconciliation (ruling M, S2-06), so they take precedence over a synthetic LOST. Row:
+"C3-2b-4a r1 the expiry is reported ahead of a reconciliation".
+
+#### R3
+
+The second sub-phase closes each released handle in its own target's `finally`, off the lock, before the next target
+is proven. Before, all were closed after the loop, which a later target's step that blocked or raised never let it
+reach. Pin: `test_rr1_r3_a_released_handle_is_closed_before_the_next_targets_step`. A's release succeeds, and B's
+step raises; at that moment A's command pipe, event pipe and stdio are closed (`_closed` checks the command pipe,
+which nothing else closes once the shim is over).
+
+#### The handshake expiry (Sol's pin)
+
+`test_rr1_handshake_expiry_with_two_queued_messages`: a Codex session held in its handshake, m1 and m2 queued, its
+proof read hung. At the deadline, m1 is failed once with PROOF_EXPIRED (`_fail_start`), and m2 is answered once by the
+`ended` report (same reason), never failed as a handshake's. Nothing more on later passes.
+
+#### Rows
+
+- **New (13, prefix "C3-2b-4a r1"):** R1(a) twice (the expiry never installs; `hold` promotes only, key GF), R1(b);
+  R2 seven (the marker read by a reader, one per launch, the cap, the release reads no marker with evidence, the
+  release takes a result only through `take_proof`, a result with another secret, a result for another status); R3;
+  the expiry's lane; the handshake expiry's `_fail_start`. New keys: SLF (shimlaunch.py) and GF (node_groups.py), each
+  against the supervised facts and launch tests.
+- **Re-anchored:** "C3-2b-4a L4 an expired launch is HELD", "… the watchdog enforces the proof-pending deadline", "C3-2b-4a
+  L6 a release that raises still has its launch closed", "C3-2b-3b R3 no release once the proof no longer supports it",
+  "C3-2b-3b B the proof is read with the runner lock let go", "… a release only once its bookkeeping is done",
+  "C3-2b-3b R2 decision 1 each target's result is applied before the next target is proven", the two C3-2b-1
+  "release only on evidence" rows; and "C3-2b-3b R2 the first observation makes no marker read" has a new mutant (a
+  synchronous `empty()`), since `observe` is gone.
+- **Retired:** "C3-2b-3b R2 decision 1 a running shim's marker is never read". It is an equivalent mutant now: without
+  `prove`'s status gate, a running shim still has no snapshot (`proof_snapshot` needs an observed int status), so no
+  reader can be asked. Re-applied by hand, it survives for exactly that reason.
+- **Applied by hand:** every new and re-anchored row, and every row whose killing test was touched (L4, R6, R2, R3, B).
+  All were killed. "B a release only once its bookkeeping is done" first survived, because the late read hid it; the
+  bookkeeping pin above now kills it.
+- **The unrowed nets, decided again:**
+  - the L2 selection half: unchanged;
+  - `apply_proofs`' late-result drop: still unobservable, since an unsettled-expired launch is no target, so its
+    result never reaches the apply;
+  - the expiry's settlement guard: unchanged;
+  - two new nets with no row: `proof_deadlines`' `sup_expired` skip (doubled by `not s.ended`), and `active()`'s expiry
+    clause (no runner state in the tests isolates it: their report queue is never drained).

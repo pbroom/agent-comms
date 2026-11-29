@@ -2353,9 +2353,9 @@ def test_rr1_r2_3_a_reader_takes_no_host_lock_and_calls_no_stateful_handle_api(w
     called = {n.func.id if isinstance(n.func, ast.Name) else n.func.attr
               for n in ast.walk(fn) if isinstance(n, ast.Call)}
     assert called == {"read_marker", "ProofRead"}, called
-    body = ast.parse(textwrap.dedent(inspect.getsource(session_host.ProofReaders._read)))
+    body = ast.parse(textwrap.dedent(inspect.getsource(session_host.ProofReaders._proof_reader)))
     called = {ast.unparse(n.func) for n in ast.walk(body) if isinstance(n, ast.Call)}
-    assert called == {"shimchild.read_proof", "self._done.put"}, called
+    assert called == {"hostlog.enqueue_only", "shimchild.read_proof", "self._done.put"}, called
     snap = la.handle.proof_snapshot()
     assert set(vars(snap)) == {"marker", "key", "boot", "status"}, "the snapshot holds no handle"
 
