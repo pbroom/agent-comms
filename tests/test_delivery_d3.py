@@ -1,0 +1,325 @@
+"""Delivery D3: a parent's result delivery is isolated from the other parents (DESIGN_NOTES_DELIVERY.md, "Delivery D3").
+A real hub app on its real database in a fresh temporary directory; reports and listings posted as a node sends them."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent_comms import hosted, hosted_results
+from agent_comms.core import Board
+
+from conftest import PROJECT
+from test_delivery_d1 import ok, post  # noqa: F401
+from test_hosted_sessions import P2, session_env
+from test_hosted_tree import TREE, tree_config
+
+
+@pytest.fixture
+def env(tmp_path):
+    return session_env(tmp_path, dispatch=TREE, config=tree_config)
+
+
+def parent(env, project) -> str:
+    """A root session its node has opened and whose first turn is over: free for results."""
+    env.clock.advance(1.0)
+    sid = ok(env.human.post("/api/hosted-sessions", json={"project": project, "message": "first"}))["session"][
+        "session_id"]
+    ok(post(env, sid, events=[{"kind": "delivered", "message": 1}, {"kind": "turn_started", "message": 1},
+                              {"kind": "turn_ended", "message": 1, "ok": True, "text": "r", "answered": True}],
+            state="idle", pid=100, resume=False, access="workspace", ceiling="workspace", checkout=str(env.work)))
+    return sid
+
+
+def result(env, pid, text="done") -> str:
+    """A child of `pid` whose turn completed: one result waits for `pid`."""
+    env.clock.advance(1.0)
+    kid = ok(env.human.post(f"/api/hosted-sessions/{pid}/children", json={"message": "go"}))["session"]["session_id"]
+    ok(post(env, kid, events=[{"kind": "delivered", "message": 1}, {"kind": "turn_started", "message": 1},
+                              {"kind": "turn_ended", "message": 1, "ok": True, "text": text, "answered": True}],
+            state="idle", pid=200))
+    return kid
+
+
+def listing(env) -> dict:
+    env.clock.advance(1.0)
+    return ok(env.laptop.get("/api/nodes/sessions", params={"tree": 1}))
+
+
+def listed(out: dict, sid: str) -> list[dict]:
+    return next((s["messages"] for s in out["sessions"] if s["session_id"] == sid), [])
+
+
+def results(env, pid) -> list[dict]:
+    return hosted_results._results(env.board.conn, pid)
+
+
+def session(env, sid) -> dict:
+    return hosted._session(env.board.conn, sid)
+
+
+def message(env, sid, n):
+    return hosted._get(env.board.conn, hosted._msg_key(sid, n))
+
+
+def failures(env, pid):
+    return hosted_results._failures(env.board.conn, pid)
+
+
+def two_parents(env) -> tuple[str, str]:
+    """Two parents with one result each, in the order delivery looks at them (by id)."""
+    a, b = sorted([parent(env, PROJECT), parent(env, P2)])
+    result(env, a, "for a")
+    result(env, b, "for b")
+    return a, b
+
+
+def fail_reservation_of(monkeypatch, victim: str) -> None:
+    """The victim's turn fails AFTER its carrier message and session were written, at its first result row's
+    write (its reservation has started)."""
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key.startswith(f"{hosted_results.RESULT_PREFIX}{victim}.") and value.get("state") == "queued":
+            raise RuntimeError("disk on fire")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+
+
+def fail_eligibility_of(monkeypatch, victim: str) -> None:
+    real = hosted_results._free
+
+    def free(r, node, board=None):
+        if isinstance(r, dict) and r.get("session_id") == victim:
+            raise ValueError("corrupt record")
+        return real(r, node, board)
+    monkeypatch.setattr(hosted_results, "_free", free)
+
+
+def assert_delivered(env, pid, out, texts) -> None:
+    """`pid` got one carrier, shown in this listing, its results queued in it; its provider then confirms the turn
+    and they are delivered."""
+    [m] = [m for m in listed(out, pid) if m["kind"] == hosted_results.KIND]
+    assert all(t in m["text"] for t in texts)
+    assert [(x["state"], x["carrier"]) for x in results(env, pid)] == [("queued", m["n"])] * len(texts)
+    ok(post(env, pid, events=[{"kind": "delivered", "message": m["n"]}, {"kind": "turn_started", "message": m["n"]}],
+            state="running"))
+    assert [x["state"] for x in results(env, pid)] == ["delivered"] * len(texts)
+
+
+def assert_untouched(env, pid, before_session, texts) -> None:
+    """No partial reservation: the record as it was, no carrier message, its results still pending with no carrier
+    and no attempt."""
+    assert session(env, pid) == before_session
+    assert message(env, pid, int(before_session["next_n"])) is None
+    assert [(x["state"], x["carrier"], x["attempts"]) for x in results(env, pid)] == [("pending", None, [])] * len(texts)
+
+
+# ------------------------------------------------------------ one parent's failure never touches another's turn
+
+
+@pytest.mark.parametrize("victim", ["first", "second"])
+def test_a_reservation_that_fails_midway_leaves_no_trace_and_the_other_parent_is_delivered(env, monkeypatch, victim):
+    """Parent A's turn fails after its carrier and session writes have started (at its first result row), A looked at
+    before B, then after B. A: nothing of the attempt is left; its failure is counted. B: its turn is made in the same
+    listing, shown in it, and confirmed by its provider."""
+    first, second = two_parents(env)
+    text = {first: "for a", second: "for b"}        # (two_parents' texts, by the order delivery looks at them)
+    a, b = (first, second) if victim == "first" else (second, first)
+    before = session(env, a)
+    fail_reservation_of(monkeypatch, a)
+    out = listing(env)
+    assert_untouched(env, a, before, [text[a]])
+    assert listed(out, a) == []
+    assert failures(env, a)["count"] == 1 and failures(env, a)["kind"] == "RuntimeError"
+    assert failures(env, b) is None
+    assert_delivered(env, b, out, [text[b]])
+
+
+def test_a_parent_whose_eligibility_check_fails_never_keeps_another_due_parent_waiting(env, monkeypatch):
+    """A's eligibility check raises (in `due` and in `deliver`) while B is due: B's turn is made and shown in this very
+    listing; A's failure is recorded for A alone."""
+    a, b = two_parents(env)
+    before = session(env, a)
+    fail_eligibility_of(monkeypatch, a)
+    assert hosted_results.due(env.board, env.board.conn, "laptop")
+    out = listing(env)
+    assert_untouched(env, a, before, ["for a"])
+    assert failures(env, a)["count"] == 1 and failures(env, a)["kind"] == "ValueError"
+    assert_delivered(env, b, out, ["for b"])
+
+
+def test_a_parent_alone_whose_check_raises_is_still_recorded_and_backed_off(env, monkeypatch):
+    """Only A waits and its check raises: `due` says due (so the failure is recorded), then A backs off: `due` is
+    False until its next try (no hot polling)."""
+    a = parent(env, PROJECT)
+    result(env, a)
+    fail_eligibility_of(monkeypatch, a)
+    assert hosted_results.due(env.board, env.board.conn, "laptop")
+    listing(env)
+    assert failures(env, a)["count"] == 1
+    assert not hosted_results.due(env.board, env.board.conn, "laptop")
+
+
+def test_each_failing_parent_is_said_once_with_the_exception_type_and_never_its_text(env, monkeypatch, caplog):
+    """Two parents fail in one listing: each is said (the throttle is per parent, so one failing parent never
+    silences another), with the exception's type; never its text."""
+    a, b = two_parents(env)
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key.startswith(hosted_results.RESULT_PREFIX) and value.get("state") == "queued":
+            raise RuntimeError("secret words from a child")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    monkeypatch.setattr(hosted_results, "_complained", {})
+    with caplog.at_level("WARNING", logger="agent_comms.hosted_results"):
+        listing(env)
+    lines = [r.getMessage() for r in caplog.records if r.name == "agent_comms.hosted_results"]
+    assert sorted(x for x in lines if "could not deliver" in x) == sorted(
+        f"hosted sessions: could not deliver a child session's results (parent session {p}): RuntimeError"
+        for p in (a, b))
+    assert not any("secret words" in x for x in lines) and not any(r.exc_info for r in caplog.records)
+
+
+# ------------------------------------------------------------ the backoff: bounded, durable, and A's alone
+
+
+def test_the_backoff_doubles_to_its_cap_survives_a_restart_and_ends_in_results_kept_for_the_human(env, monkeypatch):
+    """A keeps failing. Each failure is counted on its outbox; the next try waits 5 s doubled per failure, at most
+    600 s; listings in between do not try A (the count does not move); a restart (a new Board on the same database)
+    keeps the count and the wait. At the tenth failure A's waiting results are kept `undelivered`, with the reason, and
+    shown to the human with the child's reply; nothing waits for A any more, so nothing is tried. Meanwhile B, made
+    during A's cooldown, is delivered at once."""
+    a = parent(env, PROJECT)
+    result(env, a, "for a")
+    fail_reservation_of(monkeypatch, a)
+    b = None
+    waits = []
+    for k in range(1, hosted_results.FAILURES_MAX):
+        listing(env)
+        f = failures(env, a)
+        assert f["count"] == k, k
+        waits.append(f["next_at"] - f["at"])
+        assert waits[-1] == min(hosted_results.RETRY_BASE_SECONDS * 2 ** (k - 1), hosted_results.RETRY_MAX_SECONDS)
+        listing(env)
+        assert failures(env, a)["count"] == k, "not tried again before its time"
+        assert "tries again in about" in hosted_results.waiting_because(env.board, env.board.conn, results(env, a)[0])
+        if k == 3:
+            env.board = Board(env.settings, clock=env.clock)      # the hub restarts
+            env.app = __import__("agent_comms.api", fromlist=["create_app"]).create_app(env.board)
+            from test_hosted_sessions import client
+            env.laptop, env.human = client(env, "laptop"), client(env, "human")
+            assert failures(env, a)["count"] == 3 and hosted_results._cooling(env.board.conn, a, env.clock.t)
+        if k == 4:
+            b = parent(env, P2)
+            result(env, b, "for b")
+            out = listing(env)
+            assert failures(env, b) is None
+            assert_delivered(env, b, out, ["for b"])
+            assert failures(env, a)["count"] == 4
+        env.clock.t = f["next_at"]
+    assert waits[-1] == hosted_results.RETRY_MAX_SECONDS and len(waits) == hosted_results.FAILURES_MAX - 1
+    listing(env)                                    # the tenth
+    [x] = results(env, a)
+    assert x["state"] == "undelivered" and x["text"] == "for a"
+    assert x["why"] == hosted_results.EXHAUSTED.format(count=hosted_results.FAILURES_MAX, kind="RuntimeError")
+    assert failures(env, a) is None and not hosted_results.due(env.board, env.board.conn, "laptop")
+    shown = ok(env.human.get(f"/api/hosted-sessions/{a}"))["results"]
+    assert shown[0]["state"] == "undelivered" and shown[0]["why"] == x["why"] and shown[0]["text"] == "for a"
+    assert sum(waits) < 3600, "about 37 minutes from the first failure to the last"
+
+
+def test_a_new_result_after_exhaustion_is_tried_again_and_success_clears_the_count(env, monkeypatch):
+    a = parent(env, PROJECT)
+    result(env, a, "one")
+    fail_reservation_of(monkeypatch, a)
+    listing(env)
+    assert failures(env, a)["count"] == 1
+    monkeypatch.undo()
+    env.clock.t = failures(env, a)["next_at"]
+    out = listing(env)
+    assert_delivered(env, a, out, ["one"])
+    assert failures(env, a) is None and "failures" not in hosted._get(env.board.conn, hosted_results.OUTBOX_PREFIX + a)
+
+
+# ------------------------------------------------------------ busy, closed, ambiguous
+
+
+def test_results_for_a_busy_parent_wait_without_cost_and_go_in_order_once_it_is_free(env):
+    """B is busy (a turn in flight) while two results are made for it: listings make no turn for it, count no
+    failure and no attempt. Once its turn ends, one turn carries both, oldest first."""
+    a, b = two_parents(env)
+    ok(env.human.post(f"/api/hosted-sessions/{b}/messages", json={"message": "busy"}))
+    listing(env)                                    # a's turn is made; b's human message is shown first
+    ok(post(env, b, events=[{"kind": "delivered", "message": 2}, {"kind": "turn_started", "message": 2}],
+            state="running"))
+    result(env, b, "second for b")
+    for _ in range(3):
+        listing(env)
+    assert [(x["state"], x["attempts"]) for x in results(env, b)] == [("pending", []), ("pending", [])]
+    assert failures(env, b) is None and session(env, b)["next_n"] == 3
+    ok(post(env, b, events=[{"kind": "turn_ended", "message": 2, "ok": True, "text": "x", "answered": True}],
+            state="idle"))
+    out = listing(env)
+    [m] = [m for m in listed(out, b) if m["kind"] == hosted_results.KIND]
+    assert m["text"].index("for b") < m["text"].index("second for b")
+    assert [x["carrier"] for x in results(env, b)] == [m["n"], m["n"]]
+
+
+def test_a_parent_that_closes_before_confirmation_keeps_its_results_and_the_other_parent_is_untouched(env):
+    a, b = two_parents(env)
+    out = listing(env)
+    [mb] = [m for m in listed(out, b) if m["kind"] == hosted_results.KIND]
+    ok(env.human.post(f"/api/hosted-sessions/{b}/close"))
+    ok(post(env, b, events=[{"kind": "ended", "detail": "closed"}]))
+    [x] = results(env, b)
+    assert x["state"] == "undelivered" and "before the start of the turn that carried it was confirmed" in x["why"]
+    assert x["text"] == "for b"
+    assert_delivered(env, a, out, ["for a"])
+    assert mb["n"] == 2
+
+
+def test_an_ambiguous_consumption_gives_exactly_one_marked_repeat_while_another_parent_fails(env, monkeypatch):
+    """B's turn settles without its provider's confirmation (no start, not answered): its result goes back ONCE and
+    is sent again marked as a possible repeat; that second turn unconfirmed too, it is kept undelivered and never
+    sent a third time. A fails throughout, and changes none of it."""
+    a, b = two_parents(env)
+    fail_reservation_of(monkeypatch, a)
+    out = listing(env)
+    [m1] = [m for m in listed(out, b) if m["kind"] == hosted_results.KIND]
+    assert "may repeat" not in m1["text"]
+    ok(post(env, b, events=[{"kind": "turn_ended", "message": m1["n"], "ok": False, "detail": "timed out after 1s",
+                             "delivered": False}], state="idle"))
+    assert [(x["state"], x["attempts"]) for x in results(env, b)] == [("pending", [m1["n"]])]
+    env.clock.advance(hosted_results.RETRY_MAX_SECONDS)      # (A's backoff over: it fails again)
+    out = listing(env)
+    [m2] = [m for m in listed(out, b) if m["kind"] == hosted_results.KIND]
+    assert m2["text"].count("This may repeat result") == 1 and f"sent earlier in message {m1['n']}" in m2["text"]
+    ok(post(env, b, events=[{"kind": "turn_ended", "message": m2["n"], "ok": False, "detail": "timed out after 1s",
+                             "delivered": False}], state="idle"))
+    [x] = results(env, b)
+    assert x["state"] == "undelivered" and x["attempts"] == [m1["n"], m2["n"]]
+    env.clock.advance(hosted_results.RETRY_MAX_SECONDS)
+    out = listing(env)
+    assert not [m for m in listed(out, b) if m["kind"] == hosted_results.KIND], "never a third time"
+    assert failures(env, a)["count"] == 3
+    assert [x["state"] for x in results(env, a)] == ["pending"]
+
+
+# ------------------------------------------------------------ healthy parents: main's
+
+
+def test_with_healthy_parents_every_listing_and_row_is_mains(tmp_path):
+    """tests/fixtures/results_healthy_main.json, recorded on main's delivery code: this checkout's listings and rows
+    are the same, byte for byte (D1's `report_id` feature name, D1's one named change to a listing, aside). No
+    outbox carries a `failures` record."""
+    import golden_results_healthy as g
+    ours = json.loads(json.dumps(g.record(tmp_path), sort_keys=True))
+    for out in ours["listings"]:
+        out["features"] = [f for f in out["features"] if f != "report_id"]
+    main = json.loads(g.FIXTURE.read_text())
+    assert ours["listings"] == main["listings"]
+    assert ours["rows"] == main["rows"]
+    assert not any("failures" in v["value"] for k, v in ours["rows"].items()
+                   if k.startswith(hosted_results.OUTBOX_PREFIX))

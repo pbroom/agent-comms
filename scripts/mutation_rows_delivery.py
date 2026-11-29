@@ -1,11 +1,12 @@
-"""Delivery D1's mutation rows (DESIGN_NOTES_DELIVERY.md, "Delivery D1: hub receipts"), in steering-mutation-check.py's
-style: (file key, name, the exact text, what replaces it), one row per decision. The script loads them in its main()
-(FILES, ONLY and ROWS are extended there). The D1 and D3 Part 0 rows run tests/test_delivery_d1.py and
-tests/test_delivery_d3_part0.py only."""
+"""Delivery's mutation rows (DESIGN_NOTES_DELIVERY.md: "Delivery D1: hub receipts", "Delivery D3"), in
+steering-mutation-check.py's style: (file key, name, the exact text, what replaces it), one row per decision. The
+script loads them in its main() (FILES, ONLY and ROWS are extended there). The D1 and D3 Part 0 rows (HD, AD) run
+tests/test_delivery_d1.py and tests/test_delivery_d3_part0.py only; D3's (RD) run tests/test_delivery_d3.py only."""
 
-FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py"}
+FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent_comms/hosted_results.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
-        "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"]}
+        "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
+        "RD": ["tests/test_delivery_d3.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -140,4 +141,43 @@ ROWS = [
     ('AD', 'D1 API the route passes the report id',
      'held=body.held, **extra)',
      'held=body.held)'),
+    # (Delivery D3) each parent's delivery isolated, its failures backed off for it alone, bounded, visible
+    ('RD', 'D3 a failed parent undoes its own writes',
+     '            c.execute("ROLLBACK TO hosted_results_parent")\n            c.execute("RELEASE hosted_results_parent")\n'
+     '            _complain("hosted sessions: could not deliver a child session\'s results", pid)',
+     '            c.execute("RELEASE hosted_results_parent")\n'
+     '            _complain("hosted sessions: could not deliver a child session\'s results", pid)'),
+    ('RD', 'D3 a failed parent never ends the pass for the parents after it',
+     '            _failed(c, pid, type(e).__name__, now)\n            continue',
+     '            _failed(c, pid, type(e).__name__, now)\n            return'),
+    ('RD', 'D3 a failure is recorded for its parent',
+     '            _failed(c, pid, type(e).__name__, now)\n',
+     '            pass\n'),
+    ('RD', 'D3 a backing-off parent is passed over',
+     '        if _cooling(c, pid, now):\n            continue\n',
+     ''),
+    ('RD', 'D3 due passes over a backing-off parent',
+     'if not _cooling(conn, pid, board.now()) and _free(',
+     'if _free('),
+    ('RD', 'D3 due counts a parent whose check raises as due',
+     '            return True         # `deliver` records it, for this parent only',
+     '            return False'),
+    ('RD', 'D3 the backoff doubles to a cap',
+     'wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)',
+     'wait = RETRY_BASE_SECONDS * 2 ** (count - 1)'),
+    ('RD', 'D3 the failures are bounded and the results kept for the human',
+     '        if count >= FAILURES_MAX:',
+     '        if False:'),
+    ('RD', 'D3 a made turn clears the count',
+     '            _recovered(c, pid, now)\n',
+     '            pass\n'),
+    ('RD', 'D3 a person sees why a backing-off parent\'s result waits',
+     '    f = _failures(conn, x["parent"])\n    if f is not None:',
+     '    f = None\n    if f is not None:'),
+    ('RD', 'D3 complaints are throttled per parent',
+     'key = what if parent is None else f"{what} [{parent}]"',
+     'key = what'),
+    ('RD', 'D3 a complaint carries the exception type, never its text',
+     'kind = type(sys.exc_info()[1]).__name__ if sys.exc_info()[1] is not None else "no exception"',
+     'kind = str(sys.exc_info()[1])'),
 ]
