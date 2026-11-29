@@ -215,7 +215,8 @@ allow_full_access = false
 # checkout contains, or is inside, the node's package root or package directory, or contains a package file the
 # supervisor runs or its interpreter (each followed through symlinks), or when the package directory, any of the four
 # package source files the supervisor runs (__init__.py, groupshim.py, node_groups.py, hostlog.py) or the interpreter
-# is group- or world-writable; and the supervisor refuses to start unless those four are source files, never bytecode.
+# is group- or world-writable, or when one of those four files has another hard link (as a hard-linked install or
+# copy of the runtime gives it); and the supervisor refuses to start unless those four are source files, never bytecode.
 # These checks sample the paths at launch, before the supervisor imports them: a deploy or a symlink changed in
 # between can invalidate them. They guard against accidents; they are not attestation.
 

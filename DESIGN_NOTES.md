@@ -22120,7 +22120,7 @@ from that same tree supervises it.
     as text (`work/lnk/..`, with `lnk` a symlink into the runtime, is the parent of `lnk`'s target, not `work`). A
     relative checkout is resolved against the node's working directory; every other path below is resolved the same
     way (`named` on the path as given);
-  - directories: `r`, `realpath(abspath(<package root>))`, and `p`, `realpath(<package root>/agent_comms)` (the package
+  - directories: `r`, `realpath(<package root>)`, and `p`, `realpath(<package root>/agent_comms)` (the package
     directory at its resolved target);
   - files: each package file the shim loads (from source only: review round 2, R3) at its resolved target,
     `realpath(<package root>/agent_comms/<f>)` for `__init__.py`, `groupshim.py`, `node_groups.py` and `hostlog.py`
@@ -22173,7 +22173,10 @@ from that same tree supervises it.
   (`/usr/bin/python3` has many links) and not directories. The orchestrator and the reviewer checked the installed
   runtime on this Mac: all four files have one link. The operator sees the session end with `could not start:
   WritableRuntime: ... linked-elsewhere (shim source)` (and the log line `WritableRuntime errno=1`); the remedy is to
-  reinstall the runtime, or to copy the file over itself (`cp` to a new name, then `mv` back) so it has one link. A
+  reinstall the runtime, or to copy the file over itself (`cp` to a new name, then `mv` back) so it has one link.
+  (Review round 6) This rule refuses every launch from an install whose package files are hard links: a
+  non-editable install from a uv cache in `hardlink` link mode, or a runtime copied with `cp -al` or
+  `rsync --link-dest`. The installer does neither today. A
   hard link made AFTER the launch-time sample is, like everything here, outside a sanity check.
 - **Probably refused, NOT verified here: a python.org framework interpreter** (review round 5, V4). As far as the
   reviewer knows, the python.org macOS installer makes `/Library/Frameworks/Python.framework` root:admin and
@@ -22280,7 +22283,7 @@ import order").
    uid-0 target through a venv symlink (whose own directory is 0775) passes, simulated through the injectable `stat`;
    the paths B2 asks about are exactly the six resolved targets (the four package files, the package directory, the
    interpreter), and the four package files' link counts are judged too (review round 5, nit a; V3).
-4. **Writable paths are refused.** `test_evidence_4_each_fixed_path_group_or_world_writable_is_refused[3 paths x
+4. **Writable paths are refused.** `test_evidence_4_each_fixed_path_group_or_world_writable_is_refused[6 paths x
    group|world]` (root-owned, through `stat`), and
    `test_evidence_4_through_the_launch_a_group_writable_shim_file_starts_nothing` (a real chmod on the test's own
    runtime). Also: `test_a_missing_or_wrong_kind_runtime_path_is_refused[4 cases]`.

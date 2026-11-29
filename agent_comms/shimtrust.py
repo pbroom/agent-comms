@@ -88,10 +88,12 @@ class UnresolvableRuntime(Untrusted):
 
 
 def resolved(path: str) -> str:
-    """The resolved real path, AS THE KERNEL RESOLVES IT (review round 5, V1): `os.path.realpath` alone, which follows
-    each symlink before applying the `..` after it, as `chdir` and `os.stat` do. Never `abspath` first: that collapses
-    `..` as text, before the symlink it follows. A relative path is resolved against this process's working
-    directory."""
+    """The resolved real path, AS THE KERNEL RESOLVES A VALID PATH (review round 5, V1): `os.path.realpath` alone, which
+    follows each symlink before applying the `..` after it, as `chdir` and `os.stat` do. Never `abspath` first: that
+    collapses `..` as text, before the symlink it follows. A relative path is resolved against this process's working
+    directory. (Review round 6) The equivalence is for paths that exist: non-strict `realpath` still answers for a
+    missing component or a symlink loop, which `chdir` rejects, so such a checkout never runs a CLI whatever this
+    answers."""
     return os.path.realpath(path)
 
 
