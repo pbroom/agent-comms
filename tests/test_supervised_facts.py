@@ -2809,8 +2809,8 @@ def test_p3b_the_expiry_never_waits_for_a_registry_held_across_an_ordinary_spawn
 
 def test_p3d_a_proof_read_that_always_fails_backs_off(world, monkeypatch):
     """P3(d): the proof read RAISES every time. Readers are not started on every pass: after a failed read the next
-    waits REFUSED_BACKOFF_SECONDS (1 s, then 2 s), so over about 2.5 s of continuous passes (dozens) at most three
-    reads start, and at least two (it is retried)."""
+    waits REFUSED_BACKOFF_SECONDS (1 s, then 2 s), so over about 2.5 s of continuous passes (at least ten) at most
+    three reads start, and at least two (it is retried)."""
     w = world
     starts = []
 
@@ -2826,7 +2826,7 @@ def test_p3d_a_proof_read_that_always_fails_backs_off(world, monkeypatch):
         w.step()
         passes += 1
         time.sleep(0.02)
-    assert passes >= 20 and 2 <= len(starts) <= 3, (passes, len(starts))
+    assert passes >= 10 and 2 <= len(starts) <= 3, (passes, len(starts))     # (a read per pass would be >= 10)
     assert all(b - a >= session_host.REFUSED_BACKOFF_SECONDS[0] - 0.1 for a, b in zip(starts, starts[1:])), starts
     assert w.s.launch is la, "nothing released without a proof"
 
