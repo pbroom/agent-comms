@@ -334,8 +334,8 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
     evidence yet, or the record could not be removed).
 
     Evidence, and only this: the handle's `empty()` (the authenticated release pair: the shim's own observed terminal
-    status and its authentic marker) or its observed `refused()` (the shim exited 2 or 7 before any fork: nothing was
-    ever started). On evidence, through `Groups.release` (its admission fence first): the durable record is removed
+    status and its authentic marker) or its observed `refused()` (the shim exited before any fork with a status in
+    `shimchild.REFUSED_EXITS`, 2, 7 or 8: nothing was ever started). On evidence, through `Groups.release` (its admission fence first): the durable record is removed
     FIRST (`journal.remove`, inside the proof: a removal that fails is no proof, and the caller asks again), THEN the
     in-memory reservation is lifted. `lost()`, an UNKNOWN shim status, or no evidence yet (the shim still running, a
     member of its group still alive): nothing is released, the registry entry is HELD (fenced, proof-only), and the

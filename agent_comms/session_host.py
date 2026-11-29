@@ -327,7 +327,7 @@ def observe_quickly(la: Any) -> Observation:
     handle's own `waitpid(pid, WNOHANG)` (`shim_poll`: it never waits for the shim), which also pumps the event pipe
     (a NON-BLOCKING pipe read, bounded per call, and drained to its EOF only once the shim has exited); and `refused()`,
     which is the same status read. NO marker read, no journal I/O: nothing that can stall on a filesystem. What it can
-    tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit 2 or 7); an
+    tell: the CLI's exit (its LEADER_EXIT event), an UNKNOWN status, a REFUSED launch (an observed exit in `REFUSED_EXITS`: 2, 7 or 8); an
     empty or lost proof needs the marker, and is a proof reader's (`ProofReaders`, C3-2b-4a review round 1, R2)."""
     h = la.handle
     status = h.shim_poll()
