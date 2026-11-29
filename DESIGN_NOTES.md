@@ -21471,24 +21471,26 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - a steering session's stops;
   - (Sol, review round 3) a proof classification that keeps failing leaves a launch attached and STOPPING with no
     deadline outcome: extend the R6 pin through deadline expiry and recovery, and make a persistent proof failure
-    visible as held work. (A handshake message is stranded in that state too; see "Review round 3".)
+    visible as held work. (A handshake message is stranded in that state too; see "Review round 3".) **Settled by
+    C3-2b-4a (L4):** see that section.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 to 3), each as its own small PR where it touches every
-  session:
-  - **supervised steering** (offer, write, cut, held end) is refused at the offer until C3-2b-4 builds its stops;
-    C3-2b-4 or 2b-5 must build and pin it, or keep the refusal (review round 3, R8; this replaces review round 1's
-    "a supervised steering pin", limit (iii));
-  - **the proof-pending state has NO BOUND** if classification keeps raising (review round 3, N7; the same item as
-    Sol's round-3 should under C3-2b-4): the launch stays attached and fenced; `_steps` skips the session, so its
-    in-flight turn gets no deadline outcome; `stop_turns` refuses it; `stop_all` neither fails its turn nor lists it
-    as unfinished;
+- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a), each as its own small PR where
+  it touches every session:
+  - **the trust-boundary PR** (still the owner's);
+  - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
+    supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
+    offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
+    3, R8; this replaced review round 1's "a supervised steering pin", limit (iii));
   - **the shared read path's unprocessed frames** (review round 2, R4), for ALL sessions: the shared read path drops
     the unprocessed frames of a batch when one frame's handling raises: retain unprocessed frames across a raise and
     make frame handling resumable;
   - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
     (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
-    waits behind that file I/O.
-- **Still the owner's:** the trust boundary.
+    waits behind that file I/O;
+  - **restore after restart** (C3-3): a node that restarts finds its supervised launches in the journal (restored
+    HELD) and must prove or hand them to a person; an ended LOST or expired session's launch is where C3-2b-4a leaves
+    it, on the session (`s.launch`).
+  - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
 
@@ -21922,10 +21924,14 @@ then found R7, judged valid.
     - `_hold_cut` refused before it knew whether a cut was due;
     - `_host_error` could publish a refused held end.
   - *The fix, in three edits:*
-    1. `steer_offer` installs no slot for a supervised session. It answers as for a CLI that cannot steer (the path
-       `claude_steer = false` takes): no slot, nothing written. The hub then settles the steer at N's end through
-       `hosted_steer.settle`, as `unconfirmed` if it was listed or `not_delivered` if it never was, an outcome the
-       sender is told. The steer is never silently dropped, and the hub needs nothing new.
+    1. `steer_offer` installs no slot for a supervised session: no slot, nothing written. The hub then settles the
+       steer at N's end through `hosted_steer.settle`, as `unconfirmed` if it was listed or `not_delivered` if it
+       never was, an outcome the sender is told. The steer is never silently dropped, and the hub needs nothing new.
+       *(Corrected by C3-2b-4a, L2: this round called it "the path `claude_steer = false` takes". It was not: that
+       path advertises no steer mode, so the hub refuses the steer UP FRONT, while a supervised session still
+       advertised `steer`, so the hub accepted a steer the node then declined and settled it `unconfirmed` though
+       nothing was written. Since L2 a supervised session advertises neither `steer` nor `held`, and this guard stays
+       only for a hub's stale view.)*
     2. `_steer_deadlines` catches `SupervisedRouteUnfinished` per session and raises it once, after every other
        session, as `kill_due` does.
     3. `_hold_cut` asks `_unfinished` only after `if why is None: return`.
@@ -22048,3 +22054,174 @@ then found R7, judged valid.
   - in all, 6429 passed, 10 skipped, the known 8 failed.
 - **Not run here:** the whole suite in one process. It takes longer than the 10-minute limit on a foreground
   command.
+
+## Ownership C3-2b-4a: terminal and stuck states are bounded, visible and answered (test-driven only)
+
+Still reachable only through the session host's test-only seam (`SessionHost(supervision=...)`); no config key selects
+it. Stops and shutdown of a RUNNING supervised CLI still refuse loudly (C3-2b-4b). Each item below was pinned failing
+first (or by putting the old code back through its row's mutant), with real shims.
+
+### L1: a handshake failure settles only its starting message
+
+- **The gap:** a supervised Codex session's handshake is refused (`start_failed`) and the CLI exits, or the shim is
+  lost, before a pass reads that frame. The settlement's final reads read it and fail m1 (`_fail_start`). But a
+  supervised `_stop` leaves no stopping mark, so the settlement's handshake branch then failed m2 as well (lost's
+  `_fail_start(LOST_DETAIL)`, or the exit's `_went_by_itself` "before it was ready").
+- **The fix:** `Session.sup_start_failed`, per launch (reset with `sup_seen`), is set where a supervised start fails.
+  `_settle` then takes neither handshake branch.
+- **The pin:** `test_l1_a_handshake_failure_settles_only_its_starting_message[exit|lost]`. The Codex stand-in gains
+  `refuse-thread-start`: it refuses `thread/start` and exits at once, its frame unread.
+  - On the exit branch m2 stays queued and is run by the respawn after the release.
+  - On the lost branch m2 is answered once, by the session's end (L3).
+
+### L2: no advertised steering for a supervised session
+
+- **The fix:** `SessionHost.modes` leaves out `steer` and `held` for an attached supervised session, and for any
+  session the seam selects (`supervision.selects(s)`). Before attachment a reserved or pending start has no process,
+  so it has no mode at all.
+  - The hub then refuses a steer UP FRONT (`REFUSED["cli"]`).
+  - `steer_offer` keeps its guard, for a hub's stale view.
+  - The sentence in "Review round 3" that called the old behaviour "the path `claude_steer = false` takes" is
+    corrected there.
+- **The pins:**
+  - `test_l2_a_supervised_session_advertises_no_steering_before_or_after_attachment` (before and after attachment;
+    the ordinary sibling's modes unchanged);
+  - `test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session` (through the hub's own steer handling);
+  - the R8 pin, for the stale-view offer still declined at the node.
+- **Not given a row of its own:** the selection half. Before attachment there is no process to advertise for, so it
+  cannot be told apart from the attached half in any test; it is a second net for a selected session.
+
+### L3: a LOST session is ended, its checkout still held
+
+- **The fix:** once a LOST is applied and its bookkeeping complete, `finish_observation` ends the session through
+  main's terminal path (`_end_held` → `_end`), with LOST_ENDED as the reason.
+  - Its turn is failed (the loss).
+  - What it had queued is reported undelivered with the `ended` event; the hub's `_end` fails every message it had
+    not settled, once, with "session ended: …".
+  - Further messages are refused, at the node (`send`) and at the hub, as for any ended session.
+- **The checkout stays HELD:** the registry entry and the journal record are untouched, and nothing respawns.
+- **What the hub and dashboard show:** the session as ended, with LOST_ENDED as its `error`, which says the checkout
+  is held for a person.
+- **Where the launch's handle lives:** `host.sessions[sid].launch` (and its view, `s.child`). An ended session with an
+  attached process is never forgotten (`forget` refuses it), so a later proof or restart path (C3-3) finds it there.
+- **N6 still holds:** `held_for_good` takes the ended session out of the proof targets, and `active()` does not count
+  it.
+- **The pin:** `test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held`, through the hub. The N6, R7
+  and L1 pins follow the ruled end.
+
+### L4: the proof-pending state is bounded
+
+- **The deadline:** it starts at the FIRST observation of a supervised launch's terminal shim status
+  (`sup_over_since`, set in `apply_observation`). Repeated classification exceptions never reset it.
+- **Its length:** `SessionHost.proof_deadline`, set by the runner to its `shutdown_bound`. That is the node's promise
+  to the hub of how long it may still be stopping a process after the hub last heard from it. A launch whose end
+  cannot be proved is treated as a process that cannot be proved gone, on the same budget.
+- **Enforced by an independent path:** the deadline watchdog's pass (`enforce_deadlines`, last step:
+  `proof_deadlines`), under the runner lock, from memory only. The loop thread may be blocked in the classifier; this
+  path is not that thread.
+- **At expiry:**
+  - the checkout becomes HELD (`restore_held`);
+  - an unsettled turn is failed ONCE with PROOF_EXPIRED: the pending handshake message is included, and a turn already
+    settled is left alone;
+  - the bookkeeping is complete, and the session is ended as in L3;
+  - no pipe, marker or file is read, so output written after the shim's end is not read.
+- **A late classifier result** (`apply_proofs` drops a result for a launch held for good, and an expired launch is no
+  proof target) changes nothing: no reopening, no release, HELD kept, no respawn.
+  - *What proof may legitimately do: nothing,* for a launch whose turn was unsettled at the expiry, since its release
+    was never authorized.
+  - *The one exception:* a release authorized before the expiry (an exit already settled) whose proof read was in
+    flight. If its proof is genuine (the group proved gone) it may still lift the entry and remove the record, the one
+    way HELD is undone. The session stays ended, and the launch phase closes that handle (L6).
+- **The pins:**
+  - `test_l4_a_classifier_that_raises_forever_is_bounded_by_the_watchdog`;
+  - `test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing`;
+  - in each: one failure, HELD, ended, a sibling's due KILL in under a second in the same watchdog pass, and no second
+    failure afterwards.
+- **No rows for two nets,** which no test can tell apart: the drop of a late result for a launch held for good (the
+  session is already ended and settled, so applying it changes nothing visible), and the settlement guard inside the
+  expiry (a settled turn has nothing left in flight).
+
+### L5: a refusing supervisor is retried with a bound
+
+- **The fix:** a refused start is counted per starting message (`Session.refused_starts`). The next start waits
+  REFUSED_BACKOFF_SECONDS, 1 s and then 2 s, asked by `_write` before it reserves.
+  - It is reserved only after the refusal's release, because the launch stays attached until then, so never beside
+    an unproved group.
+  - At REFUSED_STARTS_MAX (3) starts the message fails once with REFUSED_STARTS, and the next message follows the
+    session's normal policy.
+- **The constants:** no existing constant counts starts. The waits, 3 s in all, stay well inside HANDSHAKE_SECONDS
+  (60 s), the existing bound on a start becoming ready.
+- **The pin:** `test_l5_a_refusing_supervisor_is_retried_with_a_bound`:
+  - three starts, each after every earlier refusal's release, spaced by at least the backoffs;
+  - one failure;
+  - the session usable once the shim stops refusing.
+  - Without the bound, the same shim was started 80 times in 20 s.
+
+### L6: small items
+
+- **(a) Released launches are always closed:**
+  - the launch phase closes the handle of every result whose release answered RELEASED or ALREADY_RELEASED, whatever
+    `apply_proofs` did with it (`SessionHost.released_launches`);
+  - the sweep releases and closes one launch at a time;
+  - pinned by `test_l6_a_release_whose_bookkeeping_raises_still_closes_the_launchs_pipes`, where `_released`'s state
+    save fails (a descriptor count). The sweep's per-launch close is not separately pinned.
+- **(b) The `fds` fixture** opens its descriptors inside its `try`, and skips `high-fds` below a soft RLIMIT_NOFILE of
+  1200.
+
+### The terminal states
+
+| State | Who answers the queue | The checkout |
+| --- | --- | --- |
+| exit (the CLI's exit, its proof read) | the settlement settles the turn (`_went_by_itself`; a start that already failed takes no handshake branch: L1); a later message stays queued and the respawn after the release runs it | released on proof (`shimlaunch.release`) |
+| refused (exited before any fork) | the message goes back to the inbox and is retried at most REFUSED_STARTS_MAX starts with backoff, then failed once (L5) | released on that evidence |
+| lost (no proof can come) | the turn is failed once (LOST_DETAIL, or its handshake message: R7); the session is ENDED (L3) and the hub fails every unsettled message once | HELD (proof-only, never undone without proof); the launch stays on the ended session |
+| proof-pending expired | the watchdog fails the unsettled turn once (PROOF_EXPIRED) and ENDS the session (L4, as L3) | HELD, as for lost |
+
+### Ordinary sessions, with the seam unused
+
+- `modes`: the strip asks `_supervised(s)` and `self.supervision is not None`, both false.
+- `finish_observation` and `_end_held` (L3), `proof_deadlines` (L4, which returns at once when `supervision is None`)
+  and `_refused_start` (L5) run only for supervised launches. `refused_starts` is never set without them, so the new
+  check in `_write` is never true.
+- The `start_failed` flag (L1) is set only when `_supervised(s)`.
+- `released_launches` and the sweep (L6) act only on supervised proof results and parked launches.
+- The runner's `proof_deadline` assignment is memory only.
+- tests/test_shim_static.py keeps passing.
+
+### What C3-2b-4b must add
+
+Sol's rulings for it are with the orchestrator. From this PR's side:
+- stops by command (`request_term`/`request_kill`) at every site that still refuses, for a running supervised CLI,
+  including shutdown;
+- supervised steering's stops (or keeping the refusal);
+- and, for a proof-pending launch, what a person does with a HELD checkout (C3-3's restore and the trust-boundary PR).
+
+### Rows (HSF/NSF)
+
+- **New (15):**
+  - L1: "C3-2b-4a L1 a failed start's lost settlement takes no handshake branch", "… exit settlement takes no
+    handshake branch", "C3-2b-4a L1 a supervised start that failed is recorded";
+  - L2: "C3-2b-4a L2 a supervised session advertises no steering";
+  - L3: "C3-2b-4a L3 a settled LOST session is ended, its checkout held";
+  - L4: "C3-2b-4a L4 the watchdog enforces the proof-pending deadline", "… the deadline is the shutdown budget",
+    "… the deadline counts from the first observation, never reset", "… an expired launch is HELD", "… an expired
+    launch's unsettled turn is failed", "… an expired session is ended";
+  - L5: "C3-2b-4a L5 a refused start is counted", "… refused starts are bounded per starting message", "… the next
+    start after a refusal waits its backoff";
+  - L6: "C3-2b-4a L6 a release that raises still has its launch closed".
+- **Re-anchored:** "C3-2b-3b round 4 a launch the sweep released has its pipes closed", "C3-2b-3b R7 a handshake
+  message is failed once when the supervisor is lost".
+- **All applied by hand,** with literal text, exactly each key's files, `-q -p no:cacheprovider -x`. Also re-applied:
+  the R7 and N6 rows and L1's lost row, whose pins changed with L3. The rows test now checks this family's anchors.
+
+### Runs (without `AGENT_COMMS_MANAGED=1`)
+
+- **The new and changed tests:** 17 passed.
+- **In parallel,** 2401 passed: tests/test_supervised_facts.py, tests/test_supervised_launch.py,
+  `tests/test_shim_*.py`, `tests/test_groupshim*.py`, every steering file (`tests/test_*steering*.py`,
+  `tests/test_steering_*.py`), and the session, node and hostlog files.
+- **The whole suite, serially, in three single-process chunks:**
+  - `tests/test_[a-c]*.py`: 1984 passed;
+  - `tests/test_[d-h]*.py`: 1221 passed, 10 skipped, the known 3 tests/test_hosted_spawn.py failures;
+  - `tests/test_[i-z]*.py`: 3249 passed, the known 5 `wait.sh` failures;
+  - in all, 6454 passed, 10 skipped, the known 8 failed.

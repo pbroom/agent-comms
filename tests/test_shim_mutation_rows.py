@@ -62,6 +62,17 @@ def test_c3_2b3b_rows_exist():
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 
 
+def test_c3_2b4a_rows_exist():
+    """(C3-2b-4a) This PR's rows: L1 three, L2 one, L3 one, L4 six, L5 three, L6 one; each on a key that runs the
+    supervised facts tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4a ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)) == 15, names
+    for prefix, n in (("L1 ", 3), ("L2 ", 1), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1)):
+        assert len([x for x in names if x.startswith("C3-2b-4a " + prefix)]) == n, (prefix, names)
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+
+
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED, ids=[r[1] for r in MINE + NEXT + TOUCHED])
 def test_each_anchor_occurs_once_and_its_mutant_parses(row):
     key, name, old, new = row
