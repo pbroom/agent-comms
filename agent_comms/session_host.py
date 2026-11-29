@@ -1563,8 +1563,15 @@ class SessionHost:
         (Claude: what this process's `init` said). Nothing while it has no process, or one going down."""
         s = self._session(session_id)
         if s.child is None or s.stopping_since is not None or s.ended:
-            return ()
-        return providers.modes(s.provider)
+            return ()       # (also a supervised start reserved or pending: no process yet, so no mode at all)
+        modes = providers.modes(s.provider)
+        if self._supervised(s) or (self.supervision is not None and self.supervision.selects(s)):
+            # (C3-2b-4a, L2) a supervised session advertises neither `steer` nor `held`, whatever its CLI says, until
+            # C3-2b-4b builds a supervised steer's stops: decided from the attached view AND from the seam's own
+            # selection of this session, so a session the seam supervises never says it can steer; the hub then
+            # refuses a steer up front (`cli`). `steer_offer` keeps its own guard, for a hub's stale view
+            modes = tuple(m for m in modes if m not in ("steer", "held"))
+        return modes
 
     def state(self, session_id: str) -> str:
         return self._session(session_id).state

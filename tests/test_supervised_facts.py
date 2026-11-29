@@ -1393,7 +1393,7 @@ def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_or
         real_modes = providers.modes
         monkeypatch.setattr(providers, "modes",
                             lambda p: ("steer", "held") if p is w.sv.provider else real_modes(p))
-        assert "steer" in w.host.modes(SIB), "its CLI says it steers"
+        assert "steer" in providers.modes(w.sv.provider), "its CLI says it steers (a hub's stale view could offer)"
         S2 = "5e7e7e7e-0000-4000-8000-0000000000b2"
         assert w.host.steer_offer(SIB, "1", S2, "change of plan", authorized=True) is None
         assert w.sv.steer is None and S2 not in w.sv.steered, "no slot for a supervised session"
@@ -1402,6 +1402,64 @@ def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_or
         assert w.od.steer is not None and w.od.held is not None, "the ordinary sibling's steer as on main"
     finally:
         w.hold.write_text("")
+
+
+def test_l2_a_supervised_session_advertises_no_steering_before_or_after_attachment(sup, tmp_path, monkeypatch):
+    """L2: a supervised session advertises neither `steer` nor `held`, whatever its CLI says it can do (made to say
+    both here): before its process is attached (a reserved start: no process, no modes) and after (the view
+    attached). The ordinary sibling's modes are as on main."""
+    from agent_comms import providers
+    w = _steering_world(sup, tmp_path, monkeypatch)
+    try:
+        real = providers.modes
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p is w.sv.provider else real(p))
+        assert w.sv.supervised and not ({"steer", "held"} & set(w.host.modes(SIB))), w.host.modes(SIB)
+        assert "steer" in w.host.modes(SID), "the ordinary sibling's modes are main's"
+        later = "7c1e0d2b-3a4f-4b5c-8d6e-9f0a1b2c3d4e"
+        sup.supervision.select = lambda s: s.session_id in (SIB, later)
+        (tmp_path / "later").mkdir()
+        w.host.open(later, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(tmp_path / "later"))
+        p_later = w.host.sessions[later].provider
+        monkeypatch.setattr(providers, "modes",
+                            lambda p: ("steer", "held") if p in (w.sv.provider, p_later) else real(p))
+        w.host.send(later, "one", message_id="1")
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+        assert w.host.sessions[later].attempt is not None, "its start is reserved, not yet attached"
+        assert not ({"steer", "held"} & set(w.host.modes(later))), w.host.modes(later)
+    finally:
+        w.hold.write_text("")
+
+
+def test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session(rsup, monkeypatch, tmp_path):
+    """L2, at the hub: a supervised session (its CLI made to say it steers) reports modes without `steer` and
+    `held`, so the hub refuses a steer for its running turn UP FRONT (`cli`: the session's modes do not name it),
+    instead of accepting one the node then declines."""
+    from agent_comms import hosted, hosted_steer, providers
+    from test_hosted_sessions import start
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    real = providers.modes
+
+    def modes(p):
+        s = host.sessions.get(sid)
+        return ("steer", "held") if s is not None and p is s.provider else real(p)
+    monkeypatch.setattr(providers, "modes", modes)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
+        assert "steer" in providers.modes(host.sessions[sid].provider), "its CLI says it steers"
+        for _ in range(2):
+            runner.pass_once()
+        reported = hosted._session(senv.board.conn, sid).get("modes") or []
+        assert "steer" not in reported and "held" not in reported, reported
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change", "mode": "steer"})
+        assert hosted_steer.REFUSED["cli"] in r.text, r.text
+    finally:
+        hold.write_text("")
 
 
 def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
