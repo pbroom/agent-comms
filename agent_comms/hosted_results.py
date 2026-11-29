@@ -143,7 +143,10 @@ def _box(conn, parent_id: str) -> dict:
     box = box if isinstance(box, dict) else {}
     nxt = box.get("next") if type(box.get("next")) is int and box["next"] > 0 else 1
     dropped = box.get("dropped") if isinstance(box.get("dropped"), dict) else {"count": 0, "last_at": None}
-    return {"parent": parent_id, "next": nxt, "dropped": dropped}
+    out = {"parent": parent_id, "next": nxt, "dropped": dropped}
+    if isinstance(box.get("failures"), dict):
+        out["failures"] = box["failures"]       # (D3, review round 1, finding 1) the backoff is kept by every writer
+    return out
 
 
 def target(conn, child: dict) -> dict | None:
@@ -197,6 +200,11 @@ def _add(c, child: dict, fields: dict, now: float, kept: bool = False) -> dict |
     elif sum(1 for x in held if _holds_a_place(x)) >= MAX_WAITING:
         res |= _undelivered(f"{MAX_WAITING} results were already waiting for the parent session", now)
     box["next"] = k + 1
+    if isinstance(box.get("failures"), dict) and box["failures"].get("exhausted_at") is not None \
+            and res["state"] == "pending":
+        # (D3) delivery to this parent stopped after FAILURES_MAX failures; a new result is a new reason to try: the
+        # count starts again (a backoff still running is kept as it is, finding 1)
+        box.pop("failures")
     _put(c, _key(pid, k), res, HUB, now)
     _trim(c, box, held, now)
     _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
