@@ -106,8 +106,8 @@ NODE_REPORT_FEATURES = ("answered", "restart", "report_id", "held", "steer")  # 
                                                 # its own (step 3); `report_id`: a report's receipt (Delivery D1)
 # Delivery D1 (DESIGN_NOTES_DELIVERY.md): a report that carries a report id gets a receipt, committed with its effects.
 REPORT_PREFIX = "host.report."     # <session id>.<key of (node, report id)>: one report's receipt
-REPORT_RECEIPT_SECONDS = 7 * 86400  # how long a receipt is kept: well past the node's 24 hours of retries
-REPORT_RECEIPTS_MAX = 10_000       # receipts kept per session at most; the oldest goes first past it
+REPORT_RECEIPT_SECONDS = 2 * 86400  # how long a receipt is kept, and replayable: twice the node's 24 hours of retries
+REPORT_RECEIPTS_MAX = 20_000       # live receipts per session at most; a new id past it is refused, none is evicted
 HUMAN_WAIT_MAX = 30                # ... and one of the human's CLI
 WAIT_POLL_SECONDS = 0.25           # how often a waiting call re-reads the database
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -550,7 +550,8 @@ def _human(board: Board, p: Principal, what: str) -> None:
 
 def _prune(c, now: float) -> None:
     for r in _sessions(c):
-        if r.get("state") == "ended" and float(r.get("updated_at") or 0) < now - KEEP_ENDED_SECONDS:
+        if (r.get("state") == "ended" and float(r.get("updated_at") or 0) < now - KEEP_ENDED_SECONDS
+                and not _holds_live_receipt(c, r["session_id"], now)):     # (Delivery D1, R5) kept while replayable
             c.execute("DELETE FROM board_state WHERE key = ?", (SESSION_PREFIX + r["session_id"],))
             c.execute("DELETE FROM board_state WHERE key >= ? AND key < ?", _range(f"{MSG_PREFIX}{r['session_id']}."))
             from . import hosted_results       # what its children sent it, kept for the human until now
@@ -560,11 +561,10 @@ def _prune(c, now: float) -> None:
             from . import hosted_steer
             if hosted_steer.has_steers(r):
                 hosted_steer.prune_session(c, r["session_id"])    # its steers, with the session
-            # (Delivery D1, R5) its report receipts, with the session
-            c.execute("DELETE FROM board_state WHERE key >= ? AND key < ?", _range(f"{REPORT_PREFIX}{r['session_id']}."))
     from . import hosted_steer
     hosted_steer.prune_orphans(c)       # steer rows of sessions that are gone
-    # (R5) every receipt past its retention, whatever its session (one that never reports again, or is gone)
+    # (R5) every receipt past its retention, whatever its session (one that never reports again, or is gone: a
+    # session is pruned only once none of its receipts is live, so this takes all of a pruned session's)
     c.execute("DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?",
               (*_range(REPORT_PREFIX), now - REPORT_RECEIPT_SECONDS))
 
@@ -1598,17 +1598,37 @@ def _replayed(report_id: str, receipt: dict) -> dict:
             "receipt": {"outcome": receipt.get("outcome"), "committed_at": receipt.get("at")}}
 
 
-def _commit_receipt(c, node: str, session_id: str, report_id: str, digest: str, outcome: str, answer: dict,
-                    now: float) -> None:
-    """(R2, R5) The receipt, in the report's own write transaction, with its effects. The session's receipts are kept
-    REPORT_RECEIPT_SECONDS and at most REPORT_RECEIPTS_MAX: what is older goes here, and the oldest past the cap."""
+class ReceiptsFull(BoardError):
+    """(Delivery D1, R5; review round 1, finding 2) The session already holds REPORT_RECEIPTS_MAX live receipts: a
+    report with a NEW id is refused before anything of it is applied (429, its own code: a node takes any status but
+    400, 404 and 422 as "try again later"). No live receipt is ever evicted to make room."""
+    status, code = 429, "report_receipts_full"
+
+
+def _receipt_room(c, session_id: str, now: float) -> None:
+    """(R5) Before a new report with an id is applied: the session's receipts past REPORT_RECEIPT_SECONDS go, and if
+    REPORT_RECEIPTS_MAX live ones remain, the report is refused (ReceiptsFull; the transaction, this deletion
+    included, is rolled back)."""
     lo, hi = _range(f"{REPORT_PREFIX}{session_id}.")
     c.execute("DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?",
               (lo, hi, now - REPORT_RECEIPT_SECONDS))
     (count,) = c.execute("SELECT COUNT(*) FROM board_state WHERE key >= ? AND key < ?", (lo, hi)).fetchone()
     if count >= REPORT_RECEIPTS_MAX:
-        c.execute("""DELETE FROM board_state WHERE key IN (SELECT key FROM board_state WHERE key >= ? AND key < ?
-                     ORDER BY updated_at, key LIMIT ?)""", (lo, hi, count - REPORT_RECEIPTS_MAX + 1))
+        raise ReceiptsFull(f"session {session_id} holds {count} report receipts younger than "
+                           f"{REPORT_RECEIPT_SECONDS // 3600} hours: a report with a new id waits until some expire")
+
+
+def _holds_live_receipt(c, session_id: str, now: float) -> bool:
+    """(R5; review round 1, finding 2) The session has a receipt still inside its retention: its record is kept (and
+    with it the node check a replay needs) until that receipt expires."""
+    return c.execute("SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND updated_at >= ? LIMIT 1",
+                     (*_range(f"{REPORT_PREFIX}{session_id}."), now - REPORT_RECEIPT_SECONDS)).fetchone() is not None
+
+
+def _commit_receipt(c, node: str, session_id: str, report_id: str, digest: str, outcome: str, answer: dict,
+                    now: float) -> None:
+    """(R2) The receipt, in the report's own write transaction, with its effects (room was made by `_receipt_room`
+    in the same transaction, before anything was applied)."""
     _put(c, _report_key(node, session_id, report_id),
          {"node": node, "session_id": session_id, "report_id": report_id, "digest": digest, "outcome": outcome,
           "answer": answer, "at": now}, node, now)
@@ -1694,7 +1714,8 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                     raise ReportConflict(f"report {report_id} was already taken on session {r['session_id']} with a "
                                          "different payload: a changed report needs a new report id")
                 return _replayed(report_id, receipt)    # (R3) nothing applied, nothing written
-        removed = (any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
+            _receipt_room(c, r["session_id"], now)      # (R5) a new id: refused here when the session's quota is full
+        removed =(any(ev["kind"] == WORKTREE_REMOVED for ev in events) and r.get("isolation") == "worktree"
                    and r.get("worktree_removed_at") is None)
         if r["state"] == "ended" and held is not None:
             from .core import Conflict

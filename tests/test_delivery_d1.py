@@ -406,7 +406,7 @@ def test_a_checkpoint_carries_no_report_id(denv):
 
 
 def test_receipts_older_than_the_retention_go_at_the_sessions_next_report_and_a_repeat_after_is_taken_anew(denv):
-    """(R5) A receipt is kept REPORT_RECEIPT_SECONDS (seven days: the node retries for 24 hours). At the session's
+    """(R5) A receipt is kept REPORT_RECEIPT_SECONDS (48 hours: the node retries for 24 hours). At the session's
     next report with an id, older ones are deleted. A repeat after that is a new report to the hub: applied again as
     main would apply it (here a stale status: the record keeps the newer one)."""
     sid = opened(denv)
@@ -421,13 +421,26 @@ def test_receipts_older_than_the_retention_go_at_the_sessions_next_report_and_a_
     assert again["outcome"] == "stale", "after pruning the id is unknown: taken anew"
 
 
-def test_a_sessions_receipts_are_capped_and_the_oldest_go_first(denv, monkeypatch):
-    monkeypatch.setattr(hosted, "REPORT_RECEIPTS_MAX", 3)
+def test_a_full_quota_refuses_a_new_id_before_its_effects_and_every_accepted_id_stays_replayable(denv, monkeypatch):
+    """(Review round 1, finding 2) With the session's quota full of live receipts, a report with a new id is refused
+    (429 `report_receipts_full`) and nothing of it is applied; no receipt is evicted, so the approval report sent
+    again later (its id, its older seq) is still replayed and its denials are not written again. Once the oldest
+    receipts expire, a new id is taken."""
+    monkeypatch.setattr(hosted, "REPORT_RECEIPTS_MAX", 2)
     sid = opened(denv)
-    ids = [str(uuid.UUID(int=i + 1)) for i in range(5)]
-    for i, rid in enumerate(ids):
-        ok(post(denv, sid, events=[], state="idle", pid=100, seq=30 + i, report_id=rid))
-    assert set(receipts(denv)) == {hosted._report_key("laptop", sid, rid) for rid in ids[2:]}
+    ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
+    ok(post(denv, sid, **END_1, seq=13, report_id=RID2))
+    before = state_rows(denv)
+    third = str(uuid.UUID(int=3))
+    r = post(denv, sid, events=[{"kind": "approval_requested", "denials": ["Edit"]}], state="waiting", pid=100,
+             seq=14, report_id=third)
+    assert r.status_code == 429 and r.json()["error"] == "report_receipts_full", r.text
+    assert state_rows(denv) == before, "refused before anything of it was applied"
+    assert ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))["outcome"] == "replayed"
+    assert hosted._session(denv.board.conn, sid)["denials"] == [] and state_rows(denv) == before
+    denv.clock.advance(hosted.REPORT_RECEIPT_SECONDS + 10)
+    assert ok(post(denv, sid, events=[], state="idle", pid=100, seq=15, report_id=third))["outcome"] == "applied"
+    assert set(receipts(denv)) == {hosted._report_key("laptop", sid, third)}
 
 
 def test_starting_a_session_prunes_old_receipts_of_every_session_and_those_of_a_pruned_session(denv):
@@ -446,15 +459,28 @@ def test_starting_a_session_prunes_old_receipts_of_every_session_and_those_of_a_
     assert r.status_code == 404
 
 
-def test_a_pruned_session_takes_its_receipts_even_inside_the_retention(denv, monkeypatch):
-    monkeypatch.setattr(hosted, "REPORT_RECEIPT_SECONDS", 10 * hosted.KEEP_ENDED_SECONDS)
+def test_an_ended_session_due_for_pruning_is_kept_while_a_fresh_receipt_of_it_is_replayable(denv):
+    """(Review round 1, finding 2) A child ended long ago (its record due for pruning); shortly before the periodic
+    pass, its node reports into it with an id (stale: the record is not touched). The pass keeps the session and the
+    receipt, and the repeat is replayed. Once the receipt expires, the next pass prunes both."""
     root, kid = a_child(denv)
-    ok(post(denv, kid, events=[{"kind": "ended", "detail": "done"}], seq=23, report_id=RID2))
-    ok(post(denv, root, events=[], state="idle", pid=100, seq=11, report_id=RID))
+    ok(post(denv, kid, events=[{"kind": "ended", "detail": "done"}], seq=23))
     denv.clock.advance(hosted.KEEP_ENDED_SECONDS + 10)
+    late = dict(events=[{"kind": "worktree_removed"}], seq=24, report_id=RID)
+    record = rows(denv)[hosted.SESSION_PREFIX + kid]
+    assert ok(post(denv, kid, **late))["outcome"] == "stale"
+    assert rows(denv)[hosted.SESSION_PREFIX + kid] == record, "the record itself was not touched"
+    denv.clock.advance(60)
     with db.write_tx(denv.board.conn) as c:
         hosted._prune(c, denv.board.now())
-    assert set(receipts(denv)) == {hosted._report_key("laptop", root, RID)}
+    assert hosted._get(denv.board.conn, hosted.SESSION_PREFIX + kid) is not None
+    assert hosted._report_key("laptop", kid, RID) in receipts(denv)
+    before = state_rows(denv)
+    assert ok(post(denv, kid, **late))["outcome"] == "replayed" and state_rows(denv) == before
+    denv.clock.advance(hosted.REPORT_RECEIPT_SECONDS)
+    with db.write_tx(denv.board.conn) as c:
+        hosted._prune(c, denv.board.now())
+    assert hosted._get(denv.board.conn, hosted.SESSION_PREFIX + kid) is None and receipts(denv) == {}
 
 
 # ------------------------------------------------------------ the lost response and the crash, on a real server
