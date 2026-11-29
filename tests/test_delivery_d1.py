@@ -75,8 +75,8 @@ def rows(env, prefix="host.") -> dict:
 
 
 def state_rows(env) -> dict:
-    """Every hosted row but the node loop's contact time (`note_contact`: a fact about the node, below)."""
-    return {k: v for k, v in rows(env).items() if not k.startswith(hosted.LOOP_PREFIX)}
+    """Every hosted row, the node loop's contact time included (review round 1, finding 1)."""
+    return rows(env)
 
 
 def receipts(env) -> dict:
@@ -502,7 +502,7 @@ def test_a_committed_report_whose_answer_is_lost_is_replayed_after_a_hub_restart
         _until(lambda: _read_rows(denv.settings.db_path, hosted.REPORT_PREFIX))
     finally:
         server.stop()
-    committed = {k: v for k, v in _read_rows(denv.settings.db_path).items() if not k.startswith(hosted.LOOP_PREFIX)}
+    committed = _read_rows(denv.settings.db_path)      # every row, the node loop's contact included
     assert len([k for k in committed if k.startswith(hosted_results.RESULT_PREFIX)]) == 1
     assert hosted._session(denv.board.conn, kid)["state"] == "idle"
     restarted = Board(denv.settings, clock=denv.clock)
@@ -518,8 +518,7 @@ def test_a_committed_report_whose_answer_is_lost_is_replayed_after_a_hub_restart
         assert changed.status_code == 409 and changed.json()["error"] == "report_conflict"
     finally:
         server.stop()
-    after = {k: v for k, v in _read_rows(denv.settings.db_path).items() if not k.startswith(hosted.LOOP_PREFIX)}
-    assert after == committed
+    assert _read_rows(denv.settings.db_path) == committed
 
 
 def test_a_lost_answer_then_the_same_report_on_the_running_hub(denv):
@@ -532,27 +531,32 @@ def test_a_lost_answer_then_the_same_report_on_the_running_hub(denv):
     try:
         _raw_post(port, path, token, body)
         _until(lambda: _read_rows(denv.settings.db_path, hosted.REPORT_PREFIX))
-        before = {k: v for k, v in _read_rows(denv.settings.db_path).items() if not k.startswith(hosted.LOOP_PREFIX)}
+        before = _read_rows(denv.settings.db_path)
+        denv.clock.advance(60.0)            # past the contact interval: a replay still writes nothing
         again = httpx.post(f"http://127.0.0.1:{port}{path}", json=body, headers={"Authorization": "Bearer " + token})
         assert again.json()["outcome"] == "replayed", again.text
     finally:
         server.stop()
-    after = {k: v for k, v in _read_rows(denv.settings.db_path).items() if not k.startswith(hosted.LOOP_PREFIX)}
-    assert after == before
+    assert _read_rows(denv.settings.db_path) == before
 
 
-def test_a_replay_moves_only_the_node_loops_contact_time(denv):
-    """The one write a replayed call makes is main's for every successful call of the session loop (api.py's
-    `note_contact`, at most every LOOP_CONTACT_EVERY seconds): the node's own liveness, never the session's state.
-    Leaving it out would make the hub take a live loop for a silent one, and free a checkout early."""
+def test_a_replay_writes_no_row_at_all_not_even_the_node_loops_contact(denv):
+    """(Review round 1, finding 1; R3) Past the contact interval (LOOP_CONTACT_EVERY), a replayed call leaves every
+    stored row as it was: the node loop's contact time too (api.py calls `note_contact` for every other successful
+    report, as on main)."""
     sid = opened(denv)
     ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
     before = rows(denv)
+    assert hosted.LOOP_PREFIX + "laptop" in before
     denv.clock.advance(hosted.LOOP_CONTACT_EVERY + 1)
+    assert ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))["outcome"] == "replayed"
+    assert rows(denv) == before
+
+
+def test_a_newly_applied_report_with_an_id_still_records_the_contact(denv):
+    """Only a replay is left out: an accepted report with an id records the session loop's contact as main's does."""
+    sid = opened(denv)
     ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
-    after = rows(denv)
-    changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
-    assert changed == {hosted.LOOP_PREFIX + "laptop"}
-    assert {k for k in after[hosted.LOOP_PREFIX + "laptop"]["value"]
-            if after[hosted.LOOP_PREFIX + "laptop"]["value"][k] != before[hosted.LOOP_PREFIX + "laptop"]["value"].get(k)
-            } == {"contact"}
+    denv.clock.advance(hosted.LOOP_CONTACT_EVERY + 1)
+    ok(post(denv, sid, **END_1, seq=13, report_id=RID2))
+    assert rows(denv)[hosted.LOOP_PREFIX + "laptop"]["value"]["contact"] == denv.clock.t
