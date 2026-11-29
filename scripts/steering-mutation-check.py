@@ -28,7 +28,9 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          # (Ownership C3-2b-3b) the view, the proof phase and the three facts, run against their own tests
          "HSF": "agent_comms/session_host.py", "NSF": "agent_comms/node_sessions.py",
          # (Ownership C3-2b-3b, review round 3, N5) the handle's I/O-only pipe object, run against the view's tests
-         "SCV": "agent_comms/shimchild.py"}
+         "SCV": "agent_comms/shimchild.py",
+         # (The supervisor's trust boundary) the cheap checks, their one call, and the bootstrap's origin check
+         "TR": "agent_comms/shimtrust.py", "SLT": "agent_comms/shimlaunch.py", "SCT": "agent_comms/shimchild.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
     ('A', "F S's init: no origin", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and scalar is None'),
     ('A', "F S's init: no scalar", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and quiet'),
@@ -553,7 +555,28 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SL', 'C3-2b-2 P0.3 a running shim is KEPT with the registry untouched', '        if handle is not None and handle.shim_poll() is None:\n            # (C3-2b-2, Part 0.3)', '        if False:\n            # (C3-2b-2, Part 0.3)'),
     ('SL', 'C3-2b-2 P0.4 a command before GO never raises', '    except Exception:\n        return CLOSED                       # (C3-2b-2, Part 0.4', '    except ZeroDivisionError:\n        return CLOSED                       # (C3-2b-2, Part 0.4'),
     ('SJ', "C3-2b-2 P0.5 Finder's .DS_Store is ignored", '            if name == FINDER_FILE:', '            if False:'),
-    ('SJ', 'C3-2b-2 P0.5 only that exact name is ignored', '            if name == FINDER_FILE:', '            if name.startswith(".") or "DS_Store" in name:')]
+    ('SJ', 'C3-2b-2 P0.5 only that exact name is ignored', '            if name == FINDER_FILE:', '            if name.startswith(".") or "DS_Store" in name:'),
+    # (The supervisor's trust boundary, stated; cheap checks) B1, B2, the one call, and B5's pins and origin check
+    ('TR', 'TRUST B1 a checkout holding the package root is refused', '    if within(root, c, stat=stat):\n        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT', '    if False:\n        return HOLDS_PACKAGE_ROOT, PACKAGE_ROOT'),
+    ('TR', 'TRUST B1 a checkout inside the package root is refused', '    if within(c, root, stat=stat):\n        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT', '    if False:\n        return INSIDE_PACKAGE_ROOT, PACKAGE_ROOT'),
+    ('TR', 'TRUST B1 a checkout holding the interpreter (its name or its target) is refused', '        if within(path, c, stat=stat):\n            return HOLDS_INTERPRETER, what', '        if False:\n            return HOLDS_INTERPRETER, what'),
+    ('TR', 'TRUST B1 containment is by path components, never a string prefix', '    if i[:len(o)] == o:\n        return True', '    if inner.startswith(outer):\n        return True'),
+    ('TR', 'TRUST B1 containment by identity catches another spelling of the same directory', '        if st is not None and (st.st_dev, st.st_ino) == (ost.st_dev, ost.st_ino):\n            return True', '        if False:\n            return True'),
+    ('TR', 'TRUST B2 a group- or world-writable runtime path is refused', '        if stat_mod.S_IMODE(st.st_mode) & 0o022:\n            return WRITABLE, what', '        if False:\n            return WRITABLE, what'),
+    ('TR', 'TRUST B2 the owner is not judged (a root-owned interpreter passes)', '        if stat_mod.S_IMODE(st.st_mode) & 0o022:', '        if stat_mod.S_IMODE(st.st_mode) & 0o022 or st.st_uid != os.geteuid():'),
+    ('TR', 'TRUST B2 the interpreter is judged at its resolved target', '(INTERPRETER_TARGET, resolved(interpreter), stat_mod.S_ISREG)]', '(INTERPRETER_TARGET, os.path.abspath(interpreter), stat_mod.S_ISREG)]'),
+    ('TR', "TRUST B2 the fixed set holds the shim's source file", '    return [(SHIM_FILE, resolved(os.path.join(package_root, PACKAGE, SHIM_SOURCE)), stat_mod.S_ISREG),\n            (PACKAGE_DIR,', '    return [(PACKAGE_DIR,'),
+    ('TR', 'TRUST B2 the fixed set holds the package directory', '            (PACKAGE_DIR, resolved(os.path.join(package_root, PACKAGE)), stat_mod.S_ISDIR),\n', ''),
+    ('TR', 'TRUST B2 a missing runtime path is refused', '        except OSError:\n            return UNRESOLVABLE, what', '        except OSError:\n            continue'),
+    ('TR', 'TRUST B2 a runtime path of the wrong kind is refused', '        if not kind(st.st_mode):', '        if False:'),
+    ('SLT', 'TRUST the launch runs the checks first', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    pass\n'),
+    ('SLT', 'TRUST the launch checks the interpreter the shim will run', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, sys.executable)\n'),
+    ('SCT', 'TRUST B5 the bootstrap refuses a module of another origin before it runs', '"if not ok:\\n"', '"if False:\\n"'),
+    ('SCT', "TRUST B5 the shim module's own origin is compared, not only the package's", " and origin_is('agent_comms.groupshim', 'groupshim.py')", ''),
+    ('SCT', 'TRUST B5 an origin refusal is a refusal (nothing was started)', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET, EXIT_ORIGIN})', 'REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET})'),
+    ('SCT', 'TRUST B5 the package root is appended after the standard library (the real command)', 'sys.path.append(sys.argv.pop(1))', 'sys.path.insert(0, sys.argv.pop(1))'),
+    ('SCT', 'TRUST B5 the shim runs without site (the real command)', '"-I", "-S", "-c", _BOOT', '"-I", "-c", _BOOT'),
+    ('SCT', 'TRUST B5 the shim runs isolated (the real command)', '"-I", "-S", "-c", _BOOT', '"-S", "-c", _BOOT')]
 # (Ownership C3-1) The shim's rows run only its own tests: nothing else imports groupshim or shimchild yet.
 ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         # (Ownership C3-2b-1) the journal, the restore and the helpers have their own tests; the handle's host locks
@@ -565,7 +588,9 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         "SLV": ["tests/test_supervised_launch.py"],
         "HSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "NSF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
-        "SCV": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]}
+        "SCV": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
+        # (The supervisor's trust boundary) every row is pinned by the one test file
+        "TR": ["tests/test_shim_trust.py"], "SLT": ["tests/test_shim_trust.py"], "SCT": ["tests/test_shim_trust.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",
          "tests/test_ownership_c1.py", "tests/test_hostlog.py", "tests/test_shutdown_latch.py"]
 REST = ["tests/test_claude_correlation.py", "tests/test_codex_steering.py", "tests/test_steering_off_tripwire.py", "tests/test_session_restart.py",
