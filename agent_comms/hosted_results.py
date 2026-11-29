@@ -63,6 +63,7 @@ import json
 import logging
 import re
 import secrets
+import sys
 import time
 from typing import Any
 
@@ -462,18 +463,47 @@ def waiting(board: Board, conn, session_id: str) -> bool:
                         hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is not None
 
 
+# (Delivery D3) A parent whose delivery FAILS (an exception while its eligibility is checked or its turn is made) is
+# backed off on its own: its failures are counted on its outbox (`failures`: count, last exception TYPE, when, next
+# try), every other parent goes on. A parent that is merely busy (`_free` says no) is never counted.
+RETRY_BASE_SECONDS = 5.0            # the wait after a parent's first failure, doubled after each next one ...
+RETRY_MAX_SECONDS = 600.0           # ... up to this
+FAILURES_MAX = 10                   # failures in a row, then its waiting results are kept, undelivered, for the human
+EXHAUSTED = ("the hub failed to make the turn that would carry it {count} times in a row (last: {kind}); it is not "
+             "tried again and is kept here for you")
+
+
+def _failures(conn, pid: str) -> dict | None:
+    f = (_get(conn, OUTBOX_PREFIX + pid) or {}).get("failures")
+    return f if isinstance(f, dict) and type(f.get("count")) is int and f["count"] > 0 else None
+
+
+def _cooling(conn, pid: str, now: float) -> bool:
+    """(D3) The parent's last delivery failed and its next try is not due yet: it is passed over, never polled hot."""
+    f = _failures(conn, pid)
+    return f is not None and isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]
+
+
 def due(board: Board, conn, node: str) -> bool:
     """Read only: a parent on this node has results to take as a turn now. (One whose next message is a wake it was
     never shown takes the listing's write transaction anyway, for the wake's re-check, and `deliver` runs there.)
-    Never raises."""
+    Never raises. (D3) Each parent is looked at on its own: one whose check raises counts as due (so `deliver` runs
+    and records its failure, with its backoff), and never stops another parent from being found; one backing off is
+    passed over."""
     if not enabled(board):
         return False
     try:
-        for pid in _pending_parents(conn):
-            if _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board):     # (a busy checkout: not now)
-                return True
+        pids = _pending_parents(conn)       # (shared: the one read of what waits)
     except Exception:
         _complain("hosted sessions: could not look for a child session's results")
+        return False
+    for pid in pids:
+        try:
+            if not _cooling(conn, pid, board.now()) and _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board):
+                return True     # (a busy checkout: not now)
+        except Exception:
+            _complain("hosted sessions: could not look for a child session's results", pid)
+            return True         # `deliver` records it, for this parent only
     return False
 
 
@@ -481,21 +511,78 @@ def deliver(board: Board, c, node: str, now: float) -> None:
     """Inside the write transaction that is about to show this node its sessions (hosted_wake.listing, after its
     wakes were checked again): every free parent there with waiting results gets them as its next message, so the
     message is shown in the transaction that made it. Decided on what is stored now: child sessions on, nothing of
-    the human's queued, no wake ahead, no dispatched run in the parent's checkout. A failure here undoes only its
-    own writes and never fails the node's fetch."""
+    the human's queued, no wake ahead, no dispatched run in the parent's checkout. Never raises, and never fails the
+    node's fetch. (D3) Each parent in a savepoint of its own: a failure while ITS eligibility is checked or ITS turn
+    is made undoes only its writes (no partial reservation) and is recorded for it alone (`_failed`); every other
+    parent's turn stands. The isolation covers parent-local failures only: the enumeration, the wake re-check, task
+    reservation, the listing's construction and its commit are shared (DESIGN_NOTES_DELIVERY.md, "Delivery D3")."""
     if not enabled(board):
         return
-    c.execute("SAVEPOINT hosted_results")
     try:
-        for pid in _pending_parents(c):
-            r = _get(c, hosted.SESSION_PREFIX + pid)
-            if _free(r, node, board):
-                _deliver(c, r, now)
-        c.execute("RELEASE hosted_results")
+        pids = _pending_parents(c)          # (shared: a failure here makes no turn for anyone, and writes nothing)
     except Exception:
-        c.execute("ROLLBACK TO hosted_results")
-        c.execute("RELEASE hosted_results")
         _complain("hosted sessions: could not deliver a child session's results")
+        return
+    for pid in pids:
+        if _cooling(c, pid, now):
+            continue
+        c.execute("SAVEPOINT hosted_results_parent")
+        try:
+            r = _get(c, hosted.SESSION_PREFIX + pid)
+            made = _deliver(c, r, now) if _free(r, node, board) else None
+            c.execute("RELEASE hosted_results_parent")
+        except Exception as e:
+            c.execute("ROLLBACK TO hosted_results_parent")
+            c.execute("RELEASE hosted_results_parent")
+            _complain("hosted sessions: could not deliver a child session's results", pid)
+            _failed(c, pid, type(e).__name__, now)
+            continue
+        if made is not None and _failures(c, pid) is not None:
+            _recovered(c, pid, now)
+
+
+def _failed(c, pid: str, kind: str, now: float) -> None:
+    """(D3) One more failure of this parent's delivery, on its outbox, in a savepoint of its own (never raises): the
+    next try waits RETRY_BASE_SECONDS doubled per failure, at most RETRY_MAX_SECONDS. After FAILURES_MAX in a row its
+    waiting results are kept `undelivered` with the reason (shown to the human with the child's reply), and the
+    count starts again for any later result. `kind` is the exception's type only: never its text."""
+    c.execute("SAVEPOINT hosted_results_failed")
+    try:
+        box = _get(c, OUTBOX_PREFIX + pid)
+        box = box if isinstance(box, dict) else _box(c, pid)
+        count = int((_failures(c, pid) or {}).get("count") or 0) + 1
+        if count >= FAILURES_MAX:
+            why = EXHAUSTED.format(count=count, kind=kind)
+            for x in _results(c, pid):
+                if x.get("state") == "pending":
+                    x |= _undelivered(why, now)
+                    _put(c, _key(pid, x["n"]), x, HUB, now)
+            box["failures"] = {"count": 0, "kind": kind, "at": now, "next_at": None, "exhausted_at": now}
+        else:
+            wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)
+            box["failures"] = {"count": count, "kind": kind, "at": now, "next_at": now + wait}
+        _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
+        c.execute("RELEASE hosted_results_failed")
+    except Exception:
+        c.execute("ROLLBACK TO hosted_results_failed")
+        c.execute("RELEASE hosted_results_failed")
+        _complain("hosted sessions: could not record a failed delivery of a child session's results", pid)
+
+
+def _recovered(c, pid: str, now: float) -> None:
+    """(D3) The parent's turn was made after earlier failures: its count starts again. Never raises (the turn stands
+    either way)."""
+    c.execute("SAVEPOINT hosted_results_recovered")
+    try:
+        box = _get(c, OUTBOX_PREFIX + pid)
+        if isinstance(box, dict):
+            box.pop("failures", None)
+            _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
+        c.execute("RELEASE hosted_results_recovered")
+    except Exception:
+        c.execute("ROLLBACK TO hosted_results_recovered")
+        c.execute("RELEASE hosted_results_recovered")
+        _complain("hosted sessions: could not clear a parent's failed deliveries", pid)
 
 
 def _deliver(c, r: dict, now: float) -> dict | None:
@@ -528,11 +615,15 @@ def _deliver(c, r: dict, now: float) -> dict | None:
 _complained: dict[str, float] = {}
 
 
-def _complain(what: str) -> None:
+def _complain(what: str, parent: str | None = None) -> None:
+    """Said at most once a minute (D3: per parent, so a failing parent never silences another's complaint), with the
+    exception's TYPE only: never its text, which may carry what an agent wrote."""
     now = time.monotonic()
-    if now - _complained.get(what, float("-inf")) >= 60:
-        _complained[what] = now
-        log.exception(what)
+    key = what if parent is None else f"{what} [{parent}]"
+    if now - _complained.get(key, float("-inf")) >= 60:
+        _complained[key] = now
+        kind = type(sys.exc_info()[1]).__name__ if sys.exc_info()[1] is not None else "no exception"
+        log.warning("%s%s: %s", what, "" if parent is None else f" (parent session {parent})", kind)
 
 
 # ---------------------------------------------------------------- a caller waits for a result instead
@@ -659,6 +750,14 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
             "its parent session is not on record"
     if parent.get("state") == "ended" or parent.get("stop"):
         return "its parent session has ended or is being closed"
+    f = _failures(conn, x["parent"])
+    if f is not None:
+        # (D3) what a person sees while this parent's delivery keeps failing (every other parent goes on)
+        left = (f.get("next_at") - board.now()) if board is not None and isinstance(f.get("next_at"), (int, float)) \
+            else None
+        return (f"the hub failed to make the turn that carries it ({f['count']} time(s) in a row, last: "
+                f"{f.get('kind')}); it tries again" + (f" in about {max(0, round(left))} s" if left is not None else "")
+                + f", and after {FAILURES_MAX} failures in a row keeps it here, undelivered")
     if parent.get("in_flight") is not None or int(parent.get("queued") or 0):
         return "the parent has a turn running, or a message queued before it (a message of the human's goes first)"
     if busy is None:
