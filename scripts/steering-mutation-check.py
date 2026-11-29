@@ -574,6 +574,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-4b-1 rv7 a cancel settles nothing before its stop is fenced', '            if not self._sup_fence_first(s, now, reason=detail):\n                return self._take_outbox()      # (review 2, finding 1', '            if False:\n                return self._take_outbox()      # (review 2, finding 1'),
     ('HSF', "C3-2b-4b-1 rv7 a session's end is decided only once its stop is fenced", '        if not self._sup_fence_first(s, now, end=detail):\n            return      # (C3-2b-4b-1, review 2, finding 1', '        if False:\n            return      # (C3-2b-4b-1, review 2, finding 1'),
     ('HSF', 'C3-2b-4b-1 rv7 a kept end is made once the kept stop commits', '                    self._end(s, end, now, self._outbox)    # (review 2, finding 1: the kept end, now fenced)', '                    pass'),
+    # (C3-2b-4b-1, the PR's review bot)
+    ('HSF', 'C3-2b-4b-1 rv11 a kept end is made when the launch is refused', '            if s.sup_end_wanted is not None and not s.ended:\n                # (C3-2b-4b-1, PR review)', '            if False:\n                # (C3-2b-4b-1, PR review)'),
     # (C3-2b-4b-1, review 3)
     ('HSF', 'C3-2b-4b-1 rv9 a pending stop stages no new turn', '        if s.sup_stop_wanted:\n            # (C3-2b-4b-1, review 3, finding 1)', '        if False:\n            # (C3-2b-4b-1, review 3, finding 1)'),
     ('HSF', "C3-2b-4b-1 rv10 the handshake limit's failure answers the start", '            if self._supervised(s):\n                s.sup_start_failed = True   # (review 3, finding 2', '            if False:\n                s.sup_start_failed = True   # (review 3, finding 2'),

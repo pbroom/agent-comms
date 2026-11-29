@@ -4089,6 +4089,12 @@ class SessionHost:
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
+            if s.sup_end_wanted is not None and not s.ended:
+                # (C3-2b-4b-1, PR review) a session END kept while its stop met a busy registry, the refusal come
+                # first: made now (its CLI never started, so its stop is a no-op), answering every message once; nothing
+                # is put back to run (`_end` empties the inbox, so `_refused_start` below finds no message to retry)
+                end, s.sup_end_wanted = s.sup_end_wanted, None
+                self._end(s, end, now, out)
             self._refused_start(s, now, out)
         else:
             if not s.sup_read:

@@ -23121,3 +23121,28 @@ Each was missed in a parallel shard and again alone. Each is now caught, or reti
 - **"C3-2b-3 R2 the runner's pass completes before the refusal"** (NSV, the launch tests only): the same construction
   through the runner's pass and a real hub, `test_r2_the_runners_pass_completes_before_a_refusal`. Under the mutant,
   the ordinary session's delivery has not reached the hub when the pass raises (`'queued' == 'delivered'`).
+
+### The PR's review bot: a kept end and a refused launch
+
+- **The finding, confirmed.** A close kept by a busy registry (`sup_end_wanted`), then a launch its supervisor refuses,
+  applied before any retry of the kept stop (`_kill_if_due` retries only while no terminal shim status is applied):
+  the refused branch of `_settle` never made the kept end. The release's `_released` then cleared it, and L5 put the
+  turn back to run in another process after the close.
+- **The fix.** The refused branch makes the kept end (`_end`: its CLI never started, so its stop is a no-op). `_end`
+  empties the inbox, so nothing is retried.
+- **Pin:** `test_rv11_a_close_kept_by_a_busy_registry_then_a_refused_launch_ends_the_session_once`. The session ends
+  once with the close's reason, its messages are answered by that end, and no other process is started.
+- **Row:** "rv11 a kept end is made when the launch is refused", re-applied by hand and killed.
+- **The same shape, checked elsewhere:**
+  - `sup_end_wanted` is cleared at attach and in `_released`, and consumed by `_kill_if_due` (once the kept stop
+    commits) and by `_settle`. `_released` follows only an authorized settlement (an exit or a refusal: both now make
+    the end), and attach follows a release.
+  - The terminal branches: exit and lost make the kept end before either branch (a loss's LOST end is then skipped,
+    already ended); refused, now; the proof expiry ends the session once, with its own reason (which says the checkout
+    is held), so a kept end is answered by that end, never dropped.
+  - `sup_stop_reason` is consumed by the exit and lost settlement for its bound message. On a refusal it is not
+    applied by design: L5 puts back a turn that never reached a process. For a broken pipe that requeue is L5 itself;
+    a kept cancel is listed again by the hub, and `cancel()` drops the requeued message with its reason; at the proof
+    deadline an unsettled turn is failed once with PROOF_EXPIRED.
+  - `sup_stop_wanted` is cleared only when the stop commits, or with the launch; once the shim has ended there is
+    nothing left to stop.

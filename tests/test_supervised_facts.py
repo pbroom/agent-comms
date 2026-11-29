@@ -3728,6 +3728,62 @@ def test_r2_a_refusal_in_the_hosts_pass_serves_every_other_session_first(sup, tm
     monkeypatch.undo()
 
 
+def test_rv11_a_close_kept_by_a_busy_registry_then_a_refused_launch_ends_the_session_once(sup, tmp_path):
+    """(PR review bot) A supervised session whose supervisor will REFUSE its launch (the boot identity fails, as in
+    L5), held paused (SIGSTOP through its handle) so it has not refused yet; m1 its starting message, m2 queued. The
+    loop closes it while an ordinary spawn holds the registry: BUSY, nothing settled, the END kept. The supervisor is
+    let run and refuses (exit 2); the spawn returns; the refusal is applied by the proof phase BEFORE any retry of the
+    kept stop. The kept end is made by the refusal's settlement: the session ends ONCE, with the close's reason, its
+    messages answered by that end; nothing is put back to run, and no other process is started for it."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "fail-boot").write_text("")
+    w = World(sup, tmp_path, gate=str(gate))
+    sup.at["started"] = lambda la: la.handle._kill_shim(signal.SIGSTOP)     # (held: it has not refused yet)
+    spawning, release = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert release.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    la = None
+    try:
+        w.send("one")
+        w.send("two")
+        assert wait_for(lambda: (w.step(tick=True), w.s.launch is not None)[1]), "attached, its supervisor paused"
+        la = w.s.launch
+        spawner.start()
+        assert spawning.wait(WAIT)
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert not w.s.ended and w.s.sup_end_wanted == "closed" and w.s.stopping_since is None, "the end kept"
+        la.handle._kill_shim(signal.SIGCONT)
+        assert wait_for(lambda: la.handle._observe() is not None), "it refused (exit 2)"
+        release.set()
+        spawner.join(WAIT)
+        w.runner._launch_phase()            # (the refusal applied and settled, before any retry of the kept stop)
+        assert w.s.sup_seen in ("refused", None) or w.s.launch is None
+        assert wait_for(lambda: (w.runner._launch_phase(), w.s.launch is None)[1]), "the refused launch released"
+        for _ in range(4):
+            w.step()
+        with w.runner.lock:
+            w.runner._emit([])
+        ended = w.reported("ended")
+        assert w.s.ended and len(ended) == 1 and ended[0]["detail"] == "closed", ("ended once, the close's", ended)
+        assert not w.s.inbox and w.s.launch is None and w.s.attempt is None, "nothing put back to run"
+        assert len(sup.seen) == 1, ("no other process started for it", len(sup.seen))
+        assert all(not e["ok"] for e in w.reported("turn_ended")), w.reported("turn_ended")
+    finally:
+        release.set()
+        sup.at.clear()
+        (gate / "fail-boot").unlink()
+        if la is not None:
+            la.handle._kill_shim(signal.SIGCONT)
+
+
 def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
     """Review, finding 3: the watchdog's self-stop meets a registry held by an ordinary spawn: BUSY, nothing
     committed, stdin cut off. Hub contact then RETURNS (the self-stop is not asked again). The kept stop request is

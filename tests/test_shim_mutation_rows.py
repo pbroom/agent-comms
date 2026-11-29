@@ -104,7 +104,7 @@ def test_c3_2b4b1_rows_exist():
     names = [r[1] for r in rows]
     assert len(names) == len(set(names)), names
     for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
-                      ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2), ("rv", 11)):
+                      ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2), ("rv", 12)):
         assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
