@@ -23068,3 +23068,33 @@ session. `SupervisedView` and `ShimCommands` exist only for supervised launches.
     only by the LOST session's `ended`.
   - Row: "rv8 a deferred handshake failure is answered once".
 - Each pin fails on 8af1370's behaviour, as the hand-applied rows show (each row restores the old line).
+
+### Review 3 (Sol on afed6d7: two blockers, both confirmed and fixed)
+
+- **Finding 1: a pending stop could stage the next turn and fail it with the previous turn's reason.**
+  - A kept stop that met BUSY again let `_steps` go on into `_write`. Once the first turn's native result was read,
+    the next queued message was staged into `writing` (stdin cut), and the settlement failed it with the reason kept
+    for the first turn.
+  - Now, while a stop is kept (`sup_stop_wanted`), native output is still read, but no new turn is staged and nothing
+    is written: no interrupt, no turn.
+  - The kept reason is bound to its message (`sup_stop_for`, set by `_sup_keep_reason`: the turn in flight or being
+    written, else the starting message at the inbox's head), and the settlement applies it to that message only.
+  - Pin: `test_rv9_a_native_result_during_a_busy_stop_stages_no_new_turn_and_its_reason_fails_nothing_else`. m1
+    settles natively while its stop is kept; m2 is never staged meanwhile, is not failed after the stop commits, and
+    the next process runs it.
+  - Row: "rv9 a pending stop stages no new turn" (killed: m2 was staged).
+  - The binding has no row: with staging blocked no later message can be in flight or being written when the reason
+    is applied, so its mutant survives. It is kept as a second net.
+- **Finding 2: the handshake limit did not mark the start answered.**
+  - A loss before readiness then failed the next queued message too. The handshake limit now sets
+    `sup_start_failed`, as a refused handshake (L1) and the deferred broken pipe (review 2) do.
+  - Pin: `test_rv10_a_handshake_limit_then_a_loss_answers_the_next_message_only_by_the_end`.
+  - Row: "rv10 the handshake limit's failure answers the start" (killed: m2 failed by the handshake branch).
+- **Neighbouring routes checked:**
+  - For finding 2, every place a supervised launch's handshake message is failed: the refused handshake (flag set),
+    the deferred broken pipe (flag set), the unverified seal (`_end`: the inbox is cleared, nothing left), the L4
+    expiry (settles and ends), `_went_by_itself` (only inside the settlement itself), and the self-stop (never stops
+    a session in its handshake: not `busy`). Only the handshake limit lacked the flag.
+  - For finding 1: `_restart_pass`, `_write`'s staging, the steering pass (unreachable), the timers, spawning (none
+    while a process is attached).
+- **Re-anchored:** the S2 and S5 broken-pipe rows and the rv3 reason row; each re-applied by hand and killed.
