@@ -20,6 +20,8 @@ MINE = [r for r in check.ROWS if "C3-2b-1" in r[1]]
 NEXT = [r for r in check.ROWS if ("C3-2b-2" in r[1] or "C3-2b-3" in r[1] or "C3-2b-4" in r[1]) and r not in MINE]
 # Rows anchored on text in the files these PRs change: they must not have gone stale with them
 TOUCHED = [r for r in check.ROWS if r[0] in ("G", "N", "GS", "SC", "H", "NS", "D") and r not in MINE and r not in NEXT]
+# (The supervisor's trust boundary) its rows: the cheap checks (TR), their one call (SLT), the bootstrap (SCT)
+TRUST = [r for r in check.ROWS if r[1].startswith("TRUST ")]
 
 
 def test_this_prs_rows_exist():
@@ -62,6 +64,21 @@ def test_c3_2b3b_rows_exist():
         assert key in check.FILES and check.ONLY[key] == ["tests/test_supervised_launch.py"]
 
 
+def test_the_trust_boundary_rows_exist():
+    """(The supervisor's trust boundary) 19 on the checks (B1 eleven: review round 1, R1, replaced the first three
+    with nine; B2 eight: review round 3, R5, the eighth), 2 on their one call, 8 on the bootstrap and the launch
+    command (B5; review round 2, R3: no bytecode cache; review round 3, R5: two replace the shim-origin row; review
+    round 4, S2: the exact-loader clause); each file key runs exactly the one test file that pins them."""
+    names = [r[1] for r in TRUST]
+    # (review round 5, the independent review: V1 two, V2 one, V3 one)
+    assert len(names) == len(set(names)) == 34, names
+    assert sorted({r[0] for r in TRUST}) == ["SCT", "SLT", "TR"]
+    assert [len([r for r in TRUST if r[0] == k]) for k in ("TR", "SLT", "SCT")] == [22, 2, 10]
+    assert len([n for n in names if n.startswith("TRUST B1 R1 ")]) == 9, names
+    for key in ("TR", "SLT", "SCT"):
+        assert check.ONLY[key] == ["tests/test_shim_trust.py"] and (ROOT / check.ONLY[key][0]).exists()
+
+
 def test_c3_2b4a_rows_exist():
     """(C3-2b-4a) This PR's rows: L1 three, L2 one, L3 one, L4 six, L5 three, L6 one; each on a key that runs the
     supervised facts tests."""
@@ -79,7 +96,7 @@ def test_c3_2b4a_rows_exist():
         assert check.ONLY[key] == ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]
 
 
-@pytest.mark.parametrize("row", MINE + NEXT + TOUCHED, ids=[r[1] for r in MINE + NEXT + TOUCHED])
+@pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])
 def test_each_anchor_occurs_once_and_its_mutant_parses(row):
     key, name, old, new = row
     text = (ROOT / check.FILES[key]).read_text()
