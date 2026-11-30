@@ -242,6 +242,161 @@ def test_a_session_whose_report_is_refused_for_good_is_held_for_a_person_and_nev
     assert by[b].turns() == ["first", "b again"]
 
 
+# ------------------------------------------------------------ a rolled-back hub, a late end, a replay, a 404
+
+
+class Rolled(Wire):
+    """A hub rolled back to one that takes no report ids, while `rolled[0]`: its listing names no `report_id`, and a
+    report that carries one is refused whole (422, its model forbids the field). Then upgraded again."""
+
+    def __init__(self, hub):
+        super().__init__(hub, self._refuse)
+        self.rolled, self.refused = [True], [False]
+
+    def _refuse(self, m, path, body):
+        if self.rolled[0] and body and "report_id" in body:
+            self.refused[0] = True
+            return 422
+        return None
+
+    def request(self, method, path, **kw):
+        resp = super().request(method, path, **kw)
+        # (rolled back between a listing and a send: the listings after its first refusal name no report id)
+        if (method == "GET" and path == "/api/nodes/sessions" and self.rolled[0] and self.refused[0]
+                and resp.status_code == 200):
+            data = resp.json()
+            data["features"] = [f for f in data.get("features", []) if f != "report_id"]
+            return httpx.Response(200, json=data, request=httpx.Request(method, "http://hub" + path))
+        return resp
+
+
+def test_a_hub_rolled_back_to_one_without_report_ids_pauses_keyed_reports_and_nothing_goes_without_its_id(jenv):
+    """(W4) The hub is rolled back: its next listing names no `report_id`, and a keyed report is refused (422).
+    Nothing of the session is sent meanwhile, never stripped of its id (no legacy resend); the report waits, no try
+    spent. Upgraded again, the SAME bytes go and the turn is delivered once."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    runner = jenv.node.sessions
+    w = Rolled(runner.client)
+    runner.client = w
+    turn_ends(jenv, sid)
+    jtick(jenv, times=3)
+    assert msg(jenv, sid, 1)["state"] != "done"
+    keyed = [body for path, body, raw in w.posts if path.endswith(sid)]
+    assert keyed and all("report_id" in b for b in keyed), "never sent without its id"
+    assert not runner.delivery._takes_ids() and runner.delivery.send_once() == 0, "paused"
+    [row] = runner.delivery.view()["sessions"]
+    assert row["report"]["quarantined"] is None and row["report"]["tries"] == 0, "waiting, no try spent"
+    w.rolled[0] = False
+    jtick(jenv, times=2)
+    view = show(jenv, sid)
+    assert (msg(jenv, sid, 1)["state"], view["turns"], view["reply"]) == ("done", 1, "done it")
+    sent = [raw for path, body, raw in w.posts if path.endswith(sid) and body.get("events")]
+    assert len(set(sent)) == 1, "the same bytes every time"
+
+
+def test_an_end_that_arrives_after_the_hub_settled_the_turn_lost_is_ignored_and_no_second_result(jenv):
+    """(Sol's plan check, item 5) The node is silent long enough for the hub to settle the turn as node_lost; then
+    the turn's real end arrives through the journal. The hub takes the report and says it ignored that end (its
+    receipt), the journal keeps that disposition for a person, and the message keeps its one settlement."""
+    from agent_comms import nodes
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    jenv.clock.advance(nodes.NODE_LOST_SECONDS + 1)
+    assert msg(jenv, sid, 1)["detail"].startswith("node_lost")
+    turn_ends(jenv, sid, text="too late")
+    jtick(jenv, times=2)
+    m = msg(jenv, sid, 1)
+    assert m["state"] == "failed" and m["detail"].startswith("node_lost") and show(jenv, sid)["reply"] is None
+    [row] = jenv.node.sessions.delivery.view()["sessions"]
+    assert row["events"] == 0 and row["ignored"][-1]["items"][0]["why"] == "settled"
+
+
+def test_a_replay_renews_contact_and_gives_no_steer_authority(jenv):
+    """(W4; Sol's plan check, item 4) A replayed answer is no new acknowledgement: the node loop's contact is renewed
+    from the request's send time, and the session gets no report acknowledgement (no steer authority, no status)."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    wire(jenv, lambda m, path, body: "lose" if body and body.get("events") else None)
+    jtick(jenv)
+    node = restarted(jenv)
+    later(node, 120)
+    jtick(jenv, node)                       # (the listing, and the resend: replayed)
+    runner = node.sessions
+    assert sid not in runner.report_ack, "no acknowledgement from a replay"
+    assert runner.last_contact >= jenv.clock.t - 1
+    assert runner.delivery.view()["sessions"] == [] or all(r["events"] == 0 for r in runner.delivery.view()["sessions"])
+
+
+def test_a_session_the_hub_answers_404_is_forgotten_with_what_it_held_kept_for_a_person(jenv):
+    """(Part 0, F1, wired) The hub does not know the session (404): its report is quarantined, the session's work is
+    forgotten on that evidence alone, a diagnostic names what was dropped, and nothing of it is sent again."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    w = wire(jenv, lambda m, path, body: 404 if path.endswith(sid) else None)
+    turn_ends(jenv, sid)
+    jtick(jenv, times=2)
+    runner = jenv.node.sessions
+    [row] = runner.delivery.view()["sessions"]
+    assert row["events"] == 0 and row["ignored"][-1]["outcome"] == "forgotten"
+    assert not any(x == sid for x, _ in runner.pending)
+    n = len(w.posts)
+    jtick(jenv, times=2)
+    # (this hub still lists the session, so its reconciliation may report the turn LOST, as main would after
+    # dropping a 404'd report: new work. What was forgotten is never sent again.)
+    assert not any(body and any(e.get("text") == "done it" for e in body.get("events", []))
+                   for path, body, _ in w.posts[n:]), "the forgotten end is never sent again"
+
+
+# ------------------------------------------------------------ shutdown
+
+
+def test_shutdown_with_unsent_work_leaves_it_in_the_journal_and_the_next_start_sends_it_once(jenv):
+    """(W6) The hub cannot be reached when the node shuts down: the shutdown completes (its last pass is bounded),
+    what is durable stays in the journal in order, and the next node process sends it: one turn, its reply."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    wire(jenv, lambda m, path, body: "down")
+    jtick(jenv)
+    jenv.node.sessions.shutdown()
+    assert msg(jenv, sid, 1)["state"] != "done"
+    node = restarted(jenv)
+    later(node, 120)
+    jtick(jenv, node, times=2)
+    view = show(jenv, sid)
+    assert (msg(jenv, sid, 1)["state"], view["turns"], view["reply"]) == ("done", 1, "done it")
+
+
+def test_shutdown_completes_with_a_wedged_sender_and_a_wedged_sync(jenv, monkeypatch):
+    """(W6; Sol's plan check, item 4) The hub hangs every report and the disk's sync hangs: the shutdown still
+    completes within its bound (the stop never waits on journal I/O or a send); committed work survives for the
+    next start."""
+    import threading
+    import time
+    monkeypatch.setattr(report_delivery, "FINAL_SECONDS", 0.5)
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    tick(jenv)                              # (committed)
+    hang = threading.Event()
+    wire(jenv, lambda m, path, body: hang.wait(30) and None)
+    real = rj._fullsync
+    monkeypatch.setattr(rj, "_fullsync", lambda fd: (hang.wait(30), real(fd))[1])
+    t0 = time.monotonic()
+    try:
+        jenv.node.sessions.shutdown()
+        assert time.monotonic() - t0 < 5, "the shutdown did not wait on the wedged send or sync"
+    finally:
+        hang.set()
+    monkeypatch.setattr(rj, "_fullsync", real)
+    node = restarted(jenv)
+    later(node, 120)
+    jtick(jenv, node, times=2)
+    assert msg(jenv, sid, 1)["state"] == "done" and show(jenv, sid)["turns"] == 1
+
+
 # ------------------------------------------------------------ crashes at the commit and transport boundaries
 
 

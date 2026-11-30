@@ -407,6 +407,10 @@ class Delivery:
             if d.reason == "404" and self.journal.forget(sid, rj.UNKNOWN_SESSION):
                 with hostlog.BOUNDARY, r.lock:
                     r.pending = [(x, e) for x, e in r.pending if x != sid]
+                    if sid in r.status:
+                        # (as main's `_post_pending` on a 404: the status is not reported again for a session the
+                        # hub does not know; a later event of it is, and is forgotten again on the same answer)
+                        r.reported[sid] = r.status[sid]
 
     def _cleared(self, sid: str, n: int) -> None:
         """The `n` events the hub took leave the mirror: the journal's oldest of the session, so the mirror's oldest
