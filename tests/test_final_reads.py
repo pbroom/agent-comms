@@ -184,17 +184,29 @@ def test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real
 
 
 def test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main(tmp_path, monkeypatch):
-    """A's stderr read is stuck for a second, then completes (well within its bound): the loop waited for it with the
-    lock let go, and A's reap applies it in that same pass. A's turn fails once as main fails it ("the process exited
-    (code 3) before the turn ended"), its process is let go and its checkout admits again."""
+    """A's process has exited before a pass (not yet reaped); its stderr read is stuck for a second, then completes
+    (well within its bound, and well past the reap's 0.25 s budget under the lock): the pass's LOOK submitted it and
+    waited for it with the lock let go, and A's reap applies it in that SAME pass. A's turn fails once as main fails it
+    ("the process exited (code 3) before the turn ended"), its process is let go and its checkout admits again.
+    (Sol's request after approval: the row "the look submits the read of an ended process" was missed: the reap's own
+    budgeted wait settled it a pass later; this pass-exact form needs the look.)"""
     stuck = Stuck(A)
     monkeypatch.setattr(session_host, "open", stuck, raising=False)
     runner = real_runner(tmp_path)
     put(runner, A, "crash")
     timer = threading.Timer(1.0, stuck.release.set)
-    timer.start()
     try:
-        assert until(lambda: (runner.pass_once(), bool(ends(runner, A)))[1], 15)
+        runner.pass_once()          # (A's process started, its message written)
+        s = runner.host.sessions[A]
+        child = s.child
+        assert child is not None and until(lambda: child.poll() is not None, 10), "A's process exited"
+        assert not ends(runner, A) and s.child is child, "not reaped yet"
+        timer.start()
+        began = time.monotonic()
+        runner.pass_once()
+        took = time.monotonic() - began
+        assert ends(runner, A), "settled in that one pass"
+        assert took >= 0.8, f"the pass waited {took:.2f} s for the read: the look's wait, off the lock"
         assert stuck.entered.is_set(), "the read was stuck, then completed"
         [end] = ends(runner, A)
         assert (end["ok"], end["detail"]) == (False, "the process exited (code 3) before the turn ended")
