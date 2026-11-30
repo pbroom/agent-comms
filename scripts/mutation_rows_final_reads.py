@@ -96,14 +96,16 @@ ROWS = [
      '        if self.awaiting_text(s):\n            # (Final reads off the lock; Sol',
      '        if self.awaiting_text(s) and not shutdown:\n            # (Final reads off the lock; Sol'),
     ('FRH', 'PS2 the shutdown bulk KILL skips a session awaiting its text',
-     '                    if going(s) and self.numeric_signal_ok(s):',
-     '                    if going(s) and self.groups.may_signal(s.group_token):'),
+     '                        if self.awaiting_text(s):\n                            continue',
+     '                        if False:\n                            continue'),
     ('FRN', 'PS2 the node shutdown TERM skips a session awaiting its text',
-     '                if s.child is not None and self._numeric_ok(s):',
-     '                if s.child is not None and self.host.groups.may_signal(s.group_token):'),
+     '                    if self._awaiting_text(s):\n                        continue    # (final reads off the lock: nor '
+     'one whose reap awaits its text)\n                    try:',
+     '                    if False:\n                        continue\n                    try:'),
     ('FRN', 'PS2 the node shutdown KILL skips a session awaiting its text',
-     '                if self._going(s) and self._numeric_ok(s):',
-     '                if self._going(s) and self.host.groups.may_signal(s.group_token):'),
+     '                    if self._awaiting_text(s):\n                        continue    # (final reads off the lock: nor '
+     'one whose reap awaits its text)\n                    self.host.groups.veto(',
+     '                    if False:\n                        continue\n                    self.host.groups.veto('),
     ('FRH', 'PS2 a live start_failed correction not done is said',
      '                log.warning("session %s: its start-mode correction was skipped: its stderr text was not in memory",\n'
      '                            s.session_id)',

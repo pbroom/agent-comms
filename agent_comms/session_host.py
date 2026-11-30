@@ -3518,6 +3518,15 @@ class SessionHost:
                  s.session_id, msg.id)
         self._save_state()
 
+    def awaiting_text(self, s: Session) -> bool:
+        """(Final reads off the lock; Sol's reviews of 2901f16 and 5fa0b90) The session's leader is reaped and its reap
+        waits for its stderr text, with no stop sent: the survivor branch's (a member was alive at that reap's probe)
+        or the release's (its group HELD as well). That probe is the only evidence its group number is still its own:
+        no signal by number is sent to it on that evidence, at any site (`_stop`, the shutdown's TERM and KILL steps,
+        `stop_all`'s bulk KILL; `_kill_if_due` needs a stop clock, which it never gets); the next reap probes again (or
+        the shutdown's final release proves the group gone, or keeps it HELD). False whenever the read was prompt."""
+        return s.child is not None and s.final_read_wait and s.stopping_since is None
+
     def _stop(self, s: Session, now: float, at_signal: bool = False, reserved: bool = False,
               shutdown: bool = False) -> None:
         """`at_signal` (review round 8, R8-01): passed True only by a single-session steering caller, for the stop
@@ -3566,19 +3575,6 @@ class SessionHost:
                 if s.held is not None and s.held.fenced_at is not None:
                     s.held.fenced_at = self.clock()     # (shoulds) the bounded publication counts from the SIGTERM
                 s.child.terminate()
-
-    def awaiting_text(self, s: Session) -> bool:
-        """(Final reads off the lock; Sol's reviews of 2901f16 and 5fa0b90) The session's leader is reaped and its reap
-        waits for its stderr text, with no stop sent: the survivor branch's (a member was alive at that reap's probe)
-        or the release's (its group HELD as well). That probe is the only evidence its group number is still its own:
-        no signal by number is sent to it on that evidence, at any site, the shutdown's included; the next reap probes
-        again (or the shutdown's final release proves the group gone, or keeps it HELD)."""
-        return s.child is not None and s.final_read_wait and s.stopping_since is None
-
-    def numeric_signal_ok(self, s: Session) -> bool:
-        """An ordinary session's group may be signalled by number: `may_signal` (never a HELD one), and not while its
-        reap awaits its text (`awaiting_text`). Identical to `may_signal` whenever the read was prompt."""
-        return self.groups.may_signal(s.group_token) and not self.awaiting_text(s)
 
     def _release_steer(self, s: Session) -> None:
         """(Review round 9, R9-02) Releasing a process releases its steer slot: the attempt was taken for that
@@ -5806,7 +5802,9 @@ class SessionHost:
             attempted: list[Session] = []
             for s in live:
                 try:
-                    if going(s) and self.numeric_signal_ok(s):     # (C1, R2: never a HELD one; nor one awaiting text)
+                    if going(s) and self.groups.may_signal(s.group_token):     # (C1, R2: never a HELD one)
+                        if self.awaiting_text(s):
+                            continue    # (final reads off the lock: nor one whose reap awaits its text)
                         attempted.append(s)
                         self.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)
                         s.child.kill()
