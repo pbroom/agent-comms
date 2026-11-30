@@ -359,7 +359,10 @@ class ProofReaders:
     At most ONE read is outstanding per launch, and at most PROOF_READERS_MAX in all; a read that raises is answered
     FAILED and asked again on a later pass. A result is keyed by (session id, incarnation, launch id) (the sweep's by
     (None, None, launch id)) and kept until its key is no longer wanted (`retain`), so taking it again is idempotent.
-    Everything here but the queue is touched by the loop thread only."""
+    (C3-2b-4b-2, review finding 2) The loop and the node's shutdown watch can both reach here at once (a loop pass
+    already past its `stopping` check, in its sweep, while the watch sweeps the same parked launch), so the bookkeeping
+    (`collect`, `take`, `retain`) is serialized by `_book`. It is held only for dictionary updates and a thread's start:
+    never across a marker read (the readers' own) or any other I/O, and never with another lock taken under it."""
 
     FAILED = object()
 
@@ -372,9 +375,24 @@ class ProofReaders:
         # REFUSED_BACKOFF_SECONDS (1 s, then 2 s) before its next reader, never one every pass
         self.failed: dict[tuple, tuple[int, float]] = {}
         self.started = 0                            # reads started (for the tests: one per launch, no more)
+        self._book = threading.Lock()
 
     def collect(self) -> None:
         """The completed reads, taken without waiting (`get_nowait`)."""
+        with self._book:
+            self._collect()
+
+    def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
+        """This key's completed result, or None (`_take`); never waits but for the bookkeeping's own lock."""
+        with self._book:
+            return self._take(key, snapshot)
+
+    def retain(self, keys: set, sweep: bool) -> None:
+        """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
+        with self._book:
+            self._retain(keys, sweep)
+
+    def _collect(self) -> None:
         while True:
             try:
                 key, res = self._done.get_nowait()
@@ -390,11 +408,11 @@ class ProofReaders:
                 wait = REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1]
                 self.failed[key] = (n, self.clock() + wait)
 
-    def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
+    def _take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
         """This key's completed result, or None: then a read is started for it, unless one is outstanding for its
         launch, every reader is busy, or its last read failed less than its backoff ago (the next pass asks again).
         Never waits."""
-        self.collect()
+        self._collect()
         if key in self.results:
             return self.results[key]
         if key in self.failed and self.clock() < self.failed[key][1]:
@@ -423,8 +441,7 @@ class ProofReaders:
                 res = self.FAILED
             self._done.put((key, res))
 
-    def retain(self, keys: set, sweep: bool) -> None:
-        """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
+    def _retain(self, keys: set, sweep: bool) -> None:
         for key in [k for k in self.results if (k[0] is None) == sweep and k not in keys]:
             del self.results[key]
         for key in [k for k in self.failed if (k[0] is None) == sweep and k not in keys]:

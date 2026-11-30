@@ -605,6 +605,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Review finding 1: the watch's locked step is cached evidence and non-blocking transitions only)
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's fence never waits: BUSY applies nothing", '        if fence == node_groups.Groups.BUSY:\n            return\n        self.apply_observation(s, obs, None, now, fenced=True)', '        self.apply_observation(s, obs, None, now, fenced=True)'),
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's settlement makes no final read and no save", '            self._settle(s, now, io=False)', '            self._settle(s, now, io=True)'),
+    ('HSF', "C3-2b-4b-2 r1 F2 the proof readers' requests are serialized", '        with self._book:\n            return self._take(key, snapshot)', '        if True:\n            return self._take(key, snapshot)'),
     ('HSF', 'C3-2b-4b-2 r1 F1 stop_all applies a completed release after the join', '                        self._read(s, now, out)\n                        self.finish_observation(s, answer, now)', '                        pass'),
     ('HSF', 'C3-2b-4b-2 H2 the watch looks at parked launches, not only attached ones', '        return self.proof_targets(), list(self.supervision.owners.parked())', '        return self.proof_targets(), []'),
     ('HSF', 'C3-2b-4b-2 H3 the watch releases a parked launch on its proof, by a worker', '                if not waiting and (isinstance(evidence, shimchild.ProofRead)\n', '                if False and (isinstance(evidence, shimchild.ProofRead)\n'),

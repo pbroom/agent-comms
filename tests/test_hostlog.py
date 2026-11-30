@@ -256,6 +256,9 @@ HOST_LOCK_ATTRS = {"lock", "ack_lock", "report_lock", "_steer_stop_lock",     # 
                    "_wlock", "_rlock", "_wait_lock", "state_lock"}
 NOT_BOUNDARIES = {
     ("session_host.py", "self.usage_lock"): "held only to copy or update the usage dict (clean_usage logs nothing)",
+    # (C3-2b-4b-2, review finding 2) the proof readers' bookkeeping, shared by the loop and the shutdown's watch
+    ("session_host.py", "self._book"): "held only for the proof readers' dictionary updates and a reader's start "
+                                       "(nothing is logged, no I/O, no lock taken under it)",
     ("node_sessions.py", "self.latch_lock"): "held only for a comparison and an assignment",
     ("node_sessions.py", "self.checkpoint_cond"): "held only to queue, pop or clear checkpoints, and to wait or notify",
     ("node_sessions.py", "class _Stopping"): "an Event: its lock is held only inside set/wait (steer_stopping first)",

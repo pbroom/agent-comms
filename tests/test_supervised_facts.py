@@ -4234,6 +4234,44 @@ def test_sd10_a_stalled_final_read_never_holds_the_watch(world, tmp_path, monkey
         hold.write_text("")
 
 
+def test_sd11_the_loops_sweep_and_the_watch_on_one_parked_launch_start_one_reader(rsup, monkeypatch):
+    """(C3-2b-4b-2, review finding 2) A launch parked (ABANDONED, its shim over) during the shutdown. A loop pass that
+    was already past its `stopping` check sweeps it while the shutdown's watch sweeps it too, both at once. Each first
+    reader's construction is held until the other caller arrives, or for a second: the window between the
+    outstanding check and its record. Exactly ONE reader is started for the launch, and the cap holds."""
+    runner = rsup.runner
+    host = runner.host
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [] and la in rsup.owners.parked(), errors
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "its supervisor stopped it: a proof can be read"
+    assert host.readers.started == 0
+    real, arrived, both = threading.Thread, [], threading.Event()
+
+    class Gated(real):
+        def __init__(self, *a, **kw):
+            if str(kw.get("name", "")).startswith("proof-reader-"):
+                arrived.append(1)
+                if len(arrived) >= 2:
+                    both.set()
+                both.wait(1.0)
+            super().__init__(*a, **kw)
+    monkeypatch.setattr(session_host.threading, "Thread", Gated)
+    loop = real(target=host.sweep, daemon=True)
+    watch = real(target=lambda: host.sup_shutdown_step([], [la]), daemon=True)
+    loop.start()
+    watch.start()
+    loop.join(WAIT)
+    watch.join(WAIT)
+    monkeypatch.undo()
+    assert host.readers.started == 1 and len(host.readers.outstanding) <= host.readers.cap, \
+        (host.readers.started, arrived)
+    runner.shutdown()
+
+
 _SECOND_SIGTERM_SCRIPT = r"""
 import os, signal, sys, threading, time
 from pathlib import Path
