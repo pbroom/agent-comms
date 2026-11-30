@@ -314,13 +314,46 @@ def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_t
     retained once the child is gone."""
     s, child, [mid] = started(henv, "first")
     batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
-    script = [[], batch]
-    child.read_lines = lambda: script.pop(0) if script else []
+    later = [json.dumps(tool_use("toolu_09", name="Read")).encode()]     # (a member still writing, say)
+    script, reads = [[], batch, later], []
+    child.read_lines = lambda: (reads.append(1), script.pop(0) if script else [])[1]
     fault = failing_saves(henv.host, 1, lambda: s.ready)
     child.code = 0
     events = henv.host.tick()
     ends = [e for e in events if e.kind == "turn_ended"]
-    assert fault["failed"] == 1 and not script, "the batch read by the last reads"
+    assert fault["failed"] == 1 and script == [later], "the batch read by the last reads; the later one never"
+    assert len(reads) == 2, ("(second review F2) the pass's read and main's ONE final read: the recovery handles "
+                             "only what was already read, never a new pipe batch", len(reads))
+    assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
+    assert s.child is None and s.unread is None and not s.ended
+
+
+def test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release(henv, monkeypatch):
+    """(Second review F1) The final reads' steering drain makes its LAST permitted read (STEER_DRAIN_READS at one)
+    and a recoverable fault there retains the native result. Before the exit is settled and the child let go, that
+    retained tail is handled, with no further pipe read and nothing of the drain's budget: its shared deadline is
+    taken once, by the drain alone. The turn ends once, with its native result. (The drain is the real
+    `_drain_reads`; `_drain_before_stop` is given this session's turn as its live attempt, as a steering session's
+    would be.)"""
+    s, child, [mid] = started(henv, "first")
+    host = henv.host
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script, reads = [[], [], batch], []
+    child.read_lines = lambda: (reads.append(1), script.pop(0) if script else [])[1]
+    monkeypatch.setattr(session_host, "STEER_DRAIN_READS", 1)
+    deadlines, real_deadline = [], host._drain_deadline_now
+    host._drain_deadline_now = lambda: (deadlines.append(1), real_deadline())[1]
+
+    def drain_before_stop(s_, now, out):
+        host._drain_reads(s_, s_.in_flight.id, now, out, host._drain_deadline_now())
+        return host.clock()
+    host._drain_before_stop = drain_before_stop
+    fault = failing_saves(host, 1, lambda: s.ready)
+    child.code = 0
+    events = host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert fault["failed"] == 1 and not script, "the batch was the drain's last read"
+    assert len(reads) == 3 and len(deadlines) == 1, (len(reads), len(deadlines))
     assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
     assert s.child is None and s.unread is None and not s.ended
 

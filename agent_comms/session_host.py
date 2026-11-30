@@ -2132,13 +2132,20 @@ class SessionHost:
 
     def _read_final(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """(PS1, review F2) A FINAL read (the process is over: its exit's settlement, the reap's last reads, a leader
-        that went leaving members, the shutdown's last read): `_read`, then, while this child still has a retained tail
-        (a recoverable fault in it), read again, so the caller never settles, fails the turn or lets the child go with
-        work retained. Bounded: each read handles at least the retained frame that faulted, an exited child's output
-        is finite, and the FRAME_FAULTS_MAX+1st fault is terminal. When nothing raises, `_read` once, as on main."""
+        that went leaving members, the shutdown's last read): main's one `_read`, then what it left retained is
+        finished (`_finish_retained`), so the caller never settles, fails the turn or lets the child go with work
+        retained. When nothing raises, `_read` once, as on main."""
         self._read(s, now, out)
+        self._finish_retained(s, now, out)
+
+    def _finish_retained(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """(PS1, second review, F1 and F2) Before a final settlement or release: this child's retained tail, ALREADY
+        READ, handled to its end; never a new pipe read (no batch beyond main's one final read; a surviving member
+        still writing changes nothing here), and nothing of a drain's budget (its reads, its shared deadline) is used.
+        Bounded by the tail itself: each pass over it handles at least the frame that faulted (the rest retained again,
+        shorter), and the FRAME_FAULTS_MAX+1st fault is terminal. Nothing when nothing is retained."""
         while s.unread is not None and s.child is not None and s.unread_of is s.child:
-            self._read(s, now, out)
+            self._take_unread(s, now, out)
 
     def _take_lines(self, s: Session, now: float, out: list[HostEvent], lines: list) -> int:
         """What `_read` does with the lines read (main's body of it): a drain reads under the stop latch's lock and
@@ -2452,9 +2459,11 @@ class SessionHost:
                 return
             if s.stopping_since is None:
                 # It went by itself, leaving members of its group behind (a tool it started, say).
-                self._read_final(s, now, out)       # (PS1, review F2: no settlement with a tail retained)
+                self._read(s, now, out)
                 live = self.live_attempt(s)
                 now = self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote first (R3-05)
+                # (PS1, reviews F2: no settlement with a tail retained) what the read or the drain left retained
+                self._finish_retained(s, now, out)
                 if not s.ready:
                     self._correct_start_mode(s)
                 def stop():
@@ -2475,8 +2484,10 @@ class SessionHost:
 
         def last_reads() -> None:
             # (C1, review round 2, A3: after the release rule fenced the checkout) main's last reads of it
-            self._read_final(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
+            self._read(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
             self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote, across reads (R3-05)
+            # (PS1, reviews F2) what the read or the drain left retained: finished before the release
+            self._finish_retained(s, now, out)
             if not s.ready:
                 self._correct_start_mode(s)
             seen["ready"], seen["checking"] = s.ready, s.checking
@@ -4616,8 +4627,9 @@ class SessionHost:
     def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
         live steer attempt's drain, the start-mode correction."""
-        self._read_final(s, now, out)       # (PS1, review F2: no settlement with a tail retained)
+        self._read(s, now, out)
         self._drain_before_stop(s, now, out)
+        self._finish_retained(s, now, out)      # (PS1, reviews F2: what the read or the drain left retained)
         if not s.ready:
             self._correct_start_mode(s)
 
