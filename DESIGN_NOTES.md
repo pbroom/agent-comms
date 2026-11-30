@@ -23637,3 +23637,11 @@ its launch). No row for `prove_gone`'s FENCED-to-STOPPING step: both fence admis
 already STOPPING from the observation. The loop's per-target close of a release a pass answered (`released_launches`)
 is kept as written: no release answer comes back from `prove` any more, so it closes nothing; its rows moved with the
 behaviour.
+
+**Re-applied serially** (the row key's files, `-q -p no:cacheprovider -x`, no `-n`), every row this PR touches: its
+eleven, the seven re-anchored, and the older rows whose covered behaviour it changes (4b-1 P2, P3(b), rv1; 4a R5,
+R1(b); 3b R3, C; 4b-2 r1 F1, r2 F1, H5 and the three parked-launch rows). Every one was caught but one: "C3-2b-4b-1 P2
+a proof taken but not yet applied counts as proved". Q2 made it uncatchable: a proof the loop takes is now applied in
+the same pass (`prove` returns it, and no synchronous release can hang before its application), so the view's proof
+is set whenever the handle holds it. Its clause is kept as stated defence in depth (an application that raised before
+setting the view's proof), and the row retired with that reason.
