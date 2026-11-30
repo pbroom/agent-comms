@@ -1992,6 +1992,19 @@ class SessionRunner:
                        if s.launch is not None and self.host._supervised(s) and s.child.shim_status is None]
         return ordinary or any(h.shim_poll() is None for h in handles)
 
+    def retry_stops(self) -> None:
+        """(C3-2b-4b-2, review finding 3) The node's grace wait asks this on every step: each supervised stop still
+        owed (a TERM answered PENDING, a stop kept on a busy registry) asked again, through the capability. The runner
+        lock is only TRIED: held (a pass finishing), nothing is done and the next step asks again. Nothing is probed
+        and nothing is answered; the ordinary sessions are not touched."""
+        with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                self.host.sup_shutdown_stops()
+            finally:
+                self.lock.release()
+
     def kill(self) -> None:
         """After `signal()` and the grace period: SIGKILL for every session process group that is still there. No
         reporting; `shutdown()` then finds them gone. (C1, review round 3, S1) The veto set here may fall on a token

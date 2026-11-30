@@ -4272,6 +4272,45 @@ def test_sd11_the_loops_sweep_and_the_watch_on_one_parked_launch_start_one_reade
     runner.shutdown()
 
 
+def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives(world, tmp_path):
+    """(C3-2b-4b-2, review finding 3) node.py's own `shut_down`, with a stand-in node whose ordinary dispatched run
+    survives the whole grace (`runs_alive` True, so the sessions' `alive` is never asked). The supervised TERM meets
+    a held command lock at `signal` (PENDING); the lock is let go 0.3 s later. The TERM is delivered DURING the grace,
+    before the node's KILL of its runs, not left owed until the sessions' KILL."""
+    from types import SimpleNamespace
+    from agent_comms import node as node_mod
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    held, release, seen, probes = threading.Event(), threading.Event(), {}, []
+
+    def lock():
+        with la.handle._wlock:
+            held.set()
+            release.wait(WAIT)
+
+    def runs_alive():
+        probes.append(time.monotonic())
+        return True
+    fake = SimpleNamespace(
+        sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
+        sleep=time.sleep, signal_runs=lambda: None, runs_alive=runs_alive,
+        kill_runs=lambda: seen.setdefault("at_kill", (w.s.sup_cmd, w.s.stopping_since is not None)),
+        await_kills=lambda others: time.monotonic(), report_stopped=lambda: None, stop_all=lambda: None)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        threading.Thread(target=lock, daemon=True).start()
+        assert held.wait(WAIT)
+        threading.Timer(0.3, release.set).start()
+        node_mod.shut_down(fake)
+        assert len(probes) >= 3, "the ordinary run was probed on each grace step, as on main"
+        assert seen["at_kill"] == (None, True), ("TERM delivered within the grace, not left owed", seen)
+    finally:
+        release.set()
+        hold.write_text("")
+
+
 _SECOND_SIGTERM_SCRIPT = r"""
 import os, signal, sys, threading, time
 from pathlib import Path

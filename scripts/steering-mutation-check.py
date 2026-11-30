@@ -32,6 +32,8 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          # (Ownership C3-2b-4a, review round 1, R2) the release's evidence and the readers' registry operation, run
          # against the supervised facts tests
          "SLF": "agent_comms/shimlaunch.py", "GF": "agent_comms/node_groups.py",
+         # (Ownership C3-2b-4b-2, review finding 3) the node's grace wait, run against the supervised facts tests
+         "NF": "agent_comms/node.py",
          # (The supervisor's trust boundary) the cheap checks, their one call, and the bootstrap's origin check
          "TR": "agent_comms/shimtrust.py", "SLT": "agent_comms/shimlaunch.py", "SCT": "agent_comms/shimchild.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
@@ -605,6 +607,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Review finding 1: the watch's locked step is cached evidence and non-blocking transitions only)
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's fence never waits: BUSY applies nothing", '        if fence == node_groups.Groups.BUSY:\n            return\n        self.apply_observation(s, obs, None, now, fenced=True)', '        self.apply_observation(s, obs, None, now, fenced=True)'),
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's settlement makes no final read and no save", '            self._settle(s, now, io=False)', '            self._settle(s, now, io=True)'),
+    ('NF', 'C3-2b-4b-2 r1 F3 every grace step asks the owed supervised stops again', '                quietly(sessions.retry_stops)', '                pass'),
+    ('NSF', 'C3-2b-4b-2 r1 F3 the retry asks every owed stop', '            try:\n                self.host.sup_shutdown_stops()\n            finally:', '            try:\n                pass\n            finally:'),
     ('HSF', "C3-2b-4b-2 r1 F2 the proof readers' requests are serialized", '        with self._book:\n            return self._take(key, snapshot)', '        if True:\n            return self._take(key, snapshot)'),
     ('HSF', 'C3-2b-4b-2 r1 F1 stop_all applies a completed release after the join', '                        self._read(s, now, out)\n                        self.finish_observation(s, answer, now)', '                        pass'),
     ('HSF', 'C3-2b-4b-2 H2 the watch looks at parked launches, not only attached ones', '        return self.proof_targets(), list(self.supervision.owners.parked())', '        return self.proof_targets(), []'),
@@ -729,6 +733,7 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         "SCV": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "SLF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "GF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
+        "NF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         # (The supervisor's trust boundary) every row is pinned by the one test file
         "TR": ["tests/test_shim_trust.py"], "SLT": ["tests/test_shim_trust.py"], "SCT": ["tests/test_shim_trust.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",

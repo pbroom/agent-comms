@@ -620,6 +620,11 @@ def shut_down(node: Node) -> None:
             quietly(sessions.signal)
         while (node.runs_alive() or (sessions is not None and quietly(sessions.alive, False))) \
                 and node.clock() < deadline:
+            if sessions is not None:
+                # (Ownership C3-2b-4b-2, review finding 3) a supervised stop still owed (a PENDING TERM, a busy
+                # registry) is asked again on EVERY grace step, also while an ordinary run keeps `runs_alive` True and
+                # `alive` is not asked; never a wait (the runner lock is only tried), and the probes' order is main's
+                quietly(sessions.retry_stops)
             node.sleep(0.2)
         node.kill_runs()
         if sessions is not None:
