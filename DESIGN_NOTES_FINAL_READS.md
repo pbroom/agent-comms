@@ -115,7 +115,13 @@ pipe capture off the lock.
   look's own wait, at most FINAL_READ_SECONDS; never on the loop's thread, whose stall would keep every reap and
   settlement waiting), one read of it at a time (a stalled file holds one worker, never both). A file that is not
   UTF-8 is main's invalid record, `{}`, on both paths (finding 2: main took the decoding error as its ValueError; the
-  worker decodes strictly). A record that waits for a copy goes only once a write that holds it succeeds (finding 3). With no copy at all (every read so far failed), a start-mode
+  worker decodes strictly). A record that waits for a copy goes only once a write that holds it succeeds (finding 3).
+  (Sol's review of 8c21561) A newer record for a session (a new thread's id, a drop, a fresh-start mark) replaces
+  the one still waiting for it: a failed write keeps the newer one waiting, and an older mark is never written over a
+  newer thread's id. (A record waits only for a session of this host, which leaves it by `forget`, whose drop is such
+  a newer record: so a listing's drop never meets a waiting one.) Pin: the provider-ids test's fifth case (the old
+  mark's writes failing while a new thread's id is recorded, then writes succeeding). Two rows more (forty-seven);
+  one retargeted; each re-applied by hand and caught. With no copy at all (every read so far failed), a start-mode
   correction reads the whole file on a worker within the pass's 0.25 s budget: readable, the fresh-start mark is
   written beside its siblings' records BEFORE the failure is published, as main. Still unknown (unreadable, or past
   the budget): the mark, like any record made meanwhile, waits (`_ids_pending`, a content-free line) and is never
