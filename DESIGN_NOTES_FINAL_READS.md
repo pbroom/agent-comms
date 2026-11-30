@@ -88,16 +88,15 @@ pipe capture off the lock.
     after its deadline is given up as `wait` would have given it up, whichever runs first. The deadline check is in
     `collect`, so a read waiting for a worker is given up at its bound on any path, `wait` or not.
   Completions are collected without waiting.
-- **When it runs: before the pass's locked section, off the lock.** The loop looks, WITHOUT the runner lock (a first
-  version took it briefly, which added a lock hold per pass: tests/test_codex_steering.py r5_04 counts them), for the
-  sessions whose process has ended (`poll()`; a supervised one: its exit applied, its correction not made) and never
-  confirmed the session, and whose provider reads stderr. The loop's thread is the one that adds and removes sessions
-  and replaces process handles, so a stale field (a watchdog's read can make a process `ready`) costs a read nobody
-  uses, or a reap that waits a pass, never a result applied to another process. It submits their reads and waits for
-  the outstanding ones, each up to its deadline (FINAL_READ_SECONDS, 5 s from its submission); then the pass goes on
-  as on main. So main's reap, in the same pass, finds the text in memory: the same decisions,
-  reports, saved state and order. A read past its deadline is given up (a content-free line; main's unreadable
-  decision), so the wait is once per read, never per pass.
+- **When it runs (as built after the independent review, B1).** A read is SUBMITTED by the locked reap (or the
+  supervised settlement) of a process whose exit it has seen under the runner lock, and waited for there out of the
+  pass's 0.25 s budget: a prompt read is applied in that same tick, as main's in-place read is. A read that outlasts
+  the budget is waited for by the NEXT pass's look, WITHOUT the runner lock (a first version took it briefly, which
+  added a lock hold per pass: tests/test_codex_steering.py r5_04 counts them), each read up to its deadline
+  (FINAL_READ_SECONDS, 5 s from its submission); that pass's reap then finds the text in memory. The look probes no
+  process (an earlier version polled ended processes there, reaping them off the lock: B1, below). A read past its
+  deadline is given up (a content-free line; main's unreadable decision), so the wait is once per read, never per
+  pass.
 - **Application, under the lock, from memory only.** `_correct_start_mode` looks up the result for the session's
   CURRENT key (incarnation, the exact process handle, the offset): a result for a process since replaced is never
   found, so it is dropped (pruned when its key goes). Then main's body: `said(stderr)`, `resume`, and for a Codex fresh
@@ -378,3 +377,63 @@ this PR at a process's final reads. The merge's four session_host.py resolutions
     launch phase, which only `pass_once` calls, after its look (skipped only when stopping, and then the pass returns
     before its launch phase); the look starts the readers first. The start in `run_attempt` stays as defence for a
     driver that skips the look (the supervised tests' own step functions).
+
+## The independent review of 349a182
+
+- **B1 (blocker), the look reaped a session's leader outside the runner lock: fixed.** `prefetch_final_reads` asked
+  `s.child.poll()` with no lock held. `Popen.poll()` REAPS an exited child, freeing its pid, while its group token was
+  still STOPPING (`may_signal` True); with a stalled read the loop then waited off the lock, and the watchdog's
+  `kill_due` → `_kill_if_due` → `kill()` sent SIGKILL by that number (reproduced through the real loop and watchdog:
+  `('SIGKILL', -15, 'hosted-sessions-deadlines')`). On main every `poll()` of a session child is made under the
+  runner lock, and a group found gone is fenced (HELD: `may_signal` False) or released in the same hold.
+  - **Choice:** the look never probes a process. Reads are submitted only by the locked reap (or the supervised
+    settlement), which has already seen the exit under the lock; the look waits off the lock for the reads still
+    outstanding. Rejected: an observation that does not reap (`waitid` with WNOWAIT): platform- and `Popen`-
+    dependent, and not available to the test children; the locked path already covers it. A prompt read is still
+    made and applied in the reap's own tick, through the reap's 0.25 s budget (the goldens pass untouched); a
+    stalled read costs that budget under the lock once per pass (the bound already accepted), and its reap is HELD
+    in that same hold (no signal by number), then the next pass's look waits for the rest. Every file read stays on a
+    worker. Hard requirement met: no call that can reap a session's child is made outside the runner lock in this PR.
+  - **The signal sites (defence in depth): not changed.** Skipping a leader already reaped at `kill()`/
+    `terminate()` would change main where the leader is reaped under the lock and members of its group live on
+    (main's stop of a leader that went leaving members signals the group by number then, its pgid held by them): not
+    identical when the leader is alive in the sense that matters. The invariant is kept by `may_signal` (HELD) at
+    every site, which the locked reap sets in the same hold as its `poll()`.
+  - **Everything this PR does to `s.child` outside the runner lock** (after the fix): the look reads
+    `s.child is not None` and the key (`_stderr_key`: the session id, its incarnation, the child object's identity,
+    the log offset); the reader's dictionaries hold that key (hash and equality of the child object: identity). No
+    call on the process. The readers' start, the provider ids' helpers and the workers touch no session child.
+  - **Pins.** `test_a_never_ready_process_timed_out_with_its_stderr_a_fifo_is_never_signalled_once_reaped` (a real
+    stand-in, a never-ready turn timed out at 1 s, the kill grace 1 s, the stderr log a FIFO nobody writes, the real
+    loop and watchdog: every `poll()` of the child made by the thread holding the runner lock; no signal to its group
+    once its leader is reaped: the empty list main gives; `kill(pid, 0)` probes are not signals and are not counted).
+    `test_no_code_this_pr_runs_off_the_runner_lock_reaps_a_process` (static: the look, every SessionHost method it
+    calls, the provider ids' helpers and the reader class make no reaping call; the look calls only listed methods).
+    The stalled-read pin reworked: the reap waits its budget, HELD; the next look waits off the lock.
+  - **Rows.** "PS2 the look never reaps a process" (a `poll()` put back in the look: caught by both pins); retired with
+    its code, "PS2 the look submits the read of an ended process".
+- **S1 (should), the live `start_failed` path: runtime guard added.** Beside the static pin (which reads a provider
+  module's own code, so a subclass or an imported helper raising `start_failed` would pass it): when the correction
+  is not done there, one content-free line, "session <id>: its start-mode correction was skipped: its stderr text was
+  not in memory". Pin: `test_a_live_start_failed_whose_correction_is_not_done_says_it_once` (and Codex's real refusal
+  says nothing of it). Row: the line removed (the correction kept).
+- **N2, every reader wedged: said once for the node.** "every final-reads worker is held by a read that never
+  returned: stderr reads are given up at once until one returns", once; "a final-reads worker is free again: stderr
+  reads are made again", once when one returns; each read's own line as before. Pin: the wedged-reader test. Rows:
+  both lines.
+- **N1 (note): one node process per log directory.** The provider ids' copy in memory is the file because this
+  host is its one writer: within one node process every writer is the loop's thread, and failed writes or reads leave
+  the copy as the file is. Nothing enforces it ACROSS processes: two node processes sharing one `log_dir` would
+  overwrite each other's records (main reread the file before each write and kept the other's). Main's state file
+  (`node-sessions.json`) already assumes one node process per directory, so this is a stated assumption, not a new
+  one.
+- **N3 (note): the pins that depend on timing, and their margins.** The budget pins measure the locked wait against
+  0.25 s with a 0.15 s margin (and 0.02 s under it); the prompt-read same-tick reap needs a worker to answer within the
+  0.25 s budget (a local file: microseconds, plus a thread's wake-up); the watchdog pins allow its interval plus
+  0.5 s; the stalled-read pin asserts the locked pass under the budget plus 0.45 s and the next pass at least 0.4 s of
+  waiting. All passed under `-n 8` (the reviewer) and here under `-n 4`/`-n 6`. The stall pins inject a slow `open`
+  (deterministic) rather than a FIFO; the B1 pin uses a real FIFO, and the reviewer's FIFO probes agree.
+- **N4 (note): the loop's own wait.** While a read is stalled, the loop thread (not the watchdog) waits for it off the
+  lock up to FINAL_READ_SECONDS (5 s) from its submission, once per newly stalled read: the hub's reports and fetches,
+  every other session's writes and starts, and the launch phase wait with it (main waited without bound, under the
+  lock, the watchdog included).
