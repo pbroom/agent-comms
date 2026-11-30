@@ -1,0 +1,450 @@
+"""(Delivery D2b) The node's session reports through the report journal (report_journal.py), when
+`[dispatch.sessions] report_journal = true`. node_sessions.SessionRunner imports this module only then, at its start;
+with the switch off nothing here (or in report_journal) is imported or runs, and the runner's report path is main's.
+DESIGN_NOTES_DELIVERY.md, "Delivery D2b", has the rules.
+
+The runner keeps its report queue, `pending`, as main does: here it is the in-memory MIRROR of what the journal holds
+for each session (and what is staged for it), in order, so every check main makes on it (the LOST detection of a
+reconciliation, a cancel, an end, `active`, a checkpoint waiting behind earlier reports) sees what is durable.
+
+Publication (W2). An event is staged under the runner lock where main put it into `pending` (`add`, reached through
+`_put`/`_add`), and its SOURCE (the host's outbox, the watchdog's lanes) is NOT acknowledged then: `deliver` walks the
+sources in main's order without taking anything from them. `publish`, outside the runner lock, commits the staged
+events to the journal (file and directory synced), then, under the lock, acknowledges each source by the event's
+identity. Until then the session is fenced (`fenced`, asked by the host before it writes a turn: the runner's
+`turn_gate`): a terminal event still in its source, or staged, holds the session's next turn, wherever the host is
+about to write it (also from its own inbox inside `tick`). A commit that fails leaves the event in its source and
+the session fenced, and says so.
+
+Sending (W4, W5). Worker threads (SEND_WORKERS) claim sessions from the journal, one report in flight per session,
+and POST its exact stored bytes; the loop's pass never waits on a POST. `send_by` and the hub's capability are
+checked immediately before each POST. Only while a listing has said what the hub takes (`features_known`); a hub that
+no longer names report ids pauses every keyed report (the journal's `takes_ids`). A replayed answer renews the node
+loop's contact from the request's send time and nothing else (no steer acknowledgement); an applied or stale one is
+an acknowledgement as on main (`_ack_report`). 429, 409, 5xx and timeouts are the journal's, per session.
+
+No exception text and no payload is ever logged here: an exception's type, a status code, a session id at most.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from . import hostlog
+from . import report_journal as rj
+
+log = logging.getLogger("agent_comms.report_delivery")
+
+SEND_WORKERS = 4            # reports in flight at once, across sessions (one per session: the journal's claims)
+SEND_TIMEOUT = 30.0         # one POST, from connect to answer
+FINAL_SECONDS = 10.0        # shutdown's bound on its last commit and send pass (W6): a wedged disk or hub holds it no more
+IDLE_WAIT = 1.0             # a worker with nothing due looks again at most this late (`wake` brings it sooner)
+STATUS_FILE = "report-journal-status.json"      # the journal's view, for a person (W6), in the node's log directory
+TERMINAL = frozenset({"turn_ended"})            # what fences its session's next turn until it is durable
+SYNTH_GEN = 2 ** 53         # the incarnation part of a key for an event the runner made itself (no host identity)
+
+
+@dataclass
+class _Staged:
+    sid: str
+    event: dict                 # the runner's own dict, also in `pending` (the mirror): identity matters
+    key: tuple                  # (incarnation, publication sequence) for the journal
+    source: Any = None          # the HostEvent it came from (None: one the runner made), acknowledged after commit
+    committed: bool = False
+
+
+class Delivery:
+    def __init__(self, runner):
+        self.r = runner
+        self.wall = time.time       # the journal's clock (wall seconds: retry ages are persisted); a test may set it
+        # (Sol's plan check, item 5) an unusable journal stops the node's sessions loudly at start, never a silent
+        # switch to main's sending: JournalUnreadable (its reason: no payload) goes to the caller
+        self.journal = rj.journal_for(runner.log_dir, clock=lambda: self.wall())
+        self.staged: list[_Staged] = []         # under the runner lock
+        self.synth = 0
+        self._source = None                     # the source of the event `_put` is taking now (deliver)
+        self._publishing = threading.Lock()     # one commit pass at a time (the loop's, or shutdown's)
+        self.wake = threading.Event()
+        self.workers: list[threading.Thread] = []
+        self.status_of: dict[str, tuple] = {}   # report id -> (the status it carries, its seq): for `reported`
+        self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
+        self._said: set = set()                 # (session, what) said once: a failure, a quarantine, an expiry
+        self._last_view: Any = None
+        self._restore()
+
+    # -------------------------------------------------------- W1: what is durable, seen first
+
+    def _restore(self) -> None:
+        """Every event the journal holds, into the runner's `pending` (the mirror) before `recover()` and before any
+        listing is reconciled: a turn whose end is durable here is never reported LOST by the reconciliation."""
+        for sid, events in self.journal.pending():
+            for e in events:
+                self.r.pending.append((sid, e))
+
+    # -------------------------------------------------------- W2: publication
+
+    def add(self, sid: str, event: dict, ident: tuple | None) -> None:
+        """(Under the runner lock; `_add`) As main: an event of a session the hub no longer lists goes nowhere (its
+        receipt taken). Else it joins `pending` (with main's receipt, `_commit`) and is staged for the journal."""
+        r = self.r
+        if sid in r.dropped:
+            if ident is not None:
+                r.receipts.add(ident)
+            return
+        if (ident is not None and len(ident) == 3 and type(ident[1]) is int and ident[1] >= 0
+                and type(ident[2]) is int and ident[2] >= 0):
+            key = (ident[1], ident[2])
+        else:
+            self.synth += 1
+            key = (SYNTH_GEN, self.synth)
+        staged = _Staged(sid, event, key, self._source)
+        r._commit(ident, lambda: (r.pending.append((sid, event)), self.staged.append(staged)),
+                  lambda: (r.pending.pop(), self.staged.pop()))
+
+    def deliver(self, late: bool) -> None:
+        """(Under the runner lock; `_deliver`) Main's handoff ORDER over every source (the host's outbox, the
+        watchdog's `watched_steer` and, `late`, its `watched`; the A1 promotion of an earlier same-incarnation
+        watched event before an `ended` while `watched` waits), on copies: each event is put (`_put`, by its
+        identity: one already taken is not taken again) and stays in its source until `publish` has made it
+        durable. An event that is not staged (a checkpoint, a dropped session's) is let go of at once, as on main."""
+        r = self.r
+        outbox = list(r.host._outbox.current())
+        ws, w = list(r.watched_steer), list(r.watched)
+        while True:
+            heads = []
+            if outbox:
+                heads.append((outbox[0].ident[2], 0, outbox[0]))
+            if ws:
+                heads.append((ws[0].ident[2] if ws[0].ident else 0, 1, ws[0]))
+            if late and w:
+                heads.append((w[0].ident[2] if w[0].ident else 0, 2, w[0]))
+            if not heads:
+                return
+            _, src, e = min(heads, key=lambda h: (h[0], h[1]))
+            at = None
+            if not late and e.kind == "ended" and e.ident is not None:
+                at = next((i for i, x in enumerate(w) if x.ident is not None
+                           and x.ident[:2] == e.ident[:2] and x.ident[2] < e.ident[2]), None)
+                if at is not None:
+                    src, e = 3, w[at]
+            if src == 0:
+                outbox.pop(0)
+            elif src == 1:
+                ws.pop(0)
+            elif src == 2:
+                w.pop(0)
+            else:
+                w.pop(at)
+            self._take(e)
+
+    def _take(self, e) -> None:
+        r = self.r
+        if e.ident is not None and e.ident in r.receipts:
+            return      # (staged already: it waits in its source for its commit)
+        before = len(self.staged)
+        self._source = e
+        try:
+            r._put(e)
+        finally:
+            self._source = None
+        if len(self.staged) > before and self.staged[-1].source is e:
+            return      # staged: acknowledged once durable
+        self._let_go(e)
+
+    def _let_go(self, e) -> None:
+        """(Under the runner lock) The source's half of a handoff, by identity, then the receipt forgotten."""
+        r = self.r
+        if e.ident is not None:
+            r.host.ack(e)
+        for lane in (r.watched_steer, r.watched):
+            for i, x in enumerate(lane):
+                if x is e:
+                    del lane[i]
+                    break
+        if e.ident is not None:
+            r.receipts.discard(e.ident)
+
+    def publish(self) -> bool:
+        """(Outside the runner lock) The staged events into the journal, per session and in order: each session's
+        commit returns once its file and directory are synced. Then, under the lock, each committed event's source
+        is acknowledged by its identity (the incarnation it was published in is the one acknowledged: an event of a
+        session opened again since was never the new one's). A session whose commit fails keeps its events staged
+        and in their sources (fenced), said once; its later events wait behind it; the others go on. True: nothing is
+        left staged."""
+        r = self.r
+        with self._publishing:
+            with hostlog.BOUNDARY, r.lock:
+                todo = [s for s in self.staged if not s.committed]
+            by: dict[str, list[_Staged]] = {}
+            for s in todo:
+                by.setdefault(s.sid, []).append(s)
+            done: list[_Staged] = []
+            for sid, items in by.items():
+                try:
+                    self.journal.commit(sid, [(s.key[0], s.key[1], s.event) for s in items])
+                except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
+                    self._say(sid, ("commit", type(e).__name__), logging.WARNING,
+                              "session %s: its report could not be made durable here (%s); the session waits for "
+                              "it", sid, type(e).__name__)
+                    continue
+                done.extend(items)
+            with hostlog.BOUNDARY, r.lock:
+                for s in done:
+                    s.committed = True
+                    if s.source is not None:
+                        self._let_go(s.source)
+                self.staged = [s for s in self.staged if not s.committed]
+                return not self.staged
+
+    def fenced(self, s) -> bool:
+        """(The host's `turn_gate`, under the runner lock) The session's next turn waits while an end of its
+        current incarnation is not yet durable: still in the host's outbox or a watchdog lane (they are acknowledged
+        only after the commit), or staged."""
+        r, sid = self.r, s.session_id
+        gen = getattr(s, "gen", None)
+        for e in (*r.host._outbox.current(), *r.watched_steer, *r.watched):
+            if e.session_id == sid and e.kind in TERMINAL and (e.ident is None or e.ident[1] == gen):
+                return True
+        return any(x.sid == sid and x.event.get("kind") in TERMINAL for x in self.staged)
+
+    def holds(self, sid: str) -> bool:
+        """(Under the runner lock) Something of this session is staged and not yet durable: it is not forgotten."""
+        return any(x.sid == sid for x in self.staged)
+
+    def busy(self) -> bool:
+        """(`active`) Work for the loop's short cadence: only what is staged; sending is the workers'."""
+        return bool(self.staged)
+
+    # -------------------------------------------------------- the runner's flush, replaced (`_flush`)
+
+    def flush(self, final: bool = False) -> bool:
+        """The loop's report step: publish, let the checkpoints whose sessions have nothing pending go on their own
+        path (as main's `_flush`), wake the workers. Never a POST of a report here (W5). `final` (shutdown): the same,
+        then one send pass of what is due, the whole bounded by FINAL_SECONDS on a thread of its own: a wedged disk
+        or hub never holds the shutdown; what is not sent stays in the journal, in order, for the next start; what
+        could not be made durable keeps main's LOST recovery at the next start."""
+        if final:
+            done = threading.Event()
+            box: list = []
+
+            def last():
+                try:
+                    box.append(self.publish())
+                    self._release_checkpoints(final=True)
+                    self.send_once(final=True)
+                except Exception as e:
+                    log.warning("the shutdown's last report pass failed (%s); what is durable goes at the next start",
+                                type(e).__name__)
+                finally:
+                    done.set()
+            threading.Thread(target=last, name="hosted-sessions-final-reports", daemon=True).start()
+            if not done.wait(FINAL_SECONDS):
+                log.warning("the shutdown's last report pass is still under way after %g s; what is durable goes at "
+                            "the next start", FINAL_SECONDS)
+                return False
+            return bool(box and box[0])
+        if self.r.stopping.is_set():
+            return False
+        ok = self.publish()
+        self._release_checkpoints()
+        self.journal.repair()       # (an owed sync, off the send path: the workers never pay it)
+        self.wake.set()
+        return ok
+
+    def _release_checkpoints(self, final: bool = False) -> None:
+        r = self.r
+        with hostlog.BOUNDARY, r.lock:
+            ready = {sid: r.checkpoints.pop(sid) for sid in list(r.checkpoints)
+                     if not any(x == sid for x, _ in r.pending)}
+        if ready and not r.stopping.is_set():
+            if r.checkpoint_thread is not None:
+                with r.checkpoint_cond:
+                    r.checkpoint_queue.update(ready)
+                    r.checkpoint_cond.notify()
+            else:
+                r._post_checkpoints(ready)
+
+    # -------------------------------------------------------- W4, W5: sending
+
+    def start(self) -> None:
+        for i in range(SEND_WORKERS):
+            t = threading.Thread(target=self._work, name=f"hosted-sessions-reports-{i}", daemon=True)
+            t.start()
+            self.workers.append(t)
+
+    def _work(self) -> None:
+        with hostlog.enqueue_only():        # (a worker never waits for the log writer)
+            while not self.r.stopping.is_set():
+                try:
+                    n = self.send_once(limit=1)
+                except Exception as e:
+                    log.warning("a report send failed (%s)", type(e).__name__)
+                    n = 0
+                if not n:
+                    due = self.journal.next_due(self._status_due(), takes_ids=self._takes_ids())
+                    wait = IDLE_WAIT if due is None else max(0.0, min(IDLE_WAIT, due - self.wall()))
+                    self.wake.wait(wait)
+                    self.wake.clear()
+
+    def _takes_ids(self) -> bool:
+        return self.r.features_known and "report_id" in self.r.hub_features
+
+    def _status_due(self) -> list[str]:
+        r = self.r
+        return [sid for sid, st in list(r.status.items()) if r.reported.get(sid) != st and sid not in r.dropped]
+
+    def send_once(self, limit: int = SEND_WORKERS, final: bool = False) -> int:
+        """Claim up to `limit` sessions and send each one's report (its exact stored bytes). Nothing while no listing
+        has said what the hub takes, or (unless `final`) once shutdown began. The number claimed."""
+        r = self.r
+        if not r.features_known or (r.stopping.is_set() and not final):
+            return 0
+        claims = self.journal.claim(limit, status_due=self._status_due(), takes_ids=self._takes_ids())
+        for c in claims:
+            self._send(c, final)
+        self._write_status()
+        return len(claims)
+
+    def _body(self, claim) -> tuple[dict, tuple | None]:
+        """The report's body as main's `_post_pending` builds it (its events as this hub takes them, a new stamp,
+        the session's status), the report id added by the journal."""
+        r, sid = self.r, claim.session_id
+        body: dict[str, Any] = {"events": [r._for_hub(e) for e in claim.events], "seq": r._stamp()}
+        status = r.status.get(sid)
+        if status is not None:
+            body |= {"state": status[0], "pid": status[1], "resume": status[2]}
+            if status[3] is not None:
+                body["provider_id"] = status[3]
+            body |= {k: v for k, v in r.tree.get(sid, {}).items() if v is not None}
+            if "restart" in r.hub_features:
+                body["modes"] = r._modes_for(status[4], r.hub_features)
+        return body, status
+
+    def _send(self, claim, final: bool) -> None:
+        r, sid = self.r, claim.session_id
+        attempt = None
+        try:
+            if claim.attempt is None:
+                body, status = self._body(claim)
+                attempt = self.journal.begin(claim, body)
+                if attempt is not None:
+                    self.status_of[attempt.report_id] = (status, body["seq"])
+            else:
+                attempt = self.journal.resend(claim)
+            if attempt is None:
+                return      # (past its limits: nothing to send; the claim has ended)
+            # (Sol's plan check, item 4) immediately before the POST: its deadline, the hub's capability, the stop
+            if (self.wall() >= attempt.send_by or not self._takes_ids()
+                    or (r.stopping.is_set() and not final)):
+                self.journal.release(attempt, maybe_sent=False)
+                attempt = None
+                return
+            gen = r.features_gen
+            sent = r.clock()
+            status_code, answer = None, None
+            try:
+                resp = r.client.request("POST", attempt.path, content=attempt.data,
+                                        headers={"Content-Type": "application/json"}, timeout=SEND_TIMEOUT)
+                status_code = resp.status_code
+                try:
+                    answer = resp.json()
+                except ValueError:
+                    answer = None
+            except Exception:
+                status_code = None      # (no answer: the journal's doubt and backoff)
+            fallback, rolled_back = None, False
+            if status_code == 422 and not ("report_id" in r.hub_features and self.asked.get(attempt.report_id, gen)
+                                           < r.features_gen):
+                # A refusal of the report's shape: first ask the hub again what it takes (a hub rolled back to one
+                # without report ids says so in its next listing, and then nothing keyed is sent). The report waits,
+                # no try spent. Refused again under a newer listing that still names ids: its next rung, or quarantine.
+                self.asked.setdefault(attempt.report_id, gen)
+                r.last_sync = float("-inf")
+                rolled_back = True
+            elif status_code in (400, 422):
+                rungs = r._rungs({k: v for k, v in json.loads(attempt.data).items() if k != "report_id"})
+                fallback = rungs[1] if len(rungs) > 1 else None
+                if fallback is not None:
+                    log.warning("the hub refused the report for session %s (%s): sending it again as it takes it",
+                                sid, status_code)
+                    r.last_sync = float("-inf")
+            rid, n = attempt.report_id, attempt.events
+            decision = self.journal.record(attempt, status_code, answer, fallback=fallback, rolled_back=rolled_back)
+            attempt = None      # (ended by record)
+            self._after(sid, rid, n, decision, sent)
+        except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
+            self._say(sid, ("send", type(e).__name__), logging.WARNING,
+                      "session %s: a report could not be sent or recorded here (%s); it is tried again", sid,
+                      type(e).__name__)
+        finally:
+            if attempt is not None:
+                self.journal.release(attempt)       # (reserved and perhaps sent: its try and its wait spent)
+            self.journal.release(claim)             # (a no-op once ended)
+
+    def _after(self, sid: str, rid: str, n: int, d, sent: float) -> None:
+        r = self.r
+        if d.kind in (rj.CLEARED, rj.QUARANTINED):
+            self.asked.pop(rid, None)
+        if d.kind == rj.CLEARED:
+            r._renew_contact(sent)      # (from the request's SEND time, a replay's too: hosted.report noted it)
+            carried = self.status_of.pop(rid, None)
+            if d.answer is not None:    # applied or stale: an acknowledgement of the session now, as on main
+                r._ack_report(sid, sent, d.answer)
+                if carried is not None and carried[0] is not None:
+                    r.reported[sid], r.sent[sid] = carried      # (the status it carried is the hub's now)
+                r.refused.discard(sid)
+            # (a replay: contact only; no acknowledgement, no status, no steer authority)
+            self._cleared(sid, n)
+            return
+        if d.kind == rj.QUARANTINED:
+            self.status_of.pop(rid, None)
+            self._say(sid, ("quarantined", d.reason or ""), logging.WARNING,
+                      "session %s: a report is held for a person (%s)", sid, d.reason)
+            if d.reason == "404" and self.journal.forget(sid, rj.UNKNOWN_SESSION):
+                with hostlog.BOUNDARY, r.lock:
+                    r.pending = [(x, e) for x, e in r.pending if x != sid]
+
+    def _cleared(self, sid: str, n: int) -> None:
+        """The `n` events the hub took leave the mirror: the journal's oldest of the session, so the mirror's oldest
+        of it (a session's committed events come before its staged ones there, in the same order)."""
+        r = self.r
+        with hostlog.BOUNDARY, r.lock:
+            gone = set([i for i, (x, _) in enumerate(r.pending) if x == sid][:n])
+            r.pending = [p for i, p in enumerate(r.pending) if i not in gone]
+
+    # -------------------------------------------------------- W6: for a person
+
+    def view(self) -> dict:
+        return self.journal.view()
+
+    def _write_status(self) -> None:
+        """The journal's view into STATUS_FILE (private, written whole), when it changed; said once per session
+        when a report is held for a person or expired, or a file is damaged."""
+        try:
+            v = self.journal.view()
+            for row in v["sessions"]:
+                rep = row.get("report") or {}
+                if rep.get("expired"):
+                    self._say(row["session_id"], ("expired", ""), logging.WARNING,
+                              "session %s: a report was not taken in its 24 hours; automatic sending stopped, it is "
+                              "kept for a person", row["session_id"])
+            for d in v["damaged"]:
+                self._say(d["file"], ("damaged", ""), logging.WARNING,
+                          "the report journal's file %s cannot be read (%s); its session waits for a person",
+                          d["file"], d["why"])
+            if v != self._last_view:
+                self.r._write_private(self.r.log_dir / STATUS_FILE, v)
+                self._last_view = v
+        except OSError as e:
+            self._say("", ("status", type(e).__name__), logging.WARNING,
+                      "the report journal's status could not be written (%s)", type(e).__name__)
+
+    def _say(self, who: str, what: tuple, level: int, msg: str, *args) -> None:
+        if (who, what) in self._said:
+            return
+        self._said.add((who, what))
+        log.log(level, msg, *args)

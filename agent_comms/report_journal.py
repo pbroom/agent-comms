@@ -1123,6 +1123,14 @@ class Journal:
                     best = t if best is None else min(best, t)
             return best
 
+    def pending(self) -> list[tuple[str, list[dict]]]:
+        """(D2b, W1) Every session's events not yet taken by the hub, oldest first (copies), for the runner to see at
+        its start what is already durable here, before any listing is reconciled (so no LOST is made for a turn
+        whose end is held). In memory only: never logged."""
+        with self._lock:
+            return [(s.sid, [json.loads(_dumps(e["event"])) for e in s.events])
+                    for _, s in sorted(self._sessions.items()) if s.events]
+
     # -------------------------------------------------------- a person's view (J5)
 
     def view(self) -> dict:

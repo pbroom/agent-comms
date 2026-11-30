@@ -1172,6 +1172,11 @@ class SessionsConfig:
     # reported, no steer reaches a Claude turn and no end is held (a steer for a running Claude turn is refused as
     # for a CLI that cannot steer). Codex steering does not read it.
     claude_steer: bool = True
+    # (Delivery D2b) The node sends its session reports through its durable report journal (report_delivery.py):
+    # every report survives a node crash and an unreachable hub, is retried byte for byte under its report id, and
+    # one session's bad report holds back no other. Read on the node when it starts. Off by default: then no journal
+    # is opened or created, no report id is sent, and the report path is main's.
+    report_journal: bool = False
     # Waking a session for board posts addressed to its agent (hosted_wake.py). These four apply on the hub.
     wake_min_interval_seconds: float = 30.0   # at most one wake per session in this many seconds
     max_wakes_per_hour: int = 12              # per session
@@ -1185,7 +1190,7 @@ class SessionsConfig:
             raise ValueError(f"{where} must be a table")
         c = cls()
         for k, v in d.items():
-            if k in ("enabled", "codex", "allow_full_access", "steer", "claude_steer"):
+            if k in ("enabled", "codex", "allow_full_access", "steer", "claude_steer", "report_journal"):
                 if not isinstance(v, bool):
                     raise ValueError(f"{where} {k} must be true or false")
                 setattr(c, k, v)

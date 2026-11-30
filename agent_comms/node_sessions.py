@@ -334,6 +334,12 @@ class SessionRunner:
         self.stopping = _Stopping(self.host)
         self.thread: threading.Thread | None = None
         self.watch_thread: threading.Thread | None = None
+        # (Delivery D2b) `[dispatch.sessions] report_journal`: reports through the durable journal, opened and
+        # restored here, before `recover()` and any listing (report_delivery.py). Off: None, and main's path below
+        self.delivery = None
+        if getattr(config.sessions, "report_journal", False):
+            from .report_delivery import Delivery
+            self.delivery = Delivery(self)
 
     # ------------------------------------------------------------ local state (survives a node restart)
 
@@ -441,6 +447,8 @@ class SessionRunner:
         return r.json()
 
     def _add(self, session_id: str, event: dict, ident: tuple | None = None) -> None:
+        if self.delivery is not None:
+            return self.delivery.add(session_id, event, ident)     # (D2b: staged for the journal)
         if session_id not in self.dropped:
             self._commit(ident, lambda: self.pending.append((session_id, event)), self.pending.pop)
         elif ident is not None:
@@ -527,6 +535,8 @@ class SessionRunner:
         waits (`late` False), not only inside a reconciliation: also at the pass's handoff before it (`pass_once`) and
         at `_after_tick`'s handoff before a session is forgotten. Only an `ended` promotes; the promoted event is
         taken from wherever it is in `watched`."""
+        if self.delivery is not None:
+            return self.delivery.deliver(late)      # (D2b: the same order; each source let go once durable)
         while True:
             heads = []
             e = self.host.outbox_head()
@@ -626,6 +636,8 @@ class SessionRunner:
         is dropped, so one bad event never holds the others back. Once shutdown has begun only shutdown's own flush
         (`final`) posts: the loop's would race it, and an older status sent after shutdown's would bring a dead pid
         back to life on the hub."""
+        if self.delivery is not None:
+            return self.delivery.flush(final)       # (D2b: publish to the journal; the workers send)
         with hostlog.BOUNDARY, self.report_lock:
             if self.stopping.is_set() and not final:
                 return False
@@ -917,7 +929,8 @@ class SessionRunner:
         (C3-2b-3b, review round 3, N6) Nor a supervised session whose LOST is applied and settled (`SessionHost.
         held_for_good`): HELD for a person, its proof never waited for; nothing here can end it, and what waits in its
         inbox waits as behind any held checkout."""
-        return bool(self.pending or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
+        return bool((self.pending if self.delivery is None else self.delivery.busy())     # (D2b: staged only)
+                    or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
                                         and not self._start_blocked(self.host.sessions.get(sid))
                                         for sid, q in self.queue.items())
                     or any(self.reported.get(sid) != st for sid, st in self.status.items())
@@ -1289,7 +1302,8 @@ class SessionRunner:
             del self.queue[sid]
         self.ending &= set(listed)
         self.subtree_open &= set(listed)
-        self.pending = [(sid, e) for sid, e in self.pending if sid not in self.dropped]
+        if self.delivery is None:       # (D2b: durable work is never dropped for an omission: the journal's)
+            self.pending = [(sid, e) for sid, e in self.pending if sid not in self.dropped]
         if set(self.handed) - set(listed):
             self.handed = {sid: n for sid, n in self.handed.items() if sid in listed}
             self._save_handed()
@@ -1463,6 +1477,8 @@ class SessionRunner:
         that allows it (`_hand_over`), but it can wait in the child's inbox for a handshake, and the parent's
         process can go in that time: so the same is asked again here, of the parent as it is now. False leaves the
         message where it is; a child whose parent is gone is ended at the next fetch."""
+        if self.delivery is not None and self.delivery.fenced(s):
+            return False        # (D2b: its turn's end is not durable yet)
         parent_id = self.parent_of.get(s.session_id)
         if parent_id is None:
             return True
@@ -1605,6 +1621,8 @@ class SessionRunner:
                 self.last_busy[sid] = now
             if s.ended and s.child is None:
                 self._deliver(late=False)       # (ruling M) before it is forgotten
+                if self.delivery is not None and self.delivery.holds(sid):
+                    continue        # (D2b: forgotten once its events are durable, never before)
                 self.host.forget(sid)
                 self.receipts = {r for r in self.receipts if r[0] != sid}     # (ruling X: its sources are gone)
                 for d in (self.status, self.reported, self.acked_modes, self.last_busy, self.queue, self.sent, self.tree,
@@ -1944,6 +1962,8 @@ class SessionRunner:
         self.thread.start()
         self.watch_thread = threading.Thread(target=self._watch, name="hosted-sessions-deadlines", daemon=True)
         self.watch_thread.start()
+        if self.delivery is not None:
+            self.delivery.start()       # (D2b: the report workers)
 
     def start_checkpoint_sender(self) -> None:
         """The checkpoint sender's own thread (ruling K)."""
