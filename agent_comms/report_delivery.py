@@ -279,8 +279,8 @@ class Delivery:
                     # (Independent review nit 5) an item the journal did not store now (a key it holds or committed
                     # already) leaves the mirror, by its own identity: the mirror never keeps what the journal does not
                     repeats = [s.event for s, new in zip(items, stored) if new is False]
-                    if False:
-                        r.pending =[p for p in r.pending if not any(p[1] is e for e in repeats)]
+                    if repeats:
+                        r.pending = [p for p in r.pending if not any(p[1] is e for e in repeats)]
                     self.staged = [s for s in self.staged if not s.committed]
                     self._retry_at.pop(sid, None)
                 else:
