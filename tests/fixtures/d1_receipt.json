@@ -1,0 +1,37 @@
+{
+ "answer": {
+  "ignored": [],
+  "in_flight": null,
+  "outcome": "applied",
+  "queued": 0,
+  "report_id": "0b6e2f9a-3c1d-4e5f-8a7b-9c0d1e2f3a4b",
+  "session_id": "82b071f7-8cc7-4363-b4de-11d68b92ee0e",
+  "state": "waiting",
+  "stop": null,
+  "turns": 1
+ },
+ "body": {
+  "events": [
+   {
+    "denials": [
+     "Bash"
+    ],
+    "kind": "approval_requested"
+   },
+   {
+    "answered": true,
+    "kind": "turn_ended",
+    "message": 1,
+    "ok": true,
+    "text": "r1"
+   }
+  ],
+  "pid": 100,
+  "report_id": "0b6e2f9a-3c1d-4e5f-8a7b-9c0d1e2f3a4b",
+  "seq": 12,
+  "state": "waiting"
+ },
+ "digest": "9e3d6d0b44568306af8590d160f409fc4c61dc4ee00058ec69913d3f3f0101af",
+ "hosted_file_sha": "24485f4059878d654e6a432de5f8425e72737f9b9cf25ffee469c4f5149bfda9",
+ "recorded_by": "main c994053 (Delivery D1), hosted.report via the API"
+}

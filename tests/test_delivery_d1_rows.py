@@ -15,5 +15,7 @@ def test_every_d1_mutation_row_names_text_that_is_there_exactly_once():
     assert len({name for _, name, _, _ in rows.ROWS}) == len(rows.ROWS)
     for key, name, old, new in rows.ROWS:
         assert old != new and (ROOT / rows.FILES[key]).read_text().count(old) == 1, name
-        assert rows.ONLY[key] == ["tests/test_delivery_d1.py"]
+        # (D3) each key runs named test files that exist, never this one
+        assert rows.ONLY[key] and all((ROOT / f).is_file() for f in rows.ONLY[key]), name
+        assert "tests/test_delivery_d1_rows.py" not in rows.ONLY[key], name
     assert "import mutation_rows_delivery" in (ROOT / "scripts" / "steering-mutation-check.py").read_text()

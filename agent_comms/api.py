@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -939,19 +940,28 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
             await run_in_threadpool(hosted.note_contact, board, p)
         return out
 
+    async def sent_bytes(request: Request) -> bytes:
+        # (Delivery D3, P1) the request's body as the node sent it (Starlette reads and caches it once). Bytes only:
+        # parsing waits for a report with an id (review round 1, finding 4), so any other request is answered by the
+        # body's own validation, as before.
+        return await request.body()
+
     @app.post("/api/nodes/sessions/{session_id}")
-    def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P):
+    def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P,
+                            raw: bytes = Depends(sent_bytes)):
         from . import hosted
         # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
-        extra = {} if body.report_id is None else {"report_id": body.report_id}
+        # (D3, P1) and with it, what the node sent, for the receipt's digest (the body validated as JSON already)
+        extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": json.loads(raw)}
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
                             checkout=body.checkout, modes=body.modes, held=body.held, **extra)
-        if body.held is None and not (body.report_id is not None and out.get("outcome") == "replayed"):
+        if body.held is None:
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
-            # ruling K): its own sender's call never counts as the node's contact. Nor is a replayed report (Delivery
-            # D1, R3: a replay writes nothing), so a node must not count a replayed answer as contact either.
+            # ruling K): its own sender's call never counts as the node's contact. A replayed report is one (Delivery
+            # D3, P2, superseding D1's round 1): the node renews its self-stop clock on every 2xx, so the hub records
+            # the same contact (throttled as always), and never frees a checkout before the process is sure to stop.
             hosted.note_contact(board, p)
         return out
 
