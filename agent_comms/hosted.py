@@ -1602,7 +1602,11 @@ def _digest_d1(sent: dict) -> str | None:
     """What D1's code would have stored for this request, or None for one D1's code could not have taken (a field it
     did not know: refused there, so no D1 receipt can be for it)."""
     events = sent.get("events", [])
-    if (set(sent) - {"events", "report_id", *D1_TOP_FIELDS} or not isinstance(events, list)
+    # (Pre-merge review, the review bot) D1's model took `held`, and its code took `"held": null` beside an id and left
+    # it out of the digest: such a request is D1's too. A non-null `held` beside an id D1 refused.
+    if "held" in sent and sent["held"] is not None:
+        return None
+    if (set(sent) - {"events", "report_id", "held", *D1_TOP_FIELDS} or not isinstance(events, list)
             or any(not isinstance(e, dict) or set(e) - {"kind", *D1_EVENT_DEFAULTS} for e in events)):
         return None
     return _report_digest({"events": [{"kind": e.get("kind")} | {k: e.get(k, d) for k, d in D1_EVENT_DEFAULTS.items()}

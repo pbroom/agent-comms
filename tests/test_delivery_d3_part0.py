@@ -194,6 +194,29 @@ def test_key_order_and_whitespace_do_not_matter_and_an_explicit_value_differs_fr
         assert r.status_code == 409, (changed, r.text)
 
 
+HELD_NULL = json.loads((__import__("pathlib").Path(__file__).parent / "fixtures" / "d1_receipt_held_null.json")
+                       .read_text())
+
+
+def test_a_d1_receipt_for_a_report_with_an_explicit_null_held_is_replayed(denv):
+    """(Pre-merge review, the review bot) D1's model took `held` and its code took `"held": null` beside a report id,
+    leaving it out of the digest. A receipt D1's code wrote for such a report (tests/fixtures/
+    d1_receipt_held_null.json, recorded on c994053) is replayed by the same request; a non-null `held` (which D1
+    refused beside an id) never matches it, and the frozen rule gives the digest D1 stored."""
+    assert hosted._digest_d1(HELD_NULL["body"]) == HELD_NULL["digest"]
+    assert hosted._digest_d1(HELD_NULL["body"] | {"held": {"message": 1}}) is None
+    sid = opened(denv)
+    rid = HELD_NULL["body"]["report_id"]
+    now = denv.board.now()
+    with db.write_tx(denv.board.conn) as c:
+        hosted._put(c, hosted._report_key("laptop", sid, rid),
+                    {"node": "laptop", "session_id": sid, "report_id": rid, "digest": HELD_NULL["digest"],
+                     "outcome": "applied", "answer": HELD_NULL["answer"] | {"session_id": sid}, "at": now},
+                    "laptop", now)
+    r = denv.laptop.post(f"/api/nodes/sessions/{sid}", json=HELD_NULL["body"])
+    assert r.status_code == 200 and r.json()["outcome"] == "replayed", r.text
+
+
 def test_the_d1_rule_never_matches_a_request_d1_could_not_have_taken(denv, monkeypatch):
     """A field D1's model did not know: D1 refused such a request, so a D1 receipt is never for it (409)."""
     sid = opened(denv)
