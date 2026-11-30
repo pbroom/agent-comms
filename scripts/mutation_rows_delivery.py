@@ -740,8 +740,8 @@ ROWS = [
      '            if status_code == 422 and not ("report_id" in r.hub_features',
      '            if False and not ("report_id" in r.hub_features'),
     ('DL', 'D2b W4 a 404 forgets the session',
-     '            if d.reason == "404" and self.journal.forget(sid, rj.UNKNOWN_SESSION):',
-     '            if False and self.journal.forget(sid, rj.UNKNOWN_SESSION):'),
+     '            if d.reason == "404" and (gone := self.journal.forget(sid, rj.UNKNOWN_SESSION)) is not None:',
+     '            if False and (gone := self.journal.forget(sid, rj.UNKNOWN_SESSION)) is not None:'),
     ('DL', 'D2b W4 after a 404 the status counts as reported',
      '                        r.reported[sid] = r.status[sid]',
      '                        pass'),
@@ -768,8 +768,9 @@ ROWS = [
      '        with self._stamp_lock:\n            return self.r._stamp()',
      '        if True:\n            return self.r._stamp()'),
     ('DL', 'D2b V4 one status write at a time',
-     '        with self._status_lock:\n            self._write_status_locked()',
-     '        if True:\n            self._write_status_locked()'),
+     '        if not self._status_lock.acquire(blocking=not final):\n            return\n        try:\n'
+     '            self._write_status_locked()\n        finally:\n            self._status_lock.release()',
+     '        self._write_status_locked()'),
     ('DL', 'D2b V5 a 422 holds its session until a newer listing',
      '                self.waiting[sid] = r.features_gen',
      '                pass'),
@@ -785,4 +786,29 @@ ROWS = [
     ('HDB', 'D2b V6 the hub says its own code for a keyed report of an unknown session',
      '            raise (NotFound if report_id is None else ReportSessionUnknown)(',
      '            raise (NotFound if True else ReportSessionUnknown)('),
+    # ---------------------------------------------------------------- D2b, Sol's second review (612f9dd)
+    ('ND', 'D2b X2 the publishers start before the session loop',
+     '        if self.delivery is not None:\n'
+     '            self.delivery.start()       # (D2b: the publishers and report workers, before the loop: no inline '
+     'window)\n'
+     '        self.thread = threading.Thread(target=self.run_forever, name="hosted-sessions", daemon=True)\n'
+     '        self.thread.start()\n',
+     '        self.thread = threading.Thread(target=self.run_forever, name="hosted-sessions", daemon=True)\n'
+     '        self.thread.start()\n'
+     '        if self.delivery is not None:\n'
+     '            self.delivery.start()       # (D2b: the publishers and report workers, before the loop: no inline '
+     'window)\n'),
+    ('DL', 'D2b X3 the mirror loses only what the forget dropped',
+     '                self._cleared(sid, gone)\n                with hostlog.BOUNDARY, r.lock:\n',
+     '                with hostlog.BOUNDARY, r.lock:\n'
+     '                    r.pending = [(x, e) for x, e in r.pending if x != sid]\n'),
+    ('RJB', 'D2b X3 forget says how many events it dropped',
+     '            self._write(name, s, new)\n            return len(s.events)\n',
+     '            self._write(name, s, new)\n            return 0\n'),
+    ('DL', 'D2b X4 a sender only wakes the status thread',
+     '        if self.status_thread is not None and not final:\n            self.status_wake.set()',
+     '        if False:\n            self.status_wake.set()'),
+    ('DL', 'D2b X4 the shutdowns last pass never waits on a status write',
+     'if not self._status_lock.acquire(blocking=not final):',
+     'if not self._status_lock.acquire(blocking=True):'),
 ]
