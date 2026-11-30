@@ -23680,3 +23680,18 @@ setting the view's proof), and the row retired with that reason.
   never waits for the registry", 4b-2 r1 F1 and r2 F1 (F1); round 4 (F2); 4b-2 H3 "no synchronous release", "Q2 one
   release job per launch" and "Q2 release jobs are bounded" (F3); "Q2 an expiry after the removal promotes nothing"
   (F4).
+- **Re-application.** The script, serially, over 26 rows (this round's and the older ones whose behaviour it touches):
+  every one CAUGHT. But seven were caught only by `test_sd19_…`, which fails on its own when run serially in this
+  environment (its window's looks come about 0.19 s apart where it needs at least ten; it fails the same way on
+  bc79c2d, so it is not this round's change, and it passes under `-n`). Those catches prove nothing. The new or
+  re-anchored ones among them were re-applied by hand with `-n auto` against their own pins: the two F3 rows and "Q2
+  release jobs are bounded" CAUGHT by their pins. Two were MISSED and are fixed:
+  - "4b-2 r1 F1 stop_all applies a completed release": after F1 its anchor (`_released_io`) is only the I/O, the
+    detach being inside the lift. The row now mutates the lift itself (caught by sd1, sd10, the F1 pin and the Q2
+    pins), and a new row, "C3-2b-4c F1 stop_all closes a released view's pipes after the lift", covers the I/O, pinned
+    by `test_q2_the_watch_counts_…` (now also asserting the view's pipe ends closed).
+  - "4a r2 R5 the expiry reports the checkout it actually left": F4 moved the rr1 pin to the removed case, so the
+    no-entry, no-removal case lost its pin. New pin:
+    `test_review_f4_an_expiry_that_finds_no_entry_and_no_removal_reports_the_checkout_released`.
+  The older rows caught only by sd19 whose anchor and pin this round left alone ("4b-2 H3 a completed release is
+  recorded as proved", "Q2 the application never waits for the launch lock") were not re-checked by hand.

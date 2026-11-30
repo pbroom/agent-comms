@@ -2200,6 +2200,26 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         w.hold.write_text("")
 
 
+def test_review_f4_an_expiry_that_finds_no_entry_and_no_removal_reports_the_checkout_released(sup, tmp_path,
+                                                                                              monkeypatch):
+    """(C3-2b-4a review round 2, R5; kept by C3-2b-4c's review F4) The deadline passes with the proof read pending and
+    no release job done (the record not removed), but the registry holds NO entry for the launch any more (`try_hold`
+    answers MISSING). The expiry promotes nothing and its reason says the checkout was released
+    (PROOF_EXPIRED_RELEASED), not held and not "awaiting its application" (that is only for a removed record)."""
+    w, reads = _exited_with_a_pending_proof(sup, tmp_path, monkeypatch)
+    try:
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        assert not w.la.removed, "no release job done"
+        monkeypatch.setattr(w.host.groups, "try_hold", lambda token: node_groups.Groups.MISSING)
+        w.runner.enforce_deadlines()
+        assert w.a.ended and w.a.sup_expired == SessionHost.PROOF_EXPIRED_RELEASED, w.a.sup_expired
+        assert w.la.token not in w.host.groups.held, "nothing promoted"
+    finally:
+        reads.gate.set()
+        w.hold.write_text("")
+
+
 def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_respawns(sup, tmp_path, monkeypatch):
     """R1, EXPIRY FIRST (the ruled exception): the release is AUTHORIZED (the exit settled), the proof read hangs, and
     the deadline watchdog expires the launch: its existing reservation PROMOTED to HELD, the session ended. The proof
@@ -5064,9 +5084,14 @@ def test_q2_the_watch_counts_a_completed_release_job_as_proved_before_stop_all_l
         assert wait_for(lambda: not w.runner.unproved(0.1)), "proved once its release job completed"
         assert la.removed and la.lifecycle != shimlaunch.Launch.RELEASED and w.s.launch is la, "not lifted yet"
         assert w.host.groups.blocked(w.s.cwd), "still fenced"
+        io = la.handle.piped_io
+        assert io is not None and not io._stdout.closed, "the view's pipes open while it is attached"
         w.runner.kill()
         w.runner.shutdown()
         assert la.lifecycle == shimlaunch.Launch.RELEASED and w.s.launch is None, "lifted and detached by stop_all"
+        # (Sol's review of C3-2b-4c, F1) after the lift's registry transition, its I/O: the view's pipe ends closed
+        assert (io._stdout is None or io._stdout.closed) and (io._stdin is None or io._stdin.closed), \
+            "the released view's pipes closed by stop_all"
     finally:
         hold.write_text("")
 
