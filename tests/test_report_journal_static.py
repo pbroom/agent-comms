@@ -1,4 +1,5 @@
-"""Delivery D2a, J7: nothing uses the report journal yet (D2b wires it), and the module itself logs nothing."""
+"""Delivery D2a, J7 (as D2b wired it): only report_delivery imports the report journal, and the module itself logs
+nothing."""
 from __future__ import annotations
 
 import ast
@@ -21,18 +22,20 @@ def _imports(tree: ast.AST) -> list[str]:
     return out
 
 
-def test_no_file_under_agent_comms_imports_the_report_journal():
-    """(J7) As the supervisor PRs pinned their unwired modules: no import of it, by any form, from any file of the
-    package (its own file aside), and no file names it in a string either (no lazy import by name)."""
+def test_only_report_delivery_imports_the_report_journal():
+    """(J7, as Delivery D2b wired it: tests/test_delivery_d2b_off.py pins where report_delivery is imported, under
+    the switch) No other file of the package imports the journal, by any form: a statement, or `import_module` /
+    `__import__` by name."""
     seen = []
     for path in sorted(PKG.rglob("*.py")):
-        if path.name == f"{MODULE}.py":
+        if path.name in (f"{MODULE}.py", "report_delivery.py"):
             continue
-        text = path.read_text()
-        names = _imports(ast.parse(text))
-        if any(MODULE in name.split(".") for name in names) or MODULE in text:
+        names = _imports(ast.parse(path.read_text()))
+        if any(MODULE in name.split(".") for name in names):
             seen.append(str(path.relative_to(PKG)))
     assert seen == [], seen
+    delivery = _imports(ast.parse((PKG / "report_delivery.py").read_text()))
+    assert any(MODULE in name.split(".") for name in delivery)
 
 
 def test_the_module_logs_and_prints_nothing():
