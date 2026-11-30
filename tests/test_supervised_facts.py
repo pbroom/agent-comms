@@ -1375,13 +1375,14 @@ def test_d_a_session_whose_cli_is_over_is_closed_without_a_stop(world, tmp_path)
 @pytest.mark.parametrize("by", ["final-reads", "pass-read"])
 def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_once_and_releases_only_after(
         world, monkeypatch, by):
-    """R4 (a pin; the shared read path is main's and unchanged): the CLI writes its turn's `init` (the `ready` frame)
-    and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
-    fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
-    ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
-    read before the exit is applied (there the host error ENDS the session, as main's `_host_error` does for any
-    session: since C3-2b-4b-1 that end's stop is built, by command, where C3-2b-3b refused it). On the supervised path
-    that is, either way: exactly ONE failed turn with its stated reason (the exit's, or the host error's end's);
+    """R4: the CLI writes its turn's `init` (the `ready` frame) and its native result and exits; that whole batch
+    leaves the pipe in one read. The `ready` frame's state save fails (ENOSPC). (PS1, the shared read path keeps a
+    batch's unprocessed frames) That save is after the frame's commit point: a RECOVERABLE fault, so the result,
+    already out of the pipe, is no longer lost. Read by the pass's own read before the exit is applied: the result is
+    handled after the fault (retained, then handled once). Read by the exit's application (main's final reads, the
+    process NOT stopping: its CLI went by itself): the final read goes on until no tail is retained for that child
+    (review F2), BEFORE the exit is settled. Either way the turn ends ONCE with its own native outcome and the session
+    is NOT ended (on main the result was lost: the host error ended the session, or the exit failed the turn);
     nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
     is complete AND the proof is read; only then the release."""
     import errno
@@ -1417,17 +1418,17 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     if by == "final-reads":
         assert w.until(lambda: w.s.sup_seen is not None, tick=False), "the exit applied before any pass reads"
     assert wait_for(lambda: (step(), w.s.launch is not la)[1])
+    tick_only()     # (PS1, third review: the settlement may now come in the release's own pass: its end reported here)
     assert fault["n"] == 1, fault
     if by == "final-reads":
         assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)
     else:
         assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [], (fault, refusals)
     ends = w.reported("turn_ended")
-    assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
-    if by == "final-reads":
-        assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
-    else:
-        assert ends[0]["detail"] == "session ended: host error: OSError" and w.s.ended, ends
+    assert len(ends) == 1 and ends[0]["message"] == 1, ends
+    # (PS1, and its review F2 for the final reads) the result read in the same batch as the faulting `ready` is
+    # handled, either way: the turn's own native end, once
+    assert ends[0]["ok"] and not w.s.ended, ends
     assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
 
@@ -5388,3 +5389,35 @@ def test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry
         assert len(ends) == 1 and ends[0]["ok"], ends
     finally:
         go.write_text("")
+
+
+# ---------------------------------------------------------------- PS1: the shared read path, the supervised golden
+
+
+def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kept_as_on_main(world):
+    """(PS1, the shared read path keeps a batch's unprocessed frames) When nothing raises, a supervised session's
+    turns, their frames written together (a zero-turn notification, a compaction boundary and a second `init` before
+    the result: one read through the supervisor's pipes, or more), are reported, kept in the transcript and saved
+    exactly as on main. The recording (tests/fixtures/read_path_multiframe_main.json, key "supervised") was made by THIS
+    test run against origin/main's package (0e84952), where it was missing. The host's per-turn message uuids (echoed
+    by the stand-in) are normalized; nothing else."""
+    import re
+    golden_path = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
+    uuid4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+    w = world
+    first = w.send("hello notify-in reinit")
+    attached(w)
+    assert w.until(lambda: len(w.reported("turn_ended")) == 1)
+    w.send("second notify-after")
+    assert w.until(lambda: len(w.reported("turn_ended")) == 2)
+    state = (w.sup.log_dir / session_host.STATE_FILE).read_text().replace(str(w.s.cwd), "<work>")
+    got = {"reported": [e for _, e in w.runner.pending],
+           "transcript": uuid4.sub("<uuid4>", w.host.transcript_path(SID).read_text()),
+           "state": json.loads(state)}
+    got = json.loads(json.dumps(got, default=list))
+    golden = json.loads(golden_path.read_text()) if golden_path.exists() else {}
+    if "supervised" not in golden:
+        golden["supervised"] = got
+        golden_path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
+        pytest.skip("recorded the supervised golden (run against main)")
+    assert first == "1" and got == golden["supervised"]

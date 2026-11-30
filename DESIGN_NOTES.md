@@ -21486,9 +21486,8 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
     3, R8; this replaced review round 1's "a supervised steering pin", limit (iii));
-  - **the shared read path's unprocessed frames** (review round 2, R4), for ALL sessions: the shared read path drops
-    the unprocessed frames of a batch when one frame's handling raises: retain unprocessed frames across a raise and
-    make frame handling resumable;
+  - *Removed by PS1:* the shared read path's unprocessed frames (review round 2, R4), for ALL sessions: built (see
+    "The shared read path keeps a batch's unprocessed frames (all sessions)");
   - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
     (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
     waits behind that file I/O;
@@ -23717,3 +23716,292 @@ setting the view's proof), and the row retired with that reason.
   stub `try_hold`; it now drops the entry through the registry (`Groups.try_lift`), so the expiry runs the real
   `try_hold`, and it also asserts that nothing is installed (no entry, the token not in the HELD index). Through the
   script, serially: R1(a) and R5 both CAUGHT by it. No product code changed.
+
+## The shared read path keeps a batch's unprocessed frames (all sessions)
+
+The pre-switch item "the shared read path's unprocessed frames" (review round 2, R4), for EVERY session: ordinary
+and supervised ones read through the same path. Sol's plan check is binding: the handlers and their commit
+boundaries are mapped FIRST (this subsection, written before any code changed), then retention and recovery.
+
+### The map, as on main (0e84952)
+
+- **Where a batch is read and split.** `PipedChild.read_lines` (dispatch.py:1625; the supervised view's is
+  shimchild.py:109, the same code): up to READ_BUDGET (4 MiB) per call, split on newlines, an unterminated line handed
+  over past MAX_LINE (32 MiB), the unterminated rest at EOF. Two callers hand a batch to `_take_lines`
+  (session_host.py:2094): `_read` (2091), and the steering drain `_drain_reads` (1810; the read under
+  `_steer_stop_lock`, the handling after it). `_read` is called by the tick's first loop (1971), the session's pass
+  (`_steps`, 2040), the reap of a leader that went leaving members (2300), the reap's `last_reads` (2323),
+  `_final_reads` (4464, which the supervised settlement reaches through `_settle`) and `stop_all` (5038).
+- **One frame's steps in `_take_lines`, with their commit points.**
+  1. `transcript_line(line)` (Claude only, claude.py:564): pure over the line and the adapter's `_ask` flag. Commits
+     nothing.
+  2. `_tee` (4524): the transcript write. COMMITS the line to the transcript. Its OSError is caught there (logged
+     once, `tee_failed`); nothing else in it raises in practice.
+  3. `s.ended`: an ended session's lines are teed only.
+  4. `provider.feed(line)` (claude.py:1059, codex.py:491): COMMITS the adapter's correlation state (its bracket, its
+     pending request ids, `ready`, `dead`) and yields events and replies. Malformed JSON is swallowed there (`[], []`);
+     a raise means an adapter bug on an unexpected shape, its state changed part way.
+  5. A stopping process's `ready`: `s.resume = True`, then `_save_state()` (1304: file I/O, raises OSError).
+  6. `s.outbuf += replies`: COMMITS the replies (never raises).
+  7. Each event through `_on_event` (2119), in order. Per kind:
+     - a steer frame: `_steer_adjudicate` (3321) and `_check_access`: steering state, the kill switch;
+     - `ready`: Codex's sandbox check (may `_end`), then `s.ready`, `provider_id`, `resume`, `busy_since`, then
+       `_save_state()` LAST;
+     - `turn_started`: `_check_access` (the kill switch; may `_end`), then `out.append` (the publication);
+     - `sealed`: may `_end`; else `sealed_by`, `busy_since`;
+     - `turn_ended`: `in_flight` taken (2179), `_unwritten`, `_steer_end`, then the PUBLICATION (`out.append`, or
+       `_hold`), then `_forget_restart` (memory, idempotent), then `_save_state()` LAST;
+     - `approval_requested`: `denials`, `waiting`, then the PUBLICATION (`out.append`) LAST;
+     - `usage`: `note_usage`, which never raises;
+     - `fatal`: `_end`; `start_failed`: `_correct_start_mode`, `_save_state()` (early), `_sup_fence_first`,
+       `_fail_start`, `_stop`.
+- **Where a raise goes on main.** Out of `_take_lines`: in the tick to `_served_error` → `_host_error` → `_end`
+  ("host error: TYPE": the session ended, its turn failed, its inbox reported undelivered, a held end published at
+  once), the rest of the batch never teed or fed. In the steering drain, to its own `except` (1814: logged by type,
+  the drain ends), the rest of the batch dropped and the session NOT ended. Either way the tail is lost silently.
+- **What can raise, on what input.** A malformed frame: nothing (the adapters swallow it). A state a handler does
+  not expect: an adapter or handler bug (`feed`, `_on_event`'s branches). An I/O error while acting on a frame:
+  `_save_state` (a full or read-only disk: the realistic production case; on main it ends EVERY session at its next
+  turn end or ready, after that end was already published), and the stops inside `_end` / `_fail_start` (whose
+  `ended` is transferred in a `finally` already).
+
+### Decision per kind (a frame whose handling raises)
+
+A frame is never handled twice: `feed`, the transcript write and any publication are never replayed. Each raise is
+classified by WHERE it happened relative to the commit point of its step:
+
+| Raise in | Committed by then | Frame k itself | Frames after it |
+|---|---|---|---|
+| `transcript_line`, `_tee`, `feed` | adapter state part way (correlation uncertain) | not retried; TERMINAL | teed, counted, not fed |
+| a steer frame's adjudication | steering state part way | not retried; TERMINAL | teed, counted, not fed |
+| `ready` before its save | sandbox check / ready state part way | not retried; TERMINAL | teed, counted, not fed |
+| `ready`'s final save | everything but the save | complete; the save skipped, recorded (the next save writes the whole state) | handled, in order, once (deferred) |
+| `turn_started`, `sealed`, `approval_requested`, `fatal`, `start_failed` | access / settlement part way | not retried; TERMINAL | teed, counted, not fed |
+| `turn_ended` before its publication | the turn may be out of flight unpublished | not retried; TERMINAL, the turn put back in flight so the end fails it ONCE, visibly | teed, counted, not fed |
+| `turn_ended` after its publication | the end published | complete: `_forget_restart` (idempotent) completed, the save skipped, recorded | handled, in order, once (deferred) |
+| the stopping process's `ready` save | `resume` set | complete; the save skipped, recorded | handled, in order, once (deferred) |
+
+- **TERMINAL** is main's boundary, unchanged: the exception goes on to `_host_error` (the session ended "host error:
+  TYPE"). What is new is the accounting before it: the frames after k are teed (the transcript keeps what the process
+  wrote) and their number logged, never their content. In the drain, main's `except` still ends the drain (the
+  session's turn is being stopped by its caller there anyway), after the same accounting.
+- **RECOVERABLE** (the raise came after the step's commit point, and what is unfinished is idempotent): handled at
+  its own step, before main's boundary. The event's remaining events and the frames after it are RETAINED and
+  handled by the next consumer, before anything newer is read (Sol's #3: the unread tail deferred to a later bounded
+  step). The failed save is not retried by itself: re-arming `_save_due` would make `tick` raise on every pass while
+  the disk stays full; the next save of the state (whole, idempotent) records it.
+- **Bounded.** At most FRAME_FAULTS_MAX recoverable faults per process incarnation; the next one is TERMINAL. Each one
+  logs a warning: the session, the event kind and the exception TYPE, never its text or the frame.
+- **What a person sees.** Recoverable: nothing in the hub (the turn end, the approval, the result are delivered);
+  the node log has the warning. Terminal: as on main, the session ended with "host error: TYPE", its turn failed,
+  its waiting messages reported undelivered; the log says how many later frames of that read were not handled.
+- **Retained work** lives on the session with the exact child it came from (its incarnation); it is consumed before
+  any newer read, at EOF and in the final reads; a retained batch whose child is no longer the session's (an exit and
+  a respawn before the resume) is dropped and counted, never fed to another process's stream. At most one batch per
+  child: while work is retained, no new batch is read. No new turn is staged while work is retained.
+
+### As built
+
+- **The code** (session_host.py, every line on a path an ordinary session runs):
+  - `_read`: when nothing is retained (always, unless a recoverable fault happened), main's one line.
+  - `_take_lines`: main's steps in main's order; the tee, the `ended` check and `feed` inside a `try` whose `except`
+    only accounts and re-raises (`_abandon`); a stopping process's replies are not queued, as on main; the rest of
+    main's body moved, unchanged, into `_after_feed` (the stopping `ready` rule, then each event through `_on_event`
+    in order, inside a `try` whose handlers run only on a raise).
+  - `_on_event`: `ready`'s final `_save_state()` and `turn_ended`'s `_forget_restart(s)` + `_save_state()` run through
+    `_committed`, which calls them in the same order and only wraps a raise (`_AfterCommit`).
+  - `_steps`: one `if` before the steering and restart passes and the write, true only while a tail is retained for
+    the session's current child.
+  - `_drain_reads`: one `if` before the drain's locked read, true only while a tail is retained; it handles the tail
+    with no read and no lock, as one of the drain's STEER_DRAIN_READS, under the same deadline.
+  - New: `_after_feed`, `_committed`, `_recover`, `_abandon`, `_take_unread`; `FRAME_FAULTS_MAX` (3); four session
+    fields (`unread`, `unread_of`, `frame_faults`, `frame_faults_of`), all memory.
+- **No lock held longer than on main; nothing new under a lock.** The drain's lock still holds only `read_lines`; a
+  retained tail is handled outside it. The watchdog's deadlines are untouched (its paths take no new step; a save on
+  its thread is still left to the loop, `on_watch`).
+- **Bounded.** A retained tail is at most one read's (READ_BUDGET bytes of lines, and one frame's events) per child;
+  FRAME_FAULTS_MAX recoverable faults per incarnation, the next one terminal.
+- **Logs.** Three new lines, each with the session id, the event kind (the adapters' fixed vocabulary), counts and the
+  exception TYPE: never a frame, a message's text or the exception's text. Main's existing `log.exception("session %s
+  failed")` at the tick's boundary (a traceback, so the exception's text) is unchanged and outside this PR: it logs
+  every host error of every session as on main.
+- **Changed pin.** `test_r4_a_save_that_fails_after_a_frame_batch_…` (supervised) pinned main's loss: both its cases
+  now expect the result delivered once and the session not ended. (Corrected by review F2: its final-reads case was
+  first said to be "a stopping process, late turn events dropped as on main"; its process is NOT stopping, and the
+  result was being retained and then lost by the settlement, which F2 fixed.)
+
+### Pins (tests/test_read_path.py; the supervised ones in tests/test_supervised_facts.py)
+
+- Recoverable, Claude: a three-frame batch whose first (one `init` line, two events) raises after its commit; the
+  raise after the LAST frame's publication; an idempotent step that raises completed by the recovery in the read that
+  faulted; two raises in one batch (the second's tail into the next pass); a turn end's fault then the next turn's
+  frames correlating to their own turn, nothing staged over retained work; no turn staged while a tail survives the
+  pass's read; a batch split across reads, no newer batch while retained; a retained tail of a replaced child dropped,
+  never fed; the bound (three turns handled, the fourth fault terminal: "host error: OSError"); the bound per
+  incarnation; a stopping process's `ready` save.
+- Terminal: `feed` raising after changing its state (the turn failed once, the later frame teed, counted, never fed);
+  a turn end raising before its publication (put back in flight, failed once).
+- The steering drain: the tail first, no read and no lock for it; nothing past its deadline; the shared deadline not
+  moved.
+- Codex: `ready`'s and the turn end's faults with frames after each; every frame once, the turn once.
+- Real processes: the Claude and Codex stand-ins through real pipes, a `ready` save failing, the turn still ending ok.
+- Supervised: `test_r4_…` (pass-read: a real child under its supervisor, the result delivered after the fault).
+- Logs: every assertion on them checks that no frame content, reply text or exception text appears.
+
+### Identical when nothing raises: main's recordings
+
+- tests/fixtures/schema_free_main.json and the steering goldens untouched and passing; no steering or correlation
+  test file changed.
+- New: tests/fixtures/read_path_multiframe_main.json, three recordings (Claude: two turns' frames in one read, then a
+  turn with a denial; Codex: the handshake's answer, the turn and its answer in one read; supervised: a notification,
+  a compaction boundary and a second `init` before each result, through the supervisor). Each was RECORDED by its own
+  test run against origin/main's package (a worktree at 0e84952, where the file did not exist: that run also showed
+  main's package was the one loaded, every fault pin failing there) and is compared here: what is written to the
+  process, reported (every field but the publication identity), kept in the transcript and saved. Normalized: a fresh
+  UUID4 (Codex's `clientUserMessageId`; the stand-in's echo of the host's per-turn uuids) and the test's temporary
+  checkout path; nothing else.
+
+### Mutation rows (key HRP: session_host.py, run against tests/test_read_path.py)
+
+Fifteen, each named "PS1 …": a raise after an event commit point is recoverable; ready's save after its commit point
+is recoverable; a stopping process's ready save after resume is set is recoverable; the turn end's steps after its
+publication are recoverable; the rest of a read is retained after a recoverable fault; the next read handles the
+retained tail first; no newer batch is read while a tail is retained; a retained tail is bound to the child it came
+from; no new turn is staged over retained work; recoverable faults are bounded; the bound counts per process
+incarnation; the recovery completes the idempotent steps; a terminal raise keeps the rest of the read in the
+transcript; a turn end not yet published goes back in flight; the drain handles a retained tail first. All CAUGHT
+through the script, serially (two were missed at first: their pins could not reach the clause; both pins were
+rewritten to reach it).
+
+### Review (Sol, on 799c6dd)
+
+- **F1 (blocker), a quadratic copy where nothing raises: fixed.** `_take_lines` passed `lines[i + 1:]` to
+  `_after_feed` for every frame. It now passes the batch and the next index, and the tail is sliced only in the
+  failure branches. Pin: `test_a_large_batch_of_short_frames_copies_no_tail_when_nothing_raises` (twenty thousand
+  frames, no slice taken; a fault takes one). Row: "PS1 review F1 no tail of the batch is copied per frame when
+  nothing raises"; two rows re-anchored.
+- **F2 (blocker), settlement with a tail retained: fixed.** A recoverable fault first met in a final read left the
+  result retained, and the caller then settled the exit (failing the turn as "exited") and let the child go.
+  `_read_final` reads on while that child has a retained tail, before the caller goes on: the reap's last reads, the
+  reap of a leader that went leaving members, `_final_reads` (the supervised settlement) and `stop_all`'s last read.
+  The deferral the finding names is reached by finishing the tail inside the final read rather than by holding the
+  settlement across passes: bounded (each read handles at least the frame that faulted; an exited child's output is
+  finite; the FRAME_FAULTS_MAX+1st fault is terminal), and when nothing raises it is one `_read`, as on main. Pins:
+  `test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled`, and the supervised R4
+  pin's final-reads case (corrected above). Rows: "PS1 review F2 a final read reads on while its child has a retained
+  tail", "… the reap's last reads are a final read", "… the supervised settlement's final reads are a final read"
+  (HSF). Not pinned separately: the leader-left-members reap and `stop_all` use the same helper.
+- **F3 (blocker), a turn put back in flight after its end was published: fixed.** A cleared `in_flight` did not
+  prove the end unpublished. `_end_published` decides by identity: this message's `turn_ended` among what the handler
+  appended (from a mark taken before it), or its end held. Pin:
+  `test_a_turn_end_whose_publication_commits_then_raises_is_never_failed_again`. Row: "PS1 review F3 a published turn
+  end is never put back in flight"; one row re-anchored.
+
+### Second review (Sol, on a950b0e)
+
+- **F2 (blocker), the final recovery read new pipe batches: fixed.** `_read_final` resumed a retained tail through
+  `_read`, which reads a fresh batch as soon as the tail clears: under the runner lock, more batches than main's one
+  final read (a surviving member could keep stdout busy). `_finish_retained` now handles only the child's
+  ALREADY-READ tail (`_take_unread` until none is retained for that child): no pipe read, nothing of a drain's
+  budget. Bounded by the tail (each pass over it handles at least the frame that faulted) and by FRAME_FAULTS_MAX.
+- **F1 (blocker), the final drain could leave a new tail: fixed.** The final reads' steering drain can retain work
+  (a fault on its last permitted read, or at its deadline), and the caller then released the child. The recovery now
+  runs AFTER the drain, at the three final-read sites that drain (the reap's last reads, the reap of a leader that
+  went leaving members, `_final_reads`): no further read, so within the drain's budget (its reads and its shared
+  deadline are untouched). Those three sites read with main's plain `_read` again, the first review's `_read_final`
+  there being implied by the recovery after the drain (its row removed with it); `stop_all`, which has no drain,
+  keeps `_read_final`.
+- **Pins.** `test_a_fault_first_met_in_the_final_reads_…` now counts pipe reads (two: the pass's and main's one final
+  read; a later batch is never read by the recovery);
+  `test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release` (STEER_DRAIN_READS at
+  one, the real `_drain_reads`: the native result retained by the fault is handled before the release, with no
+  further read and the shared deadline taken once, by the drain).
+- **Rows.** Added: "PS1 second review F2 the final recovery reads no new pipe batch", "PS1 second review F1 the last
+  reads finish what their read or drain left retained". Re-anchored: "PS1 review F2 a final read finishes its
+  child's retained tail", "PS1 review F2 the supervised settlement's final reads finish the retained tail" (HSF).
+  Removed with its code: "PS1 review F2 the reap's last reads are a final read". Not pinned separately: the
+  leader-left-members reap (the same helper, after its drain).
+
+### Third review (Sol, on 722f84e)
+
+- **The finding (blocker): fixed as asked.** Finishing a final read's retained tail inline ran its handlers (saves
+  included) after the drain's budget was spent. On main the same frames are handled in the same lock hold when nothing
+  raises (a batch is never cut by the deadline), so the work is not new in amount; but the binding plan (#3) asks for
+  the unread tail to be DEFERRED to a later bounded step and the drain's budget kept, so it is deferred.
+- **As built.** A tail a FINAL read (or its drain) leaves is marked with the host pass it was kept in (`_defer_tail`,
+  `unread_after`; `_passes` counts `tick`s). Until a later pass: `_read` handles nothing and reads nothing newer for
+  that child (returns 0), and a drain stops there (`_unread_due`); the child stays attached and fenced, nothing is
+  settled or released:
+  - the reap's last reads: the release's proof also requires no tail (`_tail_of`), so the token is HELD (fenced) and
+    the next pass's reap asks again, after that pass's own read has handled the tail;
+  - the reap of a leader that left members: its group is registered as stopping (admission fenced, no signal) and the
+    reap returns before `_went_by_itself` and the members' stop;
+  - the supervised settlement: `_settle` returns before `sup_read` (fenced since the exit; attached until the release,
+    which needs the settlement).
+  `stop_all` (after the loop is joined: no later pass) still finishes a tail in its last read (`_read_final`,
+  `_finish_retained`: only what was already read). Tails kept on ordinary pass reads are unmarked and handled by the
+  next consumer as before.
+- **Neighbouring paths checked** (the same "settle or release with work retained" fault): the reap's last reads, the
+  reap of a leader that left members, the supervised `_settle`, `stop_all`'s last read, and the code that runs after a
+  settlement. That last one had the fault: the C3-2b-4c Q1 cleanup stop (`_sup_cleanup`, after `_settle` in
+  `finish_observation`) relied on `_settle` having completed or raised; a deferred `_settle` returns unsettled, and
+  the stop then made the retained turn events be dropped as a stopping process's. It now checks `sup_settled`.
+- **Pins.** `test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release` (the retained
+  handlers not run in that pass, no further read, one shared deadline never moved, the child attached and fenced;
+  handled, settled and released in the next) and `test_a_fault_first_met_in_the_final_reads_…` (the same for the
+  reap's last reads), both rewritten; new: `test_a_leader_that_went_leaving_members_waits_a_pass_…` (no stop, the
+  checkout fenced, then handled and stopped) and `test_the_shutdowns_last_read_finishes_a_retained_tail_…`. The
+  supervised R4 pin takes one more tick to see the end its release's own pass now settles.
+- **Rows.** Added (HRP): the last reads mark the tail for a later pass; a child with a retained tail is not released;
+  a read, and a drain, handle a deferred tail only in a later pass; a leader that left members waits a pass. Added
+  (HSF): the supervised settlement waits a pass; the Q1 cleanup stop waits for the settlement. Replaced: the second
+  review's two rows on the finishing that moved. Re-anchored: "C1R5 S2 a failed final read still says the hold" (its
+  `try`/`finally` around the release call; the PS1 comment moved above it). All caught: the HRP ones through the
+  script, serially; the HSF ones and the C1 one by hand with `-n auto` (their pins: the R4 final-reads case;
+  `test_s2_a_failed_final_read_still_says_the_hold_once`).
+
+### Fourth review (Sol, on 8b86eda)
+
+- **The finding (blocker): fixed.** A leader that went leaving members, its native result retained by its final
+  read, was fenced STOPPING (which keeps `may_signal` true), so `_steps` went on into `_hold_to_timeout`: an expired
+  interrupt grace (or a turn timeout) failed the turn and stopped the group before the result was handled. `_steps`
+  now returns right after its read, its reap and the HELD check while the session's child (not stopping) has a
+  retained tail: no timeout, interrupt-grace or stop decision and no write before it. A stopping child keeps its kill
+  escalation (its late turn events are dropped as on main anyway).
+- **Neighbouring paths checked.** The reap's last reads (HELD: `_steps` already returned there); the supervised
+  path (`_over`: `_steps` returns before reading); a tail a second fault leaves in `_steps`'s own read (unmarked, not
+  stopping): the same guard covers it; the watchdog's own deadline path is unchanged by this PR.
+- **Pin.** `test_an_expired_interrupt_grace_never_fails_a_turn_whose_native_end_is_retained`: no turn failed and no
+  stop in that pass; the next pass publishes the native end once (`answered`), then stops the members.
+- **Rows.** Added: "PS1 fourth review no timeout or stop decision is made before a retained tail". Retired: "PS1 no
+  new turn is staged over retained work": its pin's tail now meets the new guard first, so the script cannot catch it;
+  the staging guard itself stays as stated defence in depth, for a tail a live steer attempt's drain makes inside this
+  pass's timeout path and returns from without a stop (no cheap pin: it needs a live attempt).
+
+### The missed Q1 row, and the host error's log line (after approval, on cc4191f)
+
+- **"C3-2b-4c Q1 the natural exit is settled before the cleanup stop": retired.** The script missed it (serially,
+  alone). Its mutant moves `_sup_cleanup` before `_settle` in `finish_observation`. This PR's third review added
+  `or not s.sup_settled` to `_sup_cleanup`'s guard: under the mutant the cleanup returns without its once-flag, the
+  settlement completes, and the next pass's call stops after it, so the Q1 pins pass. Verified: with that guard also
+  removed, the mutant fails `test_q1_a_cli_exiting_mid_turn_keeps_its_natural_outcome_before_the_cleanup` and
+  `test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry`, the pins that used to catch it. The
+  call order stays (commented) as stated defence; the property is carried by the guard's own row, "PS1 third review
+  the Q1 cleanup stop waits for the settlement" (caught through the script, serially, by the R4 final-reads case).
+- **A host error's log line: no message text reaches the node's log.** The earlier hand-back said main's
+  `log.exception("session %s failed")` at the tick's boundary logs the exception's text; that was wrong. Every
+  host-side module logs through `hostlog`, whose snapshot of an exception is its type and frames only (`_exception`,
+  `_exc_text`: "frames only: no exception text, no source lines"), and which reduces any non-primitive argument to its
+  type name. Pinned: `test_a_host_error_writes_its_type_and_frames_to_the_nodes_log_never_its_message` (a handler raises
+  with a secret message; the node's log, in its own format after the writer's flush, has the session id, the fixed
+  diagnostic and the type only). Row: "PS1 a host error's log line carries the exception type, never its message"
+  (the line formatting the exception into its message: caught). tests/test_hostlog.py's
+  `test_nothing_is_formatted_at_a_log_call` is the static check for such a line (every message a literal, nothing
+  formatted at the call): it had nothing to catch here; its module list does not include node_groups.py.
+- **Audit** (session_host.py, node_sessions.py, node.py, node_groups.py): every `log.exception` has a literal
+  message with ids or states as arguments; the two `exc_info=True` lines are debug-level; every exception passed to a
+  log call goes through `hostlog.facts` (type and a reviewed integer, never text). None changed. Exception TEXT does go
+  into strings that are not log lines (reports and end reasons for the hub, outside this PR): node.py:429 (a run's
+  `error`), node_sessions.py:1229 and :1586 (an end reason; a refused message's `detail`), session_host.py:3845 and
+  :4004 (`could not start: TYPE: text`); and session_host.py:2010/2018 keep a `SupervisedRouteUnfinished`'s own
+  fixed text for its re-raise. Listed, not changed.

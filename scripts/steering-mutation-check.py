@@ -35,7 +35,9 @@ FILES = {"A": "agent_comms/providers/claude.py", "H": "agent_comms/session_host.
          # (Ownership C3-2b-4b-2, review finding 3) the node's grace wait, run against the supervised facts tests
          "NF": "agent_comms/node.py",
          # (The supervisor's trust boundary) the cheap checks, their one call, and the bootstrap's origin check
-         "TR": "agent_comms/shimtrust.py", "SLT": "agent_comms/shimlaunch.py", "SCT": "agent_comms/shimchild.py"}
+         "TR": "agent_comms/shimtrust.py", "SLT": "agent_comms/shimlaunch.py", "SCT": "agent_comms/shimchild.py",
+         # (PS1) the shared read path keeps a batch's unprocessed frames, run against its own tests
+         "HRP": "agent_comms/session_host.py"}
 ROWS = [('A', "F init naming S in N's bracket is a contradiction", '                if names_s:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")', '                if False:\n                    self._contradict("an init naming the steer inside the turn\'s own bracket")'),
     ('A', "F S's init: no origin", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and scalar is None'),
     ('A', "F S's init: no scalar", 'exact = shaped and listed == [s_] and scalar is None and quiet', 'exact = shaped and listed == [s_] and quiet'),
@@ -289,7 +291,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('G', 'C1R5A1 a count beyond the buffer is no proof', '        if got is None or got % size_of or got > size:', '        if got is None or got % size_of:'),
     ('G', 'C1R5A1 a slot with no pid is no proof', '            if any(p <= 0 for p in members):\n                return None', '            if False:\n                return None'),
     ('G', "C1R5 the listing's failure is no proof (A1's form)", '        if got is None or got % size_of or got > size:', '        if got is None:\n            got = 0\n        if got % size_of or got > size:'),
-    ('H', 'C1R5 S2 a failed final read still says the hold (past the bound)', '        released = False\n        try:\n            released = self.groups.release(token, lambda: self._proved_gone(child), forget, fence, prepare)\n        finally:', '        released = self.groups.release(token, lambda: self._proved_gone(child), forget, fence, prepare)\n        if True:'),
+    ('H', 'C1R5 S2 a failed final read still says the hold (past the bound) (re-anchored: PS1 third review)', '        released = False\n        try:\n            released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),\n                                           forget, fence, prepare)\n        finally:', '        released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),\n                                       forget, fence, prepare)\n        if True:'),
     ('G', 'C1R5 a filled buffer is not a complete listing (re-anchored)', '        if got < size:          # (room was left: the kernel listed every member it found)', '        if got <= size:          # (room was left: the kernel listed every member it found)'),
     ('H', "C1R5 the session's proof needs the leader's exit observed (re-anchored)", '            return child.poll() is not None and self.group_absent(child.pid) is True', '            return self.group_absent(child.pid) is True'),
     ('H', "C1R5 the session's proof needs the group's absence (re-anchored)", '            return child.poll() is not None and self.group_absent(child.pid) is True', '            return child.poll() is not None'),
@@ -613,7 +615,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's settlement makes no final read and no save", '            self._settle(s, now, io=False)', '            self._settle(s, now, io=True)'),
     # (Ownership C3-2b-4c) the supervisor-only items before the switch; Q1: a CLI that exits by itself
     ('HSF', 'C3-2b-4c Q1 a CLI that exits by itself while its supervisor runs is stopped by command', '        self._sup_cleanup(s, now)\n        return False\n\n    def _sup_cleanup', '        return False\n\n    def _sup_cleanup'),
-    ('HSF', 'C3-2b-4c Q1 the natural exit is settled before the cleanup stop', '        if not s.sup_settled:\n            self._settle(s, now)\n        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)\n        self._sup_cleanup(s, now)', '        self._sup_cleanup(s, now)\n        if not s.sup_settled:\n            self._settle(s, now)\n        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)'),
+    # (Retired by PS1: "C3-2b-4c Q1 the natural exit is settled before the cleanup stop". Its call order is now implied
+    # by `_sup_cleanup`'s `sup_settled` guard, row "PS1 third review the Q1 cleanup stop waits for the settlement";
+    # the order is kept as stated defence. DESIGN_NOTES, PS1, "The missed Q1 row".)
     # (C3-2b-4c, Q2) the release off the loop: a worker's half and the receiver's, one job per launch
     ('SLF', 'C3-2b-4c Q2 the worker leaves the proved entry fenced until the receiver lifts it', '        if not groups.prove_gone(launch.token, proof, fence=(launch.key, launch.cwd)):', '        if not groups.release(launch.token, proof, lambda: None, fence=(launch.key, launch.cwd)):'),
     ('NSF', 'C3-2b-4c Q2 each pass applies the completed release jobs', '            applied = host.apply_removed()', '            applied = []'),
@@ -635,6 +639,43 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-4c Q2 an expiry after the removal promotes nothing (re-anchored: its review F4)', '        if removed:\n            promoted = node_groups.Groups.MISSING', '        if False:\n            promoted = node_groups.Groups.MISSING'),
     # (Sol's review of C3-2b-4c, F4: a durable removal awaiting its application is not reported as already released)
     ('HSF', 'C3-2b-4c F4 an expiry after the removal reports the release as awaiting its application', '        if removed:\n            reason = self.PROOF_EXPIRED_APPLYING', '        if False:\n            reason = self.PROOF_EXPIRED_APPLYING'),
+    # (PS1) the shared read path keeps a batch's unprocessed frames (all sessions)
+    ('HRP', 'PS1 a raise after an event commit point is recoverable, not main\'s host error (re-anchored: review F1)', '            except _AfterCommit as e:\n                self._recover(s, e, ev.kind, events[j + 1:], lines[nxt:], keep)\n                return False', '            except _AfterCommit as e:\n                raise e.cause'),
+    ('HRP', "PS1 a stopping process's ready save after resume is set is recoverable (re-anchored: review F1)", '                except _AfterCommit as e:\n                    self._recover(s, e, "ready", (), lines[nxt:], keep)\n                    return False', '                except _AfterCommit as e:\n                    raise e.cause'),
+    # (Sol's review of PS1, F1: the unread tail is materialized only on a raise)
+    ('HRP', 'PS1 review F1 no tail of the batch is copied per frame when nothing raises', '            if not self._after_feed(s, events, lines, i + 1, now, out, keep):', '            if not self._after_feed(s, events, lines[i + 1:], 0, now, out, keep):'),
+    ('HRP', "PS1 ready's save after its commit point is recoverable", '            self._committed(self._save_state)       # (PS1: its commit point passed; a failed save is recoverable)', '            self._save_state()'),
+    ('HRP', "PS1 the turn end's steps after its publication are recoverable", '            self._committed(lambda: self._forget_restart(s), self._save_state)', '            self._forget_restart(s)\n            self._save_state()'),
+    ('HRP', 'PS1 the rest of a read is retained after a recoverable fault', '        if events or rest:\n            s.unread, s.unread_of = (list(events), list(rest)), s.child', '        if False:\n            s.unread, s.unread_of = (list(events), list(rest)), s.child'),
+    ('HRP', 'PS1 the next read handles the retained tail first', '    def _read(self, s: Session, now: float, out: list[HostEvent]) -> int:\n        if s.unread is not None:', '    def _read(self, s: Session, now: float, out: list[HostEvent]) -> int:\n        if False:'),
+    ('HRP', 'PS1 no newer batch is read while a tail is retained', '            if s.unread is not None or s.child is None:\n                return got', '            if s.child is None:\n                return got'),
+    ('HRP', 'PS1 a retained tail is bound to the child it came from', '        if of is not s.child:', '        if False:'),
+    ('HRP', 'PS1 recoverable faults are bounded', '        if s.frame_faults > FRAME_FAULTS_MAX:', '        if False:'),
+    ('HRP', 'PS1 the bound counts per process incarnation', '        if s.frame_faults_of is not s.child:\n            s.frame_faults_of, s.frame_faults = s.child, 0', '        if s.frame_faults_of is None:\n            s.frame_faults_of, s.frame_faults = s.child, 0'),
+    ('HRP', "PS1 the recovery completes the idempotent steps", '            for step in e.redo:\n                step()', '            for step in ():\n                step()'),
+    ('HRP', 'PS1 a terminal raise keeps the rest of the read in the transcript', '                self._tee(s, line if keep is None else keep(line))\n                kept += 1', '                kept += 1'),
+    ('HRP', 'PS1 a turn end not yet published goes back in flight (re-anchored: review F3)', '                if before is not None and s.in_flight is None and not self._end_published(s, before, out, mark):\n                    s.in_flight = before', '                if False:\n                    s.in_flight = before'),
+    # (Sol's review of PS1, F2: a final read finishes the retained work before anything is settled)
+    ('HRP', 'PS1 review F2 a final read finishes its child\'s retained tail (re-anchored: second review F2)', '        while s.unread is not None and s.child is not None and s.unread_of is s.child:\n            self._take_unread(s, now, out)', '        while False:\n            self._take_unread(s, now, out)'),
+    # (Sol's second review of PS1: the recovery before a settlement handles only what was already read, and runs
+    # again after the final reads' drain)
+    ('HRP', 'PS1 second review F2 the final recovery reads no new pipe batch', '        while s.unread is not None and s.child is not None and s.unread_of is s.child:\n            self._take_unread(s, now, out)', '        while s.unread is not None and s.child is not None and s.unread_of is s.child:\n            self._read(s, now, out)'),
+    # (Sol's third review of PS1: a tail a final read (or its drain) left waits for a LATER host pass; nothing is
+    # settled or released for that child meanwhile, and it stays attached and fenced)
+    ('HRP', "PS1 third review the last reads mark what their read or drain left for a later pass", '            self._defer_tail(s)     # (PS1, third review: a tail left here waits a pass; the release\'s proof sees it)', '            pass'),
+    ('HRP', 'PS1 third review a child with a retained tail is not released', '            released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),', '            released = self.groups.release(token, lambda: self._proved_gone(child),'),
+    ('HRP', 'PS1 third review a read handles a deferred tail only in a later pass', '            if not self._unread_due(s):\n                return 0', '            if False:\n                return 0'),
+    ('HRP', 'PS1 third review a drain handles a deferred tail only in a later pass', '                    if not self._unread_due(s):\n                        break', '                    if False:\n                        break'),
+    # (The owner's rule for host-side log lines, checked in PS1: a host error's line carries its type, never its text)
+    ('HRP', "PS1 a host error's log line carries the exception type, never its message", '                        log.exception("session %s failed", s.session_id)\n                        self._served_error(s, e, now, out, refused)     # (rule 2: no drain; rule 5: a held end at once)', '                        log.exception(f"session {s.session_id} failed: {e}")\n                        self._served_error(s, e, now, out, refused)     # (rule 2: no drain; rule 5: a held end at once)'),
+    # (Sol's fourth review of PS1: no timeout, interrupt-grace or stop decision before a retained tail is handled)
+    ('HRP', 'PS1 fourth review no timeout or stop decision is made before a retained tail', '            if s.child is not None and s.stopping_since is None and self._tail_of(s, s.child):\n                # (PS1, fourth review)', '            if False:\n                # (PS1, fourth review)'),
+    ('HRP', 'PS1 third review a leader that left members waits a pass for its retained tail', '                if self._defer_tail(s):\n                    # (PS1, third review) its read or drain left a retained tail: this exit is not settled and its', '                if False:\n                    # (PS1, third review) its read or drain left a retained tail: this exit is not settled and its'),
+    ('HSF', "PS1 third review the supervised settlement waits a pass for its final reads' retained tail", '                if self._defer_tail(s):\n                    # (PS1, third review) its final reads left a retained tail: the settlement waits', '                if False:\n                    # (PS1, third review) its final reads left a retained tail: the settlement waits'),
+    ('HSF', 'PS1 third review the Q1 cleanup stop waits for the settlement', '                or not s.sup_settled or s.child.shim_status is not None):', '                or s.child.shim_status is not None):'),
+    # (Sol's review of PS1, F3: publication decided by identity, never by `in_flight` alone)
+    ('HRP', 'PS1 review F3 a published turn end is never put back in flight', '                if before is not None and s.in_flight is None and not self._end_published(s, before, out, mark):', '                if before is not None and s.in_flight is None:'),
+    ('HRP', 'PS1 the drain handles a retained tail first', '                if s.unread is not None:\n                    # (PS1) a read\'s retained tail first', '                if False:\n                    # (PS1) a read\'s retained tail first'),
     ('NF', "C3-2b-4b-2 pr the supervised watch advances while an ordinary run is unproved", '            if waiting and supervised is not None:\n                supervised(max(min(left, POST_KILL_STEP), 0.0))', '            if False:\n                supervised(max(min(left, POST_KILL_STEP), 0.0))'),
     ('NF', "C3-2b-4b-2 pr a node with supervision hands its window the supervised step", '                        supervised = others', '                        pass'),
     ('NF', 'C3-2b-4b-2 r1 F3 every grace step asks the owed supervised stops again (re-anchored: PR review)', '                quietly(lambda: sessions.retry_stops())', '                pass'),
@@ -781,7 +822,9 @@ ONLY = {"GS": ["tests/test_groupshim.py"], "SC": ["tests/test_groupshim.py"],
         "GF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         "NF": ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"],
         # (The supervisor's trust boundary) every row is pinned by the one test file
-        "TR": ["tests/test_shim_trust.py"], "SLT": ["tests/test_shim_trust.py"], "SCT": ["tests/test_shim_trust.py"]}
+        "TR": ["tests/test_shim_trust.py"], "SLT": ["tests/test_shim_trust.py"], "SCT": ["tests/test_shim_trust.py"],
+        # (PS1) the shared read path: its own pins (both providers, the drain, real processes, main's golden)
+        "HRP": ["tests/test_read_path.py"]}
 FIRST = ["tests/test_claude_steering.py", "tests/test_claude_steering_enable.py", "tests/test_steering_followups.py",
          "tests/test_ownership_c1.py", "tests/test_hostlog.py", "tests/test_shutdown_latch.py"]
 REST = ["tests/test_claude_correlation.py", "tests/test_codex_steering.py", "tests/test_steering_off_tripwire.py", "tests/test_session_restart.py",

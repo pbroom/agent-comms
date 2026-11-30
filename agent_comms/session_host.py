@@ -160,6 +160,22 @@ STEER_S_CUT = "its own turn was cut: {why}"     # S's result when its proved own
 # (review round 3, R18: no generator holds a host lock; this was `received_under`, a context manager).
 
 
+# (PS1, the shared read path) at most this many RECOVERABLE faults (a raise after a frame's commit point: its state's
+# save) per process incarnation; the next one is TERMINAL (main's host error). DESIGN_NOTES "The shared read path keeps
+# a batch's unprocessed frames (all sessions)".
+FRAME_FAULTS_MAX = 3
+
+
+class _AfterCommit(Exception):
+    """(PS1) A raise in a step AFTER a frame's commit point (`SessionHost._committed`): the frame is complete but for
+    that step, and what was left is idempotent (`redo`: completed by the recovery; the whole state's save: written by
+    the next save). Never escapes `_take_lines`: it is a recoverable fault there, or turned back into its cause."""
+
+    def __init__(self, cause: Exception, redo: tuple = ()):
+        super().__init__(type(cause).__name__)
+        self.cause, self.redo = cause, redo
+
+
 class SupervisedRouteUnfinished(RuntimeError):
     """(Ownership C3-2b-3) A route that a supervised session would need and that is not built yet (C3-2b-4: its stops,
     by command; and the reads of its child, the three facts): refused LOUDLY, before anything is changed, never a
@@ -847,7 +863,17 @@ class Session:
     error: str = ""
     transcript_fd: int | None = None
     tee_failed: bool = False
-    stderr_from: int = 0            # size of the stderr log when this process started: what it wrote comes after
+    # (PS1) a read's tail retained after a RECOVERABLE fault: (the frame's events not yet handled, the lines not yet
+    # teed or fed), with the exact child they came from (`unread_of`); handled before any newer read, never fed to
+    # another process's stream. `frame_faults`: the recoverable faults of the incarnation `frame_faults_of`.
+    unread: tuple | None = None
+    unread_of: Any = None
+    # (PS1, third review) a tail a FINAL read left (the release, the exit's settlement wait for it): the host pass it
+    # was kept in; it is handled only in a later pass, never in the rest of this one (outside the drain's budget)
+    unread_after: int | None = None
+    frame_faults: int = 0
+    frame_faults_of: Any = None
+    stderr_from: int = 0           # size of the stderr log when this process started: what it wrote comes after
     # Access (session_access): `asked`, the word it was opened with (None: a session of its own, which runs its
     # runner as configured); `access`, what it HAS, computed from its command line when it was opened and never
     # changed by anything its process says afterwards (that can only end it).
@@ -1225,6 +1251,7 @@ class SessionHost:
         # would not (review round 13). Not set: `may_start` is read instead (a test's, with no side effect).
         self.may_start_query: Callable[[], bool] | None = None
         self._in_tick = False       # `tick` is not re-entrant
+        self._passes = 0            # (PS1, third review) host passes begun: a final read's retained tail waits a pass
         # Asked before every write of a steer's bytes (node_sessions sets it: the node's write authority, part E, for
         # this session and its turn in flight). False: nothing of the steer is written now.
         self.steer_authority: Callable[[Session], bool] | None = None
@@ -1801,6 +1828,14 @@ class SessionHost:
                     break       # N's end is read (or N is no longer in flight): nothing more is needed
                 if self.clock() >= deadline:
                     break       # the pass's deadline has passed
+                if s.unread is not None:
+                    # (PS1) a read's retained tail first, before any newer batch: no read made and no lock taken for
+                    # it; it counts as one of the drain's reads, under the same deadline. (Third review) One a final read
+                    # left waits for a later host pass: the drain reads nothing more meanwhile
+                    if not self._unread_due(s):
+                        break
+                    self._take_unread(s, now, out)
+                    continue
                 hook = self.steer_drain_hook
                 if hook is not None:
                     hook(s)
@@ -1914,6 +1949,7 @@ class SessionHost:
         if self._in_tick:
             raise RuntimeError("SessionHost.tick is not re-entrant")
         self._in_tick = True
+        self._passes += 1
         try:
             if not self._recovered:
                 self.recover()
@@ -2050,6 +2086,11 @@ class SessionHost:
                 # its reap and its lines) HELD (its group not proved gone where main let it go: `_release`): proof-only; nothing
                 # more is done with it (no write, no stop, no signal) until a later pass proves it gone.
                 return None
+            if s.child is not None and s.stopping_since is None and self._tail_of(s, s.child):
+                # (PS1, fourth review) its process still has a retained tail (a final read's, deferred to a later
+                # pass, or one a second fault left in this pass's read): no timeout, interrupt-grace or stop decision
+                # and no write is made for it before that tail, which may hold the turn's native end, is handled
+                return None
         if (s.child is not None and s.stopping_since is None and not s.ended and s.writing is not None
                 and s.turn_at is not None and s.writing.counted is None):
             # A deadline is decided before anything that can discard its input (review round 16): for a staged line
@@ -2083,6 +2124,12 @@ class SessionHost:
             # (C3-2b-4b-1, review 3, finding 1) its stop is asked but not yet fenced (the registry was busy): its native
             # output is still read (above), but no new turn is staged and nothing is written (an interrupt, a turn)
             return gates
+        if s.unread is not None and s.child is not None and s.unread_of is s.child:
+            # (PS1) its read's tail is still retained: handled first, by the next read; no new turn is staged over it
+            # and nothing is written meanwhile. (Fourth review) A tail from this pass's read now returns earlier, before
+            # any timeout decision; this stays as stated defence for one a drain made inside this pass's timeout path
+            # (a live steer attempt's, returning without a stop): its row was retired, DESIGN_NOTES
+            return gates
         if not s.ended:
             self._restart_pass(s, now, out)
             self._steer_pass(s, now, out)
@@ -2094,32 +2141,183 @@ class SessionHost:
         return gates
 
     def _read(self, s: Session, now: float, out: list[HostEvent]) -> int:
+        if s.unread is not None:
+            # (PS1) a read's tail retained after a recoverable fault comes first, before any newer batch; still
+            # retained (another fault): no newer batch is read (at most one outstanding per child). (Third review) A
+            # tail a final read left waits for a later host pass: nothing is read or handled before then
+            if not self._unread_due(s):
+                return 0
+            got = self._take_unread(s, now, out)
+            if s.unread is not None or s.child is None:
+                return got
+            return got + self._take_lines(s, now, out, s.child.read_lines())
         return self._take_lines(s, now, out, s.child.read_lines())
+
+    def _tail_of(self, s: Session, child: Any) -> bool:
+        """(PS1, third review) Whether `child` (the session's process) still has a retained tail: then nothing is
+        settled or released for it this pass (the reap's release, the exit of a leader that left members, the
+        supervised settlement); the next pass's read handles the tail first, in its own bounded step."""
+        return s.unread is not None and child is not None and s.unread_of is child
+
+    def _defer_tail(self, s: Session) -> bool:
+        """(PS1, third review) After a FINAL read (and its drain): True if this child still has a retained tail, which
+        is then marked for a LATER host pass (`unread_after`): not handled in the rest of this one, outside the drain's
+        budget; the caller settles and releases nothing this pass."""
+        if not self._tail_of(s, s.child):
+            return False
+        s.unread_after = self._passes
+        return True
+
+    def _unread_due(self, s: Session) -> bool:
+        """(PS1, third review) Whether the retained tail may be handled now: always, unless a final read left it in
+        this same host pass."""
+        return s.unread_after is None or self._passes > s.unread_after
+
+    def _read_final(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """(PS1, review F2) The SHUTDOWN's last read (`stop_all`, after the loop is joined: no later pass exists to
+        defer to): main's one `_read`, then what it left retained is finished (`_finish_retained`: only what was
+        already read). The pass-time final reads defer instead (`_tail_of`). When nothing raises, `_read` once."""
+        self._read(s, now, out)
+        self._finish_retained(s, now, out)
+
+    def _finish_retained(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """(PS1, second review, F1 and F2) Before a final settlement or release: this child's retained tail, ALREADY
+        READ, handled to its end; never a new pipe read (no batch beyond main's one final read; a surviving member
+        still writing changes nothing here), and nothing of a drain's budget (its reads, its shared deadline) is used.
+        Bounded by the tail itself: each pass over it handles at least the frame that faulted (the rest retained again,
+        shorter), and the FRAME_FAULTS_MAX+1st fault is terminal. Nothing when nothing is retained."""
+        while s.unread is not None and s.child is not None and s.unread_of is s.child:
+            self._take_unread(s, now, out)
 
     def _take_lines(self, s: Session, now: float, out: list[HostEvent], lines: list) -> int:
         """What `_read` does with the lines read (main's body of it): a drain reads under the stop latch's lock and
-        does this after (R7-04)."""
+        does this after (R7-04). (PS1) A raise while handling line k: TERMINAL if it came before or inside the
+        adapter's commit (`feed`), the later lines accounted (`_abandon`) before main's boundary; RECOVERABLE if it
+        came after a commit point (`_committed`), the rest of the read retained and handled next (`_recover`). Nothing
+        differs from main when nothing raises."""
         keep = getattr(s.provider, "transcript_line", None)
-        for line in lines:
-            # The transcript keeps what the process wrote, except what the provider says must not be kept (Claude's
-            # answer to `get_settings`: the settings in force, which can hold credentials): its own record instead.
-            self._tee(s, line if keep is None else keep(line))
-            if s.ended:
-                continue
-            events, replies = s.provider.feed(line)
-            if s.stopping_since is not None:
-                # This process's turn was already given up: its late turn events are dropped. That the provider's
-                # session exists still counts, or the next process would start it anew and be refused.
-                # (Not for a provider with a handshake: its `ready` says only that an id was issued, see `_write`.)
-                if any(ev.kind == "ready" for ev in events) and not s.resume and not s.provider.waits_for_ready:
-                    s.resume = True
-                    self._save_state()
-                continue
-            for data in replies:
-                s.outbuf += data
-            for ev in events:
-                self._on_event(s, ev, now, out)
+        for i, line in enumerate(lines):
+            try:
+                # The transcript keeps what the process wrote, except what the provider says must not be kept (Claude's
+                # answer to `get_settings`: the settings in force, which can hold credentials): its own record instead.
+                self._tee(s, line if keep is None else keep(line))
+                if s.ended:
+                    continue
+                events, replies = s.provider.feed(line)
+            except Exception as e:
+                self._abandon(s, e, (), lines[i + 1:], keep)     # (PS1: the adapter's state part way: never replayed)
+                raise
+            if s.stopping_since is None:        # (main: a stopping process's replies are not queued)
+                for data in replies:
+                    s.outbuf += data
+            if not self._after_feed(s, events, lines, i + 1, now, out, keep):
+                return len(lines)
         return len(lines)       # (how many lines it read: a drain reads on while there are any)
+
+    def _after_feed(self, s: Session, events: list, lines: list, nxt: int, now: float, out: list[HostEvent],
+                    keep) -> bool:
+        """(PS1) A fed frame's events, in order (main's body after `feed`; its replies are already queued). False: a
+        recoverable fault retained the frame's later events and the read's later lines (`lines[nxt:]`); a terminal
+        one raises (after `_abandon`). (Review F1) That tail is materialized only on a raise: nothing is copied per
+        frame on the path where nothing raises."""
+        if s.stopping_since is not None:
+            # This process's turn was already given up: its late turn events are dropped. That the provider's
+            # session exists still counts, or the next process would start it anew and be refused.
+            # (Not for a provider with a handshake: its `ready` says only that an id was issued, see `_write`.)
+            if any(ev.kind == "ready" for ev in events) and not s.resume and not s.provider.waits_for_ready:
+                s.resume = True
+                try:
+                    self._committed(self._save_state)
+                except _AfterCommit as e:
+                    self._recover(s, e, "ready", (), lines[nxt:], keep)
+                    return False
+            return True
+        for j, ev in enumerate(events):
+            before, mark = (s.in_flight, len(out)) if ev.kind == "turn_ended" else (None, 0)
+            try:
+                self._on_event(s, ev, now, out)
+            except _AfterCommit as e:
+                self._recover(s, e, ev.kind, events[j + 1:], lines[nxt:], keep)
+                return False
+            except Exception as e:
+                if before is not None and s.in_flight is None and not self._end_published(s, before, out, mark):
+                    s.in_flight = before    # (PS1) its end was not published: the session's end fails it, once
+                self._abandon(s, e, events[j + 1:], lines[nxt:], keep)
+                raise
+        return True
+
+    @staticmethod
+    def _end_published(s: Session, msg: Any, out: list[HostEvent], mark: int) -> bool:
+        """(PS1, review F3) Whether the turn end of `msg` was published by the handler that raised: by its identity,
+        never inferred from `in_flight` (a publication can commit and its step still raise): a `turn_ended` of this
+        message among what the handler appended to `out` (from `mark`), or its end held (`_hold`)."""
+        return (any(e.kind == "turn_ended" and e.message_id == msg.id for e in out[mark:])
+                or (s.held is not None and s.held.end.message_id == msg.id))
+
+    def _committed(self, *steps: Callable[[], None]) -> None:
+        """(PS1) The steps after a frame's commit point, in main's order. A raise in one is RECOVERABLE (`_AfterCommit`):
+        the steps before the last (idempotent, memory only) are redone by the recovery, and the last, the whole
+        state's save, is written by the next save. Nothing differs from main when none raises."""
+        try:
+            for step in steps:
+                step()
+        except Exception as e:
+            raise _AfterCommit(e, steps[:-1]) from e
+
+    def _recover(self, s: Session, e: _AfterCommit, kind: str, events, rest, keep) -> None:
+        """(PS1) A RECOVERABLE fault in frame k (after its commit point): frame k is complete but for the failed step
+        (its idempotent steps redone; its save left to the next save); its later events and the read's later lines are
+        RETAINED with this child and handled next, before any newer read. Past FRAME_FAULTS_MAX in this incarnation, or
+        a redo that raises: TERMINAL (the cause on to main's boundary, the tail accounted)."""
+        if s.frame_faults_of is not s.child:
+            s.frame_faults_of, s.frame_faults = s.child, 0
+        s.frame_faults += 1
+        if s.frame_faults > FRAME_FAULTS_MAX:
+            self._abandon(s, e.cause, events, rest, keep)
+            raise e.cause
+        try:
+            for step in e.redo:
+                step()
+        except Exception as again:
+            self._abandon(s, again, events, rest, keep)
+            raise
+        # (the event kind is the adapters' fixed vocabulary; the exception's TYPE only, never its text or the frame)
+        log.warning("session %s: a %s frame was handled but a step after it failed (%s); the rest of its read is kept "
+                    "and handled next", s.session_id, kind, type(e.cause).__name__)
+        if events or rest:
+            s.unread, s.unread_of = (list(events), list(rest)), s.child
+
+    def _abandon(self, s: Session, e: BaseException, events, rest, keep) -> None:
+        """(PS1) TERMINAL: before main's boundary, the frames after the one whose handling raised are accounted: teed
+        (the transcript keeps what the process wrote; a line its provider cannot redact is not kept), never fed; how
+        many, logged (never their content, nor the exception's text)."""
+        kept = 0
+        for line in rest:
+            try:
+                self._tee(s, line if keep is None else keep(line))
+                kept += 1
+            except Exception:
+                pass
+        if events or rest:
+            log.warning("session %s: a frame's handling failed (%s): %d later frame(s) of its read and %d event(s) of "
+                        "it were not handled (%d of those frames kept in its transcript)", s.session_id,
+                        type(e).__name__, len(rest), len(events), kept)
+
+    def _take_unread(self, s: Session, now: float, out: list[HostEvent]) -> int:
+        """(PS1) The retained tail, handled once, in order: the frame's later events, then the read's later lines. A
+        tail whose child is no longer the session's (an exit and a respawn before the resume) is dropped and counted,
+        never fed to another process's stream."""
+        (events, rest), of = s.unread, s.unread_of
+        s.unread = s.unread_of = s.unread_after = None
+        if of is not s.child:
+            log.warning("session %s: %d frame(s) and %d event(s) kept from an earlier process were dropped, never "
+                        "handled for another process", s.session_id, len(rest), len(events))
+            return 0
+        keep = getattr(s.provider, "transcript_line", None)
+        if events and not s.ended and not self._after_feed(s, events, rest, 0, now, out, keep):
+            return len(events)      # (another recoverable fault: the rest retained again)
+        # (an ended session's retained events are not handled, as its fed frames' are not; its lines are teed only)
+        return len(events) + self._take_lines(s, now, out, rest)
 
     def _on_event(self, s: Session, ev: Event, now: float, out: list[HostEvent]) -> None:
         if (ev.steer is not None or ev.turn == "steer") and ev.steer not in ("n_with_s", "n_without_s", "s_only"):
@@ -2144,7 +2342,7 @@ class SessionHost:
                 s.resume = True     # Claude: `ready` comes with the first turn, and the session exists from then on
             if not s.busy and not s.checking:   # (a process still being asked about its settings stays on the clock)
                 s.busy_since = None
-            self._save_state()
+            self._committed(self._save_state)       # (PS1: its commit point passed; a failed save is recoverable)
         elif ev.kind == "turn_started":
             if not self._check_access(s, ev, now, out):
                 return
@@ -2206,8 +2404,9 @@ class SessionHost:
                 self._hold(s, end, now, out)
             else:
                 out.append(dataclasses.replace(end, steer=steer) if steer is not None else end)
-            self._forget_restart(s)     # the old turn has settled: the restart's message is the next ordinary one
-            self._save_state()
+            # the old turn has settled: the restart's message is the next ordinary one. (PS1) Its end is published:
+            # a raise from here on is recoverable (`_forget_restart` redone, idempotent; the save left to the next)
+            self._committed(lambda: self._forget_restart(s), self._save_state)
         elif ev.kind == "approval_requested":
             if s.held is not None:
                 # (Claude steering) N's end is held: an approval request now is the steer's own turn's, or the CLI's,
@@ -2305,6 +2504,12 @@ class SessionHost:
                 self._read(s, now, out)
                 live = self.live_attempt(s)
                 now = self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote first (R3-05)
+                if self._defer_tail(s):
+                    # (PS1, third review) its read or drain left a retained tail: this exit is not settled and its
+                    # members not stopped this pass; the group is registered as stopping (nothing starts beside it, no
+                    # signal sent), the child stays attached, and the next pass's read handles the tail first
+                    self.groups.stopping(s.group_token)
+                    return
                 if not s.ready:
                     self._correct_start_mode(s)
                 def stop():
@@ -2327,6 +2532,7 @@ class SessionHost:
             # (C1, review round 2, A3: after the release rule fenced the checkout) main's last reads of it
             self._read(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
             self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote, across reads (R3-05)
+            self._defer_tail(s)     # (PS1, third review: a tail left here waits a pass; the release's proof sees it)
             if not s.ready:
                 self._correct_start_mode(s)
             seen["ready"], seen["checking"] = s.ready, s.checking
@@ -2385,9 +2591,13 @@ class SessionHost:
             s.child, s.proc_start, s.ready = None, None, False
             s.group_token = s.group_key = None
         fence = (s.group_key if s.group_key is not None else node_groups.key(s.cwd), s.cwd)
+        # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
+        # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
+        # the tail, in its own bounded step, before this release is asked again
         released = False
         try:
-            released = self.groups.release(token, lambda: self._proved_gone(child), forget, fence, prepare)
+            released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),
+                                           forget, fence, prepare)
         finally:
             # (C1, review round 3, S2) the one retention line, also when the final reads raised after the fence (the
             # token is HELD), so no hold is ever silent; (review round 4, R11 and A4) written once the group has
@@ -4191,6 +4401,8 @@ class SessionHost:
             self._settle(s, now)
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
+        # (C3-2b-4c, Q1) the cleanup stop after the settlement: kept as stated defence; `_sup_cleanup`'s `sup_settled`
+        # guard (PS1) is what now makes it wait for the settlement, whatever the order
         self._sup_cleanup(s, now)
         return False
 
@@ -4203,9 +4415,12 @@ class SessionHost:
         already committed or kept is reused; no reason is kept, so nothing in the inbox is failed by it, and a settled
         turn is not touched. The proof phase does the rest: the shim's end, its proof, the release. No numeric path.
         Called by `finish_observation` only AFTER `_settle` has completed (a settlement that raises never reaches it), so
-        the stop clock can never suppress the natural outcome (`_settle` skips `_went_by_itself` once it is set)."""
+        the stop clock can never suppress the natural outcome (`_settle` skips `_went_by_itself` once it is set).
+        (PS1, third review) `_settle` can now also RETURN unsettled (its final reads left a retained tail, deferred to a
+        later pass), so `sup_settled` is checked here, not only implied by the call order: no stop before the turn's
+        natural outcome, which the retained tail may hold."""
         if (not self._supervised(s) or s.child is None or s.sup_cleanup or s.sup_seen != "exit"
-                or s.child.shim_status is not None):
+                or not s.sup_settled or s.child.shim_status is not None):
             return
         s.sup_cleanup = True
         if s.stopping_since is None and not s.sup_stop_wanted:
@@ -4397,6 +4612,10 @@ class SessionHost:
         else:
             if not s.sup_read and io:
                 self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
+                if self._defer_tail(s):
+                    # (PS1, third review) its final reads left a retained tail: the settlement waits (fenced since the
+                    # exit, attached until its release); the next pass's settlement reads it first, in its own step
+                    return
                 s.sup_read = True
             if s.sup_end_wanted is not None and not s.ended:
                 # (review 2, finding 1) a session end asked while its stop met a busy registry, the exit come first:
@@ -5040,7 +5259,7 @@ class SessionHost:
                 # (Review round 4, ruling T) every step of the traversal per session: one session's fault (its
                 # read, close or cleanup) skips no other, and the final save runs in the `finally`
                 steps = (lambda: self._flush_tee(s),       # (ruling W: what a watchdog's drain left, first)
-                         lambda: self._read(s, now, out),     # the transcript keeps what was written until the end
+                         lambda: self._read_final(s, now, out),     # the transcript keeps what was written until the end
                          lambda: (getattr(s.child, "close", None) or (lambda: None))(),
                          lambda: (os.close(s.transcript_fd) if s.transcript_fd is not None else None))
                 failed_here = s.session_id in failed
