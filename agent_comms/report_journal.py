@@ -955,7 +955,7 @@ class Journal:
     # -------------------------------------------------------- outcomes (J3)
 
     def record(self, attempt: Attempt, status: int | None, answer: Any = None, *, fallback: dict | None = None,
-               rolled_back: bool = False) -> Decision:
+               rolled_back: bool = False, transient: bool = False) -> Decision:
         """What the hub answered to `attempt` (`status` None: no answer: a timeout or a connection that failed), made
         durable before it returns, and the claim ended:
         - 2xx with a valid receipt for THIS report id (`applied`, `stale`, or `replayed` with its receipt): CLEARED,
@@ -985,7 +985,10 @@ class Journal:
                     return Decision(NOT_CURRENT)
                 now = self.clock()
                 a = dict(s.attempt)
-                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)
+                # (D2b review, finding 6) `transient`: the caller's word that this refusal is not the hub's (a bare
+                # 404 of a proxy or a route): retried as a failed call, never taken as definitive
+                kind, decision, new = self._decide(s, a, None if transient else status, answer, fallback,
+                                                   rolled_back, now, what=str(status) if transient else None)
             try:
                 self._write(name, s, new)
             finally:
@@ -994,8 +997,8 @@ class Journal:
                         del self._claims[name]
             return decision
 
-    def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now):
-        what = "no answer" if status is None else str(status) if type(status) is int else "a malformed status"
+    def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now, what: str | None = None):
+        what = what or ("no answer" if status is None else str(status) if type(status) is int else "a malformed status")
         receipt = (_receipt(answer, a["id"], s.sid, [e["event"] for e in s.events[:len(a["keys"])]])
                    if type(status) is int and 200 <= status < 300 else None)
         if receipt is not None:

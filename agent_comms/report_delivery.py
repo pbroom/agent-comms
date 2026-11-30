@@ -47,6 +47,9 @@ IDLE_WAIT = 1.0             # a worker with nothing due looks again at most this
 STATUS_FILE = "report-journal-status.json"      # the journal's view, for a person (W6), in the node's log directory
 TERMINAL = frozenset({"turn_ended"})            # what fences its session's next turn until it is durable
 SYNTH_GEN = 2 ** 53         # the incarnation part of a key for an event the runner made itself (no host identity)
+# (Review, finding 6) the hub's code for a keyed report of a session it does not host (hosted.ReportSessionUnknown),
+# named here so the node never imports the hub's module
+UNKNOWN_SESSION_CODE = "report_session_unknown"
 
 
 @dataclass
@@ -426,8 +429,13 @@ class Delivery:
                     log.warning("the hub refused the report for session %s (%s): sending it again as it takes it",
                                 sid, status_code)
                     r.last_sync = float("-inf")
+            # (Review, finding 6) A 404 is the hub's word that it does not know the session only with its own code
+            # (hosted.ReportSessionUnknown); any other 404 (a proxy's, a route's, an older hub's) is retried
+            transient = status_code == 404 and not (isinstance(answer, dict)
+                                                    and answer.get("error") == UNKNOWN_SESSION_CODE)
             rid, n = attempt.report_id, attempt.events
-            decision = self.journal.record(attempt, status_code, answer, fallback=fallback, rolled_back=rolled_back)
+            decision = self.journal.record(attempt, status_code, answer, fallback=fallback, rolled_back=rolled_back,
+                                           transient=transient)
             attempt = None      # (ended by record)
             self._after(sid, rid, n, decision, sent)
         except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:

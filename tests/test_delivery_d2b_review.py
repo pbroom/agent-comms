@@ -86,6 +86,49 @@ def test_a_report_refused_422_waits_for_a_newer_listing_while_its_siblings_go_on
     assert len([1 for path, _, _ in w.posts if path.endswith(a)]) == 2
 
 
+# ------------------------------------------------------------ finding 6: only the hub's own 404 forgets
+
+
+@pytest.mark.parametrize("bare", [(404, None), (404, {"error": "not_found", "message": "no such route"}),
+                                  (404, {"detail": "Not Found"})], ids=["a proxy's page", "another 404", "a route's"])
+def test_a_404_that_is_not_the_hubs_word_forgets_nothing_and_the_report_goes_once_the_hub_is_back(jenv, bare):
+    """(Finding 6) A's report is answered 404 twice by something that is not the hub's report route saying it does
+    not know the session (a proxy's page, a generic not_found, a framework's route 404): no evidence. The report is
+    retried, never quarantined or forgotten; once the hub answers again it is delivered, once."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    left = [2]
+
+    def plan(m, path, body):
+        if path.endswith(sid) and left[0] > 0:
+            left[0] -= 1
+            return bare
+        return None
+    wire(jenv, plan)
+    jtick(jenv)
+    runner = jenv.node.sessions
+    rows = [r for r in runner.delivery.view()["sessions"] if r["session_id"] == sid]
+    assert rows and rows[0]["events"] >= 1 and rows[0]["report"]["quarantined"] is None, "kept, not forgotten"
+    for _ in range(3):
+        later(jenv.node, 70)
+        jtick(jenv)
+    view = show(jenv, sid)
+    assert (msg(jenv, sid, 1)["state"], view["turns"], view["reply"]) == ("done", 1, "done it")
+
+
+def test_the_hub_says_its_own_code_for_a_keyed_report_of_a_session_it_does_not_host(jenv):
+    """(Finding 6) The hub's report route: a keyed report for a session it does not host for this node is refused
+    404 `report_session_unknown`; an unkeyed one keeps main's `not_found`."""
+    import uuid
+    unknown = str(uuid.uuid4())
+    r = jenv.laptop.post(f"/api/nodes/sessions/{unknown}", json={"events": [], "seq": 5,
+                                                                "report_id": str(uuid.uuid4())})
+    assert (r.status_code, r.json()["error"]) == (404, "report_session_unknown")
+    r = jenv.laptop.post(f"/api/nodes/sessions/{unknown}", json={"events": [], "seq": 5})
+    assert (r.status_code, r.json()["error"]) == (404, "not_found")
+
+
 # ------------------------------------------------------------ finding 4: stamps and the status file, one at a time
 
 

@@ -152,6 +152,19 @@ def test_nothing_is_forgotten_without_the_hubs_404(root, clock, state):
         j.forget(A, "the listing omits it")
 
 
+def test_a_refusal_the_caller_says_is_not_the_hubs_is_retried_never_quarantined(root, clock):
+    """(D2b review, finding 6) `record(..., transient=True)`: a 404 that is not the hub's word is a failed call
+    (retried, in doubt), never a quarantine, so nothing can be forgotten on it; its history keeps the status."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    d = j.record(a, 404, None, transient=True)
+    assert d.kind == rj.RETRY
+    [row] = j.view()["sessions"]
+    assert row["report"]["quarantined"] is None and row["report"]["history"][-1]["what"] == "404"
+    assert j.forget(A, rj.UNKNOWN_SESSION) is False
+
+
 # ------------------------------------------------------------ F2: the 24-hour cutoff, retention apart from retry
 
 

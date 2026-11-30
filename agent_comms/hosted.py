@@ -1668,6 +1668,14 @@ class ReceiptsFull(BoardError):
     status, code = 429, "report_receipts_full"
 
 
+class ReportSessionUnknown(NotFound):
+    """(Delivery D2b, review finding 6) A report WITH an id for a session this hub does not host for the node (its
+    record gone, or another node's): 404 with its own code, so that the node's journal may forget the session's
+    durable work on this answer alone. A bare 404 (a proxy's, a route's, an older hub's) is no such evidence. A report
+    without an id is answered as before (`not_found`)."""
+    code = "report_session_unknown"
+
+
 def _receipt_room(c, session_id: str, now: float) -> None:
     """(R5) Before a new report with an id is applied: the session's receipts past REPORT_RECEIPT_SECONDS go, and if
     REPORT_RECEIPTS_MAX live ones remain, the report is refused (ReceiptsFull; the transaction, this deletion
@@ -1778,7 +1786,8 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
         now = board.now()       # read under the write lock
         r = _get(c, SESSION_PREFIX + _sid(session_id))
         if not isinstance(r, dict) or r.get("node") != p.name:
-            raise NotFound(f"session {session_id} is not hosted on this node")
+            raise (NotFound if report_id is None else ReportSessionUnknown)(
+                f"session {session_id} is not hosted on this node")
         if report_id is not None:
             # (R1) Under the write lock, once the node is known to be the session's, before any event is applied.
             receipt = _get(c, _report_key(p.name, r["session_id"], report_id))

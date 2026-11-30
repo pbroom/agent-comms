@@ -76,7 +76,10 @@ class Wire:
         if p == "lose":
             self.hub.request(method, path, **kw)
             raise httpx.ReadTimeout("timed out")
-        return httpx.Response(p, json={"error": "refused"}, request=httpx.Request(method, "http://hub" + path))
+        status, answer = p if isinstance(p, tuple) else (p, {"error": "refused"})
+        if answer is None:      # (a bare page, as a proxy answers)
+            return httpx.Response(status, text="Not Found", request=httpx.Request(method, "http://hub" + path))
+        return httpx.Response(status, json=answer, request=httpx.Request(method, "http://hub" + path))
 
 
 def wire(env, plan=None, node=None) -> Wire:
@@ -407,7 +410,8 @@ def test_a_session_the_hub_answers_404_is_forgotten_with_what_it_held_kept_for_a
     forgotten on that evidence alone, a diagnostic names what was dropped, and nothing of it is sent again."""
     sid = start(jenv)["session_id"]
     jtick(jenv)
-    w = wire(jenv, lambda m, path, body: 404 if path.endswith(sid) else None)
+    unknown = (404, {"error": "report_session_unknown", "message": "session is not hosted on this node"})
+    w = wire(jenv, lambda m, path, body: unknown if path.endswith(sid) else None)
     turn_ends(jenv, sid)
     jtick(jenv, times=2)
     runner = jenv.node.sessions
