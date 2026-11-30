@@ -2081,6 +2081,11 @@ class SessionHost:
                 # its reap and its lines) HELD (its group not proved gone where main let it go: `_release`): proof-only; nothing
                 # more is done with it (no write, no stop, no signal) until a later pass proves it gone.
                 return None
+            if s.child is not None and s.stopping_since is None and self._tail_of(s, s.child):
+                # (PS1, fourth review) its process still has a retained tail (a final read's, deferred to a later
+                # pass, or one a second fault left in this pass's read): no timeout, interrupt-grace or stop decision
+                # and no write is made for it before that tail, which may hold the turn's native end, is handled
+                return None
         if (s.child is not None and s.stopping_since is None and not s.ended and s.writing is not None
                 and s.turn_at is not None and s.writing.counted is None):
             # A deadline is decided before anything that can discard its input (review round 16): for a staged line
@@ -2115,8 +2120,10 @@ class SessionHost:
             # output is still read (above), but no new turn is staged and nothing is written (an interrupt, a turn)
             return gates
         if s.unread is not None and s.child is not None and s.unread_of is s.child:
-            # (PS1) its read's tail is still retained (a recoverable fault in this pass's read): handled first, by the
-            # next read; no new turn is staged over it and nothing is written meanwhile
+            # (PS1) its read's tail is still retained: handled first, by the next read; no new turn is staged over it
+            # and nothing is written meanwhile. (Fourth review) A tail from this pass's read now returns earlier, before
+            # any timeout decision; this stays as stated defence for one a drain made inside this pass's timeout path
+            # (a live steer attempt's, returning without a stop): its row was retired, DESIGN_NOTES
             return gates
         if not s.ended:
             self._restart_pass(s, now, out)

@@ -379,6 +379,30 @@ def test_a_leader_that_went_leaving_members_waits_a_pass_for_its_retained_result
     assert child.terminated == 1, "its group stopped once the tail was handled"
 
 
+def test_an_expired_interrupt_grace_never_fails_a_turn_whose_native_end_is_retained(henv):
+    """(Fourth review) The turn's interrupt was written and its grace has EXPIRED (main would now fail the turn and stop
+    the group); the leader exits leaving a member, and its final read retains the native result (the `ready` save
+    fails). In that pass no timeout, interrupt-grace or stop decision is made for it: the turn is not failed and the
+    group not stopped. The next pass publishes the native end exactly once (the provider's own: `answered`), then
+    settles the exit and stops the members."""
+    s, child, [mid] = started(henv, "first")
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script = [[], batch]
+    child.read_lines = lambda: script.pop(0) if script else []
+    henv.groups.add(child.pid)
+    s.interrupted_at = henv.host.clock() - henv.host.kill_grace - 1      # (its interrupt's grace is over)
+    fault = failing_saves(henv.host, 1, lambda: s.ready)
+    child.code = 0
+    events = henv.host.tick()
+    assert fault["failed"] == 1 and not script
+    assert [e for e in events if e.kind == "turn_ended"] == [] and child.terminated == 0, \
+        "no grace decision before the retained native end"
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert len(ends) == 1 and ends[0].message_id == mid and ends[0].answered, ends
+    assert child.terminated == 1, "the members stopped once the tail was handled"
+
+
 def test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release(henv, monkeypatch):
     """(Second review F1; third review) The final reads' steering drain makes its LAST permitted read
     (STEER_DRAIN_READS at one) and a recoverable fault there retains the native result. The retained handler does NOT
