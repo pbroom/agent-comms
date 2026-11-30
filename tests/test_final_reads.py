@@ -665,6 +665,54 @@ def test_a_reaped_leaders_survivors_are_never_signalled_on_an_older_probe_while_
     assert signalled() == (0, 0, []), "no signal was ever sent to that group"
 
 
+@pytest.mark.parametrize("entry", ["the node's signal, kill and shutdown", "a direct shutdown"])
+def test_a_shutdown_never_signals_a_reaped_leaders_group_whose_text_is_awaited(tmp_path, monkeypatch, entry):
+    """(Sol's review of 5fa0b90) The same survivor branch (the leader reaped, a member alive at its reap's probe, the
+    stderr read STUCK) when the node shuts down, through either entry: the node's own steps (`signal()`'s TERM to
+    every session, `kill()`'s KILL after the grace, then `shutdown()`), or a direct `shutdown()` (the host's
+    `stop_all`: its stop of each session, its grace, its bulk KILL). No TERM and no KILL reaches that group by
+    number (that probe is all the evidence it is still the node's). Its checkout stays owned: the shutdown's final
+    release finds a member, so the group is kept HELD (fenced, never signalled by number again) with the session's
+    process handle, as C1 keeps any group not proved gone at shutdown; the turn fails as the shutdown fails it."""
+    from test_hosted_sessions import session_env
+    from agent_comms import node_groups
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    host = runner.host
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = host.sessions[sid]
+    token = s.group_token
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    stuck = Stuck(sid)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(5.0, stuck.release.set)
+    safety.start()
+
+    def signalled():
+        return (child.terminated, child.killed, [x for x in env.signals if x[0] == child.pid])
+    try:
+        looked(env)
+        child.code = 1
+        env.groups.add(child.pid)       # (a member of its group lives on)
+        host_tick(env)
+        assert host.awaiting_text(s) and signalled() == (0, 0, []), "its reap waits for the text"
+        if entry == "the node's signal, kill and shutdown":
+            runner.signal()
+            assert signalled() == (0, 0, []), "no TERM from the node's signal"
+            env.clock.advance(host.kill_grace + 1)
+            runner.kill()
+            assert signalled() == (0, 0, []), "no KILL from the node's kill"
+        runner.shutdown()
+        assert signalled() == (0, 0, []), "no TERM or KILL from the host's stop_all"
+        assert s.child is child and host.groups.state(token) == node_groups.Groups.HELD, "its checkout kept, HELD"
+        assert not host.groups.may_signal(token)
+    finally:
+        stuck.release.set()
+        safety.cancel()
+
+
 def test_a_release_held_only_by_the_stderr_wait_never_says_its_group_could_not_be_proved_gone(tmp_path, monkeypatch,
                                                                                                caplog):
     """(After the #141 merge) A process that ended after the pass's look, its stderr read STUCK: its release is held

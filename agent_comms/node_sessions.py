@@ -2011,7 +2011,7 @@ class SessionRunner:
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
                     continue        # (C3-2b-4b-2: by command, below; never `may_signal` or a number)
-                if s.child is not None and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
+                if s.child is not None and self._numeric_ok(s):     # (C1: never a HELD one; nor one awaiting text)
                     try:
                         s.child.terminate()
                     except Exception:
@@ -2021,6 +2021,13 @@ class SessionRunner:
             # pipe is asked again by the grace wait, `alive`)
             self.host.sup_shutdown_stops()
             self._sup_watch = self.host.sup_shutdown_watch()    # (H2: the first look, admission closed)
+
+    def _numeric_ok(self, s) -> bool:
+        """(C1) May this ordinary session's group be signalled by number at shutdown: the host's rule
+        (`numeric_signal_ok`: never a HELD group; nor, final reads off the lock, one whose reap awaits its stderr text,
+        Sol's review of 5fa0b90), or main's `may_signal` for a host without it."""
+        ok = getattr(self.host, "numeric_signal_ok", None)
+        return ok(s) if ok is not None else self.host.groups.may_signal(s.group_token)
 
     def _going(self, s) -> bool:
         if s.child is not None and self.host._supervised(s):
@@ -2068,7 +2075,7 @@ class SessionRunner:
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
                     continue        # (C3-2b-4b-2: by command, below; never a probe, `may_signal`, a veto or a number)
-                if self._going(s) and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
+                if self._going(s) and self._numeric_ok(s):     # (C1: never a HELD one; nor one awaiting text)
                     self.host.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)
                     s.child.kill()
             # (C3-2b-4b-2, H6: after every ordinary KILL, their order unchanged) each supervised stop's KILL owed; the
