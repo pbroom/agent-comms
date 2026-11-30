@@ -533,22 +533,38 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
     codex_handshake(env, children(env)[-1], thread=cx.CHILD)      # (the sibling's own thread, on record)
     before = json.loads(path.read_text())
     assert before[sib] == cx.CHILD and sid in before
-    path.chmod(0)
-    try:
-        assert host._provider_ids() == {}, "the failed read: main's answer"
-        if copy == "no good copy":
-            host._ids_mem = None
-        else:
+    failed = []
+    real_keep = host.keep_provider_ids
+
+    def keep_failing(session_ids):
+        # (the pass's listing rereads the file, under the lock as on main: that read fails, EACCES; the file is
+        # readable again by the time the same pass's tick makes the correction)
+        path.chmod(0)
+        try:
+            failed.append(host._provider_ids() == {})
+            return real_keep(session_ids)
+        finally:
             path.chmod(0o600)
+    try:
         send(env, sid, "second")
         tick(env)
         gone = children(env)[-1]
         gone.emit(cx.reply(1, cx.INIT_RESULT))
         tick(env)
         gone.emit(cx.reply(2, error=cx.NO_ROLLOUT))
-        tick(env, times=2)
+        if copy == "no good copy":
+            path.chmod(0)       # (unreadable throughout, and no good copy: every read so far failed)
+            assert host._provider_ids() == {}, "the failed read: main's answer"
+            host._ids_mem = None
+        else:
+            host.keep_provider_ids = keep_failing
+        tick(env)
+        host.keep_provider_ids = real_keep
+        tick(env)
     finally:
+        host.keep_provider_ids = real_keep
         path.chmod(0o600)
+    assert failed in ([], [True]), failed
     lines = [r.getMessage() for r in caplog.records if session_host.PROVIDER_FILE in r.getMessage()]
     if copy == "a good copy":
         assert json.loads(path.read_text()) == {**before, sid: None}, "the fresh start, beside the sibling's record"
@@ -557,7 +573,8 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
         assert json.loads(path.read_text()) == before, "nothing written: the sibling's record stays"
         assert lines == [f"session {sid}: its fresh start is not put on record: {session_host.PROVIDER_FILE} could "
                          "not be read"], lines
-        tick(env)
+        assert host._ids_mem is None
+        host.prefetch_final_reads()     # (the pass's look alone, no lock held: before any listing's reread)
         assert host._ids_mem == before, "read again by the pass's look, off the lock"
 
 
