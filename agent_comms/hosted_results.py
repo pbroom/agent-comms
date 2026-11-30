@@ -63,6 +63,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -443,10 +444,25 @@ def _free(r: Any, node: str | None, board: Board | None = None) -> bool:
             and (node is None or r.get("node") == node)
             and r.get("in_flight") is None and not int(r.get("queued") or 0)):
         return False
+    return board is None or not _held_by_a_run(board, r)
+
+
+def _held_by_a_run(board: Board, r: dict) -> bool:
+    """A dispatched run may be using the parent's checkout (`_free`, `waiting_because`). (A parent with a worktree of
+    its own runs elsewhere: only the identity check holds it, as for an agent's task.) (D3, pre-merge review S1) Both
+    reads are SHARED, every parent reads the same dispatcher records: a failure of either holds the parent as busy
+    (`hosted._checkout_busy` already does so for its own), which costs no attempt and stops nothing; the results wait
+    and go once the records can be read again."""
     from . import hosted_wake
-    # (A parent with a worktree of its own runs elsewhere: only the identity check holds it, as for an agent's task.)
-    return board is None or not ((r.get("isolation") != "worktree" and hosted_wake._occupied(board, r))
-                                 or hosted._checkout_busy(board, r))
+    if r.get("isolation") != "worktree":
+        try:
+            if hosted_wake._occupied(board, r):
+                return True
+        except Exception:
+            _complain("hosted sessions: could not read the dispatcher's runs; child sessions' results wait as for a "
+                      "checkout in use")
+            return True
+    return hosted._checkout_busy(board, r)
 
 
 def _pending_parents(conn) -> list[str]:
@@ -565,11 +581,15 @@ def deliver(board: Board, c, node: str, now: float) -> None:
     """Inside the write transaction that is about to show this node its sessions (hosted_wake.listing, after its
     wakes were checked again): every free parent there with waiting results gets them as its next message, so the
     message is shown in the transaction that made it. Decided on what is stored now: child sessions on, nothing of
-    the human's queued, no wake ahead, no dispatched run in the parent's checkout. Never raises, and never fails the
-    node's fetch. (D3) Each parent in a savepoint of its own: a failure while ITS eligibility is checked or ITS turn
-    is made undoes only its writes (no partial reservation) and is recorded for it alone (`_failed`); every other
-    parent's turn stands. The isolation covers parent-local failures only: the enumeration, the wake re-check, task
-    reservation, the listing's construction and its commit are shared (DESIGN_NOTES_DELIVERY.md, "Delivery D3")."""
+    the human's queued, no wake ahead, no dispatched run in the parent's checkout. (D3) Each parent in a savepoint of
+    its own: a failure while ITS eligibility is checked or ITS turn is made undoes only its writes (no partial
+    reservation) and is recorded for it alone (`_failed`); every other parent's turn stands. A failure of a SHARED read
+    or of the store itself (an sqlite3 error) undoes that parent's writes too but counts against no parent (pre-merge
+    review S1). The isolation covers parent-local failures only: the enumeration, the wake re-check, task
+    reservation, the listing's construction and its commit are shared (DESIGN_NOTES_DELIVERY.md, "Delivery D3").
+    (N2) A parent-local failure never escapes; an exception does when the database refuses the savepoint's own
+    rollback (it has already aborted the whole transaction: a full disk, an I/O error), and `hosted_wake.listing`,
+    which catches it, rolls back and gives the node its fallback listing."""
     if not enabled(board):
         return
     try:
@@ -580,6 +600,7 @@ def deliver(board: Board, c, node: str, now: float) -> None:
     for pid in pids:
         # (Review round 1, finding 2) everything about this parent, its backoff's lookups included, inside its own
         # savepoint and handler: no parent-local exception reaches the listing's transaction
+        made = None
         c.execute("SAVEPOINT hosted_results_parent")
         try:
             # (Review round 5) as `due`: a parent with nothing deliverable (only stopped results) is not looked at, so
@@ -593,8 +614,19 @@ def deliver(board: Board, c, node: str, now: float) -> None:
         except Exception as e:
             c.execute("ROLLBACK TO hosted_results_parent")
             c.execute("RELEASE hosted_results_parent")
+            if isinstance(e, sqlite3.Error):
+                # (Pre-merge review S1) the store itself failed: shared, so no parent is counted for it (the results
+                # stay pending, as main left them, and go once the store works again)
+                _complain("hosted sessions: the database failed while child sessions' results were delivered; no "
+                          "parent is counted for it")
+                continue
             _complain("hosted sessions: could not deliver a child session's results", pid)
             _failed(c, pid, type(e).__name__, now)
+            continue
+        if made is not None:
+            # (N3) said only once the turn stands: never for one its savepoint undid
+            log.info("session %s: message %s carries %d result(s) of its child sessions", pid, made["n"],
+                     len(made["results"]))
 
 
 def _failed(c, pid: str, kind: str, now: float) -> None:
@@ -678,7 +710,6 @@ def _deliver(c, r: dict, now: float) -> dict | None:
     for x in batch:
         x |= {"state": "queued", "carrier": m["n"], "updated_at": now}
         _put(c, _key(pid, x["n"]), x, HUB, now)
-    log.info("session %s: message %s carries %d result(s) of its child sessions", pid, m["n"], len(batch))
     return m
 
 
@@ -838,11 +869,8 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
     if parent.get("in_flight") is not None or int(parent.get("queued") or 0):
         return "the parent has a turn running, or a message queued before it (a message of the human's goes first)"
     if busy is None:
-        from . import hosted_wake
-
         def busy(p: dict) -> bool:
-            return (p.get("isolation") != "worktree" and hosted_wake._occupied(board, p)) or hosted._checkout_busy(
-                board, p)
+            return _held_by_a_run(board, p)     # (S1) the same rule as delivery's, an unreadable record included
     if busy(parent):
         return "a dispatched run is using the parent's checkout: it goes once the run is over"
     return "it goes as the parent's next turn when the parent's node next asks for its sessions"
