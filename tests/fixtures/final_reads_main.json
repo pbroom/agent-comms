@@ -1,0 +1,1774 @@
+{
+ "claude": {
+  "providers": null,
+  "requests": [
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "queued",
+         "text": "first"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": 1,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 0
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "delivered",
+       "message": 1
+      }
+     ],
+     "modes": [],
+     "pid": 1000,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "delivered"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "turn_started",
+       "message": 1
+      },
+      {
+       "answered": true,
+       "delivered": true,
+       "denials": [],
+       "detail": "",
+       "kind": "turn_ended",
+       "message": 1,
+       "meta": {
+        "duration_ms": 2537,
+        "is_error": false,
+        "num_turns": 1,
+        "stop_reason": "end_turn",
+        "subtype": "success",
+        "terminal_reason": "completed"
+       },
+       "ok": true,
+       "text": "one"
+      }
+     ],
+     "modes": [],
+     "pid": 1000,
+     "resume": true,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [],
+     "modes": [],
+     "pid": null,
+     "resume": true,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 2,
+         "state": "queued",
+         "text": "second"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": 2,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "delivered",
+       "message": 2
+      }
+     ],
+     "modes": [],
+     "pid": 1001,
+     "resume": true,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 2,
+         "state": "delivered"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 2
+    },
+    "body": {
+     "events": [
+      {
+       "answered": false,
+       "delivered": true,
+       "denials": [],
+       "detail": "the process exited (code 1) before the turn ended",
+       "kind": "turn_ended",
+       "message": 2,
+       "meta": {},
+       "ok": false,
+       "text": ""
+      }
+     ],
+     "modes": [],
+     "pid": null,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "queued",
+         "text": "third"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": 3,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 2
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "delivered",
+       "message": 3
+      }
+     ],
+     "modes": [],
+     "pid": 1002,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "delivered"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 3
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "turn_started",
+       "message": 3
+      },
+      {
+       "answered": true,
+       "delivered": true,
+       "denials": [],
+       "detail": "",
+       "kind": "turn_ended",
+       "message": 3,
+       "meta": {
+        "duration_ms": 2537,
+        "is_error": false,
+        "num_turns": 1,
+        "stop_reason": "end_turn",
+        "subtype": "success",
+        "terminal_reason": "completed"
+       },
+       "ok": true,
+       "text": "three"
+      }
+     ],
+     "modes": [],
+     "pid": 1002,
+     "resume": true,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "claude",
+       "messages": [],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "claude-code",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   }
+  ],
+  "rows": {
+   "host.msg.<SESSION>.1": {
+    "created_at": 1800000000.0,
+    "delivered_at": 1800000000.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": 1800000000.0,
+    "kind": "user",
+    "n": 1,
+    "ok": true,
+    "session_id": "<SESSION>",
+    "state": "done",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.msg.<SESSION>.2": {
+    "created_at": 1800000000.0,
+    "delivered_at": 1800000000.0,
+    "denials": [],
+    "detail": "the process exited (code 1) before the turn ended",
+    "ended_at": 1800000000.0,
+    "kind": "user",
+    "n": 2,
+    "ok": false,
+    "session_id": "<SESSION>",
+    "state": "failed",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.msg.<SESSION>.3": {
+    "created_at": 1800000000.0,
+    "delivered_at": 1800000000.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": 1800000000.0,
+    "kind": "user",
+    "n": 3,
+    "ok": true,
+    "session_id": "<SESSION>",
+    "state": "done",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.node_loop.laptop": {
+    "applied_at": 1800000000.0,
+    "bound": 105.0,
+    "contact": 1800000000.0,
+    "versions": "<masked>"
+   },
+   "host.session.<SESSION>": {
+    "agent": "claude",
+    "created_at": 1800000000.0,
+    "created_by": "human",
+    "denials": [],
+    "ended_at": null,
+    "error": null,
+    "in_flight": null,
+    "last_result": {
+     "at": 1800000000.0,
+     "denials": [],
+     "detail": "",
+     "message": 3,
+     "meta": {
+      "duration_ms": 2537,
+      "is_error": false,
+      "num_turns": 1,
+      "stop_reason": "end_turn",
+      "subtype": "success",
+      "terminal_reason": "completed"
+     },
+     "ok": true
+    },
+    "model": null,
+    "modes": [],
+    "next_n": 4,
+    "node": "laptop",
+    "node_reported_at": 1800000000.0,
+    "pid": 1002,
+    "project": "/work/repo",
+    "queued": 0,
+    "reply": "three",
+    "reply_for": 3,
+    "resume": true,
+    "runtime": "claude-code",
+    "session_id": "<SESSION>",
+    "state": "idle",
+    "status_seq": "<masked>",
+    "stop": null,
+    "turns": 3,
+    "updated_at": 1800000000.0
+   },
+   "host.wake.<SESSION>": {
+    "claimed": {},
+    "closing": [],
+    "grace": 120.0,
+    "handed": {},
+    "hour_ack": null,
+    "items": [],
+    "mark": 0,
+    "pending": {},
+    "post": 0,
+    "read": {},
+    "sealed": [],
+    "sent": [],
+    "threads": {},
+    "woken": {}
+   }
+  },
+  "show": {
+   "agent": "claude",
+   "created_at": 1800000000.0,
+   "denials": [],
+   "ended_at": null,
+   "error": null,
+   "in_flight": null,
+   "last_result": {
+    "at": 1800000000.0,
+    "denials": [],
+    "detail": "",
+    "message": 3,
+    "meta": {
+     "duration_ms": 2537,
+     "is_error": false,
+     "num_turns": 1,
+     "stop_reason": "end_turn",
+     "subtype": "success",
+     "terminal_reason": "completed"
+    },
+    "ok": true
+   },
+   "messages": [
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": 1800000000.0,
+     "denials": [],
+     "detail": "",
+     "ended_at": 1800000000.0,
+     "kind": "user",
+     "n": 1,
+     "ok": true,
+     "session_id": "<SESSION>",
+     "state": "done"
+    },
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": 1800000000.0,
+     "denials": [],
+     "detail": "the process exited (code 1) before the turn ended",
+     "ended_at": 1800000000.0,
+     "kind": "user",
+     "n": 2,
+     "ok": false,
+     "session_id": "<SESSION>",
+     "state": "failed"
+    },
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": 1800000000.0,
+     "denials": [],
+     "detail": "",
+     "ended_at": 1800000000.0,
+     "kind": "user",
+     "n": 3,
+     "ok": true,
+     "session_id": "<SESSION>",
+     "state": "done"
+    }
+   ],
+   "model": null,
+   "node": "laptop",
+   "node_live": true,
+   "pid": 1002,
+   "project": "/work/repo",
+   "provider_id": null,
+   "queued": 0,
+   "reply": "three",
+   "reply_for": 3,
+   "runtime": "claude-code",
+   "session_id": "<SESSION>",
+   "state": "idle",
+   "stop": null,
+   "transcript": "data/node-logs/sessions/<SESSION>.jsonl on node laptop",
+   "turns": 3,
+   "updated_at": 1800000000.0
+  },
+  "starts": [
+   "--session-id",
+   "--resume",
+   "--session-id"
+  ],
+  "state": {
+   "<SESSION>": {
+    "cwd": "<TMP>/checkout",
+    "pid": 1002,
+    "proc_start": "start-1002",
+    "resume": true,
+    "turn": null
+   }
+  }
+ },
+ "codex": {
+  "providers": {
+   "<SESSION>": "01a1fe3c-8ce8-7290-90e5-c94c043adeaa"
+  },
+  "requests": [
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "queued",
+         "text": "first"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 1,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 0
+    },
+    "body": {
+     "events": [],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1000,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "queued",
+         "text": "first"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "queued",
+         "text": "first"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": 1,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "running",
+     "stop": null,
+     "turns": 0
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "delivered",
+       "message": 1
+      }
+     ],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1000,
+     "provider_id": "01a1fe39-5514-77e3-ba96-db73b26019fe",
+     "resume": true,
+     "seq": "<masked>",
+     "state": "running"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 1,
+         "state": "delivered"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "turn_started",
+       "message": 1
+      },
+      {
+       "answered": true,
+       "delivered": true,
+       "denials": [],
+       "detail": "",
+       "kind": "turn_ended",
+       "message": 1,
+       "meta": {
+        "duration_ms": 1227,
+        "status": "completed"
+       },
+       "ok": true,
+       "text": "one"
+      }
+     ],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1000,
+     "provider_id": "01a1fe39-5514-77e3-ba96-db73b26019fe",
+     "resume": true,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [],
+     "modes": [],
+     "pid": null,
+     "provider_id": "01a1fe39-5514-77e3-ba96-db73b26019fe",
+     "resume": true,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 2,
+         "state": "queued",
+         "text": "second"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 1,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1001,
+     "provider_id": "01a1fe39-5514-77e3-ba96-db73b26019fe",
+     "resume": true,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 2,
+         "state": "queued",
+         "text": "second"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 2,
+         "state": "queued",
+         "text": "second"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": true,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "idle",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [
+      {
+       "answered": false,
+       "delivered": false,
+       "denials": [],
+       "detail": "Codex could not resume thread 01a1fe39-5514-77e3-ba96-db73b26019fe: it has no record of it (no rollout found). The next message starts a NEW thread, without the earlier turns",
+       "kind": "turn_ended",
+       "message": 2,
+       "meta": {},
+       "ok": false,
+       "text": ""
+      }
+     ],
+     "modes": [],
+     "pid": null,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "idle"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "queued",
+         "text": "third"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": null,
+     "queued": 1,
+     "session_id": "<SESSION>",
+     "state": "starting",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1002,
+     "resume": false,
+     "seq": "<masked>",
+     "state": "starting"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "queued",
+         "text": "third"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "queued",
+         "text": "third"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "features": [
+      "answered",
+      "restart",
+      "report_id",
+      "held",
+      "steer"
+     ],
+     "node": "laptop",
+     "sessions": [
+      {
+       "agent": "codex",
+       "messages": [
+        {
+         "kind": "user",
+         "n": 3,
+         "state": "queued",
+         "text": "third"
+        }
+       ],
+       "model": null,
+       "project": "/work/repo",
+       "resume": false,
+       "runtime": "codex-cli",
+       "session_id": "<SESSION>",
+       "status_seq": "<masked>",
+       "stop": null
+      }
+     ],
+     "version": "<masked>"
+    },
+    "body": null,
+    "method": "GET",
+    "params": {
+     "applied": "<masked>",
+     "bound": 105.0,
+     "tree": 5,
+     "wait": 0
+    },
+    "path": "/api/nodes/sessions",
+    "status": 200
+   },
+   {
+    "answer": {
+     "in_flight": 3,
+     "queued": 0,
+     "session_id": "<SESSION>",
+     "state": "running",
+     "stop": null,
+     "turns": 1
+    },
+    "body": {
+     "events": [
+      {
+       "kind": "delivered",
+       "message": 3
+      }
+     ],
+     "modes": [
+      "steer",
+      "restart"
+     ],
+     "pid": 1002,
+     "provider_id": "01a1fe3c-8ce8-7290-90e5-c94c043adeaa",
+     "resume": true,
+     "seq": "<masked>",
+     "state": "running"
+    },
+    "method": "POST",
+    "params": {},
+    "path": "/api/nodes/sessions/<SESSION>",
+    "status": 200
+   }
+  ],
+  "rows": {
+   "host.msg.<SESSION>.1": {
+    "created_at": 1800000000.0,
+    "delivered_at": 1800000000.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": 1800000000.0,
+    "kind": "user",
+    "n": 1,
+    "ok": true,
+    "session_id": "<SESSION>",
+    "state": "done",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.msg.<SESSION>.2": {
+    "created_at": 1800000000.0,
+    "delivered_at": null,
+    "denials": [],
+    "detail": "Codex could not resume thread 01a1fe39-5514-77e3-ba96-db73b26019fe: it has no record of it (no rollout found). The next message starts a NEW thread, without the earlier turns",
+    "ended_at": 1800000000.0,
+    "kind": "user",
+    "n": 2,
+    "ok": false,
+    "session_id": "<SESSION>",
+    "state": "failed",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.msg.<SESSION>.3": {
+    "created_at": 1800000000.0,
+    "delivered_at": 1800000000.0,
+    "denials": [],
+    "detail": "",
+    "ended_at": null,
+    "kind": "user",
+    "n": 3,
+    "ok": null,
+    "session_id": "<SESSION>",
+    "state": "delivered",
+    "text": "",
+    "updated_at": 1800000000.0
+   },
+   "host.node_loop.laptop": {
+    "applied_at": 1800000000.0,
+    "bound": 105.0,
+    "contact": 1800000000.0,
+    "versions": "<masked>"
+   },
+   "host.session.<SESSION>": {
+    "agent": "codex",
+    "created_at": 1800000000.0,
+    "created_by": "human",
+    "denials": [],
+    "ended_at": null,
+    "error": null,
+    "in_flight": 3,
+    "last_result": {
+     "at": 1800000000.0,
+     "denials": [],
+     "detail": "Codex could not resume thread 01a1fe39-5514-77e3-ba96-db73b26019fe: it has no record of it (no rollout found). The next message starts a NEW thread, without the earlier turns",
+     "message": 2,
+     "meta": {},
+     "ok": false
+    },
+    "model": null,
+    "modes": [
+     "steer",
+     "restart"
+    ],
+    "next_n": 4,
+    "node": "laptop",
+    "node_reported_at": 1800000000.0,
+    "pid": 1002,
+    "project": "/work/repo",
+    "provider_id": "01a1fe3c-8ce8-7290-90e5-c94c043adeaa",
+    "queued": 0,
+    "reply": "one",
+    "reply_for": 1,
+    "resume": true,
+    "runtime": "codex-cli",
+    "session_id": "<SESSION>",
+    "state": "running",
+    "status_seq": "<masked>",
+    "stop": null,
+    "turns": 1,
+    "updated_at": 1800000000.0
+   },
+   "host.wake.<SESSION>": {
+    "claimed": {},
+    "closing": [],
+    "grace": 120.0,
+    "handed": {},
+    "hour_ack": null,
+    "items": [],
+    "mark": 0,
+    "pending": {},
+    "post": 0,
+    "read": {},
+    "sealed": [],
+    "sent": [],
+    "threads": {},
+    "woken": {}
+   }
+  },
+  "show": {
+   "agent": "codex",
+   "created_at": 1800000000.0,
+   "denials": [],
+   "ended_at": null,
+   "error": null,
+   "in_flight": 3,
+   "last_result": {
+    "at": 1800000000.0,
+    "denials": [],
+    "detail": "Codex could not resume thread 01a1fe39-5514-77e3-ba96-db73b26019fe: it has no record of it (no rollout found). The next message starts a NEW thread, without the earlier turns",
+    "message": 2,
+    "meta": {},
+    "ok": false
+   },
+   "messages": [
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": 1800000000.0,
+     "denials": [],
+     "detail": "",
+     "ended_at": 1800000000.0,
+     "kind": "user",
+     "n": 1,
+     "ok": true,
+     "session_id": "<SESSION>",
+     "state": "done"
+    },
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": null,
+     "denials": [],
+     "detail": "Codex could not resume thread 01a1fe39-5514-77e3-ba96-db73b26019fe: it has no record of it (no rollout found). The next message starts a NEW thread, without the earlier turns",
+     "ended_at": 1800000000.0,
+     "kind": "user",
+     "n": 2,
+     "ok": false,
+     "session_id": "<SESSION>",
+     "state": "failed"
+    },
+    {
+     "created_at": 1800000000.0,
+     "delivered_at": 1800000000.0,
+     "denials": [],
+     "detail": "",
+     "ended_at": null,
+     "kind": "user",
+     "n": 3,
+     "ok": null,
+     "session_id": "<SESSION>",
+     "state": "delivered"
+    }
+   ],
+   "model": null,
+   "node": "laptop",
+   "node_live": true,
+   "pid": 1002,
+   "project": "/work/repo",
+   "provider_id": "01a1fe3c-8ce8-7290-90e5-c94c043adeaa",
+   "queued": 0,
+   "reply": "one",
+   "reply_for": 1,
+   "runtime": "codex-cli",
+   "session_id": "<SESSION>",
+   "state": "running",
+   "stop": null,
+   "transcript": "data/node-logs/sessions/<SESSION>.jsonl on node laptop",
+   "turns": 1,
+   "updated_at": 1800000000.0
+  },
+  "starts": [
+   "thread/start",
+   "thread/resume",
+   "thread/start"
+  ],
+  "state": {
+   "<SESSION>": {
+    "cwd": "<TMP>/checkout",
+    "pid": 1002,
+    "proc_start": "start-1002",
+    "resume": true,
+    "turn": "3"
+   }
+  }
+ }
+}

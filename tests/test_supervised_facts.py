@@ -61,6 +61,9 @@ class World:
 
     def step(self, tick: bool = True) -> None:
         if tick:
+            # (DESIGN_NOTES_FINAL_READS.md) the pass's look, with no lock held, as `pass_once` makes it first: an ended
+            # process's stderr read waited for there (bounded), and the pass's 0.25 s budget for its reaps granted
+            self.host.prefetch_final_reads()
             with self.runner.lock:
                 self.runner._emit(self.host.tick())
         self.runner._launch_phase()

@@ -319,6 +319,7 @@ def _error_text(error) -> str:
 
 class CodexSession:
     waits_for_ready = True      # initialize and thread/start (or thread/resume) come before any turn
+    start_mode_reads_stderr = False     # `session_exists` decides from the protocol alone (`_gone`): stderr unread
     reports_sandbox = True      # ... and their answer names the thread's sandbox: `ready` carries it (`mode`)
     steers = True               # `turn/steer` into a turn proved to be the message's (module text, `owns`)
     restarts = True             # turn/interrupt, whose turn then ends `interrupted`

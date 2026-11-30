@@ -277,10 +277,10 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('H', "R5 shutdown's KILL pass vetoes at its attempt", '                        self.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)\n                        s.child.kill()', '                        s.child.kill()'),
     ('NS', "R5 the runner's KILL step vetoes at its attempt", '                    self.host.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)\n', ''),
     ('N', "R5 the run's KILL vetoes at its attempt", '            self.groups.veto(("run", local.run_id))     # (C1, R5: from this attempt on, sent or raised, proof-only)\n', ''),
-    ('H', "A3 the reap's last reads come after the fence", '        if not self._release(s, child, last_reads):', '        last_reads()\n        if not self._release(s, child, lambda: None):'),
+    ('H', "A3 the reap's last reads come after the fence", '        if not self._release(s, child, last_reads, hold=lambda: seen.get("wait", False)):', '        last_reads()\n        if not self._release(s, child, lambda: None, hold=lambda: seen.get("wait", False)):'),
     ('H', "A1 a stopping HELD session keeps main's steps (re-anchored: C3-2b-3b)", 's.stopping_since is None and not self._supervised(s)\n                    and not self.groups.may_signal(s.group_token)):', 'not self._supervised(s)\n                    and not self.groups.may_signal(s.group_token)):'),
     ('H', "A1 the reap keeps main's survivor branch for a stopping session", '        if self.group_alive(s.child.pid) and (s.stopping_since is not None or self.groups.may_signal(s.group_token)):', '        if self.group_alive(s.child.pid) and self.groups.may_signal(s.group_token):'),
-    ('H', 'C1 the reap keeps what is not proved gone (re-anchored)', '        if not self._release(s, child, last_reads):\n            return      # (C1)', '        if not (self._release(s, child, last_reads) or True):\n            return      # (C1)'),
+    ('H', 'C1 the reap keeps what is not proved gone (re-anchored)', '        if not self._release(s, child, last_reads, hold=lambda: seen.get("wait", False)):\n            # (C1)', '        if not (self._release(s, child, last_reads, hold=lambda: seen.get("wait", False)) or True):\n            # (C1)'),
     ('H', "R2 the reap's survivor stop only while it may be signalled (re-anchored)", '        if self.group_alive(s.child.pid) and (s.stopping_since is not None or self.groups.may_signal(s.group_token)):', '        if self.group_alive(s.child.pid):'),
     ('H', 'R2 a HELD session takes no further step (re-anchored; again: C3-2b-3b)', '            if (s.child is not None and s.stopping_since is None and not self._supervised(s)\n                    and not self.groups.may_signal(s.group_token)):', '            if False:'),
     ('G', 'R4 errno is cleared before each call', '    ctypes.set_errno(0)\n    n = lib.proc_listpids(PROC_PGRP_ONLY, pgid, buf, size)', '    n = lib.proc_listpids(PROC_PGRP_ONLY, pgid, buf, size)'),
@@ -507,7 +507,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-3b B a result is applied only to its own session, incarnation and launch', '            if s is None or s.gen != gen or s.launch is not la or not self._supervised(s):', '            if s is None or not self._supervised(s):'),
     ('HSF', 'C3-2b-3b B a release only once its bookkeeping is done (re-anchored: review round 1, and decision 1)', '        targets = [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),', '        targets = [(s.session_id, s.gen, s.launch, True,'),
     ('HSF', 'C3-2b-3b C an exit fences first (re-anchored: review round 1)', '            self.groups.stopping(s.group_token)     # (FIRST: the fence, at the observation)\n', ''),
-    ('HSF', "C3-2b-3b C the exit's final output is read before it is settled (re-anchored: review round 1)", '                self._final_reads(s, now, out)          # (THEN: what arrived with the exit)\n', ''),
+    ('HSF', "C3-2b-3b C the exit's final output is read before it is settled (re-anchored: review round 1, PS2 merge)", '                corrected = self._final_reads(s, now, out)          # (THEN: what arrived with the exit)\n', '                corrected = True\n'),
     ('HSF', 'C3-2b-3b C LOST holds the checkout (re-anchored: review round 1)', '                self.groups.restore_held(s.group_token, [s.group_key], s.cwd)      # (fenced, proof-only, first)\n', ''),
     ('HSF', 'C3-2b-3b C REFUSED is released as never started (re-anchored: review round 1)', '        if v.proof == "refused":\n            return "refused"', '        if v.proof == "refused":\n            return None'),
     # (Ownership C3-2b-3b, review round 1)
@@ -850,6 +850,11 @@ def main() -> int:
     FILES.update(delivery.FILES)
     ONLY.update(delivery.ONLY)
     ROWS.extend(delivery.ROWS)
+    # (Final reads off the lock) its rows, in a module of their own: scripts/mutation_rows_final_reads.py
+    import mutation_rows_final_reads as final_reads
+    FILES.update(final_reads.FILES)
+    ONLY.update(final_reads.ONLY)
+    ROWS.extend(final_reads.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []
