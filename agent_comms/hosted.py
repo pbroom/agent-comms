@@ -1576,9 +1576,11 @@ def _report_id(report_id: Any) -> str | None:
 
 def _report_digest(payload: dict) -> str:
     """The canonical JSON digest, FROZEN (Delivery D3, P1): keys sorted, no whitespace, non-ASCII kept. Key order and
-    whitespace in what the node sent do not matter; every value, and whether a key is there at all, does."""
+    whitespace in what the node sent do not matter; every value, and whether a key is there at all, does.
+    (Delivery D2a, P1) Encoded with UTF-8 `surrogatepass`: valid Unicode gives the same bytes as before, and a lone
+    surrogate (valid JSON, which the model takes) gets a deterministic encoding instead of a 500."""
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode()).hexdigest()
+                                     ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 REPORT_DIGEST_VERSION = "v2"    # (D3, P1) a receipt's digest is "v2:<hex>"; one without a version is D1's
