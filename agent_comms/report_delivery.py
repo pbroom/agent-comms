@@ -249,11 +249,14 @@ class Delivery:
             return bool(box and box[0])
         if self.r.stopping.is_set():
             return False
-        ok = self.publish()
+        self.publish()
         self._release_checkpoints()
         self.journal.repair()       # (an owed sync, off the send path: the workers never pay it)
         self.wake.set()
-        return ok
+        # True: no hub call was made here, so none failed. (The loop reads False as "the hub could not be reached"
+        # and holds its listing back: a disk that fails a commit must never hold the listing; it fences its session
+        # and is said, `publish`.)
+        return True
 
     def _release_checkpoints(self, final: bool = False) -> None:
         r = self.r

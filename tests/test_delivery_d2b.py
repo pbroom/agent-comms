@@ -443,6 +443,7 @@ def test_a_disk_failure_at_the_commit_keeps_the_end_in_its_source_the_session_fe
         jtick(jenv, times=2)
     assert child.turns() == ["first"], "fenced: the next turn waits for the end to be durable"
     assert any(e.session_id == sid and e.kind == "turn_ended" for e in runner.host._outbox.current()), "in its source"
+    assert runner.fresh and runner.retry_at == float("-inf"), "the listing goes on: a disk is not the hub"
     said = [r.getMessage() for r in caplog.records if r.name == "agent_comms.report_delivery"]
     assert said and all("OSError" in s and "secret" not in s for s in said)
     assert len(said) == len(set(said)), "each said once, over two passes"
