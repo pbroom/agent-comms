@@ -23959,3 +23959,21 @@ rewritten to reach it).
   `try`/`finally` around the release call; the PS1 comment moved above it). All caught: the HRP ones through the
   script, serially; the HSF ones and the C1 one by hand with `-n auto` (their pins: the R4 final-reads case;
   `test_s2_a_failed_final_read_still_says_the_hold_once`).
+
+### Fourth review (Sol, on 8b86eda)
+
+- **The finding (blocker): fixed.** A leader that went leaving members, its native result retained by its final
+  read, was fenced STOPPING (which keeps `may_signal` true), so `_steps` went on into `_hold_to_timeout`: an expired
+  interrupt grace (or a turn timeout) failed the turn and stopped the group before the result was handled. `_steps`
+  now returns right after its read, its reap and the HELD check while the session's child (not stopping) has a
+  retained tail: no timeout, interrupt-grace or stop decision and no write before it. A stopping child keeps its kill
+  escalation (its late turn events are dropped as on main anyway).
+- **Neighbouring paths checked.** The reap's last reads (HELD: `_steps` already returned there); the supervised
+  path (`_over`: `_steps` returns before reading); a tail a second fault leaves in `_steps`'s own read (unmarked, not
+  stopping): the same guard covers it; the watchdog's own deadline path is unchanged by this PR.
+- **Pin.** `test_an_expired_interrupt_grace_never_fails_a_turn_whose_native_end_is_retained`: no turn failed and no
+  stop in that pass; the next pass publishes the native end once (`answered`), then stops the members.
+- **Rows.** Added: "PS1 fourth review no timeout or stop decision is made before a retained tail". Retired: "PS1 no
+  new turn is staged over retained work": its pin's tail now meets the new guard first, so the script cannot catch it;
+  the staging guard itself stays as stated defence in depth, for a tail a live steer attempt's drain makes inside this
+  pass's timeout path and returns from without a stop (no cheap pin: it needs a live attempt).
