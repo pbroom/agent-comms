@@ -535,6 +535,38 @@ def test_a_turn_end_whose_publication_commits_then_raises_is_never_failed_again(
     assert s.ended and [e.kind for e in events if e.kind == "ended"] == ["ended"]
 
 
+def test_a_host_error_writes_its_type_and_frames_to_the_nodes_log_never_its_message(henv):
+    """(Owner's rule for host-side log lines) A frame's handler raises an exception whose message is a recognisable
+    secret (it could quote a message or a steer); main's boundary logs it (`log.exception("session %s failed")`) and
+    ends the session. What reaches the node's log, through the enqueue-only path (hostlog) and the node's own format:
+    the session id, the fixed diagnostic, the exception's TYPE and its frames; never the message text."""
+    import io
+    from agent_comms import hostlog, node
+    secret = "SECRET-STEER-TEXT-7f3a"
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter(node.LOG_FORMAT))
+    package = logging.getLogger("agent_comms")
+    package.addHandler(handler)
+    try:
+        hostlog.start_writer()
+        s, child, [mid] = started(henv, "first")
+        child.emit(init())
+        henv.host.tick()
+
+        def boom(*a, **k):
+            raise RuntimeError(f"a frame said: {secret}")
+        henv.host._unwritten = boom         # (reached from the turn end's handling)
+        child.emit(result())
+        henv.host.tick()
+        assert hostlog.flush(5)
+        text = stream.getvalue()
+    finally:
+        package.removeHandler(handler)
+    assert s.ended and f"session {SID} failed" in text and "RuntimeError" in text, text
+    assert secret not in text and "a frame said" not in text, text
+
+
 # ------------------------------------------------------------ the steering drain
 
 
