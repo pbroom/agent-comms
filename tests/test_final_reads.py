@@ -22,6 +22,7 @@ from agent_comms.node_sessions import SessionRunner
 from conftest import PROJECT
 from test_hosted_sessions import children, init, install_stand_in, msg, result, send, show, start, tick
 from test_session_host import SHIPPED
+from test_supervised_launch import sup  # noqa: F401  (the fixture: the test-only supervision seam)
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "final_reads_main.json"
 A, B = str(uuid.UUID(int=0xA1)), str(uuid.UUID(int=0xB2))
@@ -342,6 +343,35 @@ def test_each_process_s_correction_reads_its_own_text(tmp_path):
     tick(env)
     flags = ["--resume" if "--resume" in c["argv"] else "--session-id" for c in env.node.session_spawner.calls]
     assert flags == ["--session-id", "--resume", "--session-id"], flags
+
+
+@pytest.mark.parametrize("member", [False, True], ids=["its group gone", "a member of its group left"])
+def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text(sup, tmp_path, member):
+    """(Supervised sessions share the path; their proof, stop and release are untouched) The supervised CLI exits
+    before it was ever ready, its stderr saying the session already exists. Its settlement makes its final pipe reads
+    ONCE; its start-mode correction waits for the text (read off the lock), and a later pass applies it: `resume`
+    is corrected, the turn fails once with the process's own exit, and the launch is released after the settlement,
+    on its proof. A member of its group left (its supervisor runs on): nothing after the settlement (its cleanup
+    stop) comes before it, so the natural outcome stands (as tests/test_supervised_facts.py's Q1 pins it)."""
+    from test_supervised_facts import SID, World, attached
+    w = World(sup, tmp_path)
+    reads = []
+    real_reads = w.host._final_reads
+    w.host._final_reads = lambda s, now, out: (reads.append(1), real_reads(s, now, out))[1]
+    go = tmp_path / "member-go"
+    w.send(f"crash leave-member {go}" if member else "crash")
+    la = attached(w)
+    try:
+        with open(w.host.sessions_dir / f"{SID}.stderr.log", "a") as f:
+            f.write(f"Error: Session ID {SID} is already in use.\n")
+        assert w.until(lambda: w.s.sup_settled)
+        assert len(reads) == 1, "the final pipe reads were made once"
+        assert w.s.resume is True, "the correction, from the text, applied by a later pass"
+        ends_ = w.reported("turn_ended", 1)
+        assert len(ends_) == 1 and ends_[0]["detail"].startswith("the process exited (code 3)"), ends_
+    finally:
+        go.write_text("")
+    assert w.until(lambda: w.s.launch is not la), "released, on its proof"
 
 
 # ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
