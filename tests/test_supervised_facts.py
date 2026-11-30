@@ -689,6 +689,43 @@ def test_fds_iii_a_start_withdrawn_after_go_and_swept_leaves_no_descriptor_open(
     assert counts[1] == counts[0], counts
 
 
+def test_review_f2_a_swept_launch_whose_job_still_runs_is_closed_once_it_completes(hsup, monkeypatch):
+    """(C3-2b-4c, Sol's review F2) A start withdrawn after GO and given up (parked). The sweep hands its release to a
+    worker, whose journal removal is HELD. A pass's application scans the parked launches meanwhile: the job still
+    runs, so the launch is left recorded. The removal completes; the launch is released and unparked (no later sweep
+    sees it again); the next collection closes its handle."""
+    host = hsup.host
+    host.send(SID, "go 0", message_id="10")
+    host.tick()
+    hsup.at["went"] = lambda la: host.close(SID)
+    [a] = host.reserved_attempts()
+    host.run_attempt(a)
+    give_up = host.attach_attempts()
+    host.give_up(give_up)
+    la = a.launch
+    assert give_up == [la] and la.lifecycle == shimlaunch.Launch.ABANDONED
+    assert wait_for(lambda: la.handle.shim_poll() is not None)
+    closes, real_close = [], la.handle.close
+    monkeypatch.setattr(la.handle, "close", lambda: (closes.append(1), real_close())[1])
+    gate, inside, real_remove = threading.Event(), threading.Event(), hsup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real_remove(launch_id)
+    monkeypatch.setattr(hsup.journal, "remove", remove)
+    try:
+        assert wait_for(lambda: (host.sweep(), inside.is_set())[1]), "its release job inside the removal"
+        host.apply_removed()
+        assert la.launch_id in host.releasers.outstanding and closes == []
+    finally:
+        gate.set()
+    assert wait_for(lambda: la.lifecycle == shimlaunch.Launch.RELEASED), "released by its job"
+    assert la not in hsup.owners.parked()
+    assert wait_for(lambda: (host.apply_removed(), closes == [1])[1]), "its handle closed once its job was collected"
+    hsup.at.clear()
+
+
 def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
     """(Review round 4) A LOST launch, settled (HELD for a person), keeps its handle attached, so its descriptors stay
     open: exactly FOUR per launch (DESIGN_NOTES): the command pipe's write end, the CLI's stdin and stdout pipe ends
@@ -4219,6 +4256,45 @@ def test_sd8_a_launch_parked_during_the_watch_is_unproved_until_the_watch_releas
     assert wait_for(lambda: not runner.unproved(0.1)), "proved and released by the watch"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids(), "released on its proof"
     assert runner.host.sessions[sid].launch is None, "never attached"
+    runner.shutdown()
+
+
+def test_review_f2_a_parked_release_collected_by_a_step_that_missed_the_lock_still_closes_its_handle(rsup,
+                                                                                                    monkeypatch):
+    """(C3-2b-4c, Sol's review F2) As sd8, a launch parked during the shutdown. Its release job is handed over and
+    COLLECTED by the watch's steps while another thread holds the runner's lock: every such step misses the lock, so
+    the list of completions it collected is dropped. The launch is released all the same, and its handle is closed by
+    the next step that takes the lock (found from the launch's state, not from that list)."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "given up owned"
+    closes, real = [], la.handle.close
+    monkeypatch.setattr(la.handle, "close", lambda: (closes.append(1), real())[1])
+    assert runner.unproved(0.1) is True, "the look takes it"
+    taken, let_go = threading.Event(), threading.Event()
+
+    def hold():
+        with runner.lock:
+            taken.set()
+            let_go.wait(WAIT * 2)
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert taken.wait(WAIT)
+        assert wait_for(lambda: (runner.unproved(0.0), la.lifecycle == shimlaunch.Launch.RELEASED
+                                 and la.launch_id not in runner.host.releasers.outstanding)[1]), \
+            "released by a worker; its completion collected by a step that missed the lock"
+        assert closes == [], "nothing applied without the lock"
+    finally:
+        let_go.set()
+    holder.join(WAIT)
+    assert runner.unproved(0.1) is False
+    assert closes == [1], "its handle closed by the next step that took the lock"
     runner.shutdown()
 
 

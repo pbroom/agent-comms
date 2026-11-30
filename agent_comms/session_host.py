@@ -1170,8 +1170,8 @@ class SessionHost:
         # run on workers the loop starts before any shutdown (`run_attempt`)
         self.readers.workers = WatchPool(PROOF_READERS_MAX, "supervised-watch-reader")
         self.releasers = ReleaseWorkers(WatchPool(2, "supervised-watch-release"))
-        # (C3-2b-4c, Q2) the sweep's release jobs not yet collected: launch id -> its parked launch (its handle closed
-        # once its release completes)
+        # (C3-2b-4c, Q2) the parked launches handed to a release worker (the sweep's, the watch's): launch id -> its
+        # launch, its handle closed once its job is over and it was released (`_close_parked`; review F2)
         self._swept: dict[str, Any] = {}
         self._attempts: list[_Attempt] = []
         self._attempt_seq = itertools.count(1)
@@ -3847,7 +3847,8 @@ class SessionHost:
         if self.supervision is None:
             return {}
         sup = self.supervision
-        self._close_parked(self.releasers.collect())
+        self.releasers.collect()
+        self._close_parked()
         parked = sup.owners.parked()
         for la in parked:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
@@ -3861,22 +3862,27 @@ class SessionHost:
                 waiting, evidence = self._sweep_evidence(la)
                 if waiting:
                     continue
-                self._swept[la.launch_id] = la
                 self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
                     self.groups, sup.journal, sup.owners, la, evidence=ev))
+                self._swept[la.launch_id] = la      # (review F2: after the submission, so never settled before it)
                 swept[la.launch_id] = "submitted"
             except Exception:
                 log.exception("an abandoned supervised start could not be released yet; the next sweep retries")
         return swept
 
-    def _close_parked(self, done: list) -> list:
-        """(C3-2b-4c, Q2; the loop's thread) Of these completed release jobs, the sweep's whose launch was released: its
-        handle's pipes closed now (C3-2b-3b, review round 4: its shim is over, that is its proof; never left to the
-        garbage collector). Returns those launches."""
+    def _close_parked(self) -> list:
+        """(C3-2b-4c, Q2; the loop's thread, or the watch's under the runner lock) Of the parked launches handed to a
+        release worker, each whose job is over: its handle's pipes closed now if its launch was released (C3-2b-3b,
+        review round 4: its shim is over, that is its proof; never left to the garbage collector), else forgotten (a
+        later sweep hands it over again). (Sol's review, F2) Found from the launches' own state, not from a list of
+        completions: a collection whose list was dropped (the watch's step that missed the runner lock) loses
+        nothing. A job is over once collected (no longer outstanding: one job per launch, whoever submitted it).
+        Returns the launches closed."""
         closed = []
-        for launch_id, answer in done:
-            la = self._swept.pop(launch_id, None)
-            if la is not None and answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None:
+        for launch_id, la in list(self._swept.items()):
+            if launch_id in self.releasers.outstanding or self._swept.pop(launch_id, None) is None:
+                continue        # (its job still running; or another thread settled it)
+            if la.lifecycle == shimlaunch.Launch.RELEASED and la.handle is not None:
                 try:
                     la.handle.close()
                 except Exception:
@@ -4022,7 +4028,8 @@ class SessionHost:
         sup = self.supervision
         if sup is None:
             return []
-        self._close_parked(self.releasers.collect())     # (a sweep's jobs: those launches have no session)
+        self.releasers.collect()
+        self._close_parked()     # (a sweep's jobs: those launches have no session)
         closed = []
         for s in list(self.sessions.values()):
             la = s.launch
@@ -4858,6 +4865,7 @@ class SessionHost:
                                     or evidence == shimlaunch.REFUSED_EVIDENCE):
                     self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
                         self.groups, sup.journal, sup.owners, la, evidence=ev))
+                    self._swept[la.launch_id] = la      # (review F2: its handle closed by whoever settles it)
             except Exception:
                 log.exception("a parked supervised start could not be looked at during the shutdown")
         return results, self.releasers.collect()
@@ -4866,8 +4874,9 @@ class SessionHost:
         """(C3-2b-4b-2; under the runner lock, taken with the watch's own timeout) A step applied, from cached
         evidence with non-blocking transitions only (review finding 1): nothing here waits for the registry, reads a
         pipe or a file, or saves state. Each observation for its own incarnation (`_sup_watch_observe`). (C3-2b-4c, Q2)
-        A completed release job records its effect on its launch (`removed`), whichever thread collected it (`done`
-        only frees the slots): such a launch counts as proved (`sup_shutdown_unproved`), and `stop_all` lifts and
+        A completed release job records its effect on its launch (`removed`; a parked one's RELEASED), whichever thread
+        collected it (`done` is not needed: review F2, a step that missed the lock drops it and loses nothing; a parked
+        launch's handle is closed from its state, `_close_parked`): such a launch counts as proved (`sup_shutdown_unproved`), and `stop_all` lifts and
         detaches it after the join. One not completed: unproved, its reservation and record retained."""
         now = self.clock()
         for sid, gen, la, obs, _rel in results:
@@ -4878,7 +4887,7 @@ class SessionHost:
                 self._sup_watch_observe(s, obs, now)
             except Exception:
                 log.exception("session %s: what its supervised process did could not be applied at shutdown", sid)
-        self._close_parked(done)        # (a sweep's job the watch collected: its launch's handle, as the loop's)
+        self._close_parked()        # (a parked launch's job over: its handle, as the loop's; review F2, not from `done`)
 
     def _sup_watch_observe(self, s: Session, obs: Observation, now: float) -> None:
         """(C3-2b-4b-2, review finding 1; under the runner lock) One observation applied in the shutdown's watch. The
