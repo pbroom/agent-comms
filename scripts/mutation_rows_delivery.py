@@ -1,14 +1,20 @@
 """Delivery's mutation rows (DESIGN_NOTES_DELIVERY.md: "Delivery D1: hub receipts", "Delivery D3"), in
 steering-mutation-check.py's style: (file key, name, the exact text, what replaces it), one row per decision. The
 script loads them in its main() (FILES, ONLY and ROWS are extended there). The D1 and D3 Part 0 rows (HD, AD) run
-tests/test_delivery_d1.py and tests/test_delivery_d3_part0.py only; D3's (RD) run tests/test_delivery_d3.py only."""
+tests/test_delivery_d1.py and tests/test_delivery_d3_part0.py only; D3's (RD) run tests/test_delivery_d3.py only.
+D2a's: its Part 0 digest (HP) runs tests/test_delivery_d2a_part0.py; the report journal's (RJ) run
+tests/test_report_journal.py and tests/test_report_journal_static.py."""
 
 FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent_comms/hosted_results.py",
          # (D3, round 3) D3's sites outside hosted_results.py, run against tests/test_delivery_d3.py
-         "HDR": "agent_comms/hosted.py", "SDR": "agent_comms/hosted_spawn.py"}
+         "HDR": "agent_comms/hosted.py", "SDR": "agent_comms/hosted_spawn.py",
+         # (D2a) its Part 0 digest site, and the report journal (a module nothing imports yet)
+         "HP": "agent_comms/hosted.py", "RJ": "agent_comms/report_journal.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
-        "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"]}
+        "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
+        "HP": ["tests/test_delivery_d2a_part0.py"],
+        "RJ": ["tests/test_report_journal.py", "tests/test_report_journal_static.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -319,4 +325,153 @@ ROWS = [
     ('RD', 'D3 a complaint carries the exception type, never its text',
      'kind = type(sys.exc_info()[1]).__name__ if sys.exc_info()[1] is not None else "no exception"',
      'kind = str(sys.exc_info()[1])'),
+    # ---------------------------------------------------------------- Delivery D2a
+    ('HP', 'D2a P1 the digest is total over a lone surrogate',
+     'ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()',
+     'ensure_ascii=False).encode()).hexdigest()'),
+    # J1: the publication commit
+    ('RJ', 'D2a J1 the file is synced before its rename',
+     '            _write_all(fd, data)\n            _fullsync(fd)\n        finally:\n            os.close(fd)\n'
+     '        os.replace(tmp, path)',
+     '            _write_all(fd, data)\n        finally:\n            os.close(fd)\n        os.replace(tmp, path)'),
+    ('RJ', 'D2a J1 the directory is synced before a write returns',
+     '        os.replace(tmp, path)\n        s.unsynced = True\n        _sync_dir(self.directory)\n',
+     '        os.replace(tmp, path)\n        s.unsynced = True\n'),
+    ('RJ', 'D2a J1 an owed sync is paid before a repeat returns',
+     '                if owed:\n                    _sync_dir(self.directory)',
+     '                if False:\n                    _sync_dir(self.directory)'),
+    ('RJ', 'D2a J1 a repeated handoff is stored once',
+     'if key in have or (name, gen, pub) in self._known or any(',
+     'if any('),
+    ('RJ', 'D2a J1 a cleared key is remembered',
+     '                    self._known[(name, e["key"][1], e["key"][2])] = True',
+     '                    pass'),
+    ('RJ', 'D2a J1 the epoch is new at every open',
+     '            if self.epoch not in epochs:\n                break',
+     '            break'),
+    # J2: the report's id, bytes and retry state
+    ('RJ', 'D2a J2 a report is persisted before it is returned',
+     '            try:\n                self._write(name, old, new)\n            except BaseException:\n'
+     '                self.release(claim)',
+     '            try:\n                pass\n            except BaseException:\n                self.release(claim)'),
+    ('RJ', 'D2a J2 a resend is the stored report',
+     'claim = Claim(s.sid, self._attempt_of(s), (), self._next_token())',
+     'claim = Claim(s.sid, None, tuple(self._batch(s.events)), self._next_token())'),
+    ('RJ', 'D2a J2 a fallback goes under a new id',
+     'a |= {"id": rid, "data": data, "next_at": now}',
+     'a |= {"data": data, "next_at": now}'),
+    ('RJ', 'D2a J2 a fallback needs a definitive refusal',
+     '        if status in (400, 404, 422):\n',
+     '        if status in (400, 404, 422, 503):\n'),
+    ('RJ', 'D2a J2 a refused begin releases its claim',
+     '                self.release(claim)     # (not sent',
+     '                pass     # (not sent'),
+    ('RJ', 'D2a J2 begin refuses a checkpoint',
+     'or "report_id" in body or "held" in body or',
+     'or "report_id" in body or'),
+    # J3: outcomes
+    ('RJ', 'D2a J3 a replay carries no answer',
+     'answer if fresh else None, tuple(ignored)',
+     'answer, tuple(ignored)'),
+    ('RJ', 'D2a J3 ignored items are kept with the clearing',
+     '            if ignored:\n                diag.append(',
+     '            if False:\n                diag.append('),
+    ('RJ', 'D2a J3 only a matching receipt clears',
+     'if type(answer) is not dict or answer.get("report_id") != report_id:',
+     'if type(answer) is not dict:'),
+    ('RJ', 'D2a J3 the backoff doubles to its cap',
+     'base = min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * 2 ** min(a["tries"] - 1, 32))',
+     'base = RETRY_MIN_SECONDS'),
+    ('RJ', 'D2a J3 retries end after 24 hours',
+     'if now - a["first_at"] >= RETRY_FOR_SECONDS or a["tries"] >= RETRY_TRIES_MAX:',
+     'if a["tries"] >= RETRY_TRIES_MAX:'),
+    ('RJ', 'D2a J3 retries end after a count too',
+     'if now - a["first_at"] >= RETRY_FOR_SECONDS or a["tries"] >= RETRY_TRIES_MAX:',
+     'if now - a["first_at"] >= RETRY_FOR_SECONDS:'),
+    ('RJ', 'D2a J3 a 409 is quarantined',
+     '        if status == 409:\n            return self._quarantine(s, a, what, now)',
+     '        if False:\n            return self._quarantine(s, a, what, now)'),
+    ('RJ', 'D2a J3 a rolled-back hub pauses the report',
+     '            if rolled_back:\n',
+     '            if False:\n'),
+    ('RJ', 'D2a J3 a rolled-back hub is sent no keyed report',
+     'if not takes_ids or limit <= 0:',
+     'if limit <= 0:'),
+    # J4: fairness and isolation
+    ('RJ', 'D2a J4 one report in flight per session',
+     'if c is not None and now - c[1] < CLAIM_SECONDS:',
+     'if False:'),
+    ('RJ', 'D2a J4 an abandoned claim is taken again',
+     'if c is not None and now - c[1] < CLAIM_SECONDS:',
+     'if c is not None:'),
+    ('RJ', 'D2a J4 sessions take turns',
+     'order = [n for n in names if n > self._cursor] + [n for n in names if n <= self._cursor]',
+     'order = names'),
+    ('RJ', "D2a J4 a quarantined report holds its session's later events",
+     'if a["quarantine"] is not None or a["next_at"] > now:',
+     'if a["next_at"] > now:'),
+    ('RJ', 'D2a J4 no try before its time',
+     'if a["quarantine"] is not None or a["next_at"] > now:',
+     'if a["quarantine"] is not None:'),
+    ('RJ', 'D2a J4 a claim ends at its record',
+     '                self._claims.pop(name, None)\n                now = self.clock()',
+     '                now = self.clock()'),
+    ('RJ', 'D2a J4 a report carries a bounded batch',
+     'if len(out) >= BATCH_EVENTS_MAX or (out and size + e["size"] > REPORT_MAX_BYTES - REPORT_SLACK_BYTES):',
+     'if False:'),
+    ('RJ', 'D2a J4 an owed sync withholds its session',
+     '                if s is not None and s.unsynced:\n                    continue',
+     '                if False:\n                    continue'),
+    ('RJ', 'D2a J4 the next claim pays an owed sync',
+     '            return []\n        self._pay_owed()',
+     '            return []'),
+    # J5: bounds, privacy
+    ('RJ', 'D2a J5 admission is refused at the session bound',
+     'if n_events > SESSION_EVENTS_MAX:',
+     'if False:'),
+    ('RJ', "D2a J5 admission is refused at the node's bound",
+     'if self._total_event_bytes() + self._reserved + add > TOTAL_EVENT_BYTES_MAX:',
+     'if False:'),
+    ('RJ', 'D2a J5 a new session needs room',
+     '            self._room(name)\n            with self._lock:\n                if name in self._damaged:',
+     '            with self._lock:\n                if name in self._damaged:'),
+    ('RJ', 'D2a J5 only diagnostics are evicted',
+     '                                 if not s.events and s.attempt is None and n not in self._claims and n != name)\n'
+     '            for _, v in victims:\n                lock = self._session_lock(v)\n'
+     '                if not lock.acquire(blocking=False):\n                    continue\n                try:\n'
+     '                    with self._lock:\n                        s = self._sessions.get(v)\n'
+     '                    if s is None or s.events or s.attempt is not None:',
+     '                                 if n not in self._claims and n != name)\n'
+     '            for _, v in victims:\n                lock = self._session_lock(v)\n'
+     '                if not lock.acquire(blocking=False):\n                    continue\n                try:\n'
+     '                    with self._lock:\n                        s = self._sessions.get(v)\n'
+     '                    if s is None:'),
+    ('RJ', 'D2a J5 a discard needs the quarantined report',
+     'if s is None or not s.quarantined() or s.attempt["id"] != report_id or name in self._claims:',
+     'if s is None or name in self._claims:'),
+    ('RJ', 'D2a J5 the view carries no payload',
+     'row["report"] = {"report_id": a["id"], ',
+     'row["report"] = {"data": a["data"], "report_id": a["id"], '),
+    ('RJ', 'D2a J5 damage is said by its kind, never its text',
+     '(f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__)',
+     'str(e)'),
+    ('RJ', 'D2a J5 files are private',
+     '            os.fchmod(fd, 0o600)\n            _write_all(fd, data)',
+     '            os.fchmod(fd, 0o644)\n            _write_all(fd, data)'),
+    ('RJ', 'D2a J5 a slow sync holds no state lock',
+     '        try:\n            self._store(name, new)\n        except BaseException:',
+     '        try:\n            with self._lock:\n                self._store(name, new)\n        except BaseException:'),
+    # J6: restore
+    ('RJ', 'D2a J6 a torn write is dropped',
+     '            if _TMP.fullmatch(n):',
+     '            if False:'),
+    ('RJ', 'D2a J6 damage blocks only its own session',
+     '                self._damaged[m.group(1)] = (',
+     '                raise JournalUnreadable("damaged")\n                self._damaged[m.group(1)] = ('),
+    ('RJ', 'D2a J6 a damaged session refuses commits',
+     '                if name in self._damaged:\n                    raise SessionBlocked(',
+     '                if False:\n                    raise SessionBlocked('),
+    ('RJ', 'D2a J6 an attempt is checked against its bytes',
+     ' or body.get("seq") != attempt["seq"]',
+     ''),
 ]

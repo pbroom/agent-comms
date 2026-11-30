@@ -372,6 +372,8 @@ def test_a_409_is_quarantined_and_a_422_from_a_rolled_back_hub_pauses_without_a_
     assert j.record(a, 409).kind == rj.QUARANTINED
     d = j.record(b, 422, rolled_back=True)
     assert d.kind == rj.PAUSED
+    assert not j.discard(B, b.report_id), "only a quarantined report can be discarded"
+    assert not j.discard(A, b.report_id), "and only by its own id"
     assert j.claim(10, takes_ids=False) == []
     assert take(j, B) == b
     assert json.loads(open(file_of(root, B)).read())["attempt"]["tries"] == 0
