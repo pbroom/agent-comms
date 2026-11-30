@@ -2174,18 +2174,26 @@ class SessionHost:
                     return False
             return True
         for j, ev in enumerate(events):
-            before = s.in_flight if ev.kind == "turn_ended" else None
+            before, mark = (s.in_flight, len(out)) if ev.kind == "turn_ended" else (None, 0)
             try:
                 self._on_event(s, ev, now, out)
             except _AfterCommit as e:
                 self._recover(s, e, ev.kind, events[j + 1:], lines[nxt:], keep)
                 return False
             except Exception as e:
-                if before is not None and s.in_flight is None:
+                if before is not None and s.in_flight is None and not self._end_published(s, before, out, mark):
                     s.in_flight = before    # (PS1) its end was not published: the session's end fails it, once
                 self._abandon(s, e, events[j + 1:], lines[nxt:], keep)
                 raise
         return True
+
+    @staticmethod
+    def _end_published(s: Session, msg: Any, out: list[HostEvent], mark: int) -> bool:
+        """(PS1, review F3) Whether the turn end of `msg` was published by the handler that raised: by its identity,
+        never inferred from `in_flight` (a publication can commit and its step still raise): a `turn_ended` of this
+        message among what the handler appended to `out` (from `mark`), or its end held (`_hold`)."""
+        return (any(e.kind == "turn_ended" and e.message_id == msg.id for e in out[mark:])
+                or (s.held is not None and s.held.end.message_id == msg.id))
 
     def _committed(self, *steps: Callable[[], None]) -> None:
         """(PS1) The steps after a frame's commit point, in main's order. A raise in one is RECOVERABLE (`_AfterCommit`):

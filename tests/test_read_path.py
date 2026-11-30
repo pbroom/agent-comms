@@ -376,6 +376,29 @@ def test_a_turn_end_whose_handling_raises_before_its_publication_fails_that_turn
     assert s.ended
 
 
+def test_a_turn_end_whose_publication_commits_then_raises_is_never_failed_again(henv):
+    """(Review F3) The turn end's publication COMMITS (the event is in the outbox), then the publication step itself
+    raises (not the wrapped save after it). Its end was published: it is not put back in flight, so main's end (the
+    raise is terminal: an unwrapped step) never fails that turn a second time. Exactly one turn end, the native one."""
+    s, child, [mid] = started(henv, "first")
+    child.emit(init())
+    henv.host.tick()
+    box, raised = henv.host._outbox, []
+    real_append = box.append
+
+    def append(ev):
+        real_append(ev)             # committed: in the outbox
+        if ev.kind == "turn_ended" and not raised:
+            raised.append(1)
+            raise RuntimeError("after the publication")
+    box.append = append
+    child.emit(result(text="NATIVE"))
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert raised and [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
+    assert s.ended and [e.kind for e in events if e.kind == "ended"] == ["ended"]
+
+
 # ------------------------------------------------------------ the steering drain
 
 
