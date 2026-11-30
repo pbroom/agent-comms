@@ -494,7 +494,17 @@ send whose claim is only released still costs its try and its wait: the limits h
 the limits again (a report whose age passed since its claim is quarantined, not sent). `record` resolves the
 reservation; a restart turns an unresolved one into doubt, exactly. `release` takes the session's write lock, so it
 waits for a decision being made durable and then finds its claim ended; `release(maybe_sent=False)` gives the
-reservation back (written; if that write fails, the reservation stands). A
+reservation back (written; if that write fails, the reservation stands).
+
+**One send per claim, and its handle (review round 3, finding 1).** A claim records the one send it reserved; a
+second `resend` (or a `begin`) on it is refused. Only the handle `begin` or `resend` returned completes that send
+(`record`) or gives it back (`release(..., maybe_sent=False)`): the attempt a Claim shows carries no send token (it is
+for reading), so it records nothing, and neither it nor the Claim can refund a send an earlier claim left unresolved.
+**Its deadline (round 3, finding 2).** Every send handle carries `send_by`, the report's first send plus
+RETRY_FOR_SECONDS: the caller checks it immediately before its POST (past it: `release` the handle unsent, and the
+report is never offered again). A reservation whose write stalls past it hands out nothing (`begin` and `resend`
+return None and the claim ends). The hub keeps a receipt 48 hours, so a POST begun before `send_by` that is still in
+flight has a day's margin. A
 body with `held` (checkpoints keep their path) is refused, and so is one whose events are not the claim's, position
 by position, with at most `answered`, `restarted_by` or `steer` left out (review finding 4). Every resend is those
 bytes. `takes_ids` False (the hub's listing no longer names report ids): nothing is claimed, so a keyed report is
@@ -610,6 +620,12 @@ too, and `repair` clears it later); finding 5, `test_next_due_and_claim_agree_fo
 Six earlier pins now wait out the backoff a reserved send set before the report is offered again (after a release,
 a `begin` whose write failed after its rename, or a restart), and count the reserved try.
 
+Sol's review of 24f89af (round 3): finding 1, `test_a_claim_reserves_one_send_and_only_its_handle_completes_or_refunds_it`
+(a duplicate `resend`, a `begin` after it, `record` and `release` of the attempt a Claim shows) and
+`test_an_unresolved_send_of_an_earlier_claim_is_never_refunded_by_a_later_one` (by the later Claim and by the attempt
+it shows); finding 2, `test_a_send_handle_carries_its_deadline_and_a_sync_that_crosses_it_hands_out_nothing`. The
+rotation pin's release now passes the claim's token (it had passed the claim's record, which released nothing).
+
 ### Mutation rows
 
 Forty-four at first (HP: `D2a P1 the digest is total over a lone surrogate`, run against
@@ -620,7 +636,8 @@ an owed sync`). After its round 2: eighty (RJ seventy-nine: fourteen new, `D2a S
 among them the slow-sync row, whose mutant now holds the state lock across the file sync alone, since wrapping the
 whole write would deadlock now that a write takes that lock itself; one retired, `D2a R1 a released send is in doubt`,
 the reservation doing it now; and the receipt's outcome type check dropped with its row, which survived because a
-tuple membership test never hashes). Each re-applied and caught before each hand-back: the RJ rows by a scratch
+tuple membership test never hashes). After its round 3: eighty-six (RJ eighty-five: six new, `D2a T1` and `D2a T2`;
+four retargeted). Each re-applied and caught before each hand-back: the RJ rows by a scratch
 harness that swapped each row's exact text into the loaded module and ran the two files in-process (not committed),
 the HP row by hand.
 
@@ -647,8 +664,10 @@ the HP row by hand.
    if reported.get(sid) != st], takes_ids="report_id" in hub_features and features_known)`. For a claim without a
    report: the body as `_post_pending` builds it today (`_for_hub`, status, tree, modes, `seq=_stamp()`), then
    `attempt = journal.begin(claim, body)`; for a claim with its report out, `attempt = journal.resend(claim)` (None:
-   past its limits, nothing to send). Only an attempt `begin` or `resend` returned is sent: each reserved its send
-   first. POST `attempt.data` with `content=` and `Content-Type: application/json`,
+   past its limits, nothing to send). Only an attempt `begin` or `resend` returned is sent (each reserved its send
+   first; one per claim), and only if `clock() < attempt.send_by` immediately before the POST (else
+   `release(attempt, maybe_sent=False)`). That same handle is what `record` and `release` take. POST `attempt.data`
+   with `content=` and `Content-Type: application/json`,
    its own timeout. Then `journal.record(attempt, status_or_None, answer)`; on a 400/422 pass the next rung of
    `_rungs(json.loads(attempt.data) minus report_id)` as `fallback=` (the journal mints its id only if no send of the
    report may have committed), or `rolled_back=True` when the listing no longer names report ids. Every claim ends
