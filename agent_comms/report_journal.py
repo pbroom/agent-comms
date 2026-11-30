@@ -1,0 +1,833 @@
+"""(Delivery D2a) The node's private, durable report journal, and the sender's decisions over it. NOTHING IMPORTS
+THIS MODULE YET: Delivery D2b wires it into the session runner behind a switch that is off by default
+(tests/test_report_journal_static.py pins that no file under agent_comms/ imports it). DESIGN_NOTES_DELIVERY.md,
+"Delivery D2a", has the rules, the bounds and what D2b must do.
+
+What it is for. A session's reportable events (a turn's end above all) must reach the hub across a node crash and
+an unreachable hub, each report must be retried byte for byte under its report id (the hub answers 409 to a
+restamped one: Delivery D1), and one session's bad report must never hold its siblings back.
+
+The parts:
+- PUBLICATION (`commit`): the runner hands over a session's events, each keyed by (this journal's producer epoch,
+  the session's incarnation on the host, the host's publication sequence). The epoch is drawn at open, apart from
+  every epoch restored, because the host's incarnations and publication sequence start again at every boot. A
+  commit is written and synced (file, then directory) before it returns; only a commit that RETURNS is durable.
+  It is idempotent by key: a source that hands the same event over again (its acknowledgement failed after the
+  commit) stores nothing twice.
+- ATTEMPTS (`claim`, `begin`, `record`): one report in flight per session. `begin` gives a report its UUID and its
+  exact bytes and persists them, with its retry state, before the caller sends it; every resend of it is those
+  bytes (same `seq`, same report id, same events). `record` maps the hub's answer to a decision and persists it.
+- STATUS (`view`): pending and quarantined reports for a person, without any payload or exception text.
+
+The module takes its clock (wall-clock seconds: retry ages are persisted across restarts), its random source
+(report ids, the epoch, the jitter) and its file root as parameters. It does no network I/O (the caller sends), logs
+nothing (errors are raised or returned, as in shimjournal.py), and never takes a lock of its caller's. Its own state
+lock is never held across a write or a sync; a session's write lock is held across that session's sync only.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import stat
+import threading
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable
+
+FILE_VERSION = 1
+JOURNAL_DIR = "report-journal"      # under the node's data directory, beside shim-journal
+_NAME = re.compile(r"([0-9a-f]{32})\.json")
+_TMP = re.compile(r"([0-9a-f]{32})\.json\.tmp")
+_EPOCH = re.compile(r"[0-9a-f]{32}")
+FINDER_FILE = ".DS_Store"           # (as shimjournal: exactly this name is ignored, never opened or removed)
+
+# ------------------------------------------------------------ bounds (DESIGN_NOTES_DELIVERY.md, "Delivery D2a")
+EVENT_MAX_BYTES = 128 * 1024            # one event, as JSON: a larger one is refused (ValueError) at `commit`
+REPORT_MAX_BYTES = 1024 * 1024          # one report's bytes: `claim` offers no more events than fit (at least one)
+REPORT_SLACK_BYTES = 64 * 1024          # ... beside the events, for the status fields the caller adds
+BATCH_EVENTS_MAX = 100                  # events in one report (node_sessions.MAX_BATCH)
+SESSION_EVENTS_MAX = 1000               # accepted events of one session not yet cleared: then JournalFull
+SESSION_EVENT_BYTES_MAX = 2 * 1024 * 1024   # ... and their bytes
+SESSIONS_MAX = 256                      # session files
+TOTAL_EVENT_BYTES_MAX = 32 * 1024 * 1024    # accepted event bytes across sessions
+DIAG_MAX = 16                           # diagnostics kept per session (oldest dropped first, counted)
+IGNORED_MAX = 100                       # ignored items kept per diagnostic (the rest counted)
+HISTORY_MAX = 20                        # an attempt's last outcomes kept (the rest counted)
+COMMITTED_MEMORY = 65536                # keys this process committed, remembered for idempotency after clearing
+CLAIM_SECONDS = 300.0                   # a claim not recorded or released by then is abandoned (taken again)
+
+RETRY_MIN_SECONDS = 2.0
+RETRY_MAX_SECONDS = 60.0
+RETRY_FOR_SECONDS = 24 * 3600.0         # from the attempt's first send, persisted: then quarantined
+RETRY_TRIES_MAX = 2000                  # ... and a count, so a wall clock set back cannot make it unbounded
+
+CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
+    "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
+
+
+class JournalUnreadable(Exception):
+    """The journal's directory cannot be used as this user's private one (`reason` says why; no payload)."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class JournalFull(Exception):
+    """(Admission refused, explicitly) A bound would be passed: nothing of the refused commit is stored, and
+    everything accepted before it is kept. `reason` names the bound; no payload."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class SessionBlocked(Exception):
+    """This session's journal file is damaged (committed state that cannot be read): nothing more is accepted for
+    it until a person looks at the file. Its siblings are unaffected."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+# ------------------------------------------------------------ the file conventions (as agent_comms/shimjournal.py)
+
+
+def _fullsync(fd: int) -> None:
+    """fsync, with macOS's F_FULLFSYNC where it is taken (shimjournal._fullsync)."""
+    try:
+        import fcntl
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        return
+    except (ImportError, AttributeError, OSError):
+        pass
+    os.fsync(fd)
+
+
+def _sync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _fullsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(5, "a write wrote nothing")
+        view = view[n:]
+
+
+def _check_private(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(20, "the journal is not a real directory", path)
+    if st.st_uid != os.geteuid():
+        raise PermissionError(1, "the journal is owned by another user", path)
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise PermissionError(1, "the journal is open to its group or to others", path)
+
+
+def _dumps(obj: Any) -> str:
+    """Canonical-enough, ASCII, no NaN: what is stored and what is sent (a lone surrogate as its escape)."""
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+def _name(sid: str) -> str:
+    return hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+# ------------------------------------------------------------ what the caller sees
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """A report to send: POST `data` (exactly these bytes, `Content-Type: application/json`) to `path`."""
+    session_id: str
+    report_id: str
+    data: bytes
+    seq: int
+    events: int                 # how many of the session's events it carries
+
+    @property
+    def path(self) -> str:
+        return f"/api/nodes/sessions/{self.session_id}"
+
+
+@dataclass(frozen=True)
+class Claim:
+    """A session's turn to send. `attempt`: its outstanding report, to send again as it is. Else `events` (oldest
+    first; possibly none, for a status-only report the caller asked for): the caller builds the report's body from
+    them and calls `begin`. Either way the claim must end in `record` or `release`."""
+    session_id: str
+    attempt: Attempt | None
+    events: tuple = ()
+    token: int = 0
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What `record` decided. `contact`: the hub answered this report with a valid matching receipt (the caller may
+    count the call as contact). `answer`: the hub's answer about the session NOW, only for `applied` and `stale`;
+    never for `replayed`, which is no new acknowledgement (no state, no steer authority). `ignored`: the items the
+    hub said it dropped, recorded with the clearing. `next_at`: when a retry is due."""
+    kind: str
+    outcome: str | None = None
+    contact: bool = False
+    answer: dict | None = None
+    ignored: tuple = ()
+    next_at: float | None = None
+    reason: str | None = None
+
+
+# ------------------------------------------------------------ the session's stored state
+
+
+@dataclass
+class _Session:
+    sid: str
+    events: list = field(default_factory=list)     # [{"key": [epoch, gen, pub], "event": {...}, "size": n}]
+    attempt: dict | None = None                     # the one outstanding report (or the quarantined one)
+    diag: list = field(default_factory=list)
+    diag_dropped: int = 0
+    event_bytes: int = 0
+    unsynced: bool = False                          # its file was replaced but the directory sync failed
+
+    def to_json(self) -> dict:
+        return {"v": FILE_VERSION, "sid": self.sid, "events": self.events, "attempt": self.attempt,
+                "diag": self.diag, "diag_dropped": self.diag_dropped}
+
+    def empty(self) -> bool:
+        return not self.events and self.attempt is None and not self.diag and not self.diag_dropped
+
+    def quarantined(self) -> bool:
+        return self.attempt is not None and self.attempt.get("quarantine") is not None
+
+
+def _int(v: Any) -> bool:
+    return type(v) is int and v >= 0
+
+
+def _num(v: Any) -> bool:
+    return type(v) in (int, float) and v == v and v not in (float("inf"), float("-inf"))
+
+
+def _valid_key(k: Any) -> bool:
+    return (type(k) is list and len(k) == 3 and type(k[0]) is str and _EPOCH.fullmatch(k[0]) is not None
+            and _int(k[1]) and _int(k[2]))
+
+
+def _from_json(rec: Any, name: str) -> _Session:
+    """A session's file, validated whole: anything else is ValueError (the file is damaged)."""
+    if type(rec) is not dict or set(rec) != {"v", "sid", "events", "attempt", "diag", "diag_dropped"}:
+        raise ValueError("not a session record")
+    if rec["v"] != FILE_VERSION or type(rec["sid"]) is not str or _name(rec["sid"]) != name:
+        raise ValueError("its version or session is not its name's")
+    events, attempt, diag = rec["events"], rec["attempt"], rec["diag"]
+    if type(events) is not list or type(diag) is not list or not _int(rec["diag_dropped"]):
+        raise ValueError("malformed lists")
+    seen = set()
+    total = 0
+    for e in events:
+        if (type(e) is not dict or set(e) != {"key", "event", "size"} or not _valid_key(e["key"])
+                or type(e["event"]) is not dict or not _int(e["size"]) or e["size"] != len(_dumps(e["event"]))):
+            raise ValueError("a malformed event")
+        if tuple(e["key"]) in seen:
+            raise ValueError("an event twice")
+        seen.add(tuple(e["key"]))
+        total += e["size"]
+    if attempt is not None:
+        need = {"id", "data", "seq", "keys", "first_at", "tries", "next_at", "history", "dropped", "quarantine"}
+        if type(attempt) is not dict or set(attempt) != need:
+            raise ValueError("a malformed attempt")
+        if (type(attempt["id"]) is not str or str(uuid.UUID(attempt["id"])) != attempt["id"]
+                or type(attempt["data"]) is not str or not attempt["data"].isascii() or type(attempt["seq"]) is not int
+                or type(attempt["keys"]) is not list or not _num(attempt["first_at"]) or not _int(attempt["tries"])
+                or not _num(attempt["next_at"]) or type(attempt["history"]) is not list
+                or not _int(attempt["dropped"])):
+            raise ValueError("a malformed attempt")
+        if [tuple(k) for k in attempt["keys"] if _valid_key(k)] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]:
+            raise ValueError("an attempt that is not its session's oldest events")
+        body = json.loads(attempt["data"])
+        if (type(body) is not dict or body.get("report_id") != attempt["id"] or body.get("seq") != attempt["seq"]
+                or type(body.get("events")) is not list or len(body["events"]) != len(attempt["keys"])):
+            raise ValueError("an attempt whose bytes are not its own")
+        q = attempt["quarantine"]
+        if q is not None and (type(q) is not dict or set(q) != {"reason", "at"} or type(q["reason"]) is not str
+                              or not _num(q["at"])):
+            raise ValueError("a malformed quarantine")
+    for d in diag:
+        if type(d) is not dict or type(d.get("report_id")) is not str or type(d.get("ignored")) is not list:
+            raise ValueError("a malformed diagnostic")
+    s = _Session(rec["sid"], events, attempt, diag, rec["diag_dropped"], total)
+    return s
+
+
+# ------------------------------------------------------------ the journal
+
+
+def journal_for(data_dir: Any, **kw) -> "Journal":
+    """The node's report journal: `<data dir>/report-journal`."""
+    return Journal(os.path.join(os.fspath(data_dir), JOURNAL_DIR), **kw)
+
+
+class Journal:
+    def __init__(self, directory: Any, clock: Callable[[], float], rng: Any = None):
+        self.directory = os.path.abspath(os.fspath(directory))
+        self.clock = clock
+        self.rng = rng if rng is not None else random.SystemRandom()
+        self._lock = threading.Lock()                 # the in-memory state: never held across a write or a sync
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._sessions: dict[str, _Session] = {}       # by file name (the session id's hash)
+        self._damaged: dict[str, str] = {}             # file name -> why its committed state cannot be read
+        self._claims: dict[str, tuple[int, float]] = {}    # file name -> (claim token, when)
+        self._tokens = 0
+        self._cursor = ""                               # round robin: the file name served last
+        self._known: OrderedDict = OrderedDict()       # (name, gen, pub) committed by this process
+        self._reserved = 0                              # event bytes being written now (admission, exactly)
+        self.torn: list[str] = []                       # uncommitted writes dropped at restore (file names)
+        self.stray: list[str] = []                      # names that are not this journal's (left alone)
+        self._parent_synced = False
+        self._restore()
+        epochs = {e["key"][0] for s in self._sessions.values() for e in s.events}
+        while True:
+            self.epoch = "%032x" % self.rng.getrandbits(128)
+            if self.epoch not in epochs:
+                break
+
+    # -------------------------------------------------------- restore (J6)
+
+    def _restore(self) -> None:
+        """Exactly the pending and quarantined state the last process made durable. A `<name>.json.tmp` is a write
+        that never committed (the rename that commits it did not happen): torn, dropped. A `<name>.json` that cannot
+        be read is DAMAGE to committed state: that session is blocked (`SessionBlocked`; shown by `view`) and its
+        file is left for a person; every other session is restored. An unsafe directory: JournalUnreadable."""
+        try:
+            os.lstat(self.directory)
+        except FileNotFoundError:
+            return
+        try:
+            _check_private(self.directory)
+            names = sorted(os.listdir(self.directory))
+        except OSError as e:
+            raise JournalUnreadable(f"the report journal's directory is not this user's private one (errno "
+                                    f"{e.errno})") from None
+        for n in names:
+            if n == FINDER_FILE:
+                continue
+            if _TMP.fullmatch(n):
+                try:
+                    os.unlink(os.path.join(self.directory, n))
+                except FileNotFoundError:
+                    pass
+                self.torn.append(n)
+                continue
+            m = _NAME.fullmatch(n)
+            if m is None:
+                self.stray.append(n)
+                continue
+            try:
+                s = self._read(n)
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError, KeyError, TypeError) as e:
+                self._damaged[m.group(1)] = (f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__)
+                continue
+            self._sessions[m.group(1)] = s
+        if self.torn:
+            _sync_dir(self.directory)
+
+    def _read(self, n: str) -> _Session:
+        path = os.path.join(self.directory, n)
+        st = os.lstat(path)
+        limit = 2 * SESSION_EVENT_BYTES_MAX + 2 * REPORT_MAX_BYTES
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError("not a regular file of a session record's size")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            got = os.fstat(fd)
+            if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+                raise ValueError("not the file that was looked at")
+            chunks = []
+            while True:
+                b = os.read(fd, 1 << 20)
+                if not b:
+                    break
+                chunks.append(b)
+        finally:
+            os.close(fd)
+        data = b"".join(chunks)
+        if not data.endswith(b"\n") or data.count(b"\n") != 1:
+            raise ValueError("not one complete record line")
+        return _from_json(json.loads(data.decode("ascii")), n[:32])
+
+    # -------------------------------------------------------- the one write
+
+    def _make(self) -> None:
+        parent = os.path.dirname(self.directory)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.mkdir(self.directory, 0o700)
+        except FileExistsError:
+            pass
+        if not self._parent_synced:
+            _sync_dir(parent)
+            self._parent_synced = True
+        _check_private(self.directory)
+
+    def _store(self, name: str, s: _Session) -> int:
+        """Make `s` the session's durable state: written whole to `<name>.json.tmp` (0600, never a symlink), synced,
+        renamed over `<name>.json`, then the directory synced. An empty session's file is removed instead (and the
+        directory synced). Returns the file's size. Raises on any failure: before the rename nothing changed; after
+        it, `s.unsynced` is set (its file is in place, the directory sync is owed: the next write or commit pays
+        it before anything returns)."""
+        self._make()
+        path = os.path.join(self.directory, f"{name}.json")
+        if s.empty():
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            s.unsynced = True
+            _sync_dir(self.directory)
+            s.unsynced = False
+            return 0
+        data = (_dumps(s.to_json()) + "\n").encode("ascii")
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, data)
+            _fullsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        s.unsynced = True
+        _sync_dir(self.directory)
+        s.unsynced = False
+        return len(data)
+
+    def _session_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            return self._session_locks.setdefault(name, threading.Lock())
+
+    def _write(self, name: str, old: _Session | None, new: _Session, reserve: int = 0) -> None:
+        """Under the session's write lock: store `new`, then install it. A failure before the rename leaves the old
+        state installed (nothing changed on disk); after it, the new state is installed with its sync owed."""
+        try:
+            self._store(name, new)
+        except BaseException:
+            with self._lock:
+                self._reserved -= reserve
+                if new.unsynced:
+                    self._install(name, new)
+            raise
+        with self._lock:
+            self._reserved -= reserve
+            self._install(name, new)
+
+    def _install(self, name: str, s: _Session) -> None:
+        if s.empty() and not s.unsynced:
+            self._sessions.pop(name, None)
+        else:
+            self._sessions[name] = s
+
+    def _total_event_bytes(self) -> int:
+        return sum(s.event_bytes for s in self._sessions.values())
+
+    # -------------------------------------------------------- publication (J1)
+
+    def commit(self, session_id: str, items: Iterable[tuple[int, int, dict]]) -> list[bool]:
+        """Make a session's events durable, in the order given: `items` are (incarnation, publication sequence,
+        event), the event as the hub takes it (a JSON object). Returns, per item, True if it was stored now, False
+        if this process had committed that key already (nothing stored twice). Returns only once every new item is
+        written and synced, file and directory: the caller may then acknowledge its source. Raises JournalFull (a
+        bound: nothing of this call stored), SessionBlocked (its file is damaged), ValueError (an event the hub could
+        not take: not a JSON object, not finite, too large) or OSError (the disk: nothing acknowledged)."""
+        if type(session_id) is not str or not session_id:
+            raise ValueError("not a session id")
+        name = _name(session_id)
+        items = list(items)
+        with self._session_lock(name):
+            self._room(name)
+            with self._lock:
+                if name in self._damaged:
+                    raise SessionBlocked(f"its journal file is damaged ({self._damaged[name]})")
+                old = self._sessions.get(name)
+                have = {tuple(e["key"]) for e in old.events} if old is not None else set()
+                fresh, out = [], []
+                for gen, pub, event in items:
+                    if not (_int(gen) and _int(pub)):
+                        raise ValueError("an event key is (incarnation, publication sequence), two counts")
+                    key = (self.epoch, gen, pub)
+                    if key in have or (name, gen, pub) in self._known or any(tuple(e["key"]) == key for e in fresh):
+                        out.append(False)
+                        continue
+                    if type(event) is not dict:
+                        raise ValueError("an event is a JSON object")
+                    size = len(_dumps(event))
+                    if size > EVENT_MAX_BYTES:
+                        raise ValueError("an event larger than EVENT_MAX_BYTES")
+                    fresh.append({"key": list(key), "event": json.loads(_dumps(event)), "size": size})
+                    out.append(True)
+                owed = old is not None and old.unsynced
+                if fresh:
+                    add = sum(e["size"] for e in fresh)
+                    n_events = (len(old.events) if old else 0) + len(fresh)
+                    bytes_now = (old.event_bytes if old else 0) + add
+                    if n_events > SESSION_EVENTS_MAX:
+                        raise JournalFull(f"the session holds {SESSION_EVENTS_MAX} events not yet taken by the hub")
+                    if bytes_now > SESSION_EVENT_BYTES_MAX:
+                        raise JournalFull("the session's events not yet taken by the hub are at their byte bound")
+                    if self._total_event_bytes() + self._reserved + add > TOTAL_EVENT_BYTES_MAX:
+                        raise JournalFull("the node's events not yet taken by the hub are at their byte bound")
+                    if old is None and self._count() >= SESSIONS_MAX:
+                        raise JournalFull(f"the journal holds {SESSIONS_MAX} sessions")
+                    self._reserved += add
+            if not fresh:
+                if owed:
+                    _sync_dir(self.directory)
+                    with self._lock:
+                        old.unsynced = False
+                return out
+            new = _Session(session_id, (old.events if old else []) + fresh, old.attempt if old else None,
+                           old.diag if old else [], old.diag_dropped if old else 0, bytes_now)
+            self._write(name, old, new, reserve=add)
+            with self._lock:
+                for e in fresh:
+                    self._known[(name, e["key"][1], e["key"][2])] = True
+                while len(self._known) > COMMITTED_MEMORY:
+                    self._known.popitem(last=False)
+            return out
+
+    def _count(self) -> int:
+        return len(self._sessions) + len(self._damaged)
+
+    def _room(self, name: str) -> None:
+        """(Holding `name`'s write lock, not the state lock) Before a NEW session is admitted at SESSIONS_MAX: the
+        session holding diagnostics only (no work: no events, no report) whose last diagnostic is oldest has its file
+        removed. Never one holding work, never a claimed one, and never by waiting for another session's write lock
+        (taken without blocking). No such session: nothing is done here, and the admission check refuses."""
+        while True:
+            with self._lock:
+                if name in self._sessions or name in self._damaged or self._count() < SESSIONS_MAX:
+                    return
+                victims = sorted((s.diag[-1]["at"] if s.diag else 0, n) for n, s in self._sessions.items()
+                                 if not s.events and s.attempt is None and n not in self._claims and n != name)
+            for _, v in victims:
+                lock = self._session_lock(v)
+                if not lock.acquire(blocking=False):
+                    continue
+                try:
+                    with self._lock:
+                        s = self._sessions.get(v)
+                    if s is None or s.events or s.attempt is not None:
+                        continue
+                    self._write(v, s, _Session(s.sid))      # (empty: its file is removed, the directory synced)
+                    break
+                finally:
+                    lock.release()
+            else:
+                return
+
+    # -------------------------------------------------------- the sender's turns (J4)
+
+    def claim(self, limit: int, status_due: Iterable[str] = (), takes_ids: bool = True) -> list[Claim]:
+        """Up to `limit` ready sessions, one claim each, taking turns: the sessions after the one served last come
+        first (round robin by file name). Ready: not claimed, not blocked, not quarantined, its file synced, and
+        either its outstanding report is due (`next_at` reached) or it has events and no report out (or no events but
+        is named in `status_due`, for a status-only report). `takes_ids` False (the hub's listing no longer names
+        report ids: it was rolled back): nothing is claimed; every keyed report waits, never resent without its id.
+        No I/O, and no lock but the module's own state lock."""
+        if not takes_ids or limit <= 0:
+            return []
+        status_due = {_name(s): s for s in status_due if type(s) is str and s}
+        out: list[Claim] = []
+        now = self.clock()
+        with self._lock:
+            names = sorted(set(self._sessions) | set(status_due))
+            order = [n for n in names if n > self._cursor] + [n for n in names if n <= self._cursor]
+            for name in order:
+                if len(out) >= limit:
+                    break
+                c = self._claims.get(name)
+                if c is not None and now - c[1] < CLAIM_SECONDS:
+                    continue
+                if name in self._damaged:
+                    continue
+                s = self._sessions.get(name)
+                if s is not None and s.unsynced:
+                    continue
+                if s is not None and s.attempt is not None:
+                    a = s.attempt
+                    if a["quarantine"] is not None or a["next_at"] > now:
+                        continue
+                    claim = Claim(s.sid, self._attempt_of(s), (), self._next_token())
+                elif s is not None and s.events:
+                    claim = Claim(s.sid, None, tuple(self._batch(s.events)), self._next_token())
+                elif name in status_due:
+                    claim = Claim(status_due[name], None, (), self._next_token())
+                else:
+                    continue
+                self._claims[name] = (claim.token, now)
+                self._cursor = name
+                out.append(claim)
+        return out
+
+    def _next_token(self) -> int:
+        self._tokens += 1
+        return self._tokens
+
+    @staticmethod
+    def _batch(events: list) -> list[dict]:
+        out, size = [], 0
+        for e in events:
+            if len(out) >= BATCH_EVENTS_MAX or (out and size + e["size"] > REPORT_MAX_BYTES - REPORT_SLACK_BYTES):
+                break
+            out.append(json.loads(_dumps(e["event"])))
+            size += e["size"]
+        return out
+
+    @staticmethod
+    def _attempt_of(s: _Session) -> Attempt:
+        a = s.attempt
+        return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]))
+
+    def _held(self, name: str, token: int) -> bool:
+        c = self._claims.get(name)
+        return c is not None and c[0] == token
+
+    def release(self, claim: Claim) -> None:
+        """The caller abandons its claim: nothing changes (an outstanding report keeps its bytes and retry state)."""
+        name = _name(claim.session_id)
+        with self._lock:
+            if self._held(name, claim.token):
+                del self._claims[name]
+
+    def begin(self, claim: Claim, body: dict) -> Attempt:
+        """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
+        them, as the hub takes them) and the session's status, with its `seq`. Gives it a fresh report id, persists
+        its exact bytes and retry state, and only then returns them to send (J2). A body that carries `held` (a
+        checkpoint: those keep their own path) or a `report_id`, or whose events are not the claim's, is ValueError."""
+        name = _name(claim.session_id)
+        if claim.attempt is not None:
+            raise ValueError("this claim already has its report")
+        if (type(body) is not dict or "report_id" in body or "held" in body or type(body.get("seq")) is not int
+                or type(body.get("events")) is not list or len(body["events"]) != len(claim.events)):
+            raise ValueError("not a report body for this claim")
+        rid = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
+        data = _dumps(dict(body) | {"report_id": rid})
+        if len(data) > REPORT_MAX_BYTES:
+            raise ValueError("the report is larger than REPORT_MAX_BYTES")
+        with self._session_lock(name):
+            self._room(name)
+            with self._lock:
+                if not self._held(name, claim.token):
+                    raise ValueError("the claim is no longer held")
+                old = self._sessions.get(name)
+                if old is not None and old.attempt is not None:
+                    raise ValueError("the session already has a report out")
+                if old is None and claim.events:
+                    raise ValueError("the claim's events are gone")
+                if old is None and self._count() >= SESSIONS_MAX:
+                    del self._claims[name]
+                    raise JournalFull(f"the journal holds {SESSIONS_MAX} sessions")
+                evs = old.events[:len(claim.events)] if old else []
+                if [e["event"] for e in evs] != list(claim.events):
+                    raise ValueError("the claim's events are not the session's oldest")
+                now = self.clock()
+                attempt = {"id": rid, "data": data, "seq": body["seq"], "keys": [e["key"] for e in evs],
+                           "first_at": now, "tries": 0, "next_at": now, "history": [], "dropped": 0,
+                           "quarantine": None}
+                new = _Session(claim.session_id, old.events if old else [], attempt, old.diag if old else [],
+                               old.diag_dropped if old else 0, old.event_bytes if old else 0)
+            self._write(name, old, new)
+            return self._attempt_of(new)
+
+    # -------------------------------------------------------- outcomes (J3)
+
+    def record(self, attempt: Attempt, status: int | None, answer: Any = None, *, fallback: dict | None = None,
+               rolled_back: bool = False) -> Decision:
+        """What the hub answered to `attempt` (`status` None: no answer: a timeout or a connection that failed), made
+        durable before it returns, and the claim ended:
+        - 2xx with a valid receipt for THIS report id (`applied`, `stale`, or `replayed` with its receipt): CLEARED,
+          its events gone, and the items the hub said it ignored kept as a diagnostic IN THE SAME WRITE. A replay
+          carries no answer (no state, no steer authority): `Decision.answer` is None for it.
+        - no answer, 429, 5xx, 408, any other status, or a 2xx without a matching receipt: RETRY, the same bytes,
+          after a jittered backoff from RETRY_MIN to RETRY_MAX seconds; past RETRY_FOR seconds from its first send (or
+          RETRY_TRIES_MAX tries) QUARANTINED.
+        - 409 (the hub holds this id for other bytes): QUARANTINED.
+        - 400, 404, 422: the hub did not apply it (definitive). `rolled_back` (the caller's word: the hub no longer
+          names report ids): PAUSED, nothing changes, the report waits for a hub that takes ids. `fallback` (the
+          caller's next compatibility rung, built from the original body, without `report_id`): FALLBACK, a NEW report
+          id is persisted for it (same events, same retry age). Neither: QUARANTINED.
+        Never raises for the hub's answer; raises OSError if the decision could not be made durable (the claim is
+        then released, the attempt unchanged on disk or its sync owed, and the caller may record it again)."""
+        name = _name(attempt.session_id)
+        with self._session_lock(name):
+            with self._lock:
+                s = self._sessions.get(name)
+                c = self._claims.get(name)
+                if s is None or s.attempt is None or s.attempt["id"] != attempt.report_id or c is None:
+                    return Decision(NOT_CURRENT)
+                self._claims.pop(name, None)
+                now = self.clock()
+                a = dict(s.attempt)
+                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)
+            if new is not None:
+                self._write(name, s, new)
+            return decision
+
+    def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now):
+        what = "no answer" if status is None else str(status) if type(status) is int else "a malformed status"
+        receipt = _receipt(answer, a["id"]) if type(status) is int and 200 <= status < 300 else None
+        if receipt is not None:
+            outcome, ignored = receipt
+            n = len(a["keys"])
+            diag, dropped = list(s.diag), s.diag_dropped
+            if ignored:
+                diag.append({"report_id": a["id"], "at": now, "outcome": outcome, "ignored": list(ignored[:IGNORED_MAX]),
+                             "more": max(0, len(ignored) - IGNORED_MAX)})
+                while len(diag) > DIAG_MAX:
+                    diag.pop(0)
+                    dropped += 1
+            new = _Session(s.sid, s.events[n:], None, diag, dropped, s.event_bytes - sum(e["size"] for e in s.events[:n]))
+            fresh = outcome in ("applied", "stale")
+            return CLEARED, Decision(CLEARED, outcome, True, answer if fresh else None, tuple(ignored)), new
+        a["tries"] += 1
+        a["history"] = (a["history"] + [{"at": now, "what": what}])
+        while len(a["history"]) > HISTORY_MAX:
+            a["history"].pop(0)
+            a["dropped"] += 1
+        if status in (400, 404, 422):
+            if rolled_back:
+                a["tries"] -= 1     # (no try is spent: the report waits, unchanged, for a hub that takes ids)
+                new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+                return PAUSED, Decision(PAUSED, reason=what), new
+            if fallback is not None:
+                ok = (type(fallback) is dict and "report_id" not in fallback and "held" not in fallback
+                      and fallback.get("seq") == a["seq"] and type(fallback.get("events")) is list
+                      and len(fallback["events"]) == len(a["keys"]))
+                if ok:
+                    rid = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
+                    data = _dumps(dict(fallback) | {"report_id": rid})
+                    if len(data) <= REPORT_MAX_BYTES:
+                        a |= {"id": rid, "data": data, "next_at": now}
+                        new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+                        return FALLBACK, Decision(FALLBACK, reason=what, next_at=now), new
+            return self._quarantine(s, a, what, now)
+        if status == 409:
+            return self._quarantine(s, a, what, now)
+        if now - a["first_at"] >= RETRY_FOR_SECONDS or a["tries"] >= RETRY_TRIES_MAX:
+            return self._quarantine(s, a, f"still failing after {a['tries']} tries ({what})", now)
+        base = min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * 2 ** min(a["tries"] - 1, 32))
+        delay = max(RETRY_MIN_SECONDS, base * (0.75 + 0.25 * self.rng.random()))
+        a["next_at"] = now + delay
+        new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+        return RETRY, Decision(RETRY, reason=what, next_at=a["next_at"]), new
+
+    def discard(self, session_id: str, report_id: str) -> bool:
+        """A PERSON's decision, never the sender's: the session's quarantined report `report_id` and the events in it
+        are given up, recorded as a diagnostic (`outcome` "discarded"), so that the session's later events can go.
+        False (nothing done): that report is not the session's quarantined one."""
+        name = _name(session_id)
+        with self._session_lock(name):
+            with self._lock:
+                s = self._sessions.get(name)
+                if s is None or not s.quarantined() or s.attempt["id"] != report_id or name in self._claims:
+                    return False
+                n = len(s.attempt["keys"])
+                diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
+                                   "ignored": [], "more": 0}])[-DIAG_MAX:]
+                dropped = s.diag_dropped + max(0, len(s.diag) + 1 - DIAG_MAX)
+                new = _Session(s.sid, s.events[n:], None, diag, dropped,
+                               s.event_bytes - sum(e["size"] for e in s.events[:n]))
+            self._write(name, s, new)
+            return True
+
+    @staticmethod
+    def _quarantine(s: _Session, a: dict, reason: str, now: float):
+        a["quarantine"] = {"reason": reason, "at": now}
+        new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+        return QUARANTINED, Decision(QUARANTINED, reason=reason), new
+
+    def next_due(self, status_due: Iterable[str] = ()) -> float | None:
+        """When `claim` would next offer something (now, if something is ready), or None: nothing waits. A claimed
+        session counts once its claim ends (`record`, `release`) or is abandoned."""
+        now = self.clock()
+        with self._lock:
+            if any(_name(s) not in self._sessions and _name(s) not in self._claims for s in status_due if s):
+                return now
+            best = None
+            for name, s in self._sessions.items():
+                if name in self._claims or name in self._damaged or s.unsynced:
+                    continue
+                if s.attempt is not None:
+                    if s.attempt["quarantine"] is None:
+                        t = max(now, s.attempt["next_at"])
+                        best = t if best is None else min(best, t)
+                elif s.events:
+                    return now
+            return best
+
+    # -------------------------------------------------------- a person's view (J5)
+
+    def view(self) -> dict:
+        """Pending and quarantined reports, for the node's status: per session its waiting events (counts and message
+        numbers), its report out (id, tries, first and next time, its history of outcomes), the quarantined one with
+        its reason, the items the hub said it ignored, and any damage. NO payload: no event text, detail, meta or
+        body bytes, and no exception text (an errno or an exception's type at most)."""
+        with self._lock:
+            out = []
+            for name, s in sorted(self._sessions.items()):
+                row: dict[str, Any] = {"session_id": s.sid, "events": len(s.events),
+                                       "messages": sorted({e["event"].get("message") for e in s.events
+                                                           if type(e["event"].get("message")) is int})}
+                if s.attempt is not None:
+                    a = s.attempt
+                    row["report"] = {"report_id": a["id"], "events": len(a["keys"]), "tries": a["tries"],
+                                     "first_at": a["first_at"], "next_at": a["next_at"],
+                                     "history": [dict(h) for h in a["history"]], "history_dropped": a["dropped"],
+                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else None}
+                if s.diag or s.diag_dropped:
+                    row["ignored"] = [{"report_id": d["report_id"], "at": d.get("at"), "outcome": d.get("outcome"),
+                                       "items": [dict(i) for i in d["ignored"] if type(i) is dict],
+                                       "more": d.get("more", 0)} for d in s.diag]
+                    row["ignored_dropped"] = s.diag_dropped
+                if s.unsynced:
+                    row["unsynced"] = True
+                out.append(row)
+            return {"sessions": out, "damaged": [{"file": f"{n}.json", "why": why} for n, why in
+                                                  sorted(self._damaged.items())],
+                    "torn_dropped": len(self.torn), "stray": len(self.stray),
+                    "event_bytes": self._total_event_bytes(), "bounds": {
+                        "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
+                        "session_events": SESSION_EVENTS_MAX}}
+
+
+def _receipt(answer: Any, report_id: str) -> tuple[str, list] | None:
+    """A valid receipt for exactly this report id, as (outcome, ignored items), or None."""
+    if type(answer) is not dict or answer.get("report_id") != report_id:
+        return None
+    outcome = answer.get("outcome")
+    if outcome in ("applied", "stale"):
+        ignored = answer.get("ignored")
+    elif outcome == "replayed":
+        r = answer.get("receipt")
+        if type(r) is not dict or r.get("outcome") not in ("applied", "stale"):
+            return None
+        ignored = r.get("ignored")
+    else:
+        return None
+    if type(ignored) is not list:
+        return None
+    clean = [{k: v for k, v in i.items() if k in ("index", "kind", "message", "why")
+              and (type(v) in (int, str) and (type(v) is int or len(v) <= 64))}
+             for i in ignored if type(i) is dict]
+    return outcome, clean
