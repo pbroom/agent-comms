@@ -985,11 +985,56 @@ evidence go'; ND 'D2b Y2 no LOST from a listing older than a taken end', 'D2b Y2
 than a taken one'. Re-applied: SHB by hand on disk; every DL and ND row (37) and the RJD rows by the harness, after the
 controls; each caught. The journal was not changed this round.
 
+### The owner's decision: `report_retry` (2026-11-30)
+
+Sol's plan check (item 1) kept the 24-hour cutoff until the owner decided. He decided, in his own chat, on
+2026-11-30: "Keep retrying. Same behaviour as today. Cost: after the hub's 48-hour receipt window a late retry is
+treated as new; a result is still stored only once, but an approval denial could be written twice." He accepted
+that cost.
+
+- The setting: `[dispatch.sessions] report_retry`, beside the switch, read when the node starts. `"keep"` (the
+  default): a report still undelivered after 24 hours keeps being sent with the same id and the same bytes, at the
+  capped backoff (RETRY_MAX_SECONDS), for as long as the node runs and across its restarts; it is never set aside for
+  its age or for its number of tries (RETRY_TRIES_MAX follows the same setting). `"stop_after_24h"`: the behaviour as
+  built before the decision (automatic sending stops 24 hours after the first send, or at the tries cap; the report
+  stays whole and visible, and a person may discard it). A definitive refusal (409; 400, 404, 422 after the
+  fallbacks) and a damaged file are handled the same under both.
+- One place: the runner reads the key once and opens the journal with it (`Journal(retry=...)`); the journal alone
+  decides what is due (`_due_at`), what is past its limits (`_expired`) and each send handle's deadline (`send_by`,
+  infinite under keep), and the sender only checks what the journal gives it. `view()` names the value in force and,
+  per report, `waiting_seconds` (since its first send), so a long outage is visible under either value.
+- Restored under the other value: the value in force at restore rules. Under keep, a report set aside under
+  stop_after_24h for its age or tries is sent again: an expiry computed at use time needs nothing, and one written as
+  a quarantine (an answer, or a reservation, that came past the limits; or a past-limits 400, 404 or 422 that within
+  its limits would have paused or taken its next rung) is marked `expiry` and lifted at restore, the lift made
+  durable by the session's next write. A refusal's quarantine is never lifted. Under stop_after_24h, a report older
+  than 24 hours that keep was still sending stops at once, shown expired, kept whole.
+- What the hub does with a retry later than its receipt window (hosted.REPORT_RECEIPT_SECONDS, 48 hours): its
+  receipt is gone, so the report is treated as new and applied again. The settled-message guards drop a second
+  result for a turn already settled (a result is still stored only once); an approval report can write its denials
+  again. This is the cost the owner accepted; within 48 hours a retry is a replay as before.
+- Pins (tests/test_report_retry.py): the setting and its default; keep past 24 hours and past the tries cap, same id
+  and bytes, nothing quarantined or expired, `waiting_seconds`; refusals under both values and across a restore;
+  damage under both; stop_after_24h's set-aside work sent again under keep, and only that (A by `resend`, B a
+  rollback 422, not C's 400); keep's old work stopped under stop_after_24h; a real hub and node with the report route
+  down for 32 hours: under keep delivered once when it is back, report 1 before turn 2's events, one result per
+  message; under stop_after_24h nothing more sent, kept, visible. The D2a and D2b journal pins open the journal under
+  stop_after_24h, the behaviour they were written for (tests/test_report_journal.py `opened`).
+- Mutation rows: keys DDR (dispatch.py), DLR (report_delivery.py), RJR (report_journal.py), each against
+  tests/test_report_retry.py: 'D2b R1 report_retry keeps retrying by default', 'D2b R1 report_retry takes its other
+  value', 'D2b R1 the senders journal follows the nodes setting', 'D2b R2 the age and tries limits only under stop',
+  'D2b R2 the deadline rule for what is due only under stop', 'D2b R2 no send deadline under keep', 'D2b R3 a retry
+  past the limits is marked as set aside', 'D2b R3 a resend past the limits is marked as set aside', 'D2b R3 a refusal
+  past the limits is marked only where it would have paused or taken a rung', 'D2b R4 restored under keep what was set
+  aside sends again', 'D2b R4 a refusals quarantine is never lifted', 'D2b R4 a quarantine marked expiry is a valid
+  one', 'D2b R5 view says how long a report has waited', 'D2b R5 view says the value in force'; eight D2a and D2b
+  journal rows retargeted (their anchors now carry the setting). Each re-applied by hand on disk, caught.
+
 ### Not proven here, or done differently
 
-- The indefinite-retry setting of the brief's F2 is not built (Sol's item 1): the owner's decision first. Stopped work
-  (refused or expired) holds its journal slot until a person discards it or the hub answers 404 for the session; at
-  SESSIONS_MAX the journal refuses admission, visibly. Both are open questions for the owner.
+- Stopped work (refused, or set aside under stop_after_24h) holds its journal slot until a person discards it or the
+  hub answers 404 for the session; at SESSIONS_MAX the journal refuses admission, visibly. Under keep nothing is set
+  aside for age, so a long outage holds slots by its pending reports instead (shown with their waiting time).
 - A node killed between a commit and its acknowledgement of the source is pinned by what a new process restores; a
   real process kill (SIGKILL of `board node`) is not run here. The end-to-end scripts were not run (environment).
 - After a restart, a send that may have gone out waits its backoff before it goes again (the journal's reservation):
