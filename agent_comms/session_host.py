@@ -120,6 +120,8 @@ log = hostlog.get("agent_comms.session_host")
 
 STATE_FILE = "node-sessions.json"   # session id -> {pid, proc_start, ...}: what a restarted host must clean up
 PROVIDER_FILE = "node-session-providers.json"   # session id -> the provider's own id for it (Codex's thread id)
+_NO_RECORD = object()       # (final reads off the lock) a record waiting for a copy of PROVIDER_FILE: "drop it"
+WHOLE_READ = "\x00"         # ... a whole-file read's text, when the file was read (or is absent: "{}")
 HANDSHAKE_SECONDS = 60.0            # a process whose provider has a handshake must be ready within this
 # (C3-2b-4a, L5) A supervised start its supervisor REFUSED (it exited before any fork) is retried for the same starting
 # message at most this many starts in all, each after the previous refusal's release, with these waits between them
@@ -645,7 +647,7 @@ class FinalReads:
         self.closed = True
         self.pool.stop()
 
-    def submit(self, key: tuple, session_id: str, path: Path, offset: int) -> None:
+    def submit(self, key: tuple, session_id: str, path: Path, offset: int, whole: bool = False) -> None:
         """(Under the runner lock too: never waits, starts no thread, reads nothing) The read ENQUEUED, and handed to a
         worker if one is free. Given up now (`""`, said once with no content) only with every worker held by a wedged
         read (each past its deadline), with the pending bound reached, or once closed."""
@@ -660,7 +662,7 @@ class FinalReads:
                         "without it", session_id)
             return
         self.outstanding[key] = (session_id, now + self.seconds)
-        self.pending[key] = (path, offset)
+        self.pending[key] = (path, offset, whole)
         self._admit()
 
     def _admit(self) -> None:
@@ -674,18 +676,26 @@ class FinalReads:
             sid_deadline = self.outstanding.get(key)
             if sid_deadline is None or sid_deadline[1] <= now:
                 continue
-            path, offset = self.pending[key]
-            if not self.pool.submit(lambda key=key, path=path, offset=offset: self._read(key, path, offset)):
+            path, offset, whole = self.pending[key]
+            if not self.pool.submit(lambda key=key, path=path, offset=offset, whole=whole:
+                                    self._read(key, path, offset, whole)):
                 return
             del self.pending[key]
             self.running[key] = sid_deadline[1]
 
-    def _read(self, key: tuple, path: Path, offset: int) -> None:
+    def _read(self, key: tuple, path: Path, offset: int, whole: bool = False) -> None:
         # (on a worker: main's read, exactly; an OSError is main's unreadable log; when it was done, for its deadline)
+        # (`whole`: the provider ids' file, all of it, its text after WHOLE_READ; absent: WHOLE_READ + "{}", main's
+        # answer for no file; any other failure "", the same as a read given up: what the file holds is unknown)
         try:
             with open(path, "rb") as f:
-                f.seek(offset)
-                got = (f.read(STDERR_READ_BYTES).decode("utf-8", "replace"), None)
+                if whole:
+                    got = (WHOLE_READ + f.read().decode("utf-8", "replace"), None)
+                else:
+                    f.seek(offset)
+                    got = (f.read(STDERR_READ_BYTES).decode("utf-8", "replace"), None)
+        except FileNotFoundError:
+            got = (WHOLE_READ + "{}" if whole else "", None)
         except OSError:
             got = ("", None)
         except BaseException as e:
@@ -1391,6 +1401,11 @@ class SessionHost:
         # (The orchestrator's option 1) what is left of this pass's budget for waiting, under the runner lock, on a
         # read's result (FINAL_READ_LOCKED_BUDGET, granted by the pass's look; none until a look grants it)
         self._locked_wait_left = 0.0
+        # (Sol's review of f04c435, findings 1 and 2) records of the provider ids' file waiting for a copy of it; the
+        # current whole-file read of it on a worker, if any
+        self._ids_pending: dict = {}
+        self._ids_key: tuple | None = None
+        self._ids_reads = 0
         # Every process group this host starts, and every one it stops, is in the node's one registry (node_groups:
         # nothing starts in a directory holding a group being stopped). node.Node shares it with its dispatched runs.
         from .node_groups import Groups
@@ -1520,23 +1535,86 @@ class SessionHost:
         (Sol's review, finding 2: a correction must not write a failed read's `{}` over its siblings' records)."""
         known = True
         try:
-            data = json.loads((self.log_dir / PROVIDER_FILE).read_text())
+            text = (self.log_dir / PROVIDER_FILE).read_text()
         except OSError as e:
-            data, known = None, isinstance(e, FileNotFoundError)
-        except ValueError:
-            data = None
-        ids = {k: v for k, v in data.items() if isinstance(k, str) and providers.SESSION_ID_RE.fullmatch(k)
-               and (v is None or providers.valid_provider_id(v))} if isinstance(data, dict) else {}
+            text, known = None, isinstance(e, FileNotFoundError)
+        ids = self._parse_ids(text)
         if known:
             self._ids_mem = dict(ids)
         return ids
+
+    @staticmethod
+    def _parse_ids(text: str | None) -> dict[str, str]:
+        """The file's text as `_provider_ids` takes it (None, or content that is not a record: `{}`)."""
+        try:
+            data = json.loads(text) if text is not None else None
+        except ValueError:
+            data = None
+        return {k: v for k, v in data.items() if isinstance(k, str) and providers.SESSION_ID_RE.fullmatch(k)
+                and (v is None or providers.valid_provider_id(v))} if isinstance(data, dict) else {}
+
+    # (Sol's review of f04c435, findings 1 and 2) On a node (`final_reads` set) the provider ids' file is never read
+    # under the runner lock: every record is made from the copy in memory (this host is the file's one writer, so the
+    # copy is what the file holds: main's outcome). The file is read at the runner's start and by the pass's look (no
+    # lock) while there is no copy; a start-mode correction with no copy reads it on a worker, within the pass's budget.
+    # A record that cannot be made for want of a copy is kept (`_ids_pending`) and written as soon as a copy is known.
+
+    def _ids_copy(self) -> dict | None:
+        """(On a node) The file as this host last read or wrote it, with the records still waiting for a copy on top;
+        None: no copy yet (every read of it failed)."""
+        if self._ids_mem is None:
+            return None
+        ids = dict(self._ids_mem)
+        for sid, value in self._ids_pending.items():
+            if value is _NO_RECORD:
+                ids.pop(sid, None)
+            else:
+                ids[sid] = value
+        return ids
+
+    def _keep_pending(self, session_id: str, value: Any) -> None:
+        """(On a node, no copy) A record kept until a copy is known (`_ids_known`); said once, with no content."""
+        self._ids_pending[session_id] = value
+        log.warning("session %s: its provider id's record waits until %s can be read", session_id, PROVIDER_FILE)
+
+    def _ids_known(self) -> None:
+        """A copy is known now: the records that waited for one are written, on top of it."""
+        if not self._ids_pending or self._ids_mem is None:
+            return
+        ids = self._ids_copy()
+        self._ids_pending = {}
+        if ids != self._ids_mem:
+            self._write_provider_ids(ids)
+
+    def _ids_read_locked(self, session_id: str) -> dict | None:
+        """(Under the runner lock, a node, no copy) The file read on a worker (`FinalReads`, the whole file), waited
+        for out of the pass's one budget; a copy if it came (the waiting records written on top), else None. One read
+        at a time: a read still outstanding is waited for again, never doubled."""
+        fr = self.final_reads
+        if self._ids_key is None or (fr.result(self._ids_key) is not None or self._ids_key not in fr.outstanding):
+            self._ids_reads += 1
+            self._ids_key = ("provider-ids", self._ids_reads)
+            fr.submit(self._ids_key, session_id, self.log_dir / PROVIDER_FILE, 0, whole=True)
+        self._wait_locked(self._ids_key)
+        got = fr.result(self._ids_key)
+        if got is None or not got.startswith(WHOLE_READ):
+            return None
+        self._ids_mem = self._parse_ids(got[len(WHOLE_READ):])
+        self._ids_known()
+        return self._ids_copy()
 
     def _record_provider_id(self, session_id: str, provider_id: str | None) -> None:
         """Keep (or, with None, drop) the provider's id for a session. Only an id that is not the session id itself
         is worth a record. A record that cannot be written costs the conversation at the next restart, not now.
         Recording an id also replaces a fresh-start mark (below): the new session is the one to resume from now on."""
-        ids = self._provider_ids()
         keep = providers.valid_provider_id(provider_id) if provider_id != session_id else None
+        if self.final_reads is not None:
+            ids = self._ids_copy()          # (a node: never read under the runner lock)
+            if ids is None:
+                self._keep_pending(session_id, _NO_RECORD if keep is None else keep)
+                return
+        else:
+            ids = self._provider_ids()
         if keep is None:
             if session_id not in ids:
                 return
@@ -1554,15 +1632,19 @@ class SessionHost:
         never have heard of the refusal (the node died before its report), and would send the session back into the
         same refused resume."""
         # (final reads off the lock) a node's host takes the file as it last read or wrote it, from memory: on this path
-        # (the start-mode correction, at a process's end, under the runner lock) the file is written, never read. This
-        # host is the file's one writer, so that copy is what the file holds. With no copy (every read of it so far
-        # failed; the pass's look tries again, off the lock) nothing is written: its siblings' records are not known
+        # (the start-mode correction, at a process's end, under the runner lock) the file is written, never read here.
+        # This host is the file's one writer, so that copy is what the file holds. With no copy (every read of it so
+        # far failed) it is read on a worker within the pass's budget: readable, the mark is written beside its
+        # siblings' records before the failure is published, as main writes it. Still none: the mark waits, and is
+        # written once a copy is known (the pass's look reads the file again, off the lock); never written over
+        # records it does not know
         if self.final_reads is not None:
-            if self._ids_mem is None:
-                log.warning("session %s: its fresh start is not put on record: %s could not be read", session_id,
-                            PROVIDER_FILE)
+            ids = self._ids_copy()
+            if ids is None:
+                ids = self._ids_read_locked(session_id)
+            if ids is None:
+                self._keep_pending(session_id, None)
                 return
-            ids = dict(self._ids_mem)
         else:
             ids = self._provider_ids()
         if session_id in ids and ids[session_id] is None:
@@ -1588,7 +1670,12 @@ class SessionHost:
 
     def keep_provider_ids(self, session_ids) -> None:
         """Drop the recorded provider ids of every session not named here (the hub no longer lists them)."""
-        ids = self._provider_ids()
+        if self.final_reads is not None:
+            ids = self._ids_copy()          # (a node: never read under the runner lock)
+            if ids is None:
+                return      # (main's failed read: `{}`, nothing to drop)
+        else:
+            ids = self._provider_ids()
         kept = {k: v for k, v in ids.items() if k in session_ids or k in self.sessions}
         if kept != ids:
             self._write_provider_ids(kept)
@@ -1712,7 +1799,11 @@ class SessionHost:
             # conversation and silently lose that one.
             # An entry with no id is the other decision made here (`_record_fresh_start`): the provider refused to
             # resume, so a new session is started, even if the caller (the hub, which may not have heard) says resume.
-            ids = self._provider_ids()
+            if self.final_reads is not None:
+                # (a node: never read under the runner lock; no copy yet is main's failed read, `{}`)
+                ids = self._ids_copy() or {}
+            else:
+                ids = self._provider_ids()
             s.provider_id = ids.get(session_id)
             adopt(s.provider_id)
             if session_id in ids:
@@ -2092,7 +2183,8 @@ class SessionHost:
         self._locked_wait_left = FINAL_READ_LOCKED_BUDGET      # (this pass's one budget, shared by all its reaps)
         if self._ids_mem is None:
             self._provider_ids()        # (no good copy of the provider ids' file yet: read again, off the lock)
-        keys = set()
+        self._ids_known()               # (a copy known now: the records that waited for one are written)
+        keys = {self._ids_key} if self._ids_key is not None else set()
         for s in list(self.sessions.values()):
             if s.child is None:
                 continue

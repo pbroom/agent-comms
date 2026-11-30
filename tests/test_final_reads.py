@@ -615,14 +615,62 @@ def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_tex
 # ------------------------------------------------------------ the provider ids' file, from memory
 
 
-@pytest.mark.parametrize("copy", ["a good copy", "no good copy"])
+def test_an_ended_session_s_cleanup_never_reads_the_provider_ids_file_under_the_lock(tmp_path, monkeypatch):
+    """(Sol's review of f04c435, finding 1) A Codex session, its thread on record, is closed; every read of the
+    provider ids' file is STALLED meanwhile (an injected slow read, let go after 3 s at the latest). The passes that
+    stop it, reap it and forget it (`_after_tick` -> `forget` -> `_record_provider_id`), and every listing's
+    `keep_provider_ids`, never read the file under the runner lock: none of them waits (each pass well under the
+    stall), and the session's record is dropped from the file, from the copy in memory, as main drops it."""
+    import pathlib as pl
+    from test_hosted_sessions import P2, CODEX_GRANT, codex_config, codex_handshake, codex_turn, session_env
+    env = session_env(tmp_path, dispatch=CODEX_GRANT, config=codex_config)
+    runner = env.node.sessions
+    path = env.tmp / "laptop-logs" / session_host.PROVIDER_FILE
+    sid = start(env, "first", agent="codex")["session_id"]
+    tick(env)
+    [one] = children(env)
+    codex_handshake(env, one)
+    codex_turn(env, one, "one")
+    assert sid in json.loads(path.read_text())
+    go, stalled = threading.Event(), []
+    real_read_text = pl.Path.read_text
+
+    def slow_read_text(self, *a, **kw):
+        if self.name == session_host.PROVIDER_FILE:
+            stalled.append(runner.lock.locked())
+            go.wait(3)
+        return real_read_text(self, *a, **kw)
+    monkeypatch.setattr(pl.Path, "read_text", slow_read_text)
+    safety = threading.Timer(3.0, go.set)
+    safety.start()
+    try:
+        assert env.human.post(f"/api/hosted-sessions/{sid}/close").status_code == 200
+        other = start(env, "another", agent="codex", project=P2)["session_id"]     # (opened meanwhile: `_open`)
+        took = []
+        for _ in range(4):
+            began = time.monotonic()
+            tick(env)
+            took.append(time.monotonic() - began)
+        assert sid not in runner.host.sessions, "ended, reaped and forgotten"
+        assert other in runner.host.sessions, "the other session opened"
+        assert max(took) < 1.0 and not go.is_set(), f"a pass waited on the stalled read: {took}"
+        assert stalled == [], "the file was never read meanwhile"
+    finally:
+        go.set()
+        safety.cancel()
+    assert sid not in json.loads(path.read_text()), "its record dropped, as main drops it"
+
+
+@pytest.mark.parametrize("copy", ["a good copy", "no copy, readable at the correction", "no copy, unreadable through it"])
 def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, caplog, copy):
-    """(Sol's review, finding 2) A Codex session and a sibling's record are in the provider ids' file. A read of the
-    file then FAILS for a moment (EACCES): main's reader answers `{}`, and the copy in memory is left as it was. The
-    file is readable again when Codex refuses the session's resume: the fresh start is put on record beside the
-    sibling's record, as main (which rereads the file there) puts it. With no good copy at all (every read failed so
-    far, and the file still unreadable through the refusal), nothing is written (one content-free line): the
-    sibling's record stays; the pass's look reads the file again, off the lock, once it can."""
+    """(Sol's reviews: of 692331a, finding 2; of f04c435, finding 2) A Codex session and a sibling's record are in
+    the provider ids' file. A read of the file then FAILS for a moment (EACCES): main's reader answers `{}`, and the
+    copy in memory is left as it was. The file is readable again when Codex refuses the session's resume: the fresh
+    start is put on record beside the sibling's record, BEFORE the failure is published, as main (which rereads the
+    file there) puts it. With no copy at all (every read failed so far, the pass's look's too) and the file readable
+    again by the correction: it is read on a worker within the pass's budget, and the same. Unreadable through the
+    refusal: nothing is written over records it does not know (one content-free line); the mark waits, and the pass's
+    look writes it, beside the sibling's record, once it can read the file."""
     import test_providers_codex as cx
     from test_hosted_sessions import P2, CODEX_GRANT, codex_config, codex_handshake, codex_turn, session_env
     caplog.set_level(logging.WARNING)
@@ -642,18 +690,25 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
     codex_handshake(env, children(env)[-1], thread=cx.CHILD)      # (the sibling's own thread, on record)
     before = json.loads(path.read_text())
     assert before[sib] == cx.CHILD and sid in before
-    failed = []
-    real_keep = host.keep_provider_ids
+    failed, order = [], []
+    real_keep, real_write, real_fail = host.keep_provider_ids, host._write_provider_ids, host._fail_start
+    host._write_provider_ids = lambda ids: (order.append("written"), real_write(ids))[1]
+    host._fail_start = lambda s, detail, out: (order.append("failure published"), real_fail(s, detail, out))[1]
 
     def keep_failing(session_ids):
-        # (the pass's listing rereads the file, under the lock as on main: that read fails, EACCES; the file is
-        # readable again by the time the same pass's tick makes the correction)
+        # (between the pass's look and its tick: a read of the file fails, EACCES, and leaves the copy as it was; the
+        # file is readable again by the time the same pass's tick makes the correction)
         path.chmod(0)
         try:
             failed.append(host._provider_ids() == {})
             return real_keep(session_ids)
         finally:
             path.chmod(0o600)
+
+    def readable_again(session_ids):
+        # (the pass's look failed to read the file; it is readable again before the same pass's correction)
+        path.chmod(0o600)
+        return real_keep(session_ids)
     try:
         send(env, sid, "second")
         tick(env)
@@ -661,30 +716,36 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
         gone.emit(cx.reply(1, cx.INIT_RESULT))
         tick(env)
         gone.emit(cx.reply(2, error=cx.NO_ROLLOUT))
-        if copy == "no good copy":
-            path.chmod(0)       # (unreadable throughout, and no good copy: every read so far failed)
+        if copy == "a good copy":
+            host.keep_provider_ids = keep_failing
+        else:
+            path.chmod(0)       # (no good copy: every read so far failed; the look's read fails too)
             assert host._provider_ids() == {}, "the failed read: main's answer"
             host._ids_mem = None
-        else:
-            host.keep_provider_ids = keep_failing
+            if copy == "no copy, readable at the correction":
+                host.keep_provider_ids = readable_again
+        order.clear()
         tick(env)
         host.keep_provider_ids = real_keep
-        tick(env)
     finally:
         host.keep_provider_ids = real_keep
-        path.chmod(0o600)
+        if copy != "no copy, unreadable through it":
+            path.chmod(0o600)
     assert failed in ([], [True]), failed
     lines = [r.getMessage() for r in caplog.records if session_host.PROVIDER_FILE in r.getMessage()]
-    if copy == "a good copy":
+    if copy != "no copy, unreadable through it":
         assert json.loads(path.read_text()) == {**before, sid: None}, "the fresh start, beside the sibling's record"
+        assert order == ["written", "failure published"], "put on record before the failure is published, as main"
         assert lines == []
-    else:
-        assert json.loads(path.read_text()) == before, "nothing written: the sibling's record stays"
-        assert lines == [f"session {sid}: its fresh start is not put on record: {session_host.PROVIDER_FILE} could "
-                         "not be read"], lines
-        assert host._ids_mem is None
-        host.prefetch_final_reads()     # (the pass's look alone, no lock held: before any listing's reread)
-        assert host._ids_mem == before, "read again by the pass's look, off the lock"
+        return
+    path.chmod(0o600)
+    assert json.loads(path.read_text()) == before, "nothing written over records it does not know"
+    assert order == ["failure published"]
+    assert lines == [f"session {sid}: its provider id's record waits until {session_host.PROVIDER_FILE} can be "
+                     "read"], lines
+    assert host._ids_mem is None
+    host.prefetch_final_reads()     # (the pass's look alone, no lock held)
+    assert json.loads(path.read_text()) == {**before, sid: None}, "the waiting mark written once a copy is known"
 
 
 # ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
