@@ -47,12 +47,19 @@ _EPOCH = re.compile(r"[0-9a-f]{32}")
 FINDER_FILE = ".DS_Store"           # (as shimjournal: exactly this name is ignored, never opened or removed)
 
 # ------------------------------------------------------------ bounds (DESIGN_NOTES_DELIVERY.md, "Delivery D2a")
-EVENT_MAX_BYTES = 128 * 1024            # one event, as JSON: a larger one is refused (ValueError) at `commit`
+# (Sol's review, finding 7) One event as stored and sent (ASCII JSON, so a character can take up to 12 bytes): room
+# for everything the hub takes in one event (hosted.report): a reply of hosted.REPLY_LIMIT (64 KiB of UTF-8) at
+# six bytes per byte in the worst case (a control character, `\u0001`) is 384 KiB; with the detail (300 characters),
+# the meta (20 entries of 40 + 200 characters), 50 tool names and a steer extension with its result's reply (16 KiB
+# and its note) it stays under 640 KiB. An event over this (outside what the hub takes) is never refused: it is kept
+# with its outcome (`_fit`) and a diagnostic says so.
+EVENT_MAX_BYTES = 768 * 1024
+HUB_REPLY_BYTES = 64 * 1024             # hosted.REPLY_LIMIT: the reply text one event may carry, as UTF-8
 REPORT_MAX_BYTES = 1024 * 1024          # one report's bytes: `claim` offers no more events than fit (at least one)
 REPORT_SLACK_BYTES = 64 * 1024          # ... beside the events, for the status fields the caller adds
 BATCH_EVENTS_MAX = 100                  # events in one report (node_sessions.MAX_BATCH)
 SESSION_EVENTS_MAX = 1000               # accepted events of one session not yet cleared: then JournalFull
-SESSION_EVENT_BYTES_MAX = 2 * 1024 * 1024   # ... and their bytes
+SESSION_EVENT_BYTES_MAX = 4 * 1024 * 1024   # ... and their bytes (five of the largest events)
 SESSIONS_MAX = 256                      # session files
 TOTAL_EVENT_BYTES_MAX = 32 * 1024 * 1024    # accepted event bytes across sessions
 DIAG_MAX = 16                           # diagnostics kept per session (oldest dropped first, counted)
@@ -490,12 +497,21 @@ class Journal:
         event), the event as the hub takes it (a JSON object). Returns, per item, True if it was stored now, False
         if this process had committed that key already (nothing stored twice). Returns only once every new item is
         written and synced, file and directory: the caller may then acknowledge its source. Raises JournalFull (a
-        bound: nothing of this call stored), SessionBlocked (its file is damaged), ValueError (an event the hub could
-        not take: not a JSON object, not finite, too large) or OSError (the disk: nothing acknowledged)."""
+        bound: nothing of this call stored), SessionBlocked (its file is damaged), ValueError (an event that is not a
+        JSON object, or not finite) or OSError (the disk: nothing acknowledged). Never for an event's size: everything
+        the hub takes fits, and a larger event is kept with its outcome and a diagnostic (`_fit`; Sol's review,
+        finding 7)."""
         if type(session_id) is not str or not session_id:
             raise ValueError("not a session id")
         name = _name(session_id)
-        items = list(items)
+        prepared = []       # (encoded before any lock: the largest event is about 640 KiB of JSON)
+        for gen, pub, event in items:
+            if not (_int(gen) and _int(pub)):
+                raise ValueError("an event key is (incarnation, publication sequence), two counts")
+            if type(event) is not dict:
+                raise ValueError("an event is a JSON object")
+            norm, cut = _fit(json.loads(_dumps(event)))     # (as it is stored, restored and sent)
+            prepared.append(((self.epoch, gen, pub), norm, len(_dumps(norm)), cut))
         with self._session_lock(name):
             self._room(name)
             with self._lock:
@@ -503,22 +519,17 @@ class Journal:
                     raise SessionBlocked(f"its journal file is damaged ({self._damaged[name]})")
                 old = self._sessions.get(name)
                 have = {tuple(e["key"]) for e in old.events} if old is not None else set()
-                fresh, out = [], []
-                for gen, pub, event in items:
-                    if not (_int(gen) and _int(pub)):
-                        raise ValueError("an event key is (incarnation, publication sequence), two counts")
-                    key = (self.epoch, gen, pub)
-                    if key in have or (name, gen, pub) in self._known or any(tuple(e["key"]) == key for e in fresh):
+                fresh, out, cuts = [], [], []
+                for key, norm, size, cut in prepared:
+                    if key in have or (name, key[1], key[2]) in self._known or any(
+                            tuple(e["key"]) == key for e in fresh):
                         out.append(False)
                         continue
-                    if type(event) is not dict:
-                        raise ValueError("an event is a JSON object")
-                    norm = json.loads(_dumps(event))        # (as it is stored, restored and sent)
-                    size = len(_dumps(norm))
-                    if size > EVENT_MAX_BYTES:
-                        raise ValueError("an event larger than EVENT_MAX_BYTES")
                     fresh.append({"key": list(key), "event": norm, "size": size})
                     out.append(True)
+                    if cut:
+                        cuts.append({"kind": norm.get("kind"), "message": norm.get("message"),
+                                     "why": "too large: its outcome kept, its reply cut"})
                 owed = old is not None and old.unsynced
                 if fresh:
                     add = sum(e["size"] for e in fresh)
@@ -538,8 +549,14 @@ class Journal:
                     with self._lock:
                         old.unsynced = False
                 return out
+            diag, dropped = list(old.diag if old else []), old.diag_dropped if old else 0
+            if cuts:        # (Sol's review, finding 7: visible, and durable in the same write)
+                diag.append({"report_id": "", "at": self.clock(), "outcome": "cut", "ignored": cuts, "more": 0})
+                while len(diag) > DIAG_MAX:
+                    diag.pop(0)
+                    dropped += 1
             new = _Session(session_id, (old.events if old else []) + fresh, old.attempt if old else None,
-                           old.diag if old else [], old.diag_dropped if old else 0, bytes_now)
+                           diag, dropped, bytes_now)
             try:
                 self._write(name, old, new, reserve=add)
             finally:
@@ -915,6 +932,37 @@ class Journal:
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
+
+
+# (Sol's review, finding 7) What a terminal event must keep when it is larger than any the hub takes.
+OUTCOME_FIELDS = ("kind", "message", "ok", "delivered", "answered", "restarted_by", "denials", "detail")
+CUT_NOTE = " [cut by the node: the event was too large to report whole]"
+
+
+def _fit(event: dict) -> tuple[dict, bool]:
+    """(Sol's review, finding 7) The event as stored: itself when it is within EVENT_MAX_BYTES (everything the hub
+    takes is); else (only an event the hub would refuse whole) its outcome fields, its detail cut to 300
+    characters, its tool names if they are small, and its reply cut to what the hub takes and to what fits, with a
+    note; its meta and steer extension left out. True: it was cut (the caller records a diagnostic)."""
+    if len(_dumps(event)) <= EVENT_MAX_BYTES:
+        return event, False
+    kept = {k: event[k] for k in OUTCOME_FIELDS if k in event}
+    if type(kept.get("detail")) is str:
+        kept["detail"] = kept["detail"][:300]
+    if "denials" in kept and len(_dumps(kept["denials"])) > 64 * 1024:
+        kept["denials"] = []
+    if "detail" in kept and type(kept["detail"]) is not str:
+        kept["detail"] = ""
+    text = event.get("text")
+    if type(text) is str:
+        t = text.encode("utf-8", "surrogatepass")[:HUB_REPLY_BYTES - len(CUT_NOTE)].decode("utf-8", "ignore")
+        while t and len(_dumps(kept | {"text": t + CUT_NOTE})) > EVENT_MAX_BYTES:
+            t = t[:len(t) // 2]
+        kept["text"] = t + CUT_NOTE
+    if len(_dumps(kept)) > EVENT_MAX_BYTES:     # (only fields no node event has at this size: the bare outcome)
+        kept = {k: kept[k] for k in ("kind", "message", "ok", "delivered", "answered")
+                if k in kept and len(_dumps(kept[k])) <= 256}
+    return kept, True
 
 
 # (Sol's review, finding 4) The only fields a sent event may leave out of the journal's: what node_sessions'

@@ -665,6 +665,44 @@ def test_at_capacity_admission_is_refused_explicitly_and_accepted_work_is_kept_a
     assert [r["session_id"] for r in j2.view()["sessions"]] == [A]
 
 
+@pytest.mark.parametrize("text", ["\U0001f600" * (60 * 1024 // 4), "\x01" * (64 * 1024),
+                                  "é" * (32 * 1024)], ids=["60 KiB of emoji", "64 KiB of control", "accents"])
+def test_every_reply_the_hub_takes_is_admitted_whole_and_sent(root, clock, text):
+    """(Sol's review, finding 7) A terminal reply within the hub's limit (hosted.REPLY_LIMIT, 64 KiB of UTF-8)
+    grows up to six times as ASCII JSON; with a full meta, detail and denials it is admitted whole, carried in one
+    report under REPORT_MAX_BYTES, and cleared."""
+    assert len(text.encode()) <= rj.HUB_REPLY_BYTES
+    big = ev(1, text=text) | {"detail": "\U0001f600" * 300, "denials": [f"Tool{n}" for n in range(50)],
+                              "meta": {f"k{n}".ljust(40, "x"): "\u0001" * 200 for n in range(20)}}
+    j = opened(root, clock)
+    assert j.commit(A, [(1, 1, big)]) == [True]
+    a = take(j, A)
+    assert json.loads(a.data)["events"] == [big] and len(a.data) <= rj.REPORT_MAX_BYTES
+    assert j.record(a, 200, applied(a)).kind == rj.CLEARED
+    assert j.view()["sessions"] == []
+
+
+def test_an_event_larger_than_any_the_hub_takes_keeps_its_outcome_and_says_so(root, clock):
+    """(Sol's review, finding 7) Never refused for its size (that would leave the session fenced): an event over
+    EVENT_MAX_BYTES (outside what the hub takes) is stored with its outcome, its detail and tool names, and its reply
+    cut with a note; meta and steer left out; a diagnostic shows it; and it is sent like any other."""
+    huge = ev(1, text="x" * (2 * 1024 * 1024)) | {"answered": True, "restarted_by": 4, "denials": ["Bash"],
+                                                  "steer": {"result": {"text": "y" * 1024 * 1024}},
+                                                  "meta": {"a": 1}}
+    j = opened(root, clock)
+    assert j.commit(A, [(1, 1, huge), (1, 2, ev(2))]) == [True, True]
+    a = take(j, A)
+    sent = json.loads(a.data)["events"]
+    kept = sent[0]
+    assert {k: kept[k] for k in ("kind", "message", "ok", "answered", "restarted_by", "denials", "detail")} == {
+        "kind": "turn_ended", "message": 1, "ok": True, "answered": True, "restarted_by": 4, "denials": ["Bash"],
+        "detail": "d1"}
+    assert "steer" not in kept and "meta" not in kept and kept["text"].endswith(rj.CUT_NOTE)
+    assert len(kept["text"].encode()) <= rj.HUB_REPLY_BYTES and sent[1] == ev(2)
+    [row] = opened(root, clock).view()["sessions"]
+    assert row["ignored"][0]["outcome"] == "cut" and row["ignored"][0]["items"][0]["message"] == 1
+
+
 def test_the_session_bound_evicts_only_diagnostics_never_work(root, clock, monkeypatch):
     """(Sol's item 5) At SESSIONS_MAX a new session takes the place of one holding diagnostics only (its file
     removed); with every session holding work, the new one is refused and nothing is lost."""
