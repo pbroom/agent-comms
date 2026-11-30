@@ -748,6 +748,84 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
     assert json.loads(path.read_text()) == {**before, sid: None}, "the waiting mark written once a copy is known"
 
 
+# ------------------------------------------------------------ the live start_failed path: no stderr correction there
+
+
+OPTION_A = ("the live start_failed path (session_host._on_event) cannot wait for a stderr text: build it first "
+            "(DESIGN_NOTES_FINAL_READS.md, Option A): when _correct_start_mode returns False there, stop the process "
+            "but hold the state's save and the failure's publication (its own detail) until a later pass applies the "
+            "correction, and let no process start for the session meanwhile")
+
+
+def start_failed_violations(modules) -> list[str]:
+    """Every provider session class (one with `session_exists`) in a module whose code can raise `start_failed` (the
+    kind, as a string in its code: comments do not count), that would read the stderr log for its start mode
+    (`start_mode_reads_stderr` not False; missing is True, as `SessionHost._stderr_due` takes it)."""
+    import ast
+    out = []
+    for module in modules:
+        tree = ast.parse(inspect.getsource(module))
+        raises = any(isinstance(n, ast.Constant) and n.value == "start_failed" for n in ast.walk(tree))
+        if not raises:
+            continue
+        for name, cls in vars(module).items():
+            if (inspect.isclass(cls) and cls.__module__ == module.__name__ and hasattr(cls, "session_exists")
+                    and getattr(cls, "start_mode_reads_stderr", True) is not False):
+                out.append(f"{module.__name__}.{name} can raise start_failed and reads stderr for its start mode: "
+                           + OPTION_A)
+    return out
+
+
+def provider_modules():
+    import importlib
+    import pkgutil
+    from agent_comms import providers
+    return [importlib.import_module(f"agent_comms.providers.{m.name}") for m in pkgutil.iter_modules(providers.__path__)]
+
+
+def test_no_provider_that_raises_start_failed_reads_stderr_for_its_start_mode():
+    """(The orchestrator's decision on Sol's review of f04c435, finding 3: option B) A stderr-dependent start-mode
+    correction is not supported on the live `start_failed` path: `_on_event` applies the correction and publishes the
+    failure in the same step, with no deferral. So no provider may both raise `start_failed` and decide its start
+    mode from stderr. On main: Codex raises it and decides from its protocol (False); Claude decides from stderr and
+    never raises it."""
+    from agent_comms.providers import claude, codex
+    mods = provider_modules()
+    assert claude in mods and codex in mods
+    assert start_failed_violations(mods) == [], start_failed_violations(mods)
+
+
+def test_the_start_failed_pin_fails_for_a_provider_that_has_both(tmp_path, monkeypatch):
+    """The pin's own check: a provider module whose session class raises `start_failed` and reads stderr (a synthetic
+    one, written to a file and imported) is reported, with what to build; with `start_mode_reads_stderr = False`, or
+    raising no `start_failed`, it is not."""
+    import importlib
+    import sys
+
+    def provider(name, flag, raises):
+        (tmp_path / f"{name}.py").write_text(
+            "from agent_comms.providers import Event\n\n\n"
+            "class BothSession:\n"
+            + (f"    start_mode_reads_stderr = {flag}\n" if flag is not None else "")
+            + "    def session_exists(self, stderr):\n        return None\n\n"
+            "    def refused(self):\n"
+            + (f"        return [Event({'start_failed'!r}, detail='x')]\n" if raises else "        return []\n"))
+        return importlib.import_module(name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        both = provider("fr_both_provider", True, True)
+        missing = provider("fr_missing_flag_provider", None, True)
+        fine = provider("fr_protocol_provider", False, True)
+        quiet = provider("fr_quiet_provider", True, False)
+        [line] = start_failed_violations([both])
+        assert line.startswith("fr_both_provider.BothSession can raise start_failed") and "Option A" in line
+        assert len(start_failed_violations([missing])) == 1, "a missing flag reads stderr"
+        assert start_failed_violations([fine, quiet]) == []
+    finally:
+        for name in ("fr_both_provider", "fr_missing_flag_provider", "fr_protocol_provider", "fr_quiet_provider"):
+            sys.modules.pop(name, None)
+
+
 # ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
 
 
