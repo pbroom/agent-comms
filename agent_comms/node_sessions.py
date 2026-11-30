@@ -332,6 +332,12 @@ class SessionRunner:
         self.stopping = _Stopping(self.host)
         self.thread: threading.Thread | None = None
         self.watch_thread: threading.Thread | None = None
+        # (Delivery D2b) `[dispatch.sessions] report_journal`: reports through the durable journal, opened and
+        # restored here, before `recover()` and any listing (report_delivery.py). Off: None, and main's path below
+        self.delivery = None
+        if getattr(config.sessions, "report_journal", False):
+            from .report_delivery import Delivery
+            self.delivery = Delivery(self)
 
     # ------------------------------------------------------------ local state (survives a node restart)
 
@@ -439,6 +445,8 @@ class SessionRunner:
         return r.json()
 
     def _add(self, session_id: str, event: dict, ident: tuple | None = None) -> None:
+        if self.delivery is not None:
+            return self.delivery.add(session_id, event, ident)     # (D2b: staged for the journal)
         if session_id not in self.dropped:
             self._commit(ident, lambda: self.pending.append((session_id, event)), self.pending.pop)
         elif ident is not None:
@@ -525,6 +533,8 @@ class SessionRunner:
         waits (`late` False), not only inside a reconciliation: also at the pass's handoff before it (`pass_once`) and
         at `_after_tick`'s handoff before a session is forgotten. Only an `ended` promotes; the promoted event is
         taken from wherever it is in `watched`."""
+        if self.delivery is not None:
+            return self.delivery.deliver(late)      # (D2b: the same order; each source let go once durable)
         while True:
             heads = []
             e = self.host.outbox_head()
@@ -624,6 +634,8 @@ class SessionRunner:
         is dropped, so one bad event never holds the others back. Once shutdown has begun only shutdown's own flush
         (`final`) posts: the loop's would race it, and an older status sent after shutdown's would bring a dead pid
         back to life on the hub."""
+        if self.delivery is not None:
+            return self.delivery.flush(final)       # (D2b: publish to the journal; the workers send)
         with hostlog.BOUNDARY, self.report_lock:
             if self.stopping.is_set() and not final:
                 return False
@@ -915,10 +927,13 @@ class SessionRunner:
         (C3-2b-3b, review round 3, N6) Nor a supervised session whose LOST is applied and settled (`SessionHost.
         held_for_good`): HELD for a person, its proof never waited for; nothing here can end it, and what waits in its
         inbox waits as behind any held checkout."""
-        return bool(self.pending or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
+        return bool((self.pending if self.delivery is None else self.delivery.busy())     # (D2b: staged only)
+                    or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
                                         and not self._start_blocked(self.host.sessions.get(sid))
                                         for sid, q in self.queue.items())
-                    or any(self.reported.get(sid) != st for sid, st in self.status.items())
+                    or any(self.reported.get(sid) != st and not (
+                           self.delivery is not None and self.delivery.journal.blocked(sid))     # (D2b: held for a person)
+                           for sid, st in self.status.items())
                     or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (
                            s.busy or (s.inbox and not self._held_inbox(sid, s) and not self._start_blocked(s)) or s.ended
                            or (s.child is not None and s.stopping_since is not None)
@@ -1190,7 +1205,8 @@ class SessionRunner:
                     self.reported.pop(sid, None)
             s = self.host.sessions.get(sid)
             if sid in self.ending:
-                if not any(x == sid and e["kind"] == "ended" for x, e in self.pending):
+                if not any(x == sid and e["kind"] == "ended" for x, e in self.pending) and not (
+                        self.delivery is not None and self.delivery.took(sid, ("ended",), fetch_sent)):
                     self._add(sid, {"kind": "ended", "detail": "the session ended on its node"})
                 continue
             if view.get("stop"):
@@ -1262,14 +1278,17 @@ class SessionRunner:
                     if n in held or cancelled:
                         self._emit(cancelled)
                     if n not in held and (n > self.handed.get(sid, 0) and m.get("state") == "queued"
-                                          and not any(x == sid and e.get("message") == n for x, e in self.pending)):
+                                          and not any(x == sid and e.get("message") == n for x, e in self.pending)
+                                          and not (self.delivery is not None       # (D2b: taken since the fetch)
+                                                   and self.delivery.took(sid, ("turn_ended", n), fetch_sent))):
                         self._add(sid, {"kind": "turn_ended", "message": n, "ok": False, "delivered": False,
                                         "detail": CANCELLED})
                     if n in held or n > self.handed.get(sid, 0):
                         continue
                 if n > self.handed.get(sid, 0) and m.get("state") == "queued":
                     queue.append(m)
-                elif n not in held and not any(x == sid and e.get("message") == n for x, e in self.pending):
+                elif n not in held and not any(x == sid and e.get("message") == n for x, e in self.pending) and not (
+                        self.delivery is not None and self.delivery.took(sid, ("turn_ended", n), fetch_sent)):
                     # Handed to a host that no longer has it, and no result on its way: the turn was lost.
                     self.handed[sid] = max(self.handed.get(sid, 0), n)
                     self._save_handed()
@@ -1297,7 +1316,8 @@ class SessionRunner:
             del self.queue[sid]
         self.ending &= set(listed)
         self.subtree_open &= set(listed)
-        self.pending = [(sid, e) for sid, e in self.pending if sid not in self.dropped]
+        if self.delivery is None:       # (D2b: durable work is never dropped for an omission: the journal's)
+            self.pending = [(sid, e) for sid, e in self.pending if sid not in self.dropped]
         if set(self.handed) - set(listed):
             self.handed = {sid: n for sid, n in self.handed.items() if sid in listed}
             self._save_handed()
@@ -1471,6 +1491,8 @@ class SessionRunner:
         that allows it (`_hand_over`), but it can wait in the child's inbox for a handshake, and the parent's
         process can go in that time: so the same is asked again here, of the parent as it is now. False leaves the
         message where it is; a child whose parent is gone is ended at the next fetch."""
+        if self.delivery is not None and self.delivery.fenced(s):
+            return False        # (D2b: its turn's end is not durable yet)
         parent_id = self.parent_of.get(s.session_id)
         if parent_id is None:
             return True
@@ -1571,6 +1593,8 @@ class SessionRunner:
                 continue
             if sid in self.parent_of and self._awaits_parent(self.parent_of[sid], s):
                 continue        # a full child whose parent's process has not confirmed full access (yet, or again)
+            if self.delivery is not None and self.delivery.fenced(s):
+                continue        # (D2b: not handed, nor recorded as handed, while its last end is not durable)
             if not self._admit(s):
                 continue
             m = queue.pop(0)
@@ -1613,6 +1637,8 @@ class SessionRunner:
                 self.last_busy[sid] = now
             if s.ended and s.child is None:
                 self._deliver(late=False)       # (ruling M) before it is forgotten
+                if self.delivery is not None and self.delivery.holds(sid):
+                    continue        # (D2b: forgotten once its events are durable, never before)
                 self.host.forget(sid)
                 self.receipts = {r for r in self.receipts if r[0] != sid}     # (ruling X: its sources are gone)
                 for d in (self.status, self.reported, self.acked_modes, self.last_busy, self.queue, self.sent, self.tree,
@@ -1804,10 +1830,13 @@ class SessionRunner:
         return self._last_contact
 
     def _renew_contact(self, sent: float) -> None:
-        """The one place the contact is renewed (`_call`, after a successful call). First the deadline is looked at
-        with the PREVIOUS contact, at the time the call RETURNED (now: the node was unheard for all of that): had it
-        passed, the latch is set before the contact moves on, whether or not the watchdog or the loop had seen it
-        yet. So a report that gets through just after the deadline cannot open the gate without a listing."""
+        """The one function that renews the contact: `_call`, after a successful call, on the loop's thread, and
+        (Delivery D2b, the journal on) report_delivery's `_after` on each report worker's, possibly at once. First the
+        deadline is looked at with the PREVIOUS contact, at the time the call RETURNED (now: the node was unheard for
+        all of that): had it passed, the latch is set before the contact moves on, whether or not the watchdog or the
+        loop had seen it yet. So a report that gets through just after the deadline cannot open the gate without a
+        listing. The `max` below is a read then a write, not atomic across threads: a lost update can only leave an
+        OLDER contact, which brings the self-stop earlier, never later."""
         self._silent(self.clock())
         self._last_contact = max(self._last_contact, sent)
 
@@ -1948,6 +1977,8 @@ class SessionRunner:
 
     def start(self) -> None:
         self.start_checkpoint_sender()      # (round 3, ruling P) before the driving thread: no inline window
+        if self.delivery is not None:
+            self.delivery.start()       # (D2b: the publishers and report workers, before the loop: no inline window)
         self.thread = threading.Thread(target=self.run_forever, name="hosted-sessions", daemon=True)
         self.thread.start()
         self.watch_thread = threading.Thread(target=self._watch, name="hosted-sessions-deadlines", daemon=True)
