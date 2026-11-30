@@ -225,6 +225,7 @@ def test_a_read_that_never_completes_is_bounded_and_a_late_result_after_a_respaw
         stuck.release.set()
     try:
         assert until(lambda: (fr.collect(), not fr.running)[1], 10), "the stuck read returned"
+        assert not any("already in use" in text for text in fr.results.values()), "given up already: dropped"
         for _ in range(5):
             runner.pass_once()
         assert not any(r.getMessage().startswith(f"session {A}: its process said") for r in caplog.records), \
