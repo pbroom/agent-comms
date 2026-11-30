@@ -4690,6 +4690,27 @@ def test_sd5_a_second_real_sigterm_during_the_watch_leaves_the_shutdown_whole(tm
     assert "Traceback" not in err, err
 
 
+# ---------------------------------------------------------------- C3-2b-4c, Q2: releases on workers
+
+
+def test_q2_no_start_is_admitted_on_the_checkout_between_the_workers_removal_and_the_application(world, tmp_path):
+    """(C3-2b-4c, Q2; Sol's #2) The CLI exits by itself, its group empty; its release job runs on a worker: proof taken,
+    record removed and synced. Its registry entry is LEFT FENCED: a start on the same checkout asked in that window (the
+    worker done, no pass has applied it) is REFUSED, nothing spawned. The next pass lifts the entry and detaches the
+    launch in one critical section; from then on the checkout admits."""
+    w = world
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: la.launch_id in w.host.releasers.outstanding or la.removed), "its release job handed over"
+    assert wait_for(lambda: la.removed), "the worker done: its record removed"
+    assert la.launch_id not in w.sup.ids() and w.s.launch is la, "removed, not applied: still attached"
+    spawned = []
+    assert w.host.groups.start(w.s.cwd, ("run", "sibling"), lambda: spawned.append(1)) == (False, None)
+    assert spawned == [] and w.host.groups.blocked(w.s.cwd), "the checkout still fenced"
+    assert w.until(lambda: w.s.launch is None), "the next pass applied it"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and not w.host.groups.blocked(w.s.cwd), "lifted with the detach"
+
+
 # ---------------------------------------------------------------- C3-2b-4c, Q1: a CLI that exits by itself
 
 
