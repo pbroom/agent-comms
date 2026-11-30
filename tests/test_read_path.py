@@ -752,6 +752,7 @@ def test_a_disk_that_stays_full_costs_a_bounded_number_of_attempts_and_never_bre
             child.emit(tool_use("toolu_05", name="Read"))       # (its frames are still handled)
         henv.host.tick()                                        # (never raises)
     assert not s.ended and henv.host._save_owed
+    assert "toolu_05" in henv.host.transcript_path(SID).read_text(), "(review) the frame was handled meanwhile"
     last_minutes = [t for t in attempts if t - start > 300]
     assert len(attempts) <= 16 and len(last_minutes) <= 6, (len(attempts), len(last_minutes))
     full["on"] = False
