@@ -423,6 +423,37 @@ def test_shutdown_completes_with_a_wedged_sender_and_a_wedged_sync(jenv, monkeyp
     assert msg(jenv, sid, 1)["state"] == "done" and show(jenv, sid)["turns"] == 1
 
 
+def test_a_disk_failure_at_the_commit_keeps_the_end_in_its_source_the_session_fenced_and_says_so(jenv, monkeypatch,
+                                                                                                caplog):
+    """(W2) The disk fails at the terminal commit: the end stays in the host's outbox (not acknowledged), the session's
+    queued next message is not written, and the failure is said once with its type, never its text. The disk comes
+    back: the end is durable, its source let go, the next turn written, and the turn delivered once."""
+    import logging
+    sid = start(jenv)["session_id"]
+    send(jenv, sid, "second")
+    jtick(jenv)
+    [child] = children(jenv)
+    runner = jenv.node.sessions
+
+    def failing(fd):
+        raise OSError(5, "the secret disk message")
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    child.emit(init(sid), result(sid, text="done it"))
+    with caplog.at_level(logging.WARNING, logger="agent_comms.report_delivery"):
+        jtick(jenv, times=2)
+    assert child.turns() == ["first"], "fenced: the next turn waits for the end to be durable"
+    assert any(e.session_id == sid and e.kind == "turn_ended" for e in runner.host._outbox.current()), "in its source"
+    said = [r.getMessage() for r in caplog.records if r.name == "agent_comms.report_delivery"]
+    assert said and all("OSError" in s and "secret" not in s for s in said)
+    assert len(said) == len(set(said)), "each said once, over two passes"
+    assert any("could not be made durable" in s for s in said)
+    monkeypatch.undo()
+    jtick(jenv, times=2)
+    assert child.turns() == ["first", "second"]
+    assert not any(e.session_id == sid and e.kind == "turn_ended" for e in runner.host._outbox.current())
+    assert msg(jenv, sid, 1)["state"] == "done" and show(jenv, sid)["turns"] >= 1
+
+
 # ------------------------------------------------------------ crashes at the commit and transport boundaries
 
 
