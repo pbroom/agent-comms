@@ -42,7 +42,12 @@ from typing import Any, Hashable
 from . import node_groups
 from .node_groups import SUPERVISED
 
-RECORD_VERSION = 1
+# (C3-3) 2 adds `verifiers` (per releasing outcome, a one-way commitment to the shim's restart attestation, so a
+# RESTARTED node can verify the marker without the launch secret) and `session` (the owning session's id). A version-1
+# record (written before C3-3) still loads: it carries no verifier, so a restarted node holds it for a person.
+RECORD_VERSION = 2
+RELEASING_OUTCOMES = ("empty", "never_started")     # the marker outcomes that prove the group gone (or never made)
+VERIFIER_DOMAIN = b"agent-comms shim-journal restart verifier v1\0"
 JOURNAL_DIR = "shim-journal"        # under the node's data directory (its log directory), beside node-sessions.json
 RECORD_MAX = 64 * 1024              # bytes a record may have (they are about 400)
 # (C3-2b-2, Part 0.5) macOS Finder writes this file into any directory a person merely looked at: `load` ignores
@@ -51,7 +56,19 @@ RECORD_MAX = 64 * 1024              # bytes a record may have (they are about 40
 FINDER_FILE = ".DS_Store"
 _ID = re.compile(r"[0-9a-f]{32}")
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
-_KEYS = frozenset({"v", "launch_id", "token", "checkout_key", "cwd", "boot", "marker", "shim_pid", "shim_start"})
+_KEYS_V1 = frozenset({"v", "launch_id", "token", "checkout_key", "cwd", "boot", "marker", "shim_pid", "shim_start"})
+_KEYS = _KEYS_V1 | {"verifiers", "session"}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def verifier_of(launch_id: str, boot: str, outcome: str, restart: str) -> str:
+    """(C3-3) The one-way verifier a record keeps for one releasing outcome: SHA-256 over a domain tag, the launch id,
+    its boot, the outcome and the shim's restart attestation for it (groupshim `restart_value`), as 64 lowercase hex
+    digits. The node computes it from the launch secret before the commit; a restarted node recomputes it from the
+    record and the marker's `restart`. Nothing that reads the record can turn it back into the attestation."""
+    import hashlib
+    data = "\0".join((launch_id, boot, outcome, restart)).encode("ascii")
+    return hashlib.sha256(VERIFIER_DOMAIN + data).hexdigest()
 
 
 class JournalUnreadable(Exception):
@@ -100,15 +117,23 @@ class Record:
     marker: str
     shim_pid: int | None            # diagnostic only
     shim_start: str | None          # diagnostic only
+    # (C3-3) outcome -> verifier, for each of RELEASING_OUTCOMES (None: a version-1 record, written before C3-3)
+    verifiers: dict | None = None
+    session: str | None = None      # the owning session's id (None: none given, or a version-1 record)
+    version: int = RECORD_VERSION
 
     @property
     def token(self) -> tuple:
         return token_of(self.launch_id)
 
     def to_json(self) -> dict:
-        return {"v": RECORD_VERSION, "launch_id": self.launch_id, "token": list(self.token),
-                "checkout_key": list(self.checkout_key), "cwd": self.cwd, "boot": self.boot, "marker": self.marker,
-                "shim_pid": self.shim_pid, "shim_start": self.shim_start}
+        rec = {"v": self.version, "launch_id": self.launch_id, "token": list(self.token),
+               "checkout_key": list(self.checkout_key), "cwd": self.cwd, "boot": self.boot, "marker": self.marker,
+               "shim_pid": self.shim_pid, "shim_start": self.shim_start}
+        if self.version >= 2:
+            rec["verifiers"] = dict(self.verifiers) if self.verifiers is not None else None
+            rec["session"] = self.session
+        return rec
 
     def check(self) -> None:
         """Raise ValueError unless every field is what `load` accepts (so a commit never writes what load refuses)."""
@@ -121,10 +146,24 @@ def _from_json(rec: Any, name: str) -> Record:
     m = _NAME.fullmatch(name)
     if m is None:
         raise bad("not a record's name")
-    if type(rec) is not dict or set(rec) != _KEYS:
+    if type(rec) is not dict or type(rec.get("v")) is not int:
         raise bad("not a record (its fields)")
-    if type(rec["v"]) is not int or rec["v"] != RECORD_VERSION:
+    version = rec["v"]
+    if version not in (1, RECORD_VERSION):
         raise bad("an unknown record version")
+    if set(rec) != (_KEYS_V1 if version == 1 else _KEYS):
+        raise bad("not a record (its fields)")
+    verifiers, session = None, None
+    if version == 2:
+        # (C3-3) one verifier per releasing outcome, each 64 lowercase hex digits (or null: no restart evidence, held for
+        # a person after a restart as a version-1 record is); the owning session's id or null
+        verifiers = rec["verifiers"]
+        if verifiers is not None and (type(verifiers) is not dict or set(verifiers) != set(RELEASING_OUTCOMES)
+                                      or not all(type(v) is str and _HEX64.fullmatch(v) for v in verifiers.values())):
+            raise bad("its verifiers are malformed")
+        session = rec["session"]
+        if not (session is None or _uuid_shaped(session)):
+            raise bad("its session id is malformed")
     launch_id = rec["launch_id"]
     if type(launch_id) is not str or not _ID.fullmatch(launch_id) or launch_id != m.group(1):
         raise bad("its launch id is not its name's")
@@ -145,7 +184,8 @@ def _from_json(rec: Any, name: str) -> Record:
     if not (start is None or type(start) is str):
         raise bad("its shim start time is malformed")
     return Record(launch_id=launch_id, checkout_key=k, cwd=rec["cwd"], boot=rec["boot"], marker=rec["marker"],
-                  shim_pid=pid, shim_start=start)
+                  shim_pid=pid, shim_start=start, verifiers=dict(verifiers) if verifiers is not None else None,
+                  session=session, version=version)
 
 
 def _fullsync(fd: int) -> None:

@@ -67,10 +67,30 @@ def test_the_record_format(journal, tmp_path):
     journal.commit(r)
     data = (Path(journal.directory) / f"{r.launch_id}.json").read_bytes()
     assert data.endswith(b"\n") and data.count(b"\n") == 1
-    assert json.loads(data) == {"v": 1, "launch_id": r.launch_id, "token": ["supervised", r.launch_id],
+    assert json.loads(data) == {"v": 2, "launch_id": r.launch_id, "token": ["supervised", r.launch_id],
                                 "checkout_key": list(r.checkout_key), "cwd": r.cwd, "boot": BOOT,
-                                "marker": r.marker, "shim_pid": 4242, "shim_start": "Mon Nov 28 10:00:00 2026"}
+                                "marker": r.marker, "shim_pid": 4242, "shim_start": "Mon Nov 28 10:00:00 2026",
+                                "verifiers": None, "session": None}
     assert "secret" not in data.decode() and "key\"" not in data.decode().replace("checkout_key", "")
+
+
+def test_a_version_1_record_still_loads_and_a_version_2_record_keeps_its_verifiers_and_session(journal, tmp_path):
+    """(C3-3) A record written before C3-3 (version 1: no verifier, no session) still loads, as version 1, so a
+    restarted node holds it for a person rather than closing admission. A version-2 record keeps its verifiers (one
+    per releasing outcome, 64 lowercase hex digits) and its owning session's id, and gives them back exactly."""
+    legacy = a_record(tmp_path)
+    rec = legacy.to_json()
+    rec["v"] = 1
+    del rec["verifiers"], rec["session"]
+    d = Path(journal.directory)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (d / f"{legacy.launch_id}.json").write_text(json.dumps(rec) + "\n")
+    v = {o: shimjournal.verifier_of(legacy.launch_id, BOOT, o, "ab" * 32) for o in shimjournal.RELEASING_OUTCOMES}
+    full = a_record(tmp_path, verifiers=v, session="5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c")
+    journal.commit(full)
+    loaded = {r.launch_id: r for r in journal.load()}
+    assert loaded[legacy.launch_id].version == 1 and loaded[legacy.launch_id].verifiers is None
+    assert loaded[full.launch_id] == full and loaded[full.launch_id].verifiers == v
 
 
 def test_a_commit_never_replaces_a_record(journal, tmp_path):
@@ -281,8 +301,14 @@ def _bad(journal, tmp_path, case):
         rec = r.to_json()
         del rec["marker"]
         name.write_text(json.dumps(rec) + "\n")
-    elif case == "version-2":
-        edit(v=2)
+    elif case == "version-3":
+        edit(v=3)
+    elif case == "version-1-with-version-2-fields":     # (C3-3)
+        edit(v=1)
+    elif case == "verifiers-malformed":                 # (C3-3)
+        edit(verifiers={"empty": "ab" * 32})
+    elif case == "session-malformed":                   # (C3-3)
+        edit(session="not-a-session")
     elif case == "version-bool":
         edit(v=True)
     elif case == "pid-bool":
@@ -327,7 +353,8 @@ def _bad(journal, tmp_path, case):
         d.chmod(0o300)
 
 
-BAD = ["garbage", "empty-file", "truncated", "two-lines", "extra-field", "missing-field", "version-2", "version-bool",
+BAD = ["garbage", "empty-file", "truncated", "two-lines", "extra-field", "missing-field", "version-3",
+       "version-1-with-version-2-fields", "verifiers-malformed", "session-malformed", "version-bool",
        "pid-bool", "token-mismatch", "name-mismatch", "relative-cwd", "bad-key", "bad-boot", "stray-name", "temp-name",
        "symlink", "subdirectory", "fifo", "unreadable-file", "dir-open-to-group", "dir-symlink",
        "dir-not-a-directory", "dir-unlistable"]

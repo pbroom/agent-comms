@@ -916,6 +916,68 @@ def test_a_full_command_pipe_is_pending_and_a_later_retry_is_queued(env):
                                             sorted(p.name for p in h.gate_dir.iterdir()), h.events[-5:])
 
 
+# ---------------------------------------------------------------- C3-3: the restart evidence
+
+
+SESSION = "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c"
+
+
+def test_c3_3_a_record_keeps_the_restart_verifiers_and_its_session_never_the_secret(env):
+    """(C3-3) A launch's journal record, committed before GO, is version 2: one verifier per releasing outcome and the
+    owning session's id. The launch secret is nowhere in it (nor its restart attestations: only their one-way
+    verifiers)."""
+    launch = env.launch(["/bin/sh", "-c", "exit 0"], session=SESSION)
+    [r] = env.journal.load()
+    assert r.version == 2 and r.session == SESSION and set(r.verifiers) == {"empty", "never_started"}
+    text = (Path(env.journal.directory) / f"{r.launch_id}.json").read_text()
+    key = launch.handle._key
+    assert key.hex() not in text
+    assert all(a not in text for a in launch.handle.restart_attestations(("empty", "never_started")).values())
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+
+
+def test_c3_3_restart_proof_takes_only_this_launchs_own_attestation(env, tmp_path):
+    """(C3-3) What a restarted node (no launch secret) makes of each restored record: a real shim's marker after its CLI
+    exited proves `empty`; a withdrawn launch's proves `never_started`. Nothing else proves anything: no marker yet
+    (`RESTART_NO_PROOF`); a record with no verifier (`RESTART_LEGACY`); another launch's marker at this record's path,
+    a marker whose attestation was made under another key, a damaged file, a record of another boot
+    (`RESTART_BAD_PROOF`)."""
+    import dataclasses
+    import json
+    cwds = []
+    for name in ("a", "b", "w"):        # (each its own checkout: a launch fences its own)
+        (tmp_path / name).mkdir()
+        cwds.append(str(tmp_path / name))
+    a = env.launch(["/bin/sh", "-c", "exit 0"], session=SESSION, cwd=cwds[0])
+    b = env.launch(["/bin/sh", "-c", "exit 0"], session=SESSION, cwd=cwds[1])
+    assert shim_exit(a.handle) == groupshim.EXIT_EMPTY and shim_exit(b.handle) == groupshim.EXIT_EMPTY
+    w = env.launch(["/bin/sh", "-c", "exit 0"], proceed=lambda launch: False, cwd=cwds[2])
+    assert w.outcome == shimlaunch.WITHDRAWN and shim_exit(w.handle) == groupshim.EXIT_NOGO
+    records = {r.launch_id: r for r in env.journal.load()}
+    ra, rb, rw = records[a.launch_id], records[b.launch_id], records[w.launch_id]
+    assert shimlaunch.restart_proof(ra) == ("empty", "")
+    assert shimlaunch.restart_proof(rw) == ("never_started", "")
+    assert shimlaunch.restart_proof(dataclasses.replace(ra, marker=str(tmp_path / "nothing.marker"))) == \
+        (None, shimlaunch.RESTART_NO_PROOF)
+    assert shimlaunch.restart_proof(dataclasses.replace(ra, verifiers=None)) == (None, shimlaunch.RESTART_LEGACY)
+    assert shimlaunch.restart_proof(dataclasses.replace(rb, marker=ra.marker)) == \
+        (None, shimlaunch.RESTART_BAD_PROOF), "another launch's marker"
+    rec = json.loads(Path(ra.marker).read_text())
+    forged = tmp_path / "forged.marker"
+    other = b"x" * groupshim.KEY_BYTES
+    body = {**rec, "restart": groupshim.restart_value(other, "empty")}
+    body["mac"] = groupshim.marker_mac(other, body)
+    forged.write_text(json.dumps(body) + "\n")
+    assert shimlaunch.restart_proof(dataclasses.replace(ra, marker=str(forged))) == \
+        (None, shimlaunch.RESTART_BAD_PROOF), "an attestation under another key"
+    damaged = tmp_path / "damaged.marker"
+    damaged.write_bytes(Path(ra.marker).read_bytes()[:-20])
+    assert shimlaunch.restart_proof(dataclasses.replace(ra, marker=str(damaged))) == \
+        (None, shimlaunch.RESTART_BAD_PROOF), "a partial file"
+    assert shimlaunch.restart_proof(dataclasses.replace(ra, boot="00000000-0000-4000-8000-000000000000")) == \
+        (None, shimlaunch.RESTART_BAD_PROOF), "another boot's record"
+
+
 def test_a_closed_command_pipe_is_closed_and_classification_finds_the_proof(env):
     """The CLI ended by itself and the shim published its proof and exited: the command pipe is broken. TERM and KILL
     are CLOSED, never an exception; classifying through the handle finds the proof (a normal exit can race a write)."""
