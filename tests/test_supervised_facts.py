@@ -1418,6 +1418,7 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     if by == "final-reads":
         assert w.until(lambda: w.s.sup_seen is not None, tick=False), "the exit applied before any pass reads"
     assert wait_for(lambda: (step(), w.s.launch is not la)[1])
+    tick_only()     # (PS1, third review: the settlement may now come in the release's own pass: its end reported here)
     assert fault["n"] == 1, fault
     if by == "final-reads":
         assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)

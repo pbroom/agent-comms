@@ -307,11 +307,12 @@ class SliceCountingBatch(list):
 
 
 def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled(henv):
-    """(Review F2) The process writes its turn's `init` and its native result and exits; the pass's first read finds
-    nothing, so the batch is first read by the reap's LAST reads. The `ready` save fails there (recoverable): the
-    result is retained, and the final read goes on until no tail is retained for that child, BEFORE the exit is
-    settled and the child let go. The turn ends once with its native result, never failed as "exited"; nothing is
-    retained once the child is gone."""
+    """(Review F2; second review F2; third review) The process writes its turn's `init` and its native result and
+    exits; the pass's first read finds nothing, so the batch is first read by the reap's LAST reads. The `ready` save
+    fails there (recoverable): the result is retained. In THAT host pass nothing more is read or handled for it (no
+    second pipe batch, the retained handler not run), the exit is not settled and the child is not let go: it stays
+    attached and HELD (its checkout fenced). The NEXT pass's read handles the tail first; only then is the exit
+    settled and the child released. The turn ends once with its native result, never failed as "exited"."""
     s, child, [mid] = started(henv, "first")
     batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
     later = [json.dumps(tool_use("toolu_09", name="Read")).encode()]     # (a member still writing, say)
@@ -320,21 +321,71 @@ def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_t
     fault = failing_saves(henv.host, 1, lambda: s.ready)
     child.code = 0
     events = henv.host.tick()
+    assert fault["failed"] == 1 and script == [later], "the batch read by the last reads; the later one not yet"
+    assert len(reads) == 2, ("the pass's read and main's ONE final read; nothing more in this pass", len(reads))
+    assert [e for e in events if e.kind == "turn_ended"] == [], "the retained result not handled in this pass"
+    assert s.child is child and s.unread is not None and henv.host.groups.blocked(henv.work), "attached, fenced"
+    events = henv.host.tick()
     ends = [e for e in events if e.kind == "turn_ended"]
-    assert fault["failed"] == 1 and script == [later], "the batch read by the last reads; the later one never"
-    assert len(reads) == 2, ("(second review F2) the pass's read and main's ONE final read: the recovery handles "
-                             "only what was already read, never a new pipe batch", len(reads))
     assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
     assert s.child is None and s.unread is None and not s.ended
 
 
+def test_the_shutdowns_last_read_finishes_a_retained_tail_with_no_new_pipe_batch(henv):
+    """(Third review) The node's shutdown (`stop_all`, after the loop: no later pass to defer to) finishes a retained
+    tail in its last read, so its frames reach the transcript before the child is closed. The recovery itself
+    (`_finish_retained`) handles only what was already read: with a newer batch waiting in the pipe, it makes no read."""
+    s, child, [mid] = started(henv, "first")
+    host = henv.host
+    fault = failing_saves(host, 1, lambda: s.ready)
+    out = []
+    child.emit(init(), tool_use("toolu_01", name="Read"))
+    host._read(s, host.clock(), out)
+    assert fault["failed"] == 1 and s.unread is not None
+    child.emit(tool_use("toolu_02", name="Read"))
+    reads, real_read_lines = [], child.read_lines
+    child.read_lines = lambda: (reads.append(1), real_read_lines())[1]
+    host._finish_retained(s, host.clock(), out)
+    assert s.unread is None and reads == [], "only what was already read; no pipe read"
+    assert len(host.transcript_path(SID).read_text().splitlines()) == 2
+    fault2 = failing_saves(host, 1, lambda: s.in_flight is None)
+    child.emit(result(text="LAST"), tool_use("toolu_03", name="Read"))
+    host._read(s, host.clock(), out)           # the turn end's save fails: [tool use 03] retained
+    assert fault2["failed"] == 1 and s.unread is not None
+    host.stop_all()
+    lines = host.transcript_path(SID).read_text().splitlines()
+    assert len(lines) == 5 and "toolu_03" in lines[-1], "the retained frame kept before the shutdown closed it"
+
+
+def test_a_leader_that_went_leaving_members_waits_a_pass_for_its_retained_result_before_its_stop(henv):
+    """(Third review, the neighbouring path) The leader exits by itself and a member of its group lives; its final
+    read retains the native result (the `ready` save fails). In that pass its exit is not settled and its members are
+    not signalled: the group is registered as stopping (its checkout admits nothing), the child stays attached. The
+    next pass handles the tail first (the turn ends once, natively), then settles the exit and stops the members."""
+    s, child, [mid] = started(henv, "first")
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script = [[], batch]
+    child.read_lines = lambda: script.pop(0) if script else []
+    henv.groups.add(child.pid)      # (a member of its group lives on)
+    fault = failing_saves(henv.host, 1, lambda: s.ready)
+    child.code = 0
+    events = henv.host.tick()
+    assert fault["failed"] == 1 and not script
+    assert [e for e in events if e.kind == "turn_ended"] == [] and child.terminated == 0, "not settled, not stopped"
+    assert s.child is child and henv.host.groups.blocked(henv.work), "attached; its checkout fenced"
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
+    assert child.terminated == 1, "its group stopped once the tail was handled"
+
+
 def test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release(henv, monkeypatch):
-    """(Second review F1) The final reads' steering drain makes its LAST permitted read (STEER_DRAIN_READS at one)
-    and a recoverable fault there retains the native result. Before the exit is settled and the child let go, that
-    retained tail is handled, with no further pipe read and nothing of the drain's budget: its shared deadline is
-    taken once, by the drain alone. The turn ends once, with its native result. (The drain is the real
-    `_drain_reads`; `_drain_before_stop` is given this session's turn as its live attempt, as a steering session's
-    would be.)"""
+    """(Second review F1; third review) The final reads' steering drain makes its LAST permitted read
+    (STEER_DRAIN_READS at one) and a recoverable fault there retains the native result. The retained handler does NOT
+    run in that host pass (outside the drain's budget): no further pipe read, the shared deadline taken once (by the
+    drain), the exit not settled, the child attached and fenced. The next pass handles the tail first, then settles
+    and releases: the turn ends once, with its native result. (The drain is the real `_drain_reads`;
+    `_drain_before_stop` is given this session's turn as its live attempt, as a steering session's would be.)"""
     s, child, [mid] = started(henv, "first")
     host = henv.host
     batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
@@ -342,18 +393,27 @@ def test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_t
     child.read_lines = lambda: (reads.append(1), script.pop(0) if script else [])[1]
     monkeypatch.setattr(session_host, "STEER_DRAIN_READS", 1)
     deadlines, real_deadline = [], host._drain_deadline_now
-    host._drain_deadline_now = lambda: (deadlines.append(1), real_deadline())[1]
+    host._drain_deadline_now = lambda: (lambda d: (deadlines.append(d), d)[1])(real_deadline())
 
     def drain_before_stop(s_, now, out):
+        if s_.in_flight is None:
+            return now      # (as the real one: no live attempt, nothing read)
         host._drain_reads(s_, s_.in_flight.id, now, out, host._drain_deadline_now())
         return host.clock()
     host._drain_before_stop = drain_before_stop
     fault = failing_saves(host, 1, lambda: s.ready)
+    handled, real_on_event = [], host._on_event
+    host._on_event = lambda s_, ev, now, out: (handled.append(ev.kind), real_on_event(s_, ev, now, out))[1]
     child.code = 0
     events = host.tick()
-    ends = [e for e in events if e.kind == "turn_ended"]
     assert fault["failed"] == 1 and not script, "the batch was the drain's last read"
-    assert len(reads) == 3 and len(deadlines) == 1, (len(reads), len(deadlines))
+    assert len(reads) == 3 and len(set(deadlines)) == 1, ("no more reads; one shared deadline, never moved",
+                                                          len(reads), deadlines)
+    assert handled == ["ready"], ("the retained handlers (turn start, turn end) not run in this pass", handled)
+    assert [e for e in events if e.kind == "turn_ended"] == [] and s.child is child and host.groups.blocked(henv.work)
+    events = host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert handled == ["ready", "turn_started", "turn_ended"], handled
     assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
     assert s.child is None and s.unread is None and not s.ended
 
