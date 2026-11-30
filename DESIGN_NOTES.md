@@ -23707,3 +23707,13 @@ setting the view's proof), and the row retired with that reason.
   every row whose serial catch came from sd19: all CAUGHT, each by a pin of its own (L6; Q2 registry; F1 GF; F1
   stop_all I/O; r1 F1 lift; r2 F1; round 4; F2 ×3; F3 ×3; 4b-2 H3 no synchronous release; Q2 one job, bounded,
   expiry; F4; R5; 4b-2 H3 recorded as proved; Q2 launch lock).
+- **"C3-2b-4a r1 R1(a) hold promotes only an existing entry": missed by the script on ee7e842, now pinned.** Its
+  clause (`Groups.try_hold` adds the token to the HELD index only if an entry was found) is live: an expiry that finds
+  no entry for a launch whose record is not removed calls the real `try_hold`. Its old pin was the rr1 release-first
+  test, whose expiry reached `try_hold` after a synchronous release had removed the entry; since Q2 an expiry after
+  the removal promotes nothing without calling it, so that test no longer reaches the clause. On bc79c2d the script
+  still reported the row caught, but only by `test_sd19_…`, which was failing on its own (above): fixing sd19
+  exposed the gap; this round's F1 and F4 did not cause it. `test_review_f4_an_expiry_that_finds_no_entry_…` used to
+  stub `try_hold`; it now drops the entry through the registry (`Groups.try_lift`), so the expiry runs the real
+  `try_hold`, and it also asserts that nothing is installed (no entry, the token not in the HELD index). Through the
+  script, serially: R1(a) and R5 both CAUGHT by it. No product code changed.

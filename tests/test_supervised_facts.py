@@ -2202,19 +2202,23 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
 
 def test_review_f4_an_expiry_that_finds_no_entry_and_no_removal_reports_the_checkout_released(sup, tmp_path,
                                                                                               monkeypatch):
-    """(C3-2b-4a review round 2, R5; kept by C3-2b-4c's review F4) The deadline passes with the proof read pending and
-    no release job done (the record not removed), but the registry holds NO entry for the launch any more (`try_hold`
-    answers MISSING). The expiry promotes nothing and its reason says the checkout was released
-    (PROOF_EXPIRED_RELEASED), not held and not "awaiting its application" (that is only for a removed record)."""
+    """(C3-2b-4a review round 2, R5, and review round 1, R1(a); kept by C3-2b-4c's review F4) The deadline passes with
+    the proof read pending and no release job done (the record not removed), but the registry holds NO entry for the
+    launch any more (dropped through the registry itself, so the expiry's real `try_hold` finds none and answers
+    MISSING). The expiry promotes nothing and INSTALLS nothing: no entry, and the token not in the HELD index (R1(a):
+    a hold promotes only an existing entry). Its reason says the checkout was released (PROOF_EXPIRED_RELEASED), not
+    held and not "awaiting its application" (that is only for a removed record)."""
     w, reads = _exited_with_a_pending_proof(sup, tmp_path, monkeypatch)
     try:
         first = w.a.sup_over_since
         assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
         assert not w.la.removed, "no release job done"
-        monkeypatch.setattr(w.host.groups, "try_hold", lambda token: node_groups.Groups.MISSING)
+        assert w.host.groups.try_lift(w.la.token) == node_groups.Groups.RESERVED, "the entry dropped"
+        assert w.host.groups.state(w.la.token) is None and w.la.token not in w.host.groups.held
         w.runner.enforce_deadlines()
         assert w.a.ended and w.a.sup_expired == SessionHost.PROOF_EXPIRED_RELEASED, w.a.sup_expired
-        assert w.la.token not in w.host.groups.held, "nothing promoted"
+        assert w.la.token not in w.host.groups.held, "nothing promoted, nothing put in the HELD index"
+        assert w.host.groups.state(w.la.token) is None, "nothing installed"
     finally:
         reads.gate.set()
         w.hold.write_text("")
