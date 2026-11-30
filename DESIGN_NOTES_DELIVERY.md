@@ -256,13 +256,20 @@ one marked repeat, never silently lost) are unchanged.
 Every read and call inside a parent's savepoint, by kind (S1's inventory):
 - **Parent-local** (its own rows and data; a failure there is the parent's, counted, backed off, bounded):
   `_cooling` (its outbox), `_deliverable` and `stopped` (its outbox and result rows), its session record, the record
-  checks in `_free`, `_deliver`'s batch and `render` (its results' text and fields), `hosted._enqueue` (its session
-  and messages: refusals there are guarded by `_free`), its result and message writes, `_failures` and `_recovered`.
-- **Shared, costing no attempt:** the dispatcher's run records and the hub's settings in `_held_by_a_run` (busy, as
-  above); `hosted._checkout_busy`'s claims and active records (busy, as before D3); and the store itself: any
-  `sqlite3.Error` while a parent's turn is made (a full disk, an I/O error, a write fence) undoes that parent's writes
+  checks in `_free`, resolving its OWN run directory (`hosted_wake._occupied` given the records already read:
+  `_run_dir` and `realpath` of its project; round 2, finding 2: that used to sit inside the shared read's handler, so
+  a malformed path looked permanently busy), `_deliver`'s batch and `render` (its results' text and fields),
+  `hosted._enqueue` (its session and messages: refusals there are guarded by `_free`), its result and message writes,
+  `_failures` and `_recovered`; and any SQLite error that is not a store failure (a constraint above all: it may
+  concern its rows only; round 2, finding 1, pinned with a real trigger refusing one parent's rows).
+- **Shared, costing no attempt:** the dispatcher's run records in `_held_by_a_run`, read alone in their own handler
+  (busy, as above); `hosted._checkout_busy`'s claims and active records (busy, as before D3; its own path work comes
+  after `_occupied` has already resolved the same path, so a parent-local path failure surfaces first); and the store
+  itself: an SQLite error whose primary result code says the store failed (`SHARED_SQLITE_CODES`: busy, locked, out
+  of memory, read-only, I/O error, corrupt, full, cannot open, protocol, not a database) undoes that parent's writes
   and is counted against no parent (`deliver`; pinned), so the results stay pending, as main left them, and go once
-  the store works again.
+  the store works again. An error without a result code is never taken for a store failure. `show` says when a
+  parent's own checkout cannot be checked instead of failing (`waiting_because`).
 - **Shared, left:** `secrets.token_hex` in `render` (the operating system's random source): a failure there would be
   counted per parent; it is not realistic to see one, and handling it would hide a broken host.
 
@@ -373,14 +380,19 @@ this branch's run (D1's `report_id` feature name aside).
 - Pre-merge review: `test_a_shared_dispatcher_read_failure_costs_no_parent_an_attempt_and_the_results_go_once_it_clears`
   (S1, the reviewer's reproduction and the recovery); `test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt`
   (S1's inventory); `test_a_claimed_result_leaves_no_failure_count_for_the_next_result` (S2, the reviewer's
-  reproduction); `test_no_line_says_a_turn_was_made_when_its_savepoint_undid_it` (N3); and, in
+  reproduction); `test_no_line_says_a_turn_was_made_when_its_savepoint_undid_it` (N3);
+  `test_a_real_constraint_failure_scoped_to_one_parent_is_that_parents_and_reaches_the_cap` and
+  `test_a_parent_local_path_failure_in_the_checkout_check_is_that_parents_and_reaches_the_cap` (pre-merge review
+  round 2); and, in
   tests/test_delivery_d3_part0.py, `test_a_d1_receipt_for_a_report_with_an_explicit_null_held_is_replayed` (the review
   bot).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
 Twelve, then twenty after review round 1, twenty-six after round 2, thirty-three after round 3, thirty-six after
-round 4, thirty-seven after round 5, and forty-three after the pre-merge review (RD: `D3 an unreadable dispatcher
+round 4, thirty-seven after round 5, forty-three after the pre-merge review, and forty-six after its round 2 (`D3
+only a store failure is shared`, `D3 a parent's own path is its own failure`, `D3 show says a parent's checkout cannot
+be checked`; three retargeted). The pre-merge review's (RD: `D3 an unreadable dispatcher
 record holds the parent as busy`, `D3 show uses delivery's busy rule`, `D3 a store error counts against no parent`,
 `D3 a new result starts a fresh cycle when nothing else waits`, `D3 a backoff whose results still wait is kept`, `D3
 the carries line only for a turn that stands`; HD: `D3 P1 the D1 rule takes an explicit null held`, `D3 P1 the D1 rule
