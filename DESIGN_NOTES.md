@@ -24243,3 +24243,12 @@ scripts/mutation_rows_c3_3.py: 25 rows, one per decision, each run against its f
 - the hub's dropping and storing;
 - the hello's field and its 422 order;
 - the session view.
+
+Applied by hand (`steering-mutation-check.py . "<the 25 names>"`): 25 CAUGHT, none stale, broken or missed.
+
+### Runs
+
+The new and changed files, both supervised files, the shim files, `test_shutdown_latch`, the session host, node and
+hosted-session files (the e2e included), `test_read_path`, `test_structured_results`, `test_account_pools`,
+`test_access_routing` and `test_hostlog`, in parallel (`-n 8`): 1174 passed. The three serial chunks were not run
+(as the brief says).
