@@ -250,11 +250,15 @@ def test_a_session_whose_report_is_refused_for_good_is_held_for_a_person_and_nev
     assert not jenv.node.sessions.active(), "a report held for a person keeps no short cadence (the long poll)"
 
 
-def test_a_session_refused_at_its_commit_holds_no_other_session(jenv):
+@pytest.mark.parametrize("poisoned", ["first", "second"])
+def test_a_session_refused_at_its_commit_holds_no_other_session(jenv, poisoned):
     """(Sol's plan check, item 5: a poisoned session A while B and the listing progress) A's journal file is
     refused at the commit boundary (SessionBlocked, as for damage): A's end stays in its source and A is fenced; B's
-    end is committed, sent and delivered in the same passes, and B's next message is written."""
+    end is committed, sent and delivered in the same passes, and B's next message is written. Whichever of the two
+    sessions is the poisoned one (so whichever is staged first)."""
     a, b, by = two_sessions(jenv)
+    if poisoned == "second":
+        a, b = b, a
     runner = jenv.node.sessions
     runner.delivery.journal._damaged[rj._name(a)] = "ValueError"
     send(jenv, a, "a again")
