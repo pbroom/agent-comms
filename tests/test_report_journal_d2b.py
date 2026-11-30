@@ -99,6 +99,38 @@ def test_the_view_counts_the_diagnostics_eviction_dropped(root, clock, monkeypat
     assert [r["session_id"] for r in v["sessions"]] == [B] and v["diagnostics_evicted"] == 1
 
 
+# ------------------------------------------------------------ F2: the 24-hour cutoff, retention apart from retry
+
+
+def test_an_outage_stops_automatic_sending_at_24_hours_by_age_never_by_the_try_count(root, clock, monkeypatch):
+    """(Part 0, F2; Sol's plan check, item 1) The hub is unreachable for a weekend. The report is sent at every due
+    time (every send fails), the waits capped at RETRY_MAX_SECONDS with their jitter: by 24 hours it has made fewer
+    than RETRY_TRIES_MAX tries, so it is the AGE that stops automatic sending, never the count. It is then expired,
+    not refused: kept whole (its events and bytes), shown, never offered again, and a person can discard it."""
+    monkeypatch.setattr(rj, "_fullsync", lambda fd: None)       # (thousands of writes: their syncs are not the pin)
+    monkeypatch.setattr(rj, "_sync_dir", lambda path: None)
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    start = clock.t
+    while True:
+        assert j.record(a, None).kind == rj.RETRY
+        due = j.next_due()
+        if due is None:
+            break
+        clock.t = due
+        [c] = j.claim(10)
+        a = j.resend(c)
+        if a is None:
+            break
+    clock.t = start + 3 * 24 * 3600                                 # (the weekend)
+    [row] = j.view()["sessions"]
+    assert row["report"]["tries"] < rj.RETRY_TRIES_MAX
+    assert "24 hours" in row["report"]["expired"]["reason"] and row["report"]["quarantined"] is None
+    assert row["events"] == 1 and j.claim(10) == [] and j.next_due() is None
+    assert j.discard(A, row["report"]["report_id"])
+
+
 # ------------------------------------------------------------ F4: every part of a file validated at restore
 
 

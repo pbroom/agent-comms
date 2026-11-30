@@ -716,6 +716,8 @@ class Journal:
             a = s.attempt
             if a["quarantine"] is not None or _expired(a, now) is not None:
                 return None
+            if a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:
+                return None     # (D2b, Part 0, F2: its next send would fall past its deadline: never due)
             return a["next_at"]
         if (s is not None and s.events) or name in status_due:
             return now
@@ -1107,8 +1109,12 @@ class Journal:
                     row["report"] = {"report_id": a["id"], "events": len(a["keys"]), "tries": a["tries"],
                                      "first_at": a["first_at"], "next_at": a["next_at"],
                                      "history": [dict(h) for h in a["history"]], "history_dropped": a["dropped"],
-                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else (
-                                         {"reason": r, "at": None} if (r := _expired(a, now)) else None)}
+                                     # (D2b, Part 0, F2; Sol's plan check, item 1) refused and expired apart: a
+                                     # refusal is the hub's word; expiry only stops automatic sending (24 hours),
+                                     # the report kept whole and visible until a person discards it
+                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else None,
+                                     "expired": ({"reason": r, "since": a["first_at"] + RETRY_FOR_SECONDS}
+                                                 if (r := _expired(a, now)) else None)}
                 if s.diag or s.diag_dropped:
                     row["ignored"] = [{"report_id": d["report_id"], "at": d.get("at"), "outcome": d.get("outcome"),
                                        "items": [dict(i) for i in d["ignored"] if type(i) is dict],

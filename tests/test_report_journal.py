@@ -452,7 +452,7 @@ def test_releasing_possibly_sent_reports_spends_tries_and_waits_and_reaches_the_
         assert j.claim(10) == [], "then its wait"
     assert sends == 4
     [row] = j.view()["sessions"]
-    assert row["report"]["tries"] == 4 and row["report"]["quarantined"] is not None
+    assert row["report"]["tries"] == 4 and row["report"]["expired"] is not None
 
 
 def test_a_report_whose_age_passes_between_its_claim_and_its_send_is_not_sent(root, clock):
@@ -685,7 +685,8 @@ def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quaran
     clock.advance(rj.RETRY_MAX_SECONDS)
     assert j.claim(10) == [] and j.next_due() is None, "past 24 hours: never handed out again"
     [row] = opened(root, clock).view()["sessions"]
-    assert "24 hours" in row["report"]["quarantined"]["reason"] and row["report"]["tries"] == 10
+    assert "24 hours" in row["report"]["expired"]["reason"] and row["report"]["tries"] == 10
+    assert row["report"]["quarantined"] is None and row["events"] == 1, "expired: kept whole, not refused"
     assert [h["what"] for h in row["report"]["history"]][-2:] == ["no answer", "503"]
 
 
@@ -714,7 +715,8 @@ def test_a_report_past_its_age_is_never_sent_again_and_an_answer_already_under_w
         rung = {k: v for k, v in json.loads(a.data).items() if k != "report_id"}
         assert j.record(a, 422, fallback=rung).kind == rj.QUARANTINED
     row = {r["session_id"]: r for r in j.view()["sessions"]}[A]
-    assert row["report"]["quarantined"] is not None and row["report"]["report_id"] == a.report_id
+    assert (row["report"]["quarantined"] or row["report"]["expired"]) is not None
+    assert row["report"]["report_id"] == a.report_id
     assert j.next_due() is None or all(c.session_id != A for c in j.claim(10))
     # B was sent before the age passed; its receipt arrives after it: taken
     if how != "offline for days":
