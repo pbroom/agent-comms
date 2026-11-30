@@ -194,7 +194,7 @@ processes would contend on, not two processes.
 `UnicodeEncodeError` (`json.dumps(..., ensure_ascii=False)` then `.encode()`), and the node gets a 500. D1's digest
 used the same function, so main behaves the same (read, not run). It matters only once D2's node sends ids; D2 must
 make the digest total over any JSON the API accepts (for example `.encode("utf-8", "surrogatepass")`, with the
-frozen D1 rule kept as D1 computed it), and pin it.
+frozen D1 rule kept as D1 computed it), and pin it. (Done in Delivery D2a, P1, below.)
 
 **The held field (D3's pre-merge review, the review bot):** D1's report model took `held`, and D1's `hosted.report`
 took `"held": null` beside a report id and left it out of its digest. The frozen D1 rule (`_digest_d1`) does the same:
@@ -418,3 +418,29 @@ over`, `D3 due passes over a backing-off parent`, `D3 due counts a parent whose 
 doubles to a cap`, `D3 the failures are bounded and the results kept for the human`, `D3 a made turn clears the count`,
 `D3 a person sees why a backing-off parent's result waits`, `D3 complaints are throttled per parent`, `D3 a complaint
 carries the exception type, never its text`.
+
+## Delivery D2a: the node's report journal and its sender logic, as a module nothing uses yet
+
+### Part 0 (from D3's independent review; hub side)
+
+**P1, the digest over a lone surrogate.** `hosted._report_digest` keeps its canonical JSON (keys sorted, no
+whitespace, `ensure_ascii=False`) and now encodes it with UTF-8 `surrogatepass` (Sol's plan check, item 6). Valid
+Unicode, which is everything that worked before, encodes to exactly the bytes plain UTF-8 gave, so no digest moves:
+pinned with D1's recorded digest (frozen rule, `tests/fixtures/d1_receipt.json`) and a v2 digest main (8a677ac)
+computed for a body with accented, symbol and astral text (`test_the_historical_digests_are_unchanged`). A lone
+surrogate (valid JSON as `\ud800`, which the model takes) gets the deterministic three-byte encoding instead of
+`UnicodeEncodeError`: `test_a_keyed_report_with_a_lone_surrogate_answers_as_an_ordinary_report` sends one through the
+hub endpoint (applied, a v2 receipt, its repeat `replayed`, a different lone surrogate 409). Before the change it
+raised in `_digest_v2` (seen). Not fixed here and pre-existing (it happens without a report id too): the hub stores
+such a string as the node sent it, and a later read of that session through the JSON API fails to encode it (seen
+with a probe, not pinned). The node already cleans event metadata (`node_sessions._clean`); a hub-side rule for
+event text is a separate change.
+
+**P2, what the store-error pin does not show.** `test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt`
+fakes the error: a raised `sqlite3.OperationalError` carrying SQLITE_IOERR's code, after which the parent's savepoint
+is rolled back and `deliver` goes on. Under a real "database full" (SQLITE_FULL; likewise an I/O error or out of
+memory) SQLite may roll back the whole transaction, not just the statement. Then `ROLLBACK TO hosted_results_parent`
+itself fails (the savepoint is gone), the error leaves `deliver`, `hosted_wake.listing` catches it ("could not
+re-check a queued wake") and answers from `_fallback`: no turn is made, no parent is counted (the transaction that
+would have recorded it is gone too), the results stay pending and go once the store works. The same outcome as the
+pin, by another path. Read, not run (SQLite's documented behaviour, and the code above).
