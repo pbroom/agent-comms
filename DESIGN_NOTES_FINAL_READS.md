@@ -194,7 +194,7 @@ saved state, the provider ids' file and each process's start mode.
 - `test_a_process_that_ended_after_the_look_with_a_prompt_read_is_reaped_in_main_s_tick[its group gone|members
   left]` (option 1: main's same-tick reap).
 - `test_the_pass_s_budget_is_shared_and_bounds_the_real_watchdog_s_wait` (option 1): two stalled reads in one pass
-  cost the budget together (measured: 0.23 s to 0.40 s, never 0.5 s); `enforce_deadlines`, called again and again on
+  cost the budget together (the measured wait asserted between 0.23 s and 0.40 s: not 0.5 s); `enforce_deadlines`, called again and again on
   another thread meanwhile, waits at most the budget plus 0.15 s; both settle once their reads complete.
 - tests/test_structured_results.py's three goldens against schema_free_main.json, untouched, pass.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
