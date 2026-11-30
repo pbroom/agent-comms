@@ -624,7 +624,7 @@ def deliver(board: Board, c, node: str, now: float) -> None:
         except Exception as e:
             c.execute("ROLLBACK TO hosted_results_parent")
             c.execute("RELEASE hosted_results_parent")
-            if isinstance(e, sqlite3.Error):
+            if _store_failed(e):
                 # (Pre-merge review S1) the store itself failed: shared, so no parent is counted for it (the results
                 # stay pending, as main left them, and go once the store works again)
                 _complain("hosted sessions: the database failed while child sessions' results were delivered; no "
@@ -637,6 +637,20 @@ def deliver(board: Board, c, node: str, now: float) -> None:
             # (N3) said only once the turn stands: never for one its savepoint undid
             log.info("session %s: message %s carries %d result(s) of its child sessions", pid, made["n"],
                      len(made["results"]))
+
+
+# (Pre-merge review round 2, finding 1) The SQLite primary result codes that mean the STORE failed, whatever row was
+# being written: busy, locked, out of memory, read-only, I/O error, corrupt, full, cannot open, protocol, not a
+# database. Any other error (a constraint, a type or range error, a misuse) may concern one parent's rows only, and is
+# that parent's failure: counted, backed off, bounded.
+SHARED_SQLITE_CODES = frozenset({5, 6, 7, 8, 10, 11, 13, 14, 15, 26})
+
+
+def _store_failed(e: BaseException) -> bool:
+    """The exception is a failure of the store itself (shared), by its SQLite result code; an error without one is
+    never taken for it."""
+    code = getattr(e, "sqlite_errorcode", None)
+    return isinstance(e, sqlite3.Error) and type(code) is int and (code & 0xFF) in SHARED_SQLITE_CODES
 
 
 def _failed(c, pid: str, kind: str, now: float) -> None:
