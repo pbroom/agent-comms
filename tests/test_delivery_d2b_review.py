@@ -310,6 +310,46 @@ def test_concurrent_workers_take_distinct_stamps_and_the_saved_stamp_is_the_high
     assert saved == max(got)
 
 
+def test_a_stalled_status_write_parks_no_sender_nor_the_shutdown(jenv, monkeypatch):
+    """(Second review of 612f9dd, finding 4) The node's threads running, the status file's write stuck on its disk:
+    every sender keeps going (a healthy report completes while the write is still stuck), and the shutdown's last
+    pass does not wait on that write."""
+    import time
+    runner = jenv.node.sessions
+    d = runner.delivery
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    stuck, go = threading.Event(), threading.Event()
+    real = runner._write_private
+
+    def write_private(path, data):
+        if path.name == report_delivery.STATUS_FILE:
+            stuck.set()
+            go.wait(30)
+        return real(path, data)
+    monkeypatch.setattr(runner, "_write_private", write_private)
+    d._last_view = None                     # (the next status write writes)
+    d.start()
+    try:
+        assert stuck.wait(5), "a status write is stuck"
+        time.sleep(0.3)                     # (every sender has been round its idle loop since)
+        turn_ends(jenv, sid)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and msg(jenv, sid, 1)["state"] != "done":
+            runner.pass_once()
+            time.sleep(0.05)
+        assert msg(jenv, sid, 1)["state"] == "done" and not go.is_set(), "delivered while the status write is stuck"
+        t0 = time.monotonic()
+        runner.shutdown()
+        assert time.monotonic() - t0 < report_delivery.FINAL_SECONDS - 2, "the shutdown did not wait on it"
+    finally:
+        go.set()
+        runner.stopping.set()
+        for t in [*d.publishers, *d.workers, d.status_thread]:
+            if t is not None:
+                t.join(5)
+
+
 def test_concurrent_status_writes_never_collide(jenv):
     """(Finding 4) The status file written by several workers at once: never a failed write, always whole JSON."""
     d = jenv.node.sessions.delivery

@@ -88,6 +88,10 @@ class Delivery:
         # one fixed temporary path), and one status-file write at a time; never a lock the watchdog takes
         self._stamp_lock = threading.Lock()
         self._status_lock = threading.Lock()
+        # (Second review of 612f9dd, finding 4) with the threads running, the status file is written by a thread of
+        # its own, woken by the senders: a stalled status write never parks a sender
+        self.status_thread: threading.Thread | None = None
+        self.status_wake = threading.Event()
         # (Review, finding 3) session -> [its completion lock, holders and waiters]: a session's send, from its claim
         # through the runner's updates after its answer (`_after`), is one at a time; an entry only while in use
         self._guards: dict[str, list] = {}
@@ -344,10 +348,23 @@ class Delivery:
             t = threading.Thread(target=self._publish_work, name=f"hosted-sessions-publish-{i}", daemon=True)
             t.start()
             self.publishers.append(t)
+        self.status_thread = threading.Thread(target=self._status_work, name="hosted-sessions-report-status",
+                                              daemon=True)
+        self.status_thread.start()
         for i in range(SEND_WORKERS):
             t = threading.Thread(target=self._work, name=f"hosted-sessions-reports-{i}", daemon=True)
             t.start()
             self.workers.append(t)
+
+    def _status_work(self) -> None:
+        """(Second review, finding 4) The status file's own writer: woken by the senders (`_write_status`)."""
+        with hostlog.enqueue_only():
+            while not self.r.stopping.is_set():
+                if not self.status_wake.wait(IDLE_WAIT):
+                    continue
+                self.status_wake.clear()
+                with self._status_lock:
+                    self._write_status_locked()
 
     def _work(self) -> None:
         with hostlog.enqueue_only():        # (a worker never waits for the log writer)
@@ -388,7 +405,7 @@ class Delivery:
                                     skip=self._held_back())
         for c in claims:
             self._send(c, final)
-        self._write_status()
+        self._write_status(final)
         return len(claims)
 
     def stamp(self) -> int:
@@ -547,11 +564,21 @@ class Delivery:
     def view(self) -> dict:
         return self.journal.view()
 
-    def _write_status(self) -> None:
+    def _write_status(self, final: bool = False) -> None:
         """The journal's view into STATUS_FILE (private, written whole), when it changed; said once per session
-        when a report is held for a person or expired, or a file is damaged. One writer at a time (finding 4)."""
-        with self._status_lock:
+        when a report is held for a person or expired, or a file is damaged. One writer at a time (finding 4). With
+        the threads running, a sender only wakes the status thread (second review, finding 4); shutdown's last pass
+        writes it only if no write is under way (a stalled one never holds the shutdown); a node driven pass by pass
+        writes it here."""
+        if self.status_thread is not None and not final:
+            self.status_wake.set()
+            return
+        if not self._status_lock.acquire(blocking=not final):
+            return
+        try:
             self._write_status_locked()
+        finally:
+            self._status_lock.release()
 
     def _write_status_locked(self) -> None:
         try:
