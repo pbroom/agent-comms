@@ -20,7 +20,10 @@ FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent
          "SHB": "agent_comms/session_host.py",
          # (D2b, the owner's decision of 2026-11-30) report_retry: its setting, the sender's reading of it, the journal
          "DDR": "agent_comms/dispatch.py", "DLR": "agent_comms/report_delivery.py",
-         "RJR": "agent_comms/report_journal.py"}
+         "RJR": "agent_comms/report_journal.py",
+         # (D2b, the independent review of 1bc377a and the Codex review bot) the delivery module's fence, feature
+         # snapshot, carried status, said-once memory and repeats
+         "DLF": "agent_comms/report_delivery.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
@@ -33,7 +36,7 @@ ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py", "tests/test_delivery_d2b_review.py"],
         "HDB": ["tests/test_delivery_d2b_review.py"], "SHB": ["tests/test_delivery_d2b_review.py"],
         "DDR": ["tests/test_report_retry.py"], "DLR": ["tests/test_report_retry.py"],
-        "RJR": ["tests/test_report_retry.py"]}
+        "RJR": ["tests/test_report_retry.py"], "DLF": ["tests/test_delivery_d2b_fence.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -893,4 +896,35 @@ ROWS = [
     ('RJR', 'D2b R5 view says the value in force',
      '                    "retry": self.retry,\n',
      '                    "retry": RETRY_KEEP,\n'),
+    # ---------------------------------------------------------------- D2b, the independent review of 1bc377a
+    ('DLF', 'D2b Z1 a turn being written or in flight is never fenced',
+     '        if s.writing is not None or s.in_flight is not None:\n            return False',
+     '        if False:\n            return False'),
+    ('DLF', 'D2b Z1 an end the runner made never fences',
+     'x.sid == sid and x.source is not None and x.event.get("kind") in TERMINAL for x in self.staged',
+     'x.sid == sid and x.event.get("kind") in TERMINAL for x in self.staged'),
+    ('DLF', 'D2b Z2 a new report is checked on its snapshot before it is begun',
+     '                if not (known and "report_id" in features\n',
+     '                if False and not (known and "report_id" in features\n'),
+    ('DLF', 'D2b Z2 the events are built from the snapshot',
+     'drop = {k for k, f in r.OPTIONAL_FIELDS.items() if f not in features}',
+     'drop = {k for k, f in r.OPTIONAL_FIELDS.items() if f not in r.hub_features}'),
+    ('DLF', 'D2b Z2 the modes are built from the snapshot',
+     '            if "restart" in features:\n',
+     '            if "restart" in r.hub_features:\n'),
+    ('DLF', 'D2b Z3 the carried status is the sessions',
+     '                    self.status_of[sid] = (status, body["seq"])',
+     '                    self.status_of[attempt.report_id] = (status, body["seq"])'),
+    ('DLF', 'D2b Z3 a fallback lets its old ids entry go',
+     '        if d.kind in (rj.CLEARED, rj.QUARANTINED, rj.FALLBACK):',
+     '        if d.kind in (rj.CLEARED, rj.QUARANTINED):'),
+    ('DLF', 'D2b Z3 the said-once memory is bounded',
+     '            while len(self._said) > SAID_MAX:',
+     '            while False:'),
+    ('DLF', 'D2b Z3 a cleared report ends what was said of its session',
+     '            self._unsay(sid)            # (nit 4',
+     '            pass            # (nit 4'),
+    ('DLF', 'D2b Z4 a repeat leaves the mirror',
+     '                    if repeats:\n',
+     '                    if False:\n'),
 ]

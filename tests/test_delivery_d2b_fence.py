@@ -139,11 +139,12 @@ def test_a_reports_body_is_built_from_the_snapshot_its_checks_were_made_on(tmp_p
     assert body["events"][0] == end and body["modes"] == ["restart"]
 
 
-def test_an_idle_session_whose_report_goes_as_a_rung_sends_one_status_report_and_no_cycle(tmp_path):
-    """(The Codex review bot; independent review nit 4) The hub refuses the session's report as built (400) and
-    takes its next compatibility rung under the new id the journal mints. The status that report carried counts as
-    reported: an idle session then sends nothing more (no refusal and rung again, and again). Nothing is left behind
-    for the old id."""
+@pytest.mark.parametrize("refusal", [400, 422])
+def test_an_idle_session_whose_report_goes_as_a_rung_sends_one_status_report_and_no_cycle(tmp_path, refusal):
+    """(The Codex review bot; independent review nit 4) The hub refuses the session's report as built (400; or 422,
+    which first asks the hub again, then is refused again under a newer listing) and takes its next compatibility
+    rung under the new id the journal mints. The status that report carried counts as reported: an idle session then
+    sends nothing more (no refusal and rung again, and again). Nothing is left behind for the old id."""
     from test_delivery_d2b import later, wire
     env = tree_env(tmp_path, True)
     runner = env.node.sessions
@@ -157,7 +158,7 @@ def test_an_idle_session_whose_report_goes_as_a_rung_sends_one_status_report_and
 
     def plan(m, path, body):
         if path.endswith(sid) and body and "held" in (body.get("modes") or []):
-            return 400
+            return refusal
         return None
     w = wire(env, plan)
     for _ in range(6):
@@ -169,7 +170,7 @@ def test_an_idle_session_whose_report_goes_as_a_rung_sends_one_status_report_and
         runner.status.get(sid))
     refused = [b for b in mine if "held" in (b.get("modes") or [])]
     taken = [b for b in mine if "held" not in (b.get("modes") or [])]
-    assert (len(refused), len(taken)) == (1, 1), [b.get("modes") for b in mine]
+    assert (len(refused), len(taken)) == (1 if refusal == 400 else 2, 1), [b.get("modes") for b in mine]
     assert runner.reported.get(sid) == runner.status.get(sid)
     assert not d.status_of and not d.asked, "nothing kept for either id"
 

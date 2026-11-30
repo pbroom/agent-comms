@@ -305,8 +305,8 @@ class Delivery:
 
     def fenced(self, s) -> bool:
         """(The host's `turn_gate` and the hand-over, under the runner lock) The START of the session's next turn
-        waits while an end the HOST published for its current incarnation is not yet durable: still in the host's
-        outbox or a watchdog lane (they are acknowledged only after the commit), or staged from one of them.
+        waits while an end the HOST published is not yet durable: still in the host's outbox or a watchdog lane (of
+        its current incarnation; they are acknowledged only after the commit), or staged from one of them.
         (Independent review of 1bc377a, blocker 1) Nothing else is fenced:
         - a turn already being written, or in flight (the gate is asked again before every write of a turn and by
           the steer gate): it started only once the end before it was durable, so the fence has nothing to hold;
