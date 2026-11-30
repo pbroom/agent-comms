@@ -256,6 +256,9 @@ HOST_LOCK_ATTRS = {"lock", "ack_lock", "report_lock", "_steer_stop_lock",     # 
                    "_wlock", "_rlock", "_wait_lock", "state_lock"}
 NOT_BOUNDARIES = {
     ("session_host.py", "self.usage_lock"): "held only to copy or update the usage dict (clean_usage logs nothing)",
+    # (C3-2b-4b-2, review finding 2) the proof readers' bookkeeping, shared by the loop and the shutdown's watch
+    ("session_host.py", "self._book"): "held only for the proof readers' dictionary updates; a reader is started "
+                                       "outside it (nothing is logged, no I/O, no lock taken under it)",
     ("node_sessions.py", "self.latch_lock"): "held only for a comparison and an assignment",
     ("node_sessions.py", "self.checkpoint_cond"): "held only to queue, pop or clear checkpoints, and to wait or notify",
     ("node_sessions.py", "class _Stopping"): "an Event: its lock is held only inside set/wait (steer_stopping first)",
@@ -1126,7 +1129,10 @@ THREADS = {"hosted-sessions": ("run_forever", "the session loop"),
            "hosted-sessions-checkpoints": ("_send_checkpoints", "the checkpoint sender"),
            "WRITER_NAME": ("_write_loop", "the writer"),
            # (Ownership C3-2b-4a, review round 1, R2) a proof reader, one per outstanding marker read
-           "f'proof-reader-{key[2]}'": ("_proof_reader", "a proof reader")}
+           "f'proof-reader-{key[2]}'": ("_proof_reader", "a proof reader"),
+           # (Ownership C3-2b-4b-2, review 3, finding 1) a worker of the shutdown watch's pools (its reads, its
+           # releases), started by the loop before any shutdown
+           "f'{self.name}-{len(self._workers)}'": ("_work", "a shutdown watch worker")}
 
 
 def test_every_thread_the_host_side_modules_start_is_a_lifecycle_thread():

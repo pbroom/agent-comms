@@ -21474,10 +21474,14 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     visible as held work. (A handshake message is stranded in that state too; see "Review round 3".) **Settled by
     C3-2b-4a (L4):** see that section.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a and C3-2b-4b-1), each as its
-  own small PR where it touches every session:
+- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a, C3-2b-4b-1 and C3-2b-4b-2),
+  each as its own small PR where it touches every session:
   - *Removed by C3-2b-4b-1:* the trust-boundary PR, merged as #131;
-  - **the node's shutdown of a supervised session** (C3-2b-4b-2): still refused, before anything changes;
+  - *Removed by C3-2b-4b-2:* the node's shutdown of a supervised session, now built (see that section);
+  - **a supervised CLI that exits by itself while a member of its group lives, in normal operation** (Sol, on the
+    C3-2b-4b-2 plan): the checkout is only fenced (STOPPING). Nothing stops the member, and with the shim still
+    running no proof deadline starts. Main's reap stops such a group, so this needs a stop by command first. The node's
+    shutdown already stops it (C3-2b-4b-2, sd3);
   - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
@@ -21493,7 +21497,9 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     it, on the session (`s.launch`).
   - **move the release's journal removal and sync off the loop** (C3-2b-4a review round 1, R2): `shimlaunch.release`
     stays on the loop thread, serialized under the launch's lock, with `journal.remove` and its directory sync; a
-    stalled sync still stalls the loop (limit (i) stays for it; it is retired for marker reads only).
+    stalled sync still stalls the loop (limit (i) stays for it; it is retired for marker reads only). (C3-2b-4b-2:
+    at the node's shutdown, releases run on workers, so a stalled sync never stalls the shutdown; the loop is
+    unchanged.)
   - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
@@ -23146,3 +23152,391 @@ Each was missed in a parallel shard and again alone. Each is now caught, or reti
     deadline an unsettled turn is failed once with PROOF_EXPIRED.
   - `sup_stop_wanted` is cleared only when the stop commits, or with the launch; once the shim has ended there is
     nothing left to stop.
+
+## Ownership C3-2b-4b-2: node shutdown with supervised sessions (test-driven only)
+
+The node's shutdown now stops a supervised CLI by command and watches its proof inside the windows the node already
+has. Before, it refused (`_refuse`, `SupervisedRouteUnfinished`). The seam is still test-only: no config key, and
+production cannot select supervision. With the seam unused, every changed line is behind `_supervised(s)` or works on
+an empty list, so the ordinary shutdown is main's. tests/test_shim_static.py and tests/test_shutdown_latch.py pass.
+
+### Part 0
+
+**P1: the rest of the 4b-1 routes, side by side.**
+`test_each_handshake_and_binding_route_gives_a_supervised_session_the_ordinary_outcome` compares the outcome with an
+ordinary session's for seven routes: the handshake limit, a refused handshake, the own-turn wait, the binding stop,
+the binding restart, and the no-progress budget's first and second expiry.
+- It uses the same construction as the 4b-1 comparison: one host and the same stand-in CLI. Codex is used for the
+  handshake and own-turn routes, Claude for the binding ones.
+- In each case the turn's outcome, its reason and the session's end are the same, and the supervised launch is
+  released on its proof.
+- On a binding restart, the waiting message survives and runs on the next process, under the new binding.
+- The no-progress budget is constructed rather than reached by real time. Its accounting is pinned only by
+  tests/test_claude_correlation.py, which this PR must not change.
+
+**P2: the 4b-1 list "What C3-2b-4b-2 (shutdown) must add".**
+- *`stop_all` and the node's `signal`, `kill`, `alive` and `unproved`, by command, with a watch on the proof:* **done
+  here** (H1 to H6 below).
+  - Final reads: none for a supervised session at shutdown (review 2, finding 1). A launch the watch releases gets
+    main's end of process in memory (`_released`, applied by `stop_all`; the final save records it). An unproved
+    launch keeps its view attached. Either way its unread tail is not read at shutdown, and its turn is failed with
+    the shutdown's reason exactly as an ordinary one's (sd1, sd6).
+- *The shutdown's `_stop(shutdown=True)` for a supervised session:* **done here.** It is not reached: `stop_all`'s
+  `live` excludes supervised sessions, and `_sup_shutdown_stop` replaces it. The `_unfinished` guard stays in `_stop`
+  for the routes no supervised session reaches.
+- *Main's ordinary `_stop` waits for the registry on the watchdog's self-stop:* **left, by Sol's ruling.** Ordinary
+  registry waits are not touched unless a new supervised path uses them. The supervised shutdown path only TRIES the
+  registry (`try_stopping`). On BUSY the stop is kept (`sup_stop_wanted`) and asked again by `alive`, `kill` and
+  `unproved`. The ordinary path is main's.
+- *A supervised CLI that exits by itself while a member of its group lives:*
+  - **At shutdown: done here.** The stop is tracked by the SHIM, not the CLI. The shutdown stops and KILLs the group
+    through the supervisor (sd3).
+  - **In normal operation: left, as an explicit follow-up before the switch is enabled** (Sol). It is listed under
+    "To land before the switch is enabled".
+
+### Part 1: H1 to H6
+
+- **H1: the watch's proof stays within the existing budget.** It uses the grace wait, the one post-KILL window
+  (POST_KILL_SECONDS) and the join (JOIN_SECONDS); there is no new window and no extension.
+  - `alive` counts a supervised session while its SHIM runs. The shim's status is read off the runner lock, through
+    its own handle's non-blocking `waitpid` (`shim_poll`).
+  - `unproved` counts an attached supervised launch, or a parked one that is not RELEASED, until its release is
+    APPLIED.
+  - sd1 to sd4 and sd6 measure the whole shutdown against grace + POST_KILL + JOIN + 1 s.
+- **H2: admission is closed before the snapshot.** `signal` publishes `withdraw_starts` under the runner lock, then
+  TERMs the ordinary sessions, then asks each supervised stop, then takes the first look (`sup_shutdown_watch`).
+  - The look covers every attached supervised launch, including a CLI that ended with its group unproved, and every
+    parked launch.
+  - Every later `unproved` call takes the look again, so a launch parked after an earlier look is seen (sd8).
+- **H3: the watch never waits on GO, marker I/O, a journal sync or the loop.**
+  - Each `unproved` call first makes one step OFF the lock (`sup_shutdown_step`):
+    - `observe_quickly`: a non-blocking `waitpid` and pipe read;
+    - proof reads collected from the reader threads without waiting;
+    - each release the evidence supports HANDED to a worker (`ReleaseWorkers`, one per launch), never made here;
+    - the completed releases collected.
+  - Then, under the lock, taken with main's timeout: the step's observations are applied (fence, settle once), each
+    completed release is applied to its own session, the owed stops are asked again, and the next look is taken.
+  - A completed release the lock could not be taken for is carried to the next call.
+  - The shutdown thread never makes `shimlaunch.release`, never waits on a launch's `state_lock`, and never joins a
+    worker.
+  - A clean stop's release completes within the window (sd1). A stuck journal sync leaves the launch unproved and the
+    shutdown on time (sd3).
+  - Once `stopping` is set, the loop's launch phase makes no sweep, and a second sub-phase already running stops at
+    its next target. The proof readers and the releases have one owner at a time (sd7).
+- **H4: an attempt that finishes after the join sees the withdrawal and gives up safely.**
+  - The attachment re-checks the withdrawal under the runner lock (C3-2b-3 R1). A late attempt is given up OWNED: it
+    is parked and ABANDONED, and its writer is closed on the loop's own thread. The shutdown thread never takes a
+    writer lock.
+  - If it parks during the watch, the watch proves and releases it (sd8). If it parks after the join, its record is
+    retained and its supervisor stops the CLI (sd4).
+- **H5: at exit, unproved records are retained (journal and reservation).** No release is made without a proof, and
+  no pid is signalled.
+  - `stop_all` asks the stop once more, with KILL owed: this covers a direct `shutdown()` and the fallback where the
+    node's `kill` raised (sd6).
+  - It fails the turn as an ordinary one's and leaves the launch attached.
+  - The process exit closes the command pipes: EOF tells the shim to TERM, then KILL after the grace (sd2 measures
+    this from the EOF).
+- **H6: the ordinary TERM/KILL order and grace are unchanged.**
+  - The supervised steps come AFTER every ordinary TERM and KILL, in the same lock hold.
+  - KILL is owed by command at `kill`. The shim sends none before its own first TERM attempt plus the full grace
+    (4b-1, S3), so KILL is measured from the shim's first TERM.
+  - No numeric path: `signal` and `kill` skip supervised sessions before `may_signal`, and `_going` answers False
+    for them.
+
+### The shutdown sequence
+
+1. `node.signal_runs()`: the ordinary runs get SIGTERM (main's).
+2. `sessions.signal()`, which sets `stopping`, then takes the runner lock and, in order:
+   - `withdraw_starts("shutdown")`: admission is closed;
+   - SIGTERM to each ordinary session (main's order);
+   - each supervised stop asked (`sup_shutdown_stops`): `try_stopping`, the stop-intent clock, stdin cut, and TERM by
+     `try_command`;
+   - the first look.
+3. The grace wait (main's 0.2 s steps, to the deadline): `runs_alive()` or `sessions.alive()`.
+   - Under the lock: the ordinary check, and the owed stops asked again.
+   - Off the lock: each shim's `shim_poll`.
+   - On every step, also while a surviving ordinary run means `alive` is never asked: `sessions.retry_stops()`. It
+     only tries the runner lock (review finding 3).
+4. `node.kill_runs()`; then `sessions.kill()`: main's KILL for each ordinary session, then each supervised KILL owed
+   and queued if the pipe takes it.
+5. `node.await_kills()`: ONE post-KILL window, looked at every POST_KILL_STEP, sharing the runs' deadline. Each look
+   calls `sessions.unproved(budget)`: the step off the lock, then the apply and the next look under it.
+6. `node.report_stopped()`.
+7. `sessions.shutdown(watched_until)`:
+   - the join (JOIN_SECONDS);
+   - `stop_all`: withdraw again; the ordinary shutdown (main's); for each supervised session, the stop asked once more
+     with KILL owed, and its turn failed;
+   - the final save.
+8. The process exits: the command pipes' EOF hands each unfinished supervised group to its supervisor.
+
+**Waits.** No command, registry or release wait sits in this sequence:
+- `try_command` answers PENDING on a held lock or a full pipe;
+- `try_stopping` answers BUSY;
+- releases run on workers.
+
+So no supervised step delays a sibling's deadline or the budget. The only waits are main's: the grace loop, the runner
+lock's timed acquire in `unproved`, and the join.
+
+**A second SIGTERM** can arrive at any step from 2 to 8. The node's one handler (`ShutdownLatch`) raises
+KeyboardInterrupt only for the first signal and counts the rest (`further`), so a second signal cuts no step short.
+sd5 sends a real second SIGTERM during step 5. The shutdown runs to its end, logs "further 1", retains the unproved
+record, and the child exits 0.
+
+### What each case leaves for the next start
+
+| case (pin) | the launch at exit | what the next start finds |
+|---|---|---|
+| a running CLI that obeys TERM (sd1) | proved, released by a worker, applied, detached | nothing: no record, no reservation |
+| a CLI ignoring TERM, every command PENDING (sd2, sd5) | unproved, attached, KILL still owed; after EOF its supervisor TERMs, then KILLs a full grace later | its journal record (restored HELD; proving it or handing it to a person is C3-3's) |
+| a CLI ended with a live member, and a stuck journal sync (sd3) | group KILLed through its supervisor, proof read; the release blocked on its worker: unproved | the record, unless the worker finished before the exit (removed only after a valid proof) |
+| mid-GO, parked after the watch, the join given up (sd4) | owned (parked, ABANDONED), writer closed, fenced | its record, fenced |
+| mid-GO, parked during the watch (sd8) | released by the watch on its proof | nothing |
+| a direct `shutdown()`, or the fallback after `kill` raised (sd6) | TERM and KILL queued, turn failed, unproved: no watch ran | its record (STOPPING at exit) |
+| the registry held through the watch (sd9) | the exit observed but not applied (its fence BUSY): unproved | its record |
+| proved; its release stalled in the directory sync, after the unlink (sd13) | not completed: unproved here, reserved in memory until the exit | no record: the unlink came first (after a genuine proof) |
+| an ordinary sibling (sd1, sd6) | main's shutdown | as on main |
+
+### Pins (tests/test_supervised_facts.py)
+
+- `test_sd1_a_node_shutdown_stops_a_running_supervised_cli_by_command_as_an_ordinary_one`
+- `test_sd2_a_cli_ignoring_term_with_its_commands_held_is_retained_and_its_supervisor_finishes_after`
+- `test_sd3_a_cli_ended_with_a_live_member_and_a_stuck_journal_sync_is_retained`
+- `test_sd4_a_launch_in_go_parked_after_the_snapshot_outlives_the_join_owned_and_retained`
+- `test_sd5_a_second_real_sigterm_during_the_watch_leaves_the_shutdown_whole` (a subprocess, with test_shutdown_latch's
+  `_drive`)
+- `test_sd6_a_direct_shutdown_and_the_fallback_stop_by_command_and_retain` (two variants)
+- `test_sd7_once_stopping_the_loop_leaves_the_sweep_and_the_proof_phase_to_the_shutdowns_watch`
+- `test_sd8_a_launch_parked_during_the_watch_is_unproved_until_the_watch_releases_it`
+- Changed: tests/test_supervised_launch.py's tripwire test now drives `signal`, `alive`, `kill`, `unproved` and
+  `stop_all` through the supervisor with no numeric call, and the R1 mirror pin expects the stop to be committed.
+
+### Mutation rows
+
+There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by hand and killed.
+- Seven needed a new or stronger pin:
+  - the two loop give-way rows: sd7;
+  - the shim-tracked stop: sd3 now waits for the CLI's exit to be APPLIED;
+  - the three parked-launch rows: sd8;
+  - the pending-command row (4b-1 S1): sd2 now asserts KILL still owed.
+- Removed as equivalent: `_going`'s supervised `return False`. The view has no number, so the fall-through asks
+  `poll()` (memory) and then `group_alive(None)`, which answers False with no system call.
+- Retired with the refusals they mutated: "C3-2b-3 fail closed: the shutdown TERM never reaches a supervised process"
+  and "… the shutdown KILL serves the siblings first". Their skip of the numeric path is pinned by the new rows.
+- Re-anchored: T (the final save), C1R6 R13 (the sessions' watch), and C3-2b-3b R2 decision 1.
+- Older rows re-applied by hand because this PR touches their anchor or behaviour (all killed):
+  - T;
+  - C1R6 R13;
+  - decision 1;
+  - C3-2b-3 "the host's shutdown leaves a supervised process out";
+  - C3-2b-3 R1;
+  - 4b-1 "S1 the command lock is only tried", "S1 a pending command advances nothing", "S3 KILL is owed once the
+    grace…", "S4 a supervised KILL never takes the numeric path", "rv1 escalation waits for the shim's end".
+
+### Limits
+
+- Nothing here proves a supervised group gone after the node has exited. That is the supervisor's job, and the next
+  start's (C3-3).
+- A release still running on a worker at exit has always followed a genuine proof. If it stopped after the unlink
+  (in the directory's sync), the next start finds no record; the in-memory reservation dies with the process (sd13).
+- The CLI's unread output tail at shutdown is not read for an unproved launch.
+
+### Review (Sol on 2c7e2ac: three blockers and one should, all confirmed and fixed)
+
+- **Finding 1: work after the timed lock was unbounded.**
+  - The watch's locked step applied observations through the loop's path: a blocking registry fence
+    (`groups.stopping`, `restore_held`), then a settlement with its final reads (the pipe, the transcript, the
+    startup stderr log) and a state save. Any of them could hold the shutdown past the watch's deadline.
+  - Now the step uses cached evidence and non-blocking transitions only (`_sup_watch_observe`):
+    - the fence comes FIRST, by `try_hold` (a loss) or `try_stopping`; BUSY applies nothing of the observation, and
+      the next look observes again;
+    - then the facts (`apply_observation`, `fenced`: no registry call);
+    - then the settlement once, memory only (`_settle`, `io` False: no final read, no save). An ordinary session's
+      turn is failed at shutdown before anything is read, so the outcome is the same;
+    - a completed release is RECORDED (`sup_released`), and the launch counts as proved.
+  - `stop_all` applies the recorded release after the join (`_released`; review 2 removed the `_read` first made
+    here).
+  - Pins: `test_sd9_a_registry_held_through_the_watch_never_holds_the_shutdown` and
+    `test_sd10_a_stalled_final_read_never_holds_the_watch`. Each failed on 2c7e2ac's apply (40 s against a 4 s
+    budget).
+  - Rows (new): "r1 F1 the watch's fence never waits: BUSY applies nothing", "r1 F1 the watch's settlement makes no
+    final read and no save", "r1 F1 stop_all applies a completed release after the join".
+  - Re-anchored: "H3 a completed release is recorded as proved" and "C3-2b-3b R1 the final reads are made once". Also
+    re-applied, their blocks touched: "C3-2b-3b R2 decision 1 a shim's end is fenced before its proof is read" and
+    "C3-2b-3b R3 a loss after an exit makes the checkout HELD". Every one was killed.
+- **Finding 2: the readers had two owners.**
+  - A loop pass already past its `stopping` check can be in its sweep while the watch sweeps the same parked launch.
+    Both could pass `take`'s outstanding check before either recorded its request.
+  - The bookkeeping (`collect`, `take`, `retain`) now holds `ProofReaders._book`, only for dictionary updates and a
+    reader's start. It is on test_hostlog's reviewed list of locks under which nothing is logged.
+  - Pin: `test_sd11_the_loops_sweep_and_the_watch_on_one_parked_launch_start_one_reader`. The first reader's
+    construction is held open until the other caller arrives; without the lock, two readers start.
+  - Row: "r1 F2 the proof readers' requests are serialized". "C3-2b-4a r1 R2 one outstanding read per launch" was
+    re-applied (its method moved under the lock): killed.
+  - A release of one parked launch by both the loop's sweep and the watch's worker is serialized by the launch's
+    `state_lock`; the second answers ALREADY_RELEASED.
+- **Finding 3: a PENDING TERM went unretried while an ordinary run lived.**
+  - `shut_down`'s grace loop asks `runs_alive()` first and short-circuits, so `sessions.alive()` and its retries were
+    skipped.
+  - Each grace step now also asks `sessions.retry_stops()`: the runner lock only tried, the owed stops asked again.
+    The probes and their order are main's.
+  - Pin: `test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives`, through node.py's own
+    `shut_down`.
+  - Rows: "r1 F3 every grace step asks the owed supervised stops again" (node.py, new key NF, run against the
+    supervised tests) and "r1 F3 the retry asks every owed stop".
+- **Finding 4 (should): the cutoff's comment overstated what is retained.**
+  - `remove` unlinks, then syncs the directory. A release stalled in that sync has already removed the record, so the
+    next start finds none, while the checkout stays reserved in memory until the exit.
+  - It is safe because it follows a genuine proof only. The comment (`ReleaseWorkers`), the table above and the limits
+    now say so.
+  - Pin: `test_sd13_a_directory_sync_stalled_after_the_unlink_leaves_no_record_for_the_next_start`.
+- **Seen during the runs:** `test_s5_a_handshake_limit_stop_fails_only_its_starting_message` (4b-1) failed once under
+  a full parallel run and passed alone. Nothing in this review changes a path it takes (every new parameter defaults
+  to the old behaviour), so it looks like a timing flake of its 0.5 s handshake limit under load.
+
+### Review 2 (Sol on 3a320bc: two blockers, both confirmed and fixed)
+
+- **Finding 1: the final read had moved to `stop_all`.**
+  - After a completed release, `stop_all` called `_read` under the runner lock. Buffered output could reach `_tee`
+    and block on a transcript write, so the node might never exit. sd10 stalled `_final_reads` only, which that path no
+    longer called.
+  - Now `stop_all` applies the release in memory only: `_released(s, save=False)`, with no read. Its final save, in
+    its `finally` (main's), records it.
+  - Pin: sd10, renamed `test_sd10_a_stalled_final_read_never_holds_the_shutdown`, now also stalls `_read` and `_tee`.
+    With the `_read` put back it took 40.9 s against a 4 s budget.
+  - Rows: "r1 F1 stop_all applies a completed release after the join" re-anchored, and "r2 F1 stop_all's application of
+    a release makes no read" new. Both killed (sd1 "detached"; sd10 40.9 s).
+- **Finding 2: the readers' lock was held across a thread's start.**
+  - `Thread.start` waits for the new thread, and `_take` started the reader under `_book`. The watch could wait on
+    `_book`: in its step, or in its locked look (`proof_targets` collects), before or under its timed runner lock.
+  - Now `_take` only RESERVES the slot (outstanding, counted) under `_book`, and `take` starts the reader after letting
+    it go. A start that raises gives the slot back under `_book`. The shutdown's watch passes `wait=False` (`prove`
+    with `release_with`, and the parked sweep), so `take` only tries `_book` and defers to the next look if it is
+    held. `_book` is now held for dictionary updates only.
+  - Pin: `test_sd14_a_delayed_reader_start_never_holds_the_watch`. The loop's reader start is delayed while the node's
+    `unproved` looks at the same launch: it returns at once, with one reader. Then, with `_book` held, the watch's step
+    defers. With the start inside `_book`, `unproved` waited; with `wait` ignored, the step waited.
+  - Rows: "r2 F2 a reader is started outside the readers' lock" and "r2 F2 the watch only tries the readers' lock",
+    both new and killed by sd14. Re-anchored and re-applied: "r1 F2 the proof readers' requests are serialized" (now
+    `_take` run with `_book` let go; sd11, two readers), "C3-2b-4a r2 R4 a reader that could not start gives its slot
+    back" (its rollback moved; its own pins) and "C3-2b-4a r1 R2 the marker is read by a reader, never on the loop"
+    (its line gained `wait`; many pins). All killed.
+  - Three older tests replaced `readers.take` with fakes taking `(key, snap)`; they now accept `wait`.
+
+### Review 3 (Sol on 5faab70: two blockers, both confirmed and fixed)
+
+- **Neighbouring paths checked first.**
+  - Every `Thread.start` the shutdown thread could make: the watch's fresh read (`ProofReaders.take`, `wait` False)
+    and its release (`ReleaseWorkers.submit`). Nothing in `signal`, `alive`, `kill`, `unproved` or `stop_all` starts a
+    thread otherwise.
+  - Every reader-bookkeeping call under the watch's runner lock: only `proof_targets()`, through
+    `sup_shutdown_watch` (from `signal` and from each `unproved`). `sup_shutdown_apply`, `sup_shutdown_stops` (and
+    `_kill_if_due`) and `sup_shutdown_unproved` do not touch the readers.
+- **Finding 1: the watch still started threads itself.**
+  - `Thread.start` waits for the new thread, so a start delayed on the shutdown thread held the watch before its
+    timed lock.
+  - Both jobs now go to `WatchPool` workers that the LOOP starts when it launches a supervised start
+    (`run_attempt`: every supervised launch begins there): `supervised-watch-reader` (PROOF_READERS_MAX workers) and
+    `supervised-watch-release` (2). The watch only enqueues a job.
+  - With no worker (no supervised launch was ever made), a job is refused: the slot is given back, and the launch
+    stays unproved, its record retained.
+  - The loop's own reads still start a reader per request, as before. `stop_all` lets the idle workers go at its
+    end; a worker in a hung job stays with it.
+  - Pin: `test_sd15_the_watchs_own_reads_and_releases_start_no_thread`. From the watch on, every thread start is held;
+    the post-KILL looks request the read and then the release themselves, none waits or asks for a start, and the
+    launch is released.
+  - Rows: "r3 F1 the watch's fresh read is a job for a worker started before the shutdown", "r3 F1 the watch's release
+    is a job for a worker…" and "r3 F1 the loop starts the watch's workers at its launch". All killed: sd15 (a 20 s
+    wait on a start), and sd1, sd8 and sd15 (never released).
+  - test_hostlog's thread list: the per-release thread is replaced by the pool's worker (`_work`, a lifecycle thread).
+- **Finding 2: the snapshot still took the readers' lock.**
+  - The watch's snapshot (`sup_shutdown_watch`) called `proof_targets()`, whose `collect` and `retain` wait for
+    `_book`. Now it takes `_targets()`: the same list, memory only. `proof_targets()` is `_targets()` plus the
+    loop's bookkeeping, unchanged.
+  - Pin: sd14's second part now runs the whole `SessionRunner.unproved()` with `_book` held: it returns at once.
+  - Rows: "r3 F2 the shutdown's snapshot takes no reader bookkeeping", new and killed by sd14. "H2 the watch looks at
+    parked launches" was re-anchored.
+  - "r2 F2 a reader is started outside the readers' lock" was re-applied: still killed (sd15, and its own R4 pins).
+
+### Review 4 (Sol on eb2e192: one blocker, one should, both confirmed and fixed)
+
+- **Neighbouring paths checked first.**
+  - The loop's own rollback when a reader's start raises (C3-2b-4a R4) also re-takes `_book`. It runs on the loop
+    thread, which may wait, so it is unchanged.
+  - `ReleaseWorkers.submit`'s refusal only discards from a set: no lock.
+  - `WatchPool.submit` and `stop` run on the shutdown thread, and are lock-free.
+- **Finding 1 (blocker): a refused watch read re-took `_book` with a blocking `with`.**
+  - The refusal is now posted as that read's completion (`UNSTARTED`) on the readers' queue. The next collection
+    gives its slot back, with no result and no backoff, and the watch never waits.
+  - Pin: `test_sd16_a_refused_watch_read_gives_its_slot_back_without_waiting_for_the_bookkeeping`. The pool refuses
+    while another thread takes `_book`: the request returns at once, and the slot is reclaimed afterwards.
+  - Row: "r4 F1 a refused watch read is given back by the next collection", killed by sd16.
+- **Finding 2 (should): a late `run_attempt` could reopen a stopped pool.**
+  - Closure is now STICKY (`_closed`, no lock): `start` starts nothing once closed. A worker whose start was under
+    way when the pool closed sees the closure right after its start and is sent its own exit (a spare exit, if
+    `stop` already counted it, is left unused), and `submit` refuses every job.
+  - Pin: `test_sd17_a_pool_closed_during_its_start_stays_closed_and_its_workers_exit`. The pool is stopped while the
+    loop is inside a worker's `Thread.start`; then a late `start`. Exactly that one worker was started, and it exits;
+    jobs are refused.
+  - Rows: "r4 F2 a closed pool starts no worker", "r4 F2 a worker started during the closure exits" and "r4 F2 a closed
+    pool takes no job". All killed by sd17 (two workers; the worker never exits; a job accepted).
+
+### The mutation script's miss on 8d51dd1
+
+- **The row:** "C3-2b-4b-2 a turn the shutdown's stop interrupts keeps the shutdown's reason" (`_sup_shutdown_stop`'s
+  `_sup_keep_reason(s, SHUT_DOWN)`). The script missed it in a parallel shard and alone.
+- **Why the hand check caught it and the script did not.** It was re-applied by hand on 2c7e2ac, before review 1.
+  Then the watch applied the release before `stop_all`, so without the kept reason the turn was never failed (sd1:
+  `([], [])`). Review 1 moved that application after `stop_all`'s `_fail(SHUT_DOWN)`. That fails any turn still
+  unsettled with the same reason, so in every pin the mutant gave the same outcome, and the script (HSF's two files,
+  `-x`) rightly found nothing. Reviews 1 to 4 re-applied only the rows they touched, not this one.
+- **Not dead.** The kept reason still decides the outcome when the supervisor is LOST during the shutdown and the
+  watch settles the loss. With the reason kept, the interrupted turn fails with the shutdown's reason (as an
+  ordinary session's at shutdown); without it, the loss branch fails it with LOST_DETAIL.
+- **Pin:** `test_sd18_a_turn_the_shutdown_interrupts_keeps_the_shutdowns_reason_when_its_supervisor_is_lost`. The
+  shim is killed through its handle right after `signal`. The row's anchor is unchanged. Under the mutant (HSF's
+  files, `-q -p no:cacheprovider -x`, serially) it fails with `['the supervisor of the session's process was lost …']
+  != ['the session host shut down']`.
+- **Every other C3-2b-4b-2 row** (33: NSF 8, HSF 24, NF 1) was re-applied on its key's two files with `-x`, run in
+  parallel workers. Each was caught; the failing assertions are in the hand-back.
+
+### The PR's review bot: the supervised watch stood still while an ordinary run was unproved
+
+- **The finding, confirmed.** `Node.await_kills` asks `others` (the sessions' `unproved`, where the supervised watch's
+  step runs) only once no dispatched run is waiting: `if not waiting and not (others …)`. A run never proved gone
+  therefore kept the supervised watch from running for the whole window. No proof read, no release handed off or
+  collected, nothing recorded, so `stop_all` retained even a supervised launch that had stopped cleanly.
+- **The fix.** `await_kills` takes `supervised`, given by `shut_down` only when the sessions have the supervision seam
+  (`SessionRunner.watches_supervised`). On a look that skips `others` because a run is waiting, it asks
+  `supervised`: the same `unproved`, its answer unused. Its lock budget is at most one POST_KILL_STEP, so the runs
+  keep their cadence, and the window keeps its one deadline (no new time).
+- **No change without supervision.** `watches_supervised` is a memory read with no lock. For a node without the seam
+  it is False, `supervised` is None, and `await_kills` runs main's loop: the runner lock's timed acquire in `unproved`
+  is still never asked while a run waits.
+- **Pins:** `test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_watch` (node.py's own
+  `shut_down` and the real `Node.await_kills`; a run unproved all window beside a supervised CLI that stops cleanly:
+  proved, released, record removed, turn failed with the shutdown's reason) and
+  `test_sd20_a_node_with_no_supervision_keeps_mains_post_kill_window`.
+- **Rows** (key NF; each re-applied serially, the key's two files, `-q -p no:cacheprovider -x`): "pr the supervised
+  watch advances while an ordinary run is unproved" and "pr a node with supervision hands its window the supervised
+  step". Both killed by sd19 ("proved and released": `handed_off`). Re-anchored: "C1R6 R13 shut_down watches", killed
+  by its C1 pins.
+- **The same shape, checked elsewhere** (where an ordinary session or run could keep the supervised step from running):
+  - **The grace wait:** `runs_alive() or sessions.alive()` short-circuits, but `retry_stops` runs on every step
+    (review finding 3). The proof watch belongs to the post-KILL window, not the grace (H1).
+  - **`sessions.kill()`:** the supervised KILLs follow the ordinary ones unconditionally.
+  - **`unproved` itself:** the supervised step runs first, before the timed lock, whatever the ordinary sessions
+    are; a missed lock carries the completed releases to the next look.
+  - **The join, and `stop_all`:** the supervised loop runs whatever the ordinary sessions' state. `stop_all`'s own
+    ordinary KILL watch makes no supervised step, by design (H1: the watch is the node's window). A release that
+    completes during it has already done its durable part on its worker (the record removed).
+  - **A second SIGTERM:** the latch only counts it; no step is skipped.
+  - **The direct shutdown, and the fallback when the runs' signal or KILL raised** (`node.stop_all()`, no window):
+    no watch runs for anyone, ordinary or supervised; the supervised launch is stopped by command and retained (sd6).
+    This is the same for every session, not a skip caused by an ordinary one.
+- **Found by the runs:** test_hosted_sessions's "whatever the sessions do, the runs are stopped and reported" uses a
+  stand-in sessions object without the new methods. `quietly(sessions.watches_supervised, False)` looked the method up
+  before `quietly` could guard it, and the AttributeError escaped `shut_down`. The grace loop's
+  `quietly(sessions.retry_stops)` (review finding 3) had the same shape. Both lookups are now inside `quietly`
+  (`lambda: sessions.…()`): a sessions object that lacks them, or raises, never keeps the runs from their shutdown.
+  "r1 F3 every grace step asks the owed supervised stops again" was re-anchored and re-applied serially: killed by
+  sd12.

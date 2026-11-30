@@ -98,14 +98,6 @@ from .session_host import STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, Sessi
 log = hostlog.get("agent_comms.node_sessions")     # (host-side logging: every line a deferred record, hostlog)
 
 
-def _refuse(session_ids: list, route: str) -> None:
-    """(Ownership C3-2b-3) Fail closed: a shutdown step a supervised session would need (a command, or the watch of
-    its proof: C3-2b-4's) is refused loudly, after the step was done for every other session."""
-    if session_ids:
-        raise SupervisedRouteUnfinished(f"sessions {', '.join(session_ids)}: {route} of a supervised process is not "
-                                        f"built yet (C3-2b-4)")
-
-
 def _finite(meta: dict) -> dict:
     """Optional metadata with every non-finite number left out, and every string made valid Unicode (`_clean`): it
     could not be serialised in a report otherwise."""
@@ -322,6 +314,10 @@ class SessionRunner:
         self.lock = threading.Lock()
         self.watched: list[HostEvent] = []            # what the watchdog's self-stop reported, for the loop to post
         self.watched_steer: list[HostEvent] = []      # ... of a steer attempt's session: posted before LOST detection
+        # (C3-2b-4b-2) the shutdown's supervised watch: what its last look saw (targets, parked launches), and releases
+        # completed but not yet applied
+        self._sup_watch: tuple[list, list] = ([], [])
+        self._sup_done: list = []
         # (Enabling PR, ruling S5(c)) True while a listing is being reconciled: the watchdog's own lane (`watched`) is
         # handed off only after it, as on main, whichever host call returned events meanwhile (`_emit`)
         self.reconciling = False
@@ -1094,6 +1090,10 @@ class SessionRunner:
                 # identity), and out with this pass's reports. Once stopping, the shutdown's own final handoff takes it.
                 self._emit([])
         host.give_up(give_up)
+        if self.stopping.is_set():
+            # (C3-2b-4b-2, H3/H4) once stopping, the shutdown's watch owns the sweep and the proof readers: a late
+            # attempt is given up and its writer closed above (`give_up`), on this thread, never on the shutdown's
+            return
         try:
             host.sweep()
         except Exception:
@@ -1119,6 +1119,8 @@ class SessionRunner:
         with hostlog.BOUNDARY, self.lock:
             targets = host.proof_targets()
         for target in targets:
+            if self.stopping.is_set():
+                break       # (C3-2b-4b-2: the shutdown's watch takes over the proof phase)
             results, released = [], []
             try:
                 results = host.prove([target])
@@ -1953,7 +1955,6 @@ class SessionRunner:
         """The first step of a shutdown: SIGTERM to every session process, now. No waiting and no reporting, so the
         node can go on to stop its ordinary runs at once (node.run); `shutdown()` does the rest."""
         self.stopping.set()     # (R4-01: every held steer record is marked first: no steer byte after this)
-        unfinished = []
         with hostlog.BOUNDARY, self.lock:
             # (C3-2b-3, B.3; review round 1, R1) the shutdown's decision, published under the runner lock BEFORE the
             # enumeration below: no pending supervised start attaches from here on (`_launch_phase`); one attached
@@ -1962,27 +1963,52 @@ class SessionRunner:
             self.host.withdraw_starts("shutdown")
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
-                    if not s.child.over:    # (C3-2b-3b: one whose CLI is over has nothing to stop)
-                        unfinished.append(s.session_id)     # (C3-2b-3: never `may_signal` or a number; refused below)
-                    continue
+                    continue        # (C3-2b-4b-2: by command, below; never `may_signal` or a number)
                 if s.child is not None and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
                     try:
                         s.child.terminate()
                     except Exception:
                         log.exception("could not signal session %s", s.session_id)
-        _refuse(unfinished, "its TERM at shutdown")
+            # (C3-2b-4b-2, H2, H5) after every ordinary SIGTERM (their order unchanged), in the same hold of the lock,
+            # admission closed: each running supervised CLI's stop by command (non-blocking: a busy registry or a full
+            # pipe is asked again by the grace wait, `alive`)
+            self.host.sup_shutdown_stops()
+            self._sup_watch = self.host.sup_shutdown_watch()    # (H2: the first look, admission closed)
 
     def _going(self, s) -> bool:
         if s.child is not None and self.host._supervised(s):
-            if s.child.over:
-                return False        # (C3-2b-3b: its CLI is over, by its applied facts: memory only, no probe)
-            _refuse([s.session_id], "the shutdown's look at it")   # (C3-2b-3: never a numeric probe)
+            return False        # (C3-2b-4b-2: never a numeric probe; its supervisor is looked at by `alive`, off-lock)
         return s.child is not None and (s.child.poll() is None or self.host.group_alive(s.child.pid))
 
     def alive(self) -> bool:
-        """After `signal()`: is any session process, or anything in its process group, still there?"""
+        """After `signal()`: is any session process, or anything in its process group, still there? (C3-2b-4b-2) A
+        supervised one counts while its SHIM runs (a CLI that exited with members alive included): the stops still
+        owed are asked again under the lock (never a wait), and each shim's status is then read OFF the lock (its own
+        handle's non-blocking `waitpid`)."""
         with hostlog.BOUNDARY, self.lock:
-            return any(self._going(s) for s in self.host.sessions.values())
+            ordinary = any(self._going(s) for s in self.host.sessions.values())
+            self.host.sup_shutdown_stops()
+            handles = [s.launch.handle for s in self.host.sessions.values()
+                       if s.launch is not None and self.host._supervised(s) and s.child.shim_status is None]
+        return ordinary or any(h.shim_poll() is None for h in handles)
+
+    def watches_supervised(self) -> bool:
+        """(C3-2b-4b-2, PR review) Whether this host can have supervised launches to watch at shutdown (its supervision
+        seam is set). Memory only, no lock. False (production today): the node's post-KILL window is main's."""
+        return self.host.supervision is not None
+
+    def retry_stops(self) -> None:
+        """(C3-2b-4b-2, review finding 3) The node's grace wait asks this on every step: each supervised stop still
+        owed (a TERM answered PENDING, a stop kept on a busy registry) asked again, through the capability. The runner
+        lock is only TRIED: held (a pass finishing), nothing is done and the next step asks again. Nothing is probed
+        and nothing is answered; the ordinary sessions are not touched."""
+        with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                self.host.sup_shutdown_stops()
+            finally:
+                self.lock.release()
 
     def kill(self) -> None:
         """After `signal()` and the grace period: SIGKILL for every session process group that is still there. No
@@ -1991,17 +2017,16 @@ class SessionRunner:
         bypass, by this precondition: from `stopping` (set by `signal()`) on, nothing starts a group. The loop's pass
         and the watchdog return on `stopping` before touching the host, and dispatched runs are admitted only by
         `Node.tick`, on the thread that is running this shutdown (node.py `run`, then `shut_down`)."""
-        unfinished = []
         with hostlog.BOUNDARY, self.lock:
             for s in self.host.sessions.values():
                 if s.child is not None and self.host._supervised(s):
-                    if not s.child.over:    # (C3-2b-3b: one whose CLI is over has nothing to stop)
-                        unfinished.append(s.session_id)     # (C3-2b-3: never a probe, `may_signal`, a veto or a number)
-                    continue
+                    continue        # (C3-2b-4b-2: by command, below; never a probe, `may_signal`, a veto or a number)
                 if self._going(s) and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
                     self.host.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)
                     s.child.kill()
-        _refuse(unfinished, "its KILL at shutdown")
+            # (C3-2b-4b-2, H6: after every ordinary KILL, their order unchanged) each supervised stop's KILL owed; the
+            # shim sends none before its own first TERM attempt + the full grace (S3)
+            self.host.sup_shutdown_stops(kill=True)
 
     def unproved(self, budget: float) -> bool:
         """(C1, review rounds 4 and 5, R9, A2, R13 and R14) For the node's one post-KILL watch (node.py `shut_down`):
@@ -2013,18 +2038,32 @@ class SessionRunner:
         look says "still unproved" and decides nothing else. Who can hold it then: a pass that took it before
         `stopping` was set and is finishing its local work (the host's tick, bounded by its drain deadline; a child's
         git worktree command, bounded by its own timeout); never a hub call, which the loop makes outside it. An
-        observation only: nothing is signalled or released here."""
+        observation only: nothing is signalled or released here.
+
+        (C3-2b-4b-2, H1 to H3) Supervised launches are watched in this same window, never beyond it: first, OFF the
+        lock, one bounded step on what the last look saw (`SessionHost.sup_shutdown_step`: non-blocking observations,
+        proof reads collected from their readers, releases handed to workers and the completed ones collected; no
+        marker read, journal sync, `state_lock`, GO or loop waited for); then, under the lock taken as above, that step
+        applied from cached evidence with non-blocking transitions only (review finding 1: the fence by the registry's
+        `try_` calls, the settlement once in memory; no final read, no save, no wait for the registry), the stops
+        still owed asked again (never a wait), and the next look taken (attached and parked launches). A supervised
+        launch is unproved until its release has COMPLETED (`stop_all` applies it after the join); completed releases
+        the lock could not be taken for are kept for the next call."""
+        targets, parked = self._sup_watch
+        results, done = self.host.sup_shutdown_step(targets, parked)
+        self._sup_done += done
         with hostlog.BOUNDARY:      # (R18.2: the native timed acquire and release, in main's shape, in a boundary)
             got = self.lock.acquire(timeout=budget) if budget > 0 else self.lock.acquire(blocking=False)
             if not got:
                 return True
             try:
-                unfinished = [s.session_id for s in self.host.sessions.values()
-                              if s.child is not None and self.host._supervised(s) and not s.child.over]
-                _refuse(unfinished, "the post-KILL watch of its proof")     # (C3-2b-3: never C1's numeric proof)
-                # (C3-2b-3b) one whose CLI is over is still unproved until its release is applied (memory only)
-                return any(s.child is not None and (self.host._supervised(s) or not self.host._proved_gone(s.child))
-                           for s in self.host.sessions.values())
+                done, self._sup_done = self._sup_done, []
+                self.host.sup_shutdown_apply(results, done)
+                self.host.sup_shutdown_stops()
+                self._sup_watch = self.host.sup_shutdown_watch()
+                return (any(s.child is not None and not self.host._supervised(s)
+                            and not self.host._proved_gone(s.child) for s in self.host.sessions.values())
+                        or self.host.sup_shutdown_unproved())
             finally:
                 self.lock.release()
 
