@@ -850,6 +850,10 @@ def main() -> int:
     FILES.update(delivery.FILES)
     ONLY.update(delivery.ONLY)
     ROWS.extend(delivery.ROWS)
+    import mutation_rows_c3_3 as c3_3       # (Ownership C3-3) restore after restart
+    FILES.update(c3_3.FILES)
+    ONLY.update(c3_3.ONLY)
+    ROWS.extend(c3_3.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

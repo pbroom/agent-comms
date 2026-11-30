@@ -180,6 +180,26 @@ def test_a_stalled_removal_never_holds_the_loop_nor_the_other_launches(env, tmp_
     assert time.monotonic() - t0 < WAIT * 2
 
 
+def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatch):
+    """The proof verifies but the record's removal FAILS (its directory's sync): the fence stays and the record with
+    it; the next poll asks again, and only that removal's success lifts the fence."""
+    launch = env.launch(["/bin/sh", "-c", "exit 0"])
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+    groups, watch = restart(env)
+    real, calls = watch.journal.remove, []
+
+    def remove(launch_id):
+        calls.append(launch_id)
+        if len(calls) == 1:
+            raise OSError("the journal directory's sync failed")
+        return real(launch_id)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    assert step_until(watch, lambda: len(calls) == 1 and launch.launch_id not in watch._jobs)
+    assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id] and watch.released == []
+    assert step_until(watch, lambda: launch.launch_id in watch.released) and len(calls) == 2
+    assert not fenced(groups, env.cwd) and env.ids() == []
+
+
 def test_a_stalled_proof_read_never_holds_the_loop_nor_the_other_launches(env, tmp_path, monkeypatch):
     """The first launch's proof read HANGS on its worker (a marker on a stalled disk). The loop's steps return at once,
     the other launch is released, and the stalled one stays held (WAITING, its fence kept) until its read returns."""

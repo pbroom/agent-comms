@@ -88,7 +88,7 @@ def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_noth
     env, node, sid, r, log_dir = held_node(tmp_path)
     node_release.ask(log_dir, "e" * 32, str(env.work))      # (another launch: one this node does not hold)
     bad = log_dir / node_release.REQUESTS / f"{r.launch_id}.json"
-    bad.write_text(json.dumps({"v": 1, "launch": r.launch_id, "checkout": str(env.work)}) + "\n")   # (no confirmation)
+    bad.write_text(json.dumps({"v": 1, "launch": r.launch_id, "checkout": str(env.work), "group_gone": False}) + "\n")
     assert step(env, node, lambda: os.listdir(log_dir / node_release.REQUESTS) == [])
     for _ in range(3):
         env.clock.advance(shimrestore.POLL_SECONDS)
@@ -98,6 +98,19 @@ def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_noth
     node_release.ask(log_dir, r.launch_id, str(tmp_path))     # (its id, another checkout)
     assert step(env, node, lambda: "another checkout" in node.restored.held()[0]["reason"])
     assert node.restored.released == [] and node.groups.blocked(str(env.work)), "the record's identity rechecked"
+
+
+def test_r5_a_launch_from_before_a_reboot_with_no_proof_is_held_for_a_person_at_once_not_watched(tmp_path):
+    """(R5) A reboot is not proof: a record of another boot whose supervisor left nothing is handed to a person at
+    once (REBOOTED), never watched to a deadline and never released by the reboot."""
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "laptop-logs"
+    other_boot = "00000000-0000-4000-8000-000000000000"
+    r = record_for(env.work, boot=other_boot, verifiers={"empty": "0" * 64, "never_started": "0" * 64})
+    journal_of(log_dir).commit(r)
+    env.node = node = make_node(env, log_dir=log_dir)
+    assert step(env, node, lambda: node.restored.held() and node.restored.held()[0]["final"])
+    assert node.restored.held()[0]["reason"] == shimrestore.REBOOTED and node.groups.blocked(str(env.work))
 
 
 def test_a_node_with_an_empty_journal_sends_the_hello_it_sent_before(tmp_path):
