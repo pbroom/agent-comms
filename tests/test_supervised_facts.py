@@ -508,17 +508,16 @@ def test_8_no_marker_read_waitpid_or_journal_sync_under_the_runner_lock_and_no_n
     assert la.lifecycle == shimlaunch.Launch.RELEASED
 
 
-# ---------------------------------------------------------------- D: still failing closed while its CLI runs
+# ---------------------------------------------------------------- D: (C3-2b-4b-1) its stop is built, by command
 
 
-def test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_settles_and_is_killed_on_time(
-        rsup, tmp_path):
-    """D, and N3 for real: a supervised session is BUSY; the node goes past its self-stop deadline. The pass's
-    self-stop (`stop_turns`, through `_served`) fails and stops the ordinary sibling's turn, refuses the supervised one
-    (its turn neither failed nor its process signalled) and keeps the refusal for the end of the pass, which raises it
-    once; the deadline watchdog then sends the sibling its due KILL on time, its own refusal for the supervised
-    session said after the sibling was served."""
-    from test_hosted_sessions import P2, start
+def test_d_a_busy_supervised_sessions_self_stop_is_made_by_command_as_an_ordinary_siblings(rsup, tmp_path):
+    """D, and N3 for real; rewritten by C3-2b-4b-1 (the stop of a running supervised CLI is built). A supervised
+    session and an ordinary sibling are BUSY; the node goes past its self-stop deadline. The pass's self-stop
+    (`stop_turns`, through `_served`) fails BOTH turns with the SAME reason and stops both processes: the sibling's
+    as on main, the supervised one's by COMMAND (fenced, its stdin cut off, TERM queued; never a number). Nothing is
+    refused. The deadline watchdog then sends the sibling its due KILL on time."""
+    from test_hosted_sessions import P2, msg, start
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
     hold = tmp_path / "hold"
     sib = start(senv, "sibling", project=P2)["session_id"]
@@ -530,29 +529,36 @@ def test_d_a_busy_supervised_sessions_stop_is_refused_while_an_ordinary_sibling_
     child.exits_on_terminate = False
     sa, ss = host.sessions[a], host.sessions[sib]
     assert sa.supervised and sa.in_flight is not None and ss.in_flight is not None
+    la = sa.launch
     real = runner._silent
     runner._silent = lambda now=None: True
     try:
-        with pytest.raises(SupervisedRouteUnfinished) as e:
-            runner.pass_once()
-        assert a in str(e.value)
+        runner.pass_once()                  # (no refusal)
         assert ss.in_flight is None and child.terminated == 1, "the sibling's turn failed and its process stopped"
-        assert sa.in_flight is not None and not sa.ended, "the supervised turn neither failed nor stopped"
+        assert sa.in_flight is None and sa.stopping_since is not None and sa.child.cut and sa.sup_cmd is None, \
+            "the supervised turn failed and its stop committed, TERM queued"
+        runner._silent = real
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, a, 1)["state"] == msg(senv, sib, 1)["state"]
+                                 == "failed")[1]), "both turns' failures reach the hub"
+        assert msg(senv, a, 1)["detail"] == msg(senv, sib, 1)["detail"], (msg(senv, a, 1), msg(senv, sib, 1))
+        runner._silent = lambda now=None: True
         stopped = ss.stopping_since
         assert wait_for(lambda: runner.clock() - stopped >= host.kill_grace, WAIT, 0.02)
         began = time.monotonic()
-        runner.enforce_deadlines()          # (its stop_turns refuses the supervised one, after the sibling: logged)
+        runner.enforce_deadlines()
         assert child.killed == 1 and time.monotonic() - began < 1.0
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "the supervised CLI stopped by its supervisor"
     finally:
         runner._silent = real
         hold.write_text("")
 
 
-def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_path):
-    """D, at the host's own pass: an idle supervised session's binding changes, so its next message would need its
-    process restarted (a stop of a running CLI: C3-2b-4's). That route refuses for it ALONE, inside its pass; the
-    ordinary sibling after it in the same pass still gets its turn written; the pass raises once, at its end, naming
-    the supervised session; nothing of the supervised one changed."""
+def test_d_a_supervised_binding_restart_inside_the_hosts_pass_is_made_by_command(sup, tmp_path):
+    """D, at the host's own pass; rewritten by C3-2b-4b-1. An idle supervised session's binding changes, so its next
+    message needs its process restarted: its stop is made by COMMAND inside its pass (committed: fenced, stdin cut
+    off, TERM queued), the message waits in its inbox, and the ordinary sibling after it in the same pass still gets
+    its turn written. Nothing is refused. Once the stopped launch is released on proof, the next process takes the
+    message."""
     from test_dispatch import FakeSpawner
     from test_session_host import FakeSessionChild
     config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
@@ -562,8 +568,10 @@ def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_
                        group_alive=lambda pid: False, signal_group=lambda pid, sig: None,
                        probe=lambda pid, start: "gone", start_of=lambda pid: None)
     runner = SessionRunner(None, config, sup.log_dir, host=host)
+    other = tmp_path / "sib-checkout"       # (its own checkout: the stop fences the supervised one's, as main's does)
+    other.mkdir()
     host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
-    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
     host.send(SID, "first", message_id="1")
     host.tick()
     runner._launch_phase()
@@ -571,15 +579,18 @@ def test_d_a_supervised_refusal_inside_the_hosts_pass_skips_no_sibling(sup, tmp_
     assert s.supervised
     host.tick()
     assert wait_for(lambda: (host.tick(), runner._launch_phase(), s.in_flight is None)[2]), "its first turn ended"
+    la = s.launch
     s.bind = "3" * 64                       # (a re-grant: its process now runs with a binding it no longer has)
     host.send(SID, "second", message_id="2")
     host.send(SIB, "hello", message_id="1")
-    with pytest.raises(SupervisedRouteUnfinished) as e:
-        host.tick()
-    assert SID in str(e.value) and SIB not in str(e.value)
+    host.tick()                             # (no refusal)
     [child] = spawner.children
     assert child.turns() == ["hello"], "the sibling after it was served in the same pass"
-    assert [m.id for m in s.inbox] == ["2"] and s.stopping_since is None and s.launch is not None
+    assert [m.id for m in s.inbox] == ["2"] and s.stopping_since is not None and s.child.cut and s.launch is la
+    assert host.groups.state(la.token) == node_groups.Groups.STOPPING
+    assert wait_for(lambda: (host.tick(), runner._launch_phase(), s.launch is not None and s.launch is not la)[2]), \
+        "released on proof, then a new process for the message"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
 
 
 # ---------------------------------------------------------------- 9: production cannot select it
@@ -1318,8 +1329,9 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
     fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
     ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
-    read before the exit is applied (there the host error's end would need a stop of a running CLI: refused once, as
-    D fails closed). On the supervised path that is, either way: exactly ONE failed turn with its stated reason;
+    read before the exit is applied (there the host error ENDS the session, as main's `_host_error` does for any
+    session: since C3-2b-4b-1 that end's stop is built, by command, where C3-2b-3b refused it). On the supervised path
+    that is, either way: exactly ONE failed turn with its stated reason (the exit's, or the host error's end's);
     nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
     is complete AND the proof is read; only then the release."""
     import errno
@@ -1359,10 +1371,13 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     if by == "final-reads":
         assert fault["at"] == (STOPPING, True, [], 0, False) and refusals == [], (fault, refusals)
     else:
-        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [1], (fault, refusals)
+        assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [], (fault, refusals)
     ends = w.reported("turn_ended")
     assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
-    assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    if by == "final-reads":
+        assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+    else:
+        assert ends[0]["detail"] == "session ended: host error: OSError" and w.s.ended, ends
     assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
 
@@ -2113,7 +2128,7 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
         reads.gate.set()
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release result applied: detached"
-        assert at_expiry == [(True, True, None, False, False, True)], \
+        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_RELEASED, None, False, False, True)], \
             "expired (ended) with NO entry installed, still attached until the release is applied"
         for _ in range(3):
             w.step()
@@ -2154,9 +2169,10 @@ def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_resp
         with w.runner.lock:
             w.runner._emit([])
         ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
-        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held
-        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
-        assert "held" in ended[0]["detail"], ended
+        # (Review round 2, R5) a reservation WAS promoted: the reason says the checkout is held. (C3-2b-4b-1, P1) And
+        # its turn had already ended (the release authorized, not applied): never "the turn is failed"
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_SETTLED[:300], ended
+        assert "held" in ended[0]["detail"] and "turn is failed" not in ended[0]["detail"], ended
         reads.gate.set()
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the late genuine proof released and applied"
         for _ in range(3):
@@ -2554,3 +2570,1257 @@ def test_rr2_r4_four_failed_starts_do_not_disable_reads_for_another_launch(world
     la = attached(w)
     assert w.until(lambda: w.s.launch is None), "another launch's proof still read, and it is released"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and len(failed) == 4
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, Part 0
+
+
+def _ended(w, sid=SID):
+    with w.runner.lock:
+        w.runner._emit([])
+    return [e for x, e in w.runner.pending if x == sid and e["kind"] == "ended"]
+
+
+def test_p2_a_journal_removal_that_raises_forever_is_bounded(sup, tmp_path, monkeypatch):
+    """P2: the CLI exits mid-turn (code 3: its turn failed once by its settlement); the shim's proof is genuine, so the
+    release is authorized and attempted, but the journal record's removal RAISES on every attempt. The proof deadline
+    runs until a release is APPLIED, so the watchdog bounds it: ONE end, with PROOF_EXPIRED_UNREMOVED (the exit was
+    proved, its record could not be removed), the turn's failure still the one from its settlement (not failed again),
+    the checkout HELD, the record kept, and the sibling's due KILL in under a second in that same watchdog pass."""
+    w = _proof_pending_world(sup, tmp_path, text="crash")
+    attempts = []
+
+    def remove(launch_id):
+        attempts.append(launch_id)
+        raise OSError(28, "injected: the record cannot be removed")
+    monkeypatch.setattr(sup.journal, "remove", remove)
+    try:
+        assert wait_for(lambda: (w.step(), len(attempts) >= 2 and w.a.child.proof == "empty")[1]), \
+            "proved, authorized, its removal failing again and again"
+        ends = _turn_ends(w)
+        assert len(ends) == 1 and not ends[0]["ok"] and "code 3" in ends[0]["detail"], ends
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        assert not w.a.ended, "not ended before the deadline"
+        _kill_due_sibling_and_watch(w)
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_UNREMOVED[:300], ended
+        for _ in range(3):
+            w.step()
+        assert len(_ended(w)) == 1 and len(_turn_ends(w)) == 1, "one end; the turn failed once"
+        assert w.host.groups.state(w.la.token) == HELD and w.la.launch_id in sup.ids(), "HELD, the record kept"
+        assert w.la.lifecycle != shimlaunch.Launch.RELEASED and w.a.attempt is None
+    finally:
+        w.hold.write_text("")
+
+
+def test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later(sup, tmp_path, monkeypatch):
+    """P2, apart from repeated errors: the release's journal removal HANGS on the loop thread (its sync), once the
+    proof is taken. The watchdog, not the blocked loop, bounds it at the deadline: ended with PROOF_EXPIRED_UNREMOVED
+    (the handle holds its release pair, not yet applied), HELD, the sibling's due KILL in under a second. When the sync
+    returns, the release completes and is applied: the launch detached, the session still ENDED (one end), nothing
+    respawned."""
+    w = _proof_pending_world(sup, tmp_path, text="crash")
+    gate, inside, real = threading.Event(), threading.Event(), sup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 3)
+        return real(launch_id)
+    monkeypatch.setattr(sup.journal, "remove", remove)
+    errors = []
+    t = None
+    try:
+        assert wait_for(lambda: (w.step(), w.a.sup_settled and w.a.child.shim_status is not None)[1])
+        def loop():
+            deadline = time.monotonic() + WAIT
+            while not inside.is_set() and time.monotonic() < deadline:
+                w.runner._launch_phase()            # (blocks in the release's removal once the proof is taken)
+                time.sleep(0.02)
+        t = threading.Thread(target=lambda: _run(loop, errors), daemon=True)
+        t.start()
+        assert inside.wait(WAIT), "the release's removal hangs, on the loop thread"
+        assert w.la.handle.proved and w.a.child.proof is None, "the proof taken, not yet applied"
+        first = w.a.sup_over_since
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        assert t.is_alive(), "the loop still blocked in the sync when the deadline was enforced"
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_UNREMOVED[:300], ended
+        assert w.host.groups.state(w.la.token) == HELD
+        gate.set()
+        t.join(WAIT)
+        assert errors == [], errors
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release completed and was applied"
+        assert w.la.lifecycle == shimlaunch.Launch.RELEASED and w.la.launch_id not in sup.ids()
+        assert w.a.ended and w.a.attempt is None and len(_ended(w)) == 1, "still ended, once; nothing respawned"
+    finally:
+        gate.set()
+        if t is not None:
+            t.join(WAIT)
+        w.hold.write_text("")
+
+
+def test_p3a_an_expirys_ending_step_that_raises_strands_no_session_and_skips_no_other(sup, tmp_path, monkeypatch):
+    """P3(a): two supervised sessions (A, B, each its own checkout), each with a turn held open, both shims killed
+    and both proof reads hung; both deadlines pass. A's ending step RAISES once. In the same watchdog pass B is still
+    expired and ended (A's raise skips no other); A is left expired, its turn failed once, not ended; the NEXT watchdog
+    pass ends A with its expiry reason, once."""
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    reads = BlockedReads(monkeypatch)
+    other = tmp_path / "b-checkout"
+    other.mkdir()
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    sup.supervision.select = lambda s: s.session_id in (SID, SIB)
+    host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1,
+                       spawner=FakeSpawner(child=FakeSessionChild))
+    runner = SessionRunner(None, config, sup.log_dir, host=host)
+    host.proof_deadline = 1.5
+    hold_a, hold_b = tmp_path / "hold-a", tmp_path / "hold-b"
+    host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+    host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    host.send(SID, f"hold {hold_a}", message_id="1")
+    host.send(SIB, f"hold {hold_b}", message_id="1")
+    a, b = host.sessions[SID], host.sessions[SIB]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def emitted(sid, kind):
+        with runner.lock:
+            runner._emit([])
+        return [e for x, e in runner.pending if x == sid and e["kind"] == kind]
+    real_end, raised = host._end_held, []
+
+    def end_held(s, detail, now, out=None):
+        if s is a and not raised:
+            raised.append(1)
+            raise RuntimeError("injected: the ending step raised")
+        return real_end(s, detail, now, out)
+    host._end_held = end_held
+    try:
+        assert wait_for(lambda: (step(), a.in_flight is not None and b.in_flight is not None
+                                 and a.begun and b.begun)[1])
+        la_a, la_b = a.launch, b.launch
+        la_a.handle._kill_shim()
+        la_b.handle._kill_shim()
+        assert wait_for(lambda: la_a.handle._observe() is not None and la_b.handle._observe() is not None)
+        assert wait_for(lambda: (step(), a.sup_over_since is not None and b.sup_over_since is not None)[1])
+        last = max(a.sup_over_since, b.sup_over_since)
+        assert wait_for(lambda: runner.clock() - last >= host.proof_deadline, WAIT, 0.02)
+        runner.enforce_deadlines()
+        assert raised and not a.ended and a.sup_expired == SessionHost.PROOF_EXPIRED, "A stranded once"
+        assert b.ended and len(emitted(SIB, "ended")) == 1, "B expired and ended in the same pass"
+        assert len(emitted(SID, "turn_ended")) == 1 and emitted(SID, "ended") == []
+        runner.enforce_deadlines()
+        ended = emitted(SID, "ended")
+        assert a.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        runner.enforce_deadlines()
+        assert len(emitted(SID, "ended")) == 1 and len(emitted(SID, "turn_ended")) == 1, "once each"
+        assert host.groups.state(la_a.token) == HELD and host.groups.state(la_b.token) == HELD
+    finally:
+        reads.gate.set()
+        hold_a.write_text("")
+        hold_b.write_text("")
+
+
+def test_p3a_a_lost_session_whose_end_raised_is_ended_by_the_next_watchdog_pass(world):
+    """P3(a), the other strand: a LOST launch (its shim killed: no marker) is applied and settled, but the step that
+    ends the session (L3) RAISES once. The session is then held for good (no proof target) and not ended; the next
+    watchdog pass, long before any proof deadline, ends it with LOST_ENDED, once."""
+    w = world
+    real_end, raised = w.host._end_held, []
+
+    def end_held(s, detail, now, out=None):
+        if not raised:
+            raised.append(detail)
+            raise RuntimeError("injected: the ending step raised")
+        return real_end(s, detail, now, out)
+    w.host._end_held = end_held
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    la.handle._kill_shim()
+    assert w.until(lambda: w.host.held_for_good(w.s)), "LOST applied and settled"
+    assert raised == [SessionHost.LOST_ENDED] and not w.s.ended, "its end raised: stranded"
+    assert w.runner.clock() - w.s.sup_over_since < w.host.proof_deadline, "far from its deadline"
+    w.runner.enforce_deadlines()
+    with w.runner.lock:
+        w.runner._emit([])
+    ended = w.reported("ended")
+    assert w.s.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+    w.runner.enforce_deadlines()
+    assert len(w.reported("ended")) == 1 and w.host.groups.state(la.token) == HELD
+
+
+def test_p3b_the_expiry_never_waits_for_a_registry_held_across_an_ordinary_spawn(sup, tmp_path, monkeypatch):
+    """P3(b): the deadline passes while an ORDINARY start holds the registry across its spawn (`Groups.start` runs the
+    spawn under the registry lock; the spawn is made to block). The watchdog pass returns in under a second, with the
+    sibling's due KILL sent: the expiry's promotion (`try_hold`) found the registry BUSY and changed nothing (not
+    ended, nothing HELD). Once the spawn returns, the next watchdog pass expires the session: HELD, ended once."""
+    reads = BlockedReads(monkeypatch)
+    w = _proof_pending_world(sup, tmp_path)
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    t = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn), daemon=True)
+    try:
+        w.la.handle._kill_shim()
+        assert wait_for(lambda: w.la.handle._observe() is not None)
+        assert wait_for(lambda: (w.step(), w.a.sup_over_since is not None and reads.inside.is_set())[1])
+        first = w.a.sup_over_since
+        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        assert not w.a.ended and w.a.sup_expired is None
+        holds, real_try = [], w.host.groups.try_hold
+        w.host.groups.try_hold = lambda token: (lambda r: (holds.append(r), r)[1])(real_try(token))
+        # (the sibling's stop is made BEFORE the spawn: main's `_stop` marks its group STOPPING through the registry)
+        w.child.exits_on_terminate = False
+        with w.runner.lock:
+            w.host._stop(w.host.sessions[w.other], w.runner.clock())
+        stopped = w.host.sessions[w.other].stopping_since
+        t.start()
+        assert spawning.wait(WAIT), "an ordinary spawn holds the registry"
+        assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        w.runner.enforce_deadlines()
+        assert w.child.killed == 1 and time.monotonic() - began < 1.0, "the sibling's KILL, on time"
+        assert holds == [node_groups.Groups.BUSY], holds
+        assert not w.a.ended and w.a.sup_expired is None, "BUSY: nothing changed"
+        gate.set()                          # (the spawn returns; `state` itself takes the registry, so only after it)
+        t.join(WAIT)
+        assert not t.is_alive()
+        assert w.host.groups.state(w.la.token) == STOPPING, "nothing promoted while the registry was held"
+        w.runner.enforce_deadlines()
+        ended = _ended(w)
+        assert w.a.ended and len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED[:300], ended
+        assert w.host.groups.state(w.la.token) == HELD
+    finally:
+        gate.set()
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_p3d_a_proof_read_that_always_fails_backs_off(world, monkeypatch):
+    """P3(d): the proof read RAISES every time. Readers are not started on every pass: after a failed read the next
+    waits REFUSED_BACKOFF_SECONDS (1 s, then 2 s), so over about 2.5 s of continuous passes (at least ten) at most
+    three reads start, and at least two (it is retried)."""
+    w = world
+    starts = []
+
+    def read_proof(snapshot):
+        starts.append(time.monotonic())
+        raise RuntimeError("injected: the proof read fails")
+    monkeypatch.setattr(shimchild, "read_proof", read_proof)
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: bool(starts)), "the first read"
+    passes, until = 0, time.monotonic() + 2.5
+    while time.monotonic() < until:
+        w.step()
+        passes += 1
+        time.sleep(0.02)
+    assert passes >= 10 and 2 <= len(starts) <= 3, (passes, len(starts))     # (a read per pass would be >= 10)
+    assert all(b - a >= session_host.REFUSED_BACKOFF_SECONDS[0] - 0.1 for a, b in zip(starts, starts[1:])), starts
+    assert w.s.launch is la, "nothing released without a proof"
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, Part 1: stops by command
+
+
+def test_s1_the_command_capability_never_waits_contention_is_pending(world):
+    """S1: the narrow capability (`ShimChild.commands`: TERM and KILL only) never waits for the command lock. While
+    another thread holds it (as GO's write or the endpoint's close does), a command answers PENDING at once and
+    writes nothing. Free, TERM is QUEUED (the CLI then stops through its supervisor). Once the shim is gone, a
+    command answers CLOSED (the write's EPIPE, or the endpoint closed); nothing raises."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    cmds = la.handle.commands
+    assert not hasattr(cmds, "pid") and not hasattr(cmds, "handle") and set(type(cmds).__slots__) == {"_send"}
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with la.handle._wlock:
+            held.set()
+            release.wait(WAIT)
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    try:
+        assert held.wait(WAIT)
+        began = time.monotonic()
+        assert cmds.term() == shimchild.PENDING and cmds.kill() == shimchild.PENDING
+        assert time.monotonic() - began < 0.1, "never waited for the lock"
+    finally:
+        release.set()
+        t.join(WAIT)
+    assert la.handle.shim_poll() is None, "nothing was written: the CLI runs on"
+    assert cmds.term() == shimchild.QUEUED
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
+    assert cmds.term() == shimchild.CLOSED and cmds.kill() == shimchild.CLOSED
+    la.handle.close_commands()
+    assert cmds.term() == shimchild.CLOSED
+
+
+def test_s1_a_full_command_pipe_is_pending_and_never_waits(world):
+    """S1: the shim is paused (SIGSTOP and SIGCONT to the node's own unreaped child, through its handle's test-only
+    `_kill_shim`), so it reads no command; commands are written until the pipe is FULL. The next answers PENDING at
+    once (no write waits), and so does every one after it until the shim reads again."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    cmds = la.handle.commands
+    la.handle._kill_shim(signal.SIGSTOP)
+    try:
+        answers = []
+        for _ in range(100000):
+            began = time.monotonic()
+            answers.append(cmds.term())
+            assert time.monotonic() - began < 0.1, "a write waited"
+            if answers[-1] != shimchild.QUEUED:
+                break
+        assert answers[-1] == shimchild.PENDING and len(answers) > 100, (answers[-1], len(answers))
+        assert cmds.kill() == shimchild.PENDING
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "it read the TERMs once running again"
+
+
+def test_s3_a_kill_queued_before_the_shim_reads_term_still_gets_the_full_grace(world, tmp_path):
+    """S3: two clocks. The CLI ignores SIGTERM (it notes each one's wall-clock time). The shim is paused (SIGSTOP
+    through its handle), the live turn is cancelled: the stop commits and TERM is QUEUED, which proves only that it
+    was enqueued. The node's grace runs out on ITS clock and `kill_due` queues KILL (the node's part ends: `killed`).
+    Only then is the shim let run (SIGCONT): it reads TERM and KILL together, attempts TERM first, and sends KILL no
+    earlier than its OWN first TERM attempt + the full grace: measured from the CLI's noted TERM to the shim's
+    observed exit. The cancelled turn is settled once, with the cancel's reason."""
+    w = world
+    hold, noted = tmp_path / "hold", tmp_path / "term-times"
+    w.send(f"hold {hold} ignore-term {noted}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun, tick=True), "its turn began"
+        la.handle._kill_shim(signal.SIGSTOP)
+        try:
+            with w.runner.lock:
+                w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+            assert w.s.stopping_since is not None and w.s.sup_cmd is None, "the stop committed; TERM queued"
+            assert wait_for(lambda: w.runner.clock() - w.s.stopping_since >= w.host.kill_grace, WAIT, 0.02)
+            with w.runner.lock:
+                assert [sid for sid, _ in w.host.kill_due()] == [SID]
+            assert w.s.killed and w.s.sup_cmd is None, "KILL queued before the shim read TERM"
+            resumed = time.time()
+        finally:
+            la.handle._kill_shim(signal.SIGCONT)
+        assert wait_for(lambda: la.handle._observe() is not None, WAIT, 0.005)
+        exited = time.time()
+        terms = [float(x) for x in noted.read_text().split()]
+        assert terms and terms[0] >= resumed - 0.05, ("the shim's TERM came after it ran again", terms, resumed)
+        assert exited - terms[0] >= w.host.kill_grace - 0.05, ("KILL before the full grace", exited - terms[0])
+        assert w.until(lambda: w.s.launch is None), "released on its proof"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+    finally:
+        hold.write_text("")
+
+
+def test_s2_once_the_stop_commits_no_stdin_byte_reaches_the_cli(world):
+    """S2: a turn is being written in pieces (4 MiB: part written, the rest staged). The session is closed: the stop
+    commits (fenced, intent clock, the view's stdin cut off). From then on, across further passes, ZERO bytes reach
+    the CLI's stdin through the view (the staged rest is never completed), until the launch is released."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    view = w.s.child
+    written = []
+
+    class Counting:                         # (every byte the view writes to the CLI's stdin, counted)
+        def __init__(self, io):
+            self.io = io
+
+        def write(self, data):
+            n = self.io.write(data)
+            written.append(n)
+            return n
+
+        def __getattr__(self, name):
+            return getattr(self.io, name)
+    view._io = Counting(view._io)
+    w.send("two " + "x" * (4 << 20))
+    assert w.until(lambda: w.s.writing is not None and sum(written) > 0 and len(w.s.outbuf) > 0), "part written"
+    with w.runner.lock:
+        w.runner._emit(w.host.close(SID))
+    assert w.s.stopping_since is not None and view.cut and w.host.groups.state(la.token) == STOPPING
+    del written[:]
+    assert view.write(b"anything\n") == 0, "the view writes nothing once cut"
+    assert w.until(lambda: w.s.launch is None), "released on its proof"
+    assert sum(written) == 0, f"bytes reached the CLI's stdin after the stop committed: {sum(written)}"
+
+
+def test_s1_a_full_command_pipe_is_pending_retried_and_a_siblings_deadline_fires_on_time(sup, tmp_path):
+    """S1: the supervised shim is paused and its command pipe filled (PENDING). The live turn's stop is asked (a
+    cancel): it COMMITS (fenced, stdin cut off) but TERM is PENDING, so nothing about its delivery advances. The
+    deadline watchdog's pass asks again (PENDING again, never waiting), and sends an ordinary sibling its due KILL
+    in under a second meanwhile. The shim let run, a later retry QUEUES the command."""
+    w = _proof_pending_world(sup, tmp_path)
+    la = w.la
+    cmds = la.handle.commands
+    la.handle._kill_shim(signal.SIGSTOP)
+    try:
+        while cmds.term() == shimchild.QUEUED:      # (the pipe filled with TERMs the shim will read later)
+            pass
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.a.stopping_since is not None and w.a.child.cut and w.a.sup_cmd == "TERM", "committed; TERM pending"
+        _kill_due_sibling_and_watch(w)       # (asserts the sibling's KILL in under a second; the TERM asked again)
+        assert w.a.sup_cmd in ("TERM", "KILL") and not w.a.killed, "still pending: nothing advanced"
+    finally:
+        la.handle._kill_shim(signal.SIGCONT)
+    try:
+        assert wait_for(lambda: (w.runner.enforce_deadlines(), w.a.sup_cmd is None)[1]), "a retry queued it"
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
+    finally:
+        w.hold.write_text("")
+
+
+def test_s1_closed_under_the_lock_raises_nothing_and_the_running_shim_ends_bounded_and_held(sup, tmp_path):
+    """S1 and Sol's #3: the command channel answers CLOSED while the shim still RUNS (the capability stubbed to answer
+    CLOSED; the real shim is untouched). The stop commits and the CLOSED answer raises nothing under the lock: no
+    command is owed any more, and the proof deadline runs from that moment, so the outcome is bounded and visible:
+    at the deadline the session is ended with its checkout HELD (the cancelled turn failed once, not again)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        w.a.sup_commands = shimchild.ShimCommands(lambda word: shimchild.CLOSED)
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.a.stopping_since is not None and w.a.sup_cmd is None and w.a.sup_over_since is not None
+        assert w.la.handle.shim_poll() is None, "the shim still runs"
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        _kill_due_sibling_and_watch(w)
+        ended = _ended(w)
+        assert w.a.ended and len(ended) == 1, ended
+        assert w.host.groups.state(w.la.token) == HELD and len(_turn_ends(w)) == 1, "HELD; the turn failed once"
+        assert _turn_ends(w)[0]["detail"] == "cancelled by the test"
+    finally:
+        w.hold.write_text("")
+        w.la.handle.close_commands()        # (the test's cleanup: the shim stops its CLI on EOF)
+
+
+class Pair:
+    """(C3-2b-4b-1) One host, two sessions running the SAME stand-in CLI: SID supervised (a real shim), SIB ordinary
+    (the default spawner: the test's own child, in its own checkout). A route is made on both, so its outcome and
+    reason can be compared: any difference is the host's, never the CLI's."""
+
+    def __init__(self, sup, tmp: Path):
+        other = tmp / "ordinary-checkout"
+        other.mkdir()
+        sup.supervision.select = lambda s: s.session_id == SID
+        self.config = host_config(tmp, install_stand_in(tmp / "bin"))
+        self.host = SessionHost(self.config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+        self.runner = SessionRunner(None, self.config, sup.log_dir, host=self.host)
+        self.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        self.host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+        self.n = {SID: 0, SIB: 0}
+
+    def send(self, text: str) -> str:
+        for sid in (SID, SIB):
+            self.n[sid] += 1
+            self.host.send(sid, text, message_id=str(self.n[sid]))
+        return str(self.n[SID])
+
+    def step(self):
+        with self.runner.lock:
+            self.runner._emit(self.host.tick())
+        self.runner._launch_phase()
+
+    def until(self, cond, timeout=WAIT) -> bool:
+        return wait_for(lambda: (self.step(), cond())[1], timeout)
+
+    def both(self, route) -> None:
+        with self.runner.lock:
+            for sid in (SID, SIB):
+                self.runner._emit(route(sid) or [])
+
+    def outcome(self, sid: str) -> tuple:
+        """What the hub would see of the session: its turn ends (message, ok, detail) and its end (detail)."""
+        ends = [(e["message"], e["ok"], e["detail"]) for x, e in self.runner.pending
+                if x == sid and e["kind"] == "turn_ended"]
+        ended = [e["detail"] for x, e in self.runner.pending if x == sid and e["kind"] == "ended"]
+        return ends, ended
+
+    def gone(self, sid: str) -> bool:
+        s = self.host.sessions.get(sid)
+        return s is None or s.child is None
+
+
+ROUTES = ["close", "cancel", "turn-timeout", "park", "withdrawn-turn", "host-error", "broken-pipe"]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_each_built_route_gives_a_supervised_session_the_ordinary_outcome_and_reason(sup, tmp_path, monkeypatch,
+                                                                                    route):
+    """S5, per route: the same route made on a supervised and an ordinary session, both running the same stand-in CLI.
+    Each turn's outcome and reason, and the session's end, are the SAME; the supervised process is stopped by command
+    and released on its proof (its turn settled exactly once), the ordinary one as on main."""
+    p = Pair(sup, tmp_path)
+    hold = tmp_path / "hold"
+    try:
+        if route == "park":
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both turns ended"
+            la = p.host.sessions[SID].launch
+            p.both(lambda sid: (p.host.park(sid), None)[1])
+        elif route == "broken-pipe":
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both turns ended"
+            la = p.host.sessions[SID].launch
+
+            def broken(data):
+                raise BrokenPipeError(32, "injected: the process no longer reads")
+            for sid in (SID, SIB):
+                p.host.sessions[sid].child.write = broken
+            p.send("two")
+        elif route == "withdrawn-turn":
+            p.send("one")
+            assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB)))
+            la = p.host.sessions[SID].launch
+            p.send("two " + "x" * (4 << 20))
+            assert p.until(lambda: all(p.host.sessions[s].writing is not None and len(p.host.sessions[s].outbuf) > 0
+                                       for s in (SID, SIB))), "both part written"
+            p.host.turn_gate = lambda s: False
+        else:
+            p.send(f"hold {hold}")
+            assert p.until(lambda: all(p.host.sessions[s].begun for s in (SID, SIB))), "both turns began"
+            la = p.host.sessions[SID].launch
+            if route == "close":
+                p.both(lambda sid: p.host.close(sid))
+            elif route == "cancel":
+                p.both(lambda sid: p.host.cancel(sid, "1", "cancelled by the test"))
+            elif route == "turn-timeout":
+                p.host.timeout_minutes = 0.0005
+            elif route == "host-error":
+                real, hit = p.host._decide, set()
+
+                def decide(s, now, out):
+                    if s.session_id not in hit:
+                        hit.add(s.session_id)
+                        raise RuntimeError("injected: a host error in its pass")
+                    return real(s, now, out)
+                p.host._decide = decide
+        assert p.until(lambda: p.gone(SID) and p.gone(SIB)), "both processes stopped and let go"
+        for _ in range(3):
+            p.step()
+        assert la.lifecycle == shimlaunch.Launch.RELEASED, "the supervised launch released on its proof"
+        sup_out, ord_out = p.outcome(SID), p.outcome(SIB)
+        assert sup_out == ord_out, (route, sup_out, ord_out)
+        assert sup_out[0], "a turn was settled (nothing compared otherwise)"
+        assert len({m for m, _, _ in sup_out[0]}) == len(sup_out[0]), "each turn settled once"
+    finally:
+        hold.write_text("")
+        p.host.turn_gate = None
+
+
+def test_s1_command_lock_contention_during_a_close_is_pending_then_delivered(world):
+    """S1 (Sol's #5): the command lock is held (as GO's write or the endpoint's close holds it) when the session is
+    closed. The stop COMMITS (fenced, intent clock, stdin cut off) and its TERM answers PENDING at once: nothing
+    waits, nothing about delivery advances. Once the lock is let go, the next pass delivers it (QUEUED), the CLI
+    stops through its supervisor, and the launch is released on its proof; the session ends once."""
+    w = world
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with la.handle._wlock:
+            held.set()
+            release.wait(WAIT)
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    try:
+        assert held.wait(WAIT)
+        began = time.monotonic()
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert time.monotonic() - began < 1.0, "the close never waited for the command lock"
+        assert w.s.ended and w.s.stopping_since is not None and w.s.child.cut and w.s.sup_cmd == "TERM"
+        assert w.host.groups.state(la.token) == STOPPING
+    finally:
+        release.set()
+        t.join(WAIT)
+    assert w.until(lambda: w.s.sup_cmd is None), "delivered by a later pass"
+    assert w.until(lambda: w.s.launch is None), "stopped and released on its proof"
+    assert len(w.reported("ended")) == 1
+
+
+def test_s2_the_watchdogs_self_stop_never_waits_for_a_registry_held_by_a_spawn_while_the_loop_is_blocked(
+        world, tmp_path):
+    """S1/S2 and Sol's #2: the loop thread is BLOCKED (in its proof phase, holding no lock) and the node goes past its
+    self-stop deadline while an ORDINARY start holds the registry across its spawn. The deadline watchdog's pass
+    returns within the lock slack: the supervised stop TRIED the registry, found it BUSY and committed NOTHING (the
+    turn not failed, no intent clock, no command) but cut its stdin off at once. Once the spawn returns, the
+    watchdog's next pass commits it: the turn failed with the self-stop's reason, TERM queued; the CLI stops
+    through its supervisor, all while the loop is still blocked."""
+    from agent_comms.node_sessions import LOCK_SLACK_SECONDS
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "its turn runs"
+    spawning, spawn_gate, loop_in, loop_gate = (threading.Event() for _ in range(4))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert spawn_gate.wait(WAIT * 3)
+    real_prove = w.host.prove
+
+    def prove(targets):
+        loop_in.set()
+        assert loop_gate.wait(WAIT * 3)
+        return real_prove(targets)
+    w.host.prove = prove
+    loop = threading.Thread(target=w.runner._launch_phase, daemon=True)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    real_silent = w.runner._silent
+    try:
+        loop.start()
+        assert loop_in.wait(WAIT), "the loop thread is blocked, off the runner lock"
+        spawner.start()
+        assert spawning.wait(WAIT), "an ordinary spawn holds the registry"
+        w.runner._silent = lambda now=None: True
+        began = time.monotonic()
+        w.runner.enforce_deadlines()
+        assert time.monotonic() - began < LOCK_SLACK_SECONDS, "the watchdog never waited for the registry"
+        assert w.s.in_flight is not None and w.s.stopping_since is None and w.s.sup_cmd is None, "nothing committed"
+        assert w.s.child.cut, "but its stdin is cut off at once"
+        spawn_gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.s.in_flight is None and w.s.stopping_since is not None and w.s.sup_cmd is None, "committed"
+        failed = [e for e in w.runner.watched if e.session_id == SID and e.kind == "turn_ended"]
+        assert len(failed) == 1 and failed[0].detail == w.runner._self_stop_detail()[:300], failed
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "stopped through its supervisor"
+        assert loop.is_alive(), "all while the loop was blocked"
+    finally:
+        w.runner._silent = real_silent
+        spawn_gate.set()
+        loop_gate.set()
+        loop.join(WAIT)
+        hold.write_text("")
+
+
+def test_s5_a_stop_racing_the_clis_own_exit_settles_the_turn_once(world):
+    """S5: the CLI exits mid-turn by itself (code 3) and, before the proof phase has applied that exit, the live turn
+    is cancelled: the stop commits and TERM goes to a shim on its way out (QUEUED or CLOSED: either proves nothing).
+    The exit is then applied: the committed stop is the stop mark, so the turn is settled ONCE, with the cancel's
+    reason (never also as an exit), as main's reap does for a stopped process; the launch is released on proof."""
+    w = world
+    w.send("crash")
+    la = attached(w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its CLI and shim are gone"
+    assert w.s.sup_seen is None, "its exit not applied yet"
+    with w.runner.lock:
+        w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+    assert w.s.stopping_since is not None
+    assert w.until(lambda: w.s.launch is None), "applied, settled and released"
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+
+
+def test_s5_a_stop_during_proof_pending_settles_nothing_twice_and_sends_nothing(world, monkeypatch):
+    """S5: the CLI exits mid-turn (its exit applied and its turn settled: "exited (code 3)"), and its proof read
+    hangs: proof-pending. The session is closed then: the CLI is over, so its stop sends NO command and commits no
+    clock; the session ends; its turn is not settled again. When the proof comes, the launch is released."""
+    reads = BlockedReads(monkeypatch)
+    w = world
+    w.send("crash")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.sup_settled and reads.inside.is_set()), "settled; its proof read hangs"
+        sent = []
+        w.s.sup_commands = shimchild.ShimCommands(lambda word: (sent.append(word), shimchild.QUEUED)[1])
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert w.s.ended and w.s.stopping_since is None and sent == [], "nothing to stop: no command, no clock"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and "code 3" in ends[0]["detail"], ends
+        reads.gate.set()
+        assert w.until(lambda: w.s.launch is None), "released on its proof"
+        assert len(w.reported("turn_ended", 1)) == 1 and sent == []
+    finally:
+        reads.gate.set()
+
+
+def test_s5_a_native_end_competing_with_a_pending_stop_publishes_one_outcome_as_an_ordinary_session(sup, tmp_path):
+    """S5 (Sol's #5): both CLIs ignore TERM. The live turn of each is cancelled; the supervised stop's TERM is held
+    PENDING (its command lock taken). Each CLI then completes its turn natively, its result in the pipe while its stop
+    is pending: a stopping process's late turn events are dropped (main's `_take_lines`), for both. Exactly ONE
+    outcome is published for each turn, the cancel's, the same for both; both are KILLed after the grace (the
+    supervised one by command) and let go."""
+    p = Pair(sup, tmp_path)
+    hold, noted = tmp_path / "hold", tmp_path / "noted"
+    held, release = threading.Event(), threading.Event()
+    t = None
+    try:
+        p.send(f"hold {hold} ignore-term {noted}")
+        assert p.until(lambda: all(p.host.sessions[s].begun for s in (SID, SIB))), "both turns began"
+        la = p.host.sessions[SID].launch
+
+        def lock():
+            with la.handle._wlock:
+                held.set()
+                release.wait(WAIT)
+        t = threading.Thread(target=lock, daemon=True)
+        t.start()
+        assert held.wait(WAIT)
+        p.both(lambda sid: p.host.cancel(sid, "1", "cancelled by the test"))
+        assert p.host.sessions[SID].sup_cmd == "TERM", "the supervised TERM pending"
+        hold.write_text("")                 # (both complete their turns natively, after their cancel)
+        for _ in range(10):
+            p.step()
+            time.sleep(0.05)
+        release.set()
+        t.join(WAIT)
+        assert p.until(lambda: p.gone(SID) and p.gone(SIB)), "both KILLed after the grace and let go"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED
+        sup_out, ord_out = p.outcome(SID), p.outcome(SIB)
+        assert sup_out == ord_out == ([(1, False, "cancelled by the test")], []), (sup_out, ord_out)
+    finally:
+        release.set()
+        hold.write_text("")
+        if t is not None:
+            t.join(WAIT)
+
+
+def test_s5_a_handshake_limit_stop_fails_only_its_starting_message(sup, tmp_path):
+    """S5, the double settlement Sol blocks on: a supervised Codex session held in its handshake (never ready), m1 its
+    starting message and m2 queued. The handshake limit fails m1 ONCE (main's `_fail_start`) and stops the CLI by
+    command. When its exit is applied, the committed stop is the stop mark: m2 is NOT failed as a handshake's ("exited
+    before it was ready"), as main's reap takes no `_went_by_itself` for a stopped process. m2 stays queued; once the
+    handshake is let through, the next process runs it."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.handshake_seconds = 0.5
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        assert wait_for(lambda: (step(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), \
+            "the handshake limit stopped it by command; released on its proof"
+        assert len(ends(1)) == 1 and not ends(1)[0]["ok"] and "ready" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [] and [m.id for m in s.inbox] == ["2"], ("m2 not failed: it waits", ends())
+    finally:
+        (store / "hold-thread-start").unlink()
+    assert wait_for(lambda: (step(), ends(2) != [])[1]), "the next process runs m2"
+    assert len(ends(1)) == 1 and len(ends(2)) == 1 and ends(2)[0]["ok"], ends()
+
+
+# ---------------------------------------------------------------- C3-2b-4b-1, review (Sol on 8e20c35)
+
+
+def test_rv1_a_descendant_that_ignores_term_after_the_leader_exits_still_gets_its_kill(world, tmp_path):
+    """Review, finding 1: the turn starts a member of the CLI's group that IGNORES SIGTERM. The live turn is
+    cancelled: TERM ends the CLI (its leader exit observed and applied: the view is `over`), but the member lives on, so
+    the shim keeps running. Escalation is gated on the SHIM's terminal status, not the leader's exit: once the grace
+    after the stop intent is over, KILL is queued, the shim kills the group, and the launch is released on proof. The
+    turn is settled once, with the cancel's reason."""
+    w = world
+    hold, gone = tmp_path / "hold", tmp_path / "member-go"
+    w.send(f"hold {hold} stubborn-member {gone}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs, the stubborn member started"
+        with w.runner.lock:
+            w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+        assert w.until(lambda: w.s.child is None or w.s.child.leader_code is not None), "the CLI (the leader) exited"
+        assert la.handle.shim_poll() is None, "the shim runs on: the member ignored TERM"
+        assert w.until(lambda: w.s.killed), "KILL queued after the grace, the leader's exit notwithstanding"
+        assert w.until(lambda: w.s.launch is None), "the group killed, the launch released on its proof"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and not gone.exists()
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+    finally:
+        hold.write_text("")
+        gone.write_text("")
+
+
+def test_rv4_a_close_then_a_closed_channel_with_the_shim_running_is_promoted_held_at_the_deadline(sup, tmp_path):
+    """Review, finding 4: the session is CLOSED (ended first, then its stop asked) and its command channel answers
+    CLOSED while the shim still runs (the capability stubbed; the real shim untouched). The proof deadline runs from
+    the CLOSED answer and keeps tracking the attached launch of the ENDED session: at the deadline its reservation is
+    promoted to HELD, and no second `ended` is published (the session ended once, with the close's reason)."""
+    w = _proof_pending_world(sup, tmp_path)
+    try:
+        w.a.sup_commands = shimchild.ShimCommands(lambda word: shimchild.CLOSED)
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert w.a.ended and w.a.sup_over_since is not None and w.la.handle.shim_poll() is None
+        first = w.a.sup_over_since
+        assert wait_for(lambda: (w.step(), w.runner.clock() - first >= w.host.proof_deadline)[1], WAIT, 0.02)
+        assert w.host.groups.state(w.la.token) == STOPPING, "not yet held"
+        _kill_due_sibling_and_watch(w)
+        assert w.host.groups.state(w.la.token) == HELD, "promoted to HELD at the deadline"
+        assert w.a.sup_expired is not None and w.a.launch is w.la
+        ended = _ended(w)
+        assert len(ended) == 1 and ended[0]["detail"] == "closed", ("one end, the close's", ended)
+        assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["detail"] == "session ended: closed"
+    finally:
+        w.hold.write_text("")
+        w.la.handle.close_commands()
+
+
+def test_rv2_a_loop_stop_never_waits_for_a_registry_held_by_a_spawn_and_the_sibling_is_killed_on_time(
+        sup, tmp_path, monkeypatch):
+    """Review, finding 2 (the loop first): an ORDINARY start holds the registry across its spawn, and the LOOP cancels
+    the supervised session's live turn under the runner lock. The supervised stop only TRIES the registry: BUSY, so
+    nothing is committed (no intent clock, no command), its stdin is cut off, the stop request is kept, and the
+    runner lock is let go at once. The deadline watchdog meanwhile sends an ordinary sibling its due KILL in under a
+    second. Once the spawn returns, the watchdog's next pass commits the kept stop: TERM queued, the CLI stopped, the
+    launch released; the turn settled once, with the cancel's reason."""
+    reads = BlockedReads(monkeypatch)
+    w = _proof_pending_world(sup, tmp_path)
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    try:
+        w.child.exits_on_terminate = False
+        with w.runner.lock:                 # (the sibling's stop first: main's `_stop` waits for the registry)
+            w.host._stop(w.host.sessions[w.other], w.runner.clock())
+        stopped = w.host.sessions[w.other].stopping_since
+        spawner.start()
+        assert spawning.wait(WAIT), "an ordinary spawn holds the registry"
+        done = threading.Event()
+
+        def loop_cancel():
+            with w.runner.lock:
+                w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+            done.set()
+        loop = threading.Thread(target=loop_cancel, daemon=True)
+        loop.start()
+        assert done.wait(1.0), "the loop's stop never waited for the registry"
+        assert w.a.stopping_since is None and w.a.sup_cmd is None and w.a.child.cut, "BUSY: nothing committed"
+        # (Review 2, finding 1) nothing settled before the fence: no turn outcome published while the registry is held
+        assert w.a.in_flight is not None and _turn_ends(w) == [], ("no outcome while the registry is held",
+                                                                   _turn_ends(w))
+        # (the registry's state is not read here: reading it takes the registry, held by the spawn)
+        assert wait_for(lambda: w.runner.clock() - stopped >= w.host.kill_grace, WAIT, 0.02)
+        began = time.monotonic()
+        w.runner.enforce_deadlines()
+        assert w.child.killed == 1 and time.monotonic() - began < 1.0, "the sibling's KILL on time"
+        assert _turn_ends(w) == [], "still none, the registry still held"
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.a.stopping_since is not None and w.a.sup_cmd is None, "the kept stop committed, TERM queued"
+        assert wait_for(lambda: w.la.handle.shim_poll() is not None), "stopped through its supervisor"
+        reads.gate.set()
+        assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "released on its proof"
+        assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["detail"] == "cancelled by the test"
+    finally:
+        gate.set()
+        reads.gate.set()
+        w.hold.write_text("")
+
+
+def test_rv5_a_close_with_the_registry_held_publishes_nothing_until_the_kept_stop_is_fenced(world, tmp_path):
+    """Review 2, finding 1, a session's END: the loop closes a busy supervised session while an ORDINARY spawn holds the
+    registry. Nothing is decided or published (not ended, no `ended`, its turn unsettled, the checkout LIVE); the end
+    is kept with the stop. Once the spawn returns, the watchdog's next pass commits the kept stop and makes the end:
+    one `ended` (the close's reason), the turn failed once with it; the CLI stopped and released on its proof."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "its turn runs"
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        done = threading.Event()
+
+        def loop_close():
+            with w.runner.lock:
+                w.runner._emit(w.host.close(SID))
+            done.set()
+        threading.Thread(target=loop_close, daemon=True).start()
+        assert done.wait(1.0), "the close never waited for the registry"
+        assert not w.s.ended and w.s.in_flight is not None and w.s.stopping_since is None and w.s.child.cut
+        assert w.reported("ended") == [] and w.reported("turn_ended") == [], "nothing published"
+        gate.set()                          # (the registry's state is read only once the spawn lets it go)
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        with w.runner.lock:
+            w.runner._emit([])
+        assert w.s.ended and w.s.stopping_since is not None, "the kept stop committed, then the end made"
+        ended, ends = w.reported("ended"), w.reported("turn_ended", 1)
+        assert len(ended) == 1 and ended[0]["detail"] == "closed", ended
+        assert len(ends) == 1 and ends[0]["detail"] == "session ended: closed", ends
+        assert w.until(lambda: w.s.launch is None), "stopped and released on its proof"
+        assert len(w.reported("ended")) == 1 and len(w.reported("turn_ended", 1)) == 1
+    finally:
+        gate.set()
+        hold.write_text("")
+
+
+def test_rv6_a_handshake_broken_pipe_then_a_loss_answers_the_next_message_only_by_the_end(sup, tmp_path):
+    """Review 2, finding 2: a supervised Codex session in its handshake (never ready), m1 its starting message and m2
+    queued. Its stdin write fails (a broken pipe): the stop is committed and the failure deferred to the settlement,
+    with that route's reason; its TERM is held PENDING (the command lock taken), and the shim is killed (LOST). The
+    settlement fails m1 ONCE with the broken pipe's reason, and the loss takes NO handshake branch for m2: m2 is
+    answered only by the session's terminal outcome (the `ended` of a LOST session, L3)."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    held, release = threading.Event(), threading.Event()
+    t = None
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+
+        def broken(data):
+            raise BrokenPipeError(32, "injected: the process no longer reads")
+        s.child.write = broken
+
+        def lock():
+            with la.handle._wlock:
+                held.set()
+                release.wait(WAIT)
+        t = threading.Thread(target=lock, daemon=True)
+        t.start()
+        assert held.wait(WAIT)
+        with runner.lock:
+            runner._emit(host.tick())       # (its handshake write fails: the stop committed, TERM pending)
+        assert s.stopping_since is not None and s.sup_stop_reason is not None and s.sup_cmd == "TERM"
+        assert not s.ready and [m.id for m in s.inbox] == ["1", "2"]
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "the shim is gone: LOST"
+        release.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (step(), s.ended)[1]), "LOST: ended"
+        for _ in range(3):
+            step()
+        assert len(ends(1)) == 1 and ends(1)[0]["detail"] == s.sup_stop_reason or \
+            ends(1)[0]["detail"].startswith("could not write to the process"), ends()
+        assert ends(2) == [], ("m2 is never failed by a handshake branch", ends())
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+        assert host.groups.state(la.token) == HELD
+    finally:
+        release.set()
+        if t is not None:
+            t.join(WAIT)
+        (store / "hold-thread-start").unlink()
+
+
+def test_rv9_a_native_result_during_a_busy_stop_stages_no_new_turn_and_its_reason_fails_nothing_else(world, tmp_path):
+    """Review 3, finding 1: m1 runs and m2 is queued; the watchdog's self-stop meets a registry held by an ordinary
+    spawn (BUSY: its stop kept with the self-stop's reason, bound to m1). m1's native result then arrives and is READ:
+    m1 settles natively. While the stop is still pending, m2 is never staged (`writing` stays empty, nothing written).
+    Once the kept stop commits and the CLI is released, the self-stop's reason fails NOTHING (m1 ended natively; m2
+    is not the message it was kept for): m2 waits, and the next process runs it."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "m1 runs"
+    w.send("two")
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    real_silent = w.runner._silent
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        w.runner._silent = lambda now=None: True
+        w.runner.enforce_deadlines()
+        w.runner._silent = lambda now=None: False
+        assert w.s.sup_stop_wanted and w.s.sup_stop_for == "1", "kept, bound to m1"
+        hold.write_text("")                 # (m1 completes natively)
+        assert w.until(lambda: w.reported("turn_ended", 1)), "m1's native result read and settled"
+        assert w.reported("turn_ended", 1)[0]["ok"], "natively"
+        for _ in range(5):
+            w.step()
+        assert w.s.writing is None and [m.id for m in w.s.inbox] == ["2"], "m2 never staged while the stop is kept"
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.s.stopping_since is not None, "the kept stop committed"
+        assert w.until(lambda: w.s.launch is not la and w.reported("turn_ended", 2)), "released, then m2 runs"
+        assert len(w.reported("turn_ended", 1)) == 1 and w.reported("turn_ended", 2)[0]["ok"], \
+            ("the self-stop's reason failed no other message", w.reported("turn_ended"))
+    finally:
+        w.runner._silent = real_silent
+        gate.set()
+        hold.write_text("")
+
+
+def test_rv10_a_handshake_limit_then_a_loss_answers_the_next_message_only_by_the_end(sup, tmp_path):
+    """Review 3, finding 2: a supervised Codex session held in its handshake, m1 its starting message and m2 queued.
+    The handshake limit fails m1 ONCE and commits the stop; its TERM is held PENDING (the command lock taken) and the
+    shim is killed (LOST before readiness). The loss takes NO handshake branch for m2: m2 is answered only by the LOST
+    session's `ended` (L3)."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.handshake_seconds = 0.5
+    host.send(SID, "one", message_id="1")
+    host.send(SID, "two", message_id="2")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    held, release = threading.Event(), threading.Event()
+    t = None
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+
+        def lock():
+            with la.handle._wlock:
+                held.set()
+                release.wait(WAIT)
+        t = threading.Thread(target=lock, daemon=True)
+        t.start()
+        assert held.wait(WAIT)
+
+        def tick_only():
+            with runner.lock:
+                runner._emit(host.tick())
+        assert wait_for(lambda: (tick_only(), ends(1) != [])[1]), "the handshake limit failed m1"
+        assert s.stopping_since is not None and s.sup_cmd == "TERM"
+        la.handle._kill_shim()
+        assert wait_for(lambda: la.handle._observe() is not None), "LOST before readiness"
+        release.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (step(), s.ended)[1]), "LOST: ended"
+        for _ in range(3):
+            step()
+        assert len(ends(1)) == 1 and "ready" in ends(1)[0]["detail"], ends()
+        assert ends(2) == [], ("m2 is never failed by a handshake branch", ends())
+        ended = [e for sid, e in runner.pending if sid == SID and e["kind"] == "ended"]
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.LOST_ENDED[:300], ended
+    finally:
+        release.set()
+        if t is not None:
+            t.join(WAIT)
+        (store / "hold-thread-start").unlink()
+
+
+def test_s5_a_binding_restart_during_the_handshake_keeps_the_starting_message(sup, tmp_path):
+    """S5, the stop mark where no route settles anything: a supervised Codex session is in its handshake (never ready),
+    m1 its starting message. Its binding changes, so its process is restarted (the binding change's restart: a stop
+    that settles nothing; the message stays for the next process). When the exit is applied, the committed stop is
+    the stop mark: m1 is NOT failed as "exited before it was ready" (as main's reap takes no `_went_by_itself` for a
+    stopped process); once the stopped launch is released, the next process (with the new binding) runs m1."""
+    host, runner, store = _codex_host(sup, tmp_path, ["hold-thread-start"])
+    host.send(SID, "one", message_id="1")
+    s = host.sessions[SID]
+
+    def step():
+        with runner.lock:
+            runner._emit(host.tick())
+        runner._launch_phase()
+
+    def ends(n=None):
+        return [e for sid, e in runner.pending if sid == SID and e["kind"] == "turn_ended"
+                and (n is None or e.get("message") == n)]
+    try:
+        assert wait_for(lambda: (step(), s.launch is not None)[1]), "started, supervised"
+        la = s.launch
+        for _ in range(3):
+            step()
+        assert not s.ready and [m.id for m in s.inbox] == ["1"], "in its handshake, m1 waiting"
+        s.bind = "3" * 64                   # (a re-grant: its process runs with a binding it no longer has)
+        assert wait_for(lambda: (step(), la.lifecycle == shimlaunch.Launch.RELEASED)[1]), \
+            "restarted by command, released on its proof"
+        assert ends(1) == [] and [m.id for m in s.inbox] == ["1"], ("m1 is not failed: it waits", ends())
+    finally:
+        (store / "hold-thread-start").unlink()
+    assert wait_for(lambda: (step(), ends(1) != [])[1]), "the next process runs m1"
+    assert len(ends(1)) == 1 and ends(1)[0]["ok"], ends()
+
+
+def test_r2_a_refusal_in_the_hosts_pass_serves_every_other_session_first(sup, tmp_path, monkeypatch):
+    """(C3-2b-3 R2, re-pinned by C3-2b-4b-1) The pass's refusal machinery, kept for the routes a supervised session
+    still refuses (steering's stops, the shutdown): none is reachable by a supervised session now, so the refusal is
+    CONSTRUCTED here, a real `_unfinished` call put into the supervised session's own step (its take-back). One host,
+    the supervised session first and an ordinary one after it, both idle with a message each: the pass refuses for the
+    supervised session ALONE, the ordinary one after it still gets its turn written in the same pass, and the pass
+    raises once, at its end, naming only the supervised session."""
+    p = Pair(sup, tmp_path)
+    p.send("one")
+    assert p.until(lambda: all(p.outcome(s)[0] for s in (SID, SIB))), "both first turns ended"
+    real = p.host._take_back
+
+    def take_back(s, now, out):
+        if s.session_id == SID:
+            p.host._unfinished(s, "a constructed route")
+        return real(s, now, out)
+    monkeypatch.setattr(p.host, "_take_back", take_back)
+    p.send("two")
+    with pytest.raises(SupervisedRouteUnfinished) as e:
+        p.host.tick()
+    assert SID in str(e.value) and SIB not in str(e.value), str(e.value)
+    o = p.host.sessions[SIB]
+    assert o.in_flight is not None and o.in_flight.id == "2", "the ordinary session after it was served"
+    assert [m.id for m in p.host.sessions[SID].inbox] == ["2"], "nothing of the supervised one changed"
+    monkeypatch.undo()
+
+
+def test_rv11_a_close_kept_by_a_busy_registry_then_a_refused_launch_ends_the_session_once(sup, tmp_path):
+    """(PR review bot) A supervised session whose supervisor will REFUSE its launch (the boot identity fails, as in
+    L5), held paused (SIGSTOP through its handle) so it has not refused yet; m1 its starting message, m2 queued. The
+    loop closes it while an ordinary spawn holds the registry: BUSY, nothing settled, the END kept. The supervisor is
+    let run and refuses (exit 2); the spawn returns; the refusal is applied by the proof phase BEFORE any retry of the
+    kept stop. The kept end is made by the refusal's settlement: the session ends ONCE, with the close's reason, its
+    messages answered by that end; nothing is put back to run, and no other process is started for it."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (gate / "fail-boot").write_text("")
+    w = World(sup, tmp_path, gate=str(gate))
+    sup.at["started"] = lambda la: la.handle._kill_shim(signal.SIGSTOP)     # (held: it has not refused yet)
+    spawning, release = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert release.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    la = None
+    try:
+        w.send("one")
+        w.send("two")
+        assert wait_for(lambda: (w.step(tick=True), w.s.launch is not None)[1]), "attached, its supervisor paused"
+        la = w.s.launch
+        spawner.start()
+        assert spawning.wait(WAIT)
+        with w.runner.lock:
+            w.runner._emit(w.host.close(SID))
+        assert not w.s.ended and w.s.sup_end_wanted == "closed" and w.s.stopping_since is None, "the end kept"
+        la.handle._kill_shim(signal.SIGCONT)
+        assert wait_for(lambda: la.handle._observe() is not None), "it refused (exit 2)"
+        release.set()
+        spawner.join(WAIT)
+        w.runner._launch_phase()            # (the refusal applied and settled, before any retry of the kept stop)
+        assert w.s.sup_seen in ("refused", None) or w.s.launch is None
+        assert wait_for(lambda: (w.runner._launch_phase(), w.s.launch is None)[1]), "the refused launch released"
+        for _ in range(4):
+            w.step()
+        with w.runner.lock:
+            w.runner._emit([])
+        ended = w.reported("ended")
+        assert w.s.ended and len(ended) == 1 and ended[0]["detail"] == "closed", ("ended once, the close's", ended)
+        assert not w.s.inbox and w.s.launch is None and w.s.attempt is None, "nothing put back to run"
+        assert len(sup.seen) == 1, ("no other process started for it", len(sup.seen))
+        assert all(not e["ok"] for e in w.reported("turn_ended")), w.reported("turn_ended")
+    finally:
+        release.set()
+        sup.at.clear()
+        (gate / "fail-boot").unlink()
+        if la is not None:
+            la.handle._kill_shim(signal.SIGCONT)
+
+
+def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_path):
+    """Review, finding 3: the watchdog's self-stop meets a registry held by an ordinary spawn: BUSY, nothing
+    committed, stdin cut off. Hub contact then RETURNS (the self-stop is not asked again). The kept stop request is
+    retried all the same, by the watchdog's next pass (`kill_due`), independently of hub contact: committed, TERM
+    queued, the CLI stopped and released on its proof; its turn failed once, with the self-stop's reason (never left
+    attached with writes silently answering zero)."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    assert w.until(lambda: w.s.begun), "its turn runs"
+    spawning, gate = threading.Event(), threading.Event()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def spawn():
+        spawning.set()
+        assert gate.wait(WAIT * 3)
+    spawner = threading.Thread(target=lambda: w.host.groups.start(str(elsewhere), ("run", "spawn"), spawn),
+                               daemon=True)
+    real_silent = w.runner._silent
+    try:
+        spawner.start()
+        assert spawning.wait(WAIT)
+        w.runner._silent = lambda now=None: True
+        detail = w.runner._self_stop_detail()[:300]
+        w.runner.enforce_deadlines()
+        assert w.s.in_flight is not None and w.s.stopping_since is None and w.s.child.cut, "BUSY: nothing committed"
+        w.runner._silent = lambda now=None: False       # (hub contact is back: no further self-stop)
+        gate.set()
+        spawner.join(WAIT)
+        w.runner.enforce_deadlines()
+        assert w.s.stopping_since is not None and w.s.sup_cmd is None, "the kept stop committed, TERM queued"
+        assert w.until(lambda: w.s.launch is None), "stopped and released on its proof"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["detail"] == detail, ends
+    finally:
+        w.runner._silent = real_silent
+        gate.set()
+        hold.write_text("")

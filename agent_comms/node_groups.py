@@ -470,20 +470,28 @@ class Groups:
                 self.entries.setdefault(k, {})[token] = [self.HELD, cwd]
             self.held.add(token)
 
-    def hold(self, token: Hashable) -> bool:
-        """(Ownership C3-2b-4a, review round 1, R1) PROMOTE an EXISTING reservation of `token` to HELD, atomically under
-        the registry's lock (under every key it has, and in the HELD index); True if there was one. With no entry for
-        the token NOTHING is installed and False: its group was released on proof (the entry goes only through
-        `release`), so there is nothing left to hold. Unlike `restore_held`, which installs one."""
-        with hostlog.BOUNDARY, self.lock:
-            found = False
-            for groups in self.entries.values():
-                if token in groups:
-                    groups[token][0] = self.HELD
-                    found = True
-            if found:
-                self.held.add(token)
-            return found
+    def try_hold(self, token: Hashable) -> str:
+        """(Ownership C3-2b-4a, review round 1, R1; C3-2b-4b-1, P3(b)) PROMOTE an EXISTING reservation of `token` to
+        HELD, atomically under the registry's lock (under every key it has, and in the HELD index), and only if that
+        lock is free AT ONCE: the watchdog calls this under the runner lock, and the registry's lock can be held across
+        an ordinary spawn (`start` creates the process under it), so a wait here would be bounded only by that spawn.
+        RESERVED: promoted. MISSING: no entry, NOTHING installed (its group was released on proof: the entry goes only
+        through `release`), so there is nothing left to hold. BUSY: the registry was held; nothing was changed, and the
+        caller asks again on its next pass. Unlike `restore_held`, which installs one."""
+        with hostlog.BOUNDARY:      # (as `try_stopping`: the native acquire and release, inside a boundary)
+            if not self.lock.acquire(blocking=False):
+                return self.BUSY
+            try:
+                found = False
+                for groups in self.entries.values():
+                    if token in groups:
+                        groups[token][0] = self.HELD
+                        found = True
+                if found:
+                    self.held.add(token)
+                return self.RESERVED if found else self.MISSING
+            finally:
+                self.lock.release()
 
     def close_admission(self, reason: str) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`

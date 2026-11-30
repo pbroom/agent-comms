@@ -55,8 +55,9 @@ def test_c3_2b3b_rows_exist():
     assert len(names) == len(set(names)) and len([n for n in names if "P0." in n]) == 2, names
     assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
     # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6;
-    # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now)
-    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 19, names
+    # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now;
+    # C3-2b-4b-1: D's "refused only while the supervised CLI runs" retired with its dead clause)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 18, names
     assert len([n for n in names if n.startswith(("C3-2b-3b N5 ", "C3-2b-3b N6 "))]) == 3, names
     for key in ("HSF", "NSF", "SCV"):
         assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
@@ -94,6 +95,18 @@ def test_c3_2b4a_rows_exist():
     for key in ("SLF", "GF"):
         assert check.FILES[key] in ("agent_comms/shimlaunch.py", "agent_comms/node_groups.py")
         assert check.ONLY[key] == ["tests/test_supervised_facts.py", "tests/test_supervised_launch.py"]
+
+
+def test_c3_2b4b1_rows_exist():
+    """(C3-2b-4b-1) This PR's rows: Part 0 (P1 one, P2 three, P3 four) and Part 1 (S1 five, S2 six, S3 two, S4 one, S5 two); each on a key that runs the supervised facts
+    tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-1 ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)), names
+    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
+                      ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2), ("rv", 12)):
+        assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
 
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])
