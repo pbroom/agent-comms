@@ -237,14 +237,14 @@ def test_a_report_is_persisted_before_it_is_sent_and_every_resend_is_byte_identi
 
 
 def test_a_fallback_needs_a_definitive_refusal_and_gets_a_new_persisted_id(root, clock):
-    """(Sol's item 3) A 400/404/422 is definitive non-application: the caller's next compatibility rung goes under a
-    NEW report id, persisted before it is returned, with the same events, `seq` and retry age. Without a rung it
-    is quarantined. An ambiguous outcome (no answer, 5xx) never changes the bytes."""
+    """(Sol's item 3) A 400/404/422 to an id none of whose sends can have committed (here: a 429 before it, which
+    refuses before applying anything) lets the caller's next compatibility rung go under a NEW report id, persisted
+    before it is returned, with the same events, `seq` and retry age. Without a rung it is quarantined."""
     j = opened(root, clock)
     j.commit(A, [(1, 1, ev(1))])
     a = take(j, A)
     first = json.loads(a.data)
-    assert j.record(a, 503, fallback={"events": [], "seq": 7}).kind == rj.RETRY
+    assert j.record(a, 429).kind == rj.RETRY
     clock.advance(rj.RETRY_MAX_SECONDS)
     again = take(j, A)
     assert again == a
@@ -257,6 +257,46 @@ def test_a_fallback_needs_a_definitive_refusal_and_gets_a_new_persisted_id(root,
     assert json.loads(open(file_of(root, A)).read())["attempt"]["id"] == b.report_id
     assert json.loads(open(file_of(root, A)).read())["attempt"]["first_at"] == pytest.approx(clock.t - rj.RETRY_MAX_SECONDS)
     assert j.record(b, 422).kind == rj.QUARANTINED
+
+
+@pytest.mark.parametrize("before", ["no answer", "503", "a 2xx without its receipt", "an abandoned send",
+                                    "a restart"])
+def test_no_new_id_once_a_send_of_the_report_may_have_committed(root, clock, before):
+    """(Sol's review, finding 1) The report went out and its outcome is unknown (no answer, a 5xx, a 2xx that is not
+    its receipt, a claim released after the send, or a restart, since a send is not written down first): it may have
+    committed. A later 400/404/422 says only that ITS request was not applied, so no new id is minted for a
+    fallback (that would apply the events twice): quarantined, with the same id, and the doubt persisted."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    rung = {k: v for k, v in json.loads(a.data).items() if k not in ("report_id", "pid")}
+    if before == "no answer":
+        j.record(a, None)
+    elif before == "503":
+        j.record(a, 503)
+    elif before == "a 2xx without its receipt":
+        j.record(a, 200, {"session_id": A, "state": "idle"})
+    elif before == "an abandoned send":
+        j.release(a)
+    else:
+        j = opened(root, clock)
+    clock.advance(rj.RETRY_MAX_SECONDS)
+    a2 = take(j, A)
+    assert a2 == a
+    d = j.record(a2, 422, fallback=rung)
+    assert d.kind == rj.QUARANTINED
+    stored = json.loads(open(file_of(root, A)).read())["attempt"]
+    assert stored["id"] == a.report_id and stored["doubt"] is True
+
+
+def test_a_send_released_unsent_keeps_the_fallback_open(root, clock):
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.release(a, maybe_sent=False)
+    a = take(j, A)
+    rung = {k: v for k, v in json.loads(a.data).items() if k not in ("report_id", "pid")}
+    assert j.record(a, 422, fallback=rung).kind == rj.FALLBACK
 
 
 # ------------------------------------------------------------ J3: outcomes

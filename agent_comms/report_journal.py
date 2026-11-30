@@ -66,6 +66,10 @@ RETRY_TRIES_MAX = 2000                  # ... and a count, so a wall clock set b
 
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
     "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
+# (Sol's review, finding 1) Answers that say THIS request was not applied (hosted.report refuses before it applies
+# anything: a model or validation refusal, an unknown session, a conflicting id, a full receipt quota). Anything
+# else (no answer, a 5xx, a 408, a 2xx without a matching receipt) leaves open that it was.
+NOT_APPLIED = frozenset({400, 404, 409, 422, 429})
 
 
 class JournalUnreadable(Exception):
@@ -247,14 +251,15 @@ def _from_json(rec: Any, name: str) -> _Session:
         seen.add(tuple(e["key"]))
         total += e["size"]
     if attempt is not None:
-        need = {"id", "data", "seq", "keys", "first_at", "tries", "next_at", "history", "dropped", "quarantine"}
+        need = {"id", "data", "seq", "keys", "first_at", "tries", "next_at", "history", "dropped", "quarantine",
+                "doubt"}
         if type(attempt) is not dict or set(attempt) != need:
             raise ValueError("a malformed attempt")
         if (type(attempt["id"]) is not str or str(uuid.UUID(attempt["id"])) != attempt["id"]
                 or type(attempt["data"]) is not str or not attempt["data"].isascii() or type(attempt["seq"]) is not int
                 or type(attempt["keys"]) is not list or not _num(attempt["first_at"]) or not _int(attempt["tries"])
                 or not _num(attempt["next_at"]) or type(attempt["history"]) is not list
-                or not _int(attempt["dropped"])):
+                or not _int(attempt["dropped"]) or type(attempt["doubt"]) is not bool):
             raise ValueError("a malformed attempt")
         if [tuple(k) for k in attempt["keys"] if _valid_key(k)] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]:
             raise ValueError("an attempt that is not its session's oldest events")
@@ -341,6 +346,10 @@ class Journal:
             except (OSError, ValueError, UnicodeDecodeError, RecursionError, KeyError, TypeError) as e:
                 self._damaged[m.group(1)] = (f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__)
                 continue
+            if s.attempt is not None:
+                # (Sol's review, finding 1) The process before may have sent it after its last durable write (a send
+                # is not written down first): from here on it may have been applied (written with the next write).
+                s.attempt = dict(s.attempt, doubt=True)
             self._sessions[m.group(1)] = s
         if self.torn:
             _sync_dir(self.directory)
@@ -627,14 +636,22 @@ class Journal:
     def _held(self, name: str, token: int) -> bool:
         return self._claims.get(name) == token
 
-    def release(self, handle: "Claim | Attempt") -> None:
+    def release(self, handle: "Claim | Attempt", maybe_sent: bool = True) -> None:
         """The caller's send under this claim has ENDED (or never started) without an answer to record: the claim
-        ends and nothing else changes (an outstanding report keeps its bytes and retry state). A claim or an attempt
-        whose claim has already ended or been replaced: nothing."""
+        ends, and the report keeps its bytes and retry state. `maybe_sent` (the default: say False only when no byte
+        of it left): it may have been applied, so no new id is ever minted for it (Sol's review, finding 1; held in
+        memory, and a restart assumes it anyway). A claim or an attempt whose claim has already ended or been
+        replaced: nothing."""
         name = _name(handle.session_id)
+        rid = handle.report_id if isinstance(handle, Attempt) else (
+            handle.attempt.report_id if handle.attempt is not None else None)
         with self._lock:
             if self._held(name, handle.token):
                 del self._claims[name]
+                s = self._sessions.get(name)
+                if maybe_sent and rid is not None and s is not None and s.attempt is not None \
+                        and s.attempt["id"] == rid:
+                    s.attempt = dict(s.attempt, doubt=True)
 
     def begin(self, claim: Claim, body: dict) -> Attempt:
         """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
@@ -670,7 +687,7 @@ class Journal:
                 now = self.clock()
                 attempt = {"id": rid, "data": data, "seq": body["seq"], "keys": [e["key"] for e in evs],
                            "first_at": now, "tries": 0, "next_at": now, "history": [], "dropped": 0,
-                           "quarantine": None}
+                           "quarantine": None, "doubt": False}
                 new = _Session(claim.session_id, old.events if old else [], attempt, old.diag if old else [],
                                old.diag_dropped if old else 0, old.event_bytes if old else 0)
             try:
@@ -741,12 +758,17 @@ class Journal:
         while len(a["history"]) > HISTORY_MAX:
             a["history"].pop(0)
             a["dropped"] += 1
+        if not (type(status) is int and status in NOT_APPLIED):
+            # (Sol's review, finding 1) this send may have committed at the hub: written down, never cleared again
+            a["doubt"] = True
         if status in (400, 404, 422):
             if rolled_back:
                 a["tries"] -= 1     # (no try is spent: the report waits, unchanged, for a hub that takes ids)
                 new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
                 return PAUSED, Decision(PAUSED, reason=what), new
-            if fallback is not None:
+            # (Sol's review, finding 1) a refusal speaks for its own request only: a new id is minted for a
+            # compatibility rung only while no send of this id may have committed; else the report is quarantined
+            if fallback is not None and not a["doubt"]:
                 ok = (type(fallback) is dict and "report_id" not in fallback and "held" not in fallback
                       and fallback.get("seq") == a["seq"] and type(fallback.get("events")) is list
                       and len(fallback["events"]) == len(a["keys"]))
