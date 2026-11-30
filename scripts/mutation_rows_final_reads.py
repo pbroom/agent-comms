@@ -88,6 +88,9 @@ ROWS = [
     ('FRH', 'PS2 the look never reaps a process',
      '                keys.add(self._stderr_key(s))   # (identity only: nothing is asked of the process)',
      '                keys.add(self._stderr_key(s))\n                s.child.poll()'),
+    ('FRH', 'PS2 a waiting survivor branch signals nothing on its older probe',
+     '        if s.child is not None and s.final_read_wait and s.stopping_since is None and not shutdown:',
+     '        if False:'),
     ('FRH', 'PS2 a live start_failed correction not done is said',
      '                log.warning("session %s: its start-mode correction was skipped: its stderr text was not in memory",\n'
      '                            s.session_id)',

@@ -617,6 +617,54 @@ def test_a_process_that_ended_after_the_look_with_a_stalled_read_waits_a_pass_wi
     assert s.child is None and not runner.host.groups.blocked(s.cwd)
 
 
+def test_a_reaped_leaders_survivors_are_never_signalled_on_an_older_probe_while_its_text_is_awaited(tmp_path,
+                                                                                                       monkeypatch):
+    """(Sol's review of 2901f16) The leader exits before it was ready, leaving a member of its group; its stderr read
+    is STUCK. Its reap (under the lock) reaps the leader, finds the member by its probe, and waits for the text: the
+    group registered as stopping, nothing signalled. Meanwhile the node's self-stop comes (`stop_turns`, as the
+    watchdog makes it): it fails the turn, but sends no signal by number on that older probe and starts no stop clock;
+    then the last member goes (its pgid could be a stranger's now) and the kill grace passes: the watchdog's
+    `kill_due` sends nothing either. Once the read is done, the next reap probes again, finds the group gone and
+    releases it: no signal was ever sent to that group (on main the reap's stop comes in the same hold as its probe)."""
+    from test_hosted_sessions import session_env
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    host = runner.host
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = host.sessions[sid]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    stuck = Stuck(sid)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(5.0, stuck.release.set)
+    safety.start()
+
+    def signalled():
+        return (child.terminated, child.killed, [x for x in env.signals if x[0] == child.pid])
+    try:
+        looked(env)
+        child.code = 1
+        env.groups.add(child.pid)       # (a member of its group lives on)
+        host_tick(env)
+        assert s.final_read_wait and s.stopping_since is None and s.child is child, "its reap waits for the text"
+        with runner.lock:
+            runner._emit(host.stop_turns("the node lost the hub"))      # (the self-stop, during the wait)
+        assert s.stopping_since is None and signalled() == (0, 0, []), "no signal on the older probe, no stop clock"
+        env.groups.discard(child.pid)   # (the last member goes)
+        env.clock.advance(host.kill_grace + 1)
+        with runner.lock:
+            assert host.kill_due() == []
+        assert signalled() == (0, 0, []), "no KILL either"
+    finally:
+        stuck.release.set()
+        safety.cancel()
+    assert read_done(env, sid)
+    tick(env, times=2)
+    assert s.child is None and not host.groups.blocked(s.cwd), "probed again: gone, released"
+    assert signalled() == (0, 0, []), "no signal was ever sent to that group"
+
+
 def test_a_release_held_only_by_the_stderr_wait_never_says_its_group_could_not_be_proved_gone(tmp_path, monkeypatch,
                                                                                                caplog):
     """(After the #141 merge) A process that ended after the pass's look, its stderr read STUCK: its release is held

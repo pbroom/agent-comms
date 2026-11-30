@@ -3537,6 +3537,13 @@ class SessionHost:
             if not s.child.over:
                 self._sup_stop(s, now)      # (C3-2b-4b-1: by command; never `may_signal` or a number)
             return      # (C3-2b-3b: its CLI is over, so there is nothing to stop: its release comes by proof alone)
+        if s.child is not None and s.final_read_wait and s.stopping_since is None and not shutdown:
+            # (Final reads off the lock; Sol's review of 2901f16) its leader is reaped, a member of its group was alive
+            # at that reap's probe, and the reap waits for its stderr text before main's stop of the survivors: no
+            # signal by number now, on that older probe (the last member may have gone since, its pgid a stranger's),
+            # and no stop clock (so no KILL). The next reap probes again and stops the survivors in that same hold, as
+            # main's reap does, or releases a group found gone. The shutdown keeps main's path
+            return
         if s.child is not None and not self.groups.may_signal(s.group_token):
             if shutdown and s.stopping_since is None and self.groups.state(s.group_token) != self.groups.HELD:
                 s.stopping_since = now
