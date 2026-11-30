@@ -23896,3 +23896,28 @@ rewritten to reach it).
   appended (from a mark taken before it), or its end held. Pin:
   `test_a_turn_end_whose_publication_commits_then_raises_is_never_failed_again`. Row: "PS1 review F3 a published turn
   end is never put back in flight"; one row re-anchored.
+
+### Second review (Sol, on a950b0e)
+
+- **F2 (blocker), the final recovery read new pipe batches: fixed.** `_read_final` resumed a retained tail through
+  `_read`, which reads a fresh batch as soon as the tail clears: under the runner lock, more batches than main's one
+  final read (a surviving member could keep stdout busy). `_finish_retained` now handles only the child's
+  ALREADY-READ tail (`_take_unread` until none is retained for that child): no pipe read, nothing of a drain's
+  budget. Bounded by the tail (each pass over it handles at least the frame that faulted) and by FRAME_FAULTS_MAX.
+- **F1 (blocker), the final drain could leave a new tail: fixed.** The final reads' steering drain can retain work
+  (a fault on its last permitted read, or at its deadline), and the caller then released the child. The recovery now
+  runs AFTER the drain, at the three final-read sites that drain (the reap's last reads, the reap of a leader that
+  went leaving members, `_final_reads`): no further read, so within the drain's budget (its reads and its shared
+  deadline are untouched). Those three sites read with main's plain `_read` again, the first review's `_read_final`
+  there being implied by the recovery after the drain (its row removed with it); `stop_all`, which has no drain,
+  keeps `_read_final`.
+- **Pins.** `test_a_fault_first_met_in_the_final_reads_…` now counts pipe reads (two: the pass's and main's one final
+  read; a later batch is never read by the recovery);
+  `test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release` (STEER_DRAIN_READS at
+  one, the real `_drain_reads`: the native result retained by the fault is handled before the release, with no
+  further read and the shared deadline taken once, by the drain).
+- **Rows.** Added: "PS1 second review F2 the final recovery reads no new pipe batch", "PS1 second review F1 the last
+  reads finish what their read or drain left retained". Re-anchored: "PS1 review F2 a final read finishes its
+  child's retained tail", "PS1 review F2 the supervised settlement's final reads finish the retained tail" (HSF).
+  Removed with its code: "PS1 review F2 the reap's last reads are a final read". Not pinned separately: the
+  leader-left-members reap (the same helper, after its drain).
