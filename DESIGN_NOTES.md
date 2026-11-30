@@ -24162,6 +24162,14 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
   - Reads and actions each have their own pool of JOBS_MAX (4), keyed by launch and pool. Due jobs are started every
     POLL_SECONDS (1 s). So stalled reads never hold up a removal or a person's release, not even of the same launch.
     A worker that raises counts as a retry: the fence stays.
+  - (Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary, not only at
+    the authorization. A replaced record VOIDS the authorization: nothing is removed, the fence is kept, and the launch
+    is a person's (REPLACED). A missing record is a sync-only retry only when this removal already unlinked it (an
+    unlink whose sync failed is remembered on the loop); otherwise GONE, and nothing is lifted. The window between that
+    read and the unlink remains open to a same-user writer: the same-user limit.
+  - (Sol's second review, finding 2) If a worker's thread cannot be started, what it reserved is undone at once: the
+    action's slot, or the inbox's busy flag and its published view. The job is asked again on the next poll, and the
+    fence is kept meanwhile.
 - **The person's view and release** (agent_comms/node_release.py, new; cli.py `_node_held`).
   - `board node-held` lists each held launch: id, checkout, "being proved" or "for a person", the reason, the session,
     and the shim's pid, marked diagnostic. It reads `supervised-held.json` in the node's log directory, which the
@@ -24273,6 +24281,16 @@ authorized in time completing after it, the separate pools, and a stalled read n
 Checked in parallel by hand (`-n auto`, on tests/test_shim_restart.py and tests/test_shim_held.py), each applied alone:
 11 caught. The stale-completion row is retired as an equivalent mutant: each kind in `_apply` now checks its own
 eligibility, so the `pending` check is defence only. The rows now number 31.
+
+After Sol's second review, five rows were added: the exact-record check at the removal, a missing record counted
+only as this removal's own unlink, the unlink remembered across a failed sync, and the slot and the inbox undone
+when a thread cannot start. Checked in parallel by hand, in the same way: 5 caught. The rows now number 36.
+
+Pins: `test_sol_r2_1_a_record_replaced_after_a_persons_authorization_is_not_removed`,
+`test_sol_r2_1_a_record_replaced_after_its_proof_authorized_the_removal_is_not_removed`,
+`test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_nothing`,
+`test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again`,
+`test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_later`.
 
 ### Runs
 
