@@ -172,7 +172,8 @@ def test_a_stalled_terminal_commit_fences_its_queued_next_turn_and_the_real_watc
         go.set()
         t.join(10)
         runner.stopping.set()
-        w.join(5)
+        if w.ident is not None:     # (an assertion before its start leaves no thread to wait for)
+            w.join(5)
     assert any(e.get("message") == 1 and e.get("kind") == "turn_ended" for x, e in runner.pending if x == a)
     assert not any(e.session_id == a and e.kind == "turn_ended" for e in runner.host._outbox.current()), "let go"
     runner.stopping.clear()

@@ -188,8 +188,8 @@ def test_an_outage_stops_automatic_sending_at_24_hours_by_age_never_by_the_try_c
 
 
 @pytest.mark.parametrize("damage", ["a history entry that is not an object", "a history entry without its time",
-                                    "an extra attempt key that is not a key", "more keys than events",
-                                    "a diagnostic item that is not an object", "a diagnostic without its count"])
+                                    "a key that is not a key, with no event behind it", "more keys than events",
+                                    "a diagnostic item that is not an object", "a diagnostic with a field it never has"])
 def test_a_malformed_part_of_a_file_damages_only_its_session_and_the_view_never_raises(root, clock, damage):
     """(Part 0, F4; the Codex review bot on #136) Each part `view` and the sender read is validated when the file
     is restored: a malformed one marks only ITS session damaged (refused, listed), the other session is restored
@@ -207,14 +207,16 @@ def test_a_malformed_part_of_a_file_damages_only_its_session_and_the_view_never_
             rec["attempt"]["history"].append(["no answer"])
         elif damage == "a history entry without its time":
             rec["attempt"]["history"][0].pop("at")
-        elif damage == "an extra attempt key that is not a key":
-            rec["attempt"]["keys"].append({"not": "a key"})
+        elif damage == "a key that is not a key, with no event behind it":
+            # (the one shape the earlier checks let through: the bytes still name one event, so only the key's own
+            # validation sees it)
+            rec["attempt"]["keys"], rec["events"] = [{"not": "a key"}], []
         elif damage == "more keys than events":
             rec["attempt"]["keys"].append([rec["events"][0]["key"][0], 1, 2])
         elif damage == "a diagnostic item that is not an object":
             rec["diag"][0]["ignored"].append("settled")
         else:
-            rec["diag"][0].pop("more")
+            rec["diag"][0]["extra"] = 1
     rewrite(root, A if "diagnostic" not in damage else B, change)
     j2 = opened(root, clock)
     v = j2.view()
