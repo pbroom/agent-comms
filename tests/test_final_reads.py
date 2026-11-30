@@ -286,7 +286,8 @@ def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenc
     """The process ends (before it was ever ready, its stderr saying the session already exists) after the pass's
     look: its reap finds no text in memory. It submits the read and waits for a later pass, doing nothing it cannot
     repeat: no turn settled, no correction, no signal; its checkout stays fenced meanwhile (its group gone: the
-    release's fence, HELD; members left: registered as stopping); and it takes no other step in that pass. The next
+    release's fence, HELD; members left: registered as stopping); and it takes no other step in that pass (its turn's
+    timeout, due then, is not acted on: on main the reap comes first, and the exit's failure is the turn's). The next
     pass has the text: the correction (`resume`) and the turn's failure are main's, the checkout admits again (and,
     members left, the group is stopped then, as main stops it)."""
     from test_hosted_sessions import session_env
@@ -300,6 +301,7 @@ def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenc
     child.code = 1
     if members:
         env.groups.add(child.pid)
+    s.busy_since = runner.clock() - runner.host.timeout_minutes * 60 - 1      # (its turn's timeout due now)
     host_tick(env)
     assert s.final_read_wait and s.child is child and not ends(runner, sid), "it waits: nothing settled"
     assert s.resume is False and runner.host.groups.blocked(s.cwd), "no correction yet; its checkout fenced"
