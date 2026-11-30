@@ -102,27 +102,7 @@ pipe capture off the lock.
   hub shows the turn still running; nothing new is written or started for the session; its checkout stays fenced. A
   sibling's deadline is never delayed by it: the wait is made with the runner lock let go, so the watchdog takes the
   lock at once; only this node's loop waits (as it would on main, there without bound).
-
-
-- **Filesystem reads (A1, A2): a bounded reader facility.** A fixed pool of lifecycle threads, in the pattern of
-  `WatchPool`/`ReleaseWorkers`: one job per (session, incarnation, process handle), a cap on outstanding jobs, a job
-  that never returns keeps its slot (no replacement worker is started for it), completions collected without waiting.
-  The loop thread cannot do these reads itself: an open of a FIFO or a dead mount stalls the thread that makes it,
-  and the loop is the thread whose stall this PR exists to prevent (Sol's plan check, item 4). Registered in
-  tests/test_hostlog.py THREADS; logs through the enqueue-only path; no stderr content, only an exception TYPE.
-- **Application under the lock, from memory only.** The result is applied only if the session's incarnation, the
-  exact process handle and the settlement phase are still the ones the read was taken for; anything else is dropped.
-  The correction and its PROVIDER_FILE record are applied before the failure is published and before a respawn, in
-  main's order.
-- **The bound.** A read not completed within FINAL_READ_SECONDS (proposed: 5 s) is given up: a content-free line
-  (the session id and the exception type or "timed out"), and main's own decision for an unreadable stderr (`""`:
-  no correction, except Codex's protocol-only one) is applied. The session is then settled as main settles it after
-  a failed read. A wedged job keeps its pool slot (bounded: no growth).
-- **Pipe reads (B): capture off the lock, apply under it.** The loop captures each process's bytes with the
-  nonblocking `read_lines` before it takes the runner lock, and the frame handling applies them under the lock, in
-  order, with the steer cutoff checked at application. This is the shared read path the other builder is changing:
-  see the decision below.
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">git add DESIGN_NOTES_FINAL_READS.md
+- **Why a thread, not the loop.** An open of a FIFO or of a file on a dead mount stalls the thread that makes it, and
+  the loop is the thread whose stall this PR exists to bound (Sol's plan check, item 4). The pool's threads are the
+  existing `WatchPool` workers (already in tests/test_hostlog.py THREADS), each in `hostlog.enqueue_only()`; no line
+  carries stderr text or an exception's message: the session id, and an exception TYPE or "timed out", at most.
