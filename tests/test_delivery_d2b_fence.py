@@ -212,6 +212,24 @@ def test_a_cleared_report_ends_what_was_said_of_its_session(tmp_path, monkeypatc
     assert not any(k[0] == sid for k in d._said), "its entries went with its cleared report"
 
 
+def test_an_event_the_journal_does_not_store_again_leaves_the_mirror(tmp_path):
+    """(Nit 5) An event staged a second time under a key the journal holds already (none is reachable today: keys
+    carry a per-process epoch; forced here) is not stored twice, and its second copy leaves the runner's queue: the
+    mirror holds exactly what the journal holds."""
+    env = tree_env(tmp_path, True)
+    runner = env.node.sessions
+    d = runner.delivery
+    sid, ident = "a-repeated-session", ("a-repeated-session", 1, 7)
+    end = {"kind": "turn_ended", "message": 1, "ok": True, "delivered": True, "detail": ""}
+    for _ in range(2):
+        with runner.lock:
+            d.add(sid, dict(end), ident)
+        d.publish()
+    mirror = [e for x, e in runner.pending if x == sid]
+    [(_, durable)] = [p for p in d.journal.pending() if p[0] == sid]
+    assert mirror == durable == [end]
+
+
 def test_a_staged_end_the_runner_made_never_refuses_a_steer_into_the_turn_in_flight(tmp_path):
     """(The reviewer's case not reproduced) A Codex child: the human's turn N (message 2) is in flight, proved; the
     human's steer into it is accepted at the hub; in the same pass the parent's cancel of its queued task behind N

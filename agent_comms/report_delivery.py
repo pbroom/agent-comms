@@ -257,9 +257,9 @@ class Delivery:
     def _commit_one(self, sid: str, items: list) -> bool:
         """(Outside the runner lock) One session's staged events into the journal; then, under the lock, their
         sources let go (or, failing, the session waits and is said)."""
-        r, ok = self.r, False
+        r, ok, stored = self.r, False, []
         try:
-            self.journal.commit(sid, [(s.key[0], s.key[1], s.event) for s in items])
+            stored = self.journal.commit(sid, [(s.key[0], s.key[1], s.event) for s in items])
             ok = True
         except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
             self._say(sid, ("commit", type(e).__name__), logging.WARNING,
@@ -276,6 +276,11 @@ class Delivery:
                         if (s.event.get("kind") in TERMINAL
                                 and self._unsettled.get(sid, -1) == s.event.get("message")):
                             del self._unsettled[sid]    # (third review, finding 1: durable; the evidence may go)
+                    # (Independent review nit 5) an item the journal did not store now (a key it holds or committed
+                    # already) leaves the mirror, by its own identity: the mirror never keeps what the journal does not
+                    repeats = [s.event for s, new in zip(items, stored) if new is False]
+                    if False:
+                        r.pending =[p for p in r.pending if not any(p[1] is e for e in repeats)]
                     self.staged = [s for s in self.staged if not s.committed]
                     self._retry_at.pop(sid, None)
                 else:

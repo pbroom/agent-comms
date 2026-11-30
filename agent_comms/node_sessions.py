@@ -1822,10 +1822,13 @@ class SessionRunner:
         return self._last_contact
 
     def _renew_contact(self, sent: float) -> None:
-        """The one place the contact is renewed (`_call`, after a successful call). First the deadline is looked at
-        with the PREVIOUS contact, at the time the call RETURNED (now: the node was unheard for all of that): had it
-        passed, the latch is set before the contact moves on, whether or not the watchdog or the loop had seen it
-        yet. So a report that gets through just after the deadline cannot open the gate without a listing."""
+        """The one function that renews the contact: `_call`, after a successful call, on the loop's thread, and
+        (Delivery D2b, the journal on) report_delivery's `_after` on each report worker's, possibly at once. First the
+        deadline is looked at with the PREVIOUS contact, at the time the call RETURNED (now: the node was unheard for
+        all of that): had it passed, the latch is set before the contact moves on, whether or not the watchdog or the
+        loop had seen it yet. So a report that gets through just after the deadline cannot open the gate without a
+        listing. The `max` below is a read then a write, not atomic across threads: a lost update can only leave an
+        OLDER contact, which brings the self-stop earlier, never later."""
         self._silent(self.clock())
         self._last_contact = max(self._last_contact, sent)
 
