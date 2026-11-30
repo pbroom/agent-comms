@@ -443,6 +443,28 @@ def test_a_receipt_clears_only_when_its_shape_session_and_ignored_items_match_th
     assert d.kind == rj.CLEARED and d.ignored == (good,)
 
 
+def test_a_malformed_receipt_of_any_json_shape_is_retried_keeping_the_events_and_ending_the_claim(root, clock):
+    """(Review round 2, finding 3) Wrong types where the hub puts strings, numbers or objects (a list or object as
+    `why`, `kind`, `message` or `index`; a list as `outcome`, `report_id` or `receipt`) never raise: each is a
+    RETRY, the events stay, and the claim ends (the next claim offers the report again)."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    good = {"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"}
+    shapes = [applied(a, [good | {"why": []}]), applied(a, [good | {"why": {}}]), applied(a, [good | {"kind": []}]),
+              applied(a, [good | {"kind": {"a": 1}}]), applied(a, [good | {"message": [1]}]),
+              applied(a, [good | {"index": [0]}]), applied(a) | {"outcome": []}, applied(a) | {"report_id": []},
+              applied(a) | {"session_id": []}, {"report_id": a.report_id, "outcome": "replayed", "receipt": []},
+              replayed(a) | {"receipt": {"outcome": [], "ignored": []}}, replayed(a, [good | {"why": [1]}]),
+              applied(a) | {"ignored": {}}, [], 3, None]
+    for answer in shapes:
+        d = j.record(a, 200, answer)
+        assert d.kind == rj.RETRY, answer
+        assert j.view()["sessions"][0]["events"] == 1 and rj._name(A) not in j._claims
+        clock.advance(rj.RETRY_MAX_SECONDS)
+        a = take(j, A)
+
+
 def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quarantine_after_24_hours(root, clock):
     """(J3) Each wait in [0.75, 1] of 2, 4, 8 ... capped at 60 s (and never under 2 s); no try before its time; the
     retry age persists across a restart; 24 hours after the first send the report is quarantined, never retried

@@ -1002,22 +1002,33 @@ IGNORED_WHY = frozenset({"unknown", "settled", "ended"})     # hosted._ignored_e
 
 
 def _receipt(answer: Any, report_id: str, session_id: str, events: list) -> tuple[str, list] | None:
+    """(Review round 2, finding 3) Total: any answer, of any JSON shape, is a receipt or None, never an exception
+    (a field's type is checked before it is compared or looked up; and anything unforeseen is None)."""
+    try:
+        return _receipt_of(answer, report_id, session_id, events)
+    except Exception:
+        return None
+
+
+def _receipt_of(answer: Any, report_id: str, session_id: str, events: list) -> tuple[str, list] | None:
     """A valid receipt for exactly this report, as (outcome, ignored items), or None (then nothing is cleared).
     (Sol's review, finding 8) Its shape is the hub's (hosted._report_answer, hosted._replayed): `applied` and
     `stale` name THIS session (their answer is the session's view, passed to the caller); `replayed` carries its
     receipt. Every ignored item is the hub's exactly ({index, kind, message, why}) and names one of the events this
     report carried (`events`, as the journal holds them, in order): its index, once, with that event's kind (a
     turn's end) and message, for one of the hub's reasons."""
-    if type(answer) is not dict or answer.get("report_id") != report_id:
+    if type(answer) is not dict or type(answer.get("report_id")) is not str or answer["report_id"] != report_id:
         return None
     outcome = answer.get("outcome")
+    if type(outcome) is not str:
+        return None
     if outcome in ("applied", "stale"):
         if type(answer.get("session_id")) is not str or answer["session_id"] != session_id:
             return None
         ignored = answer.get("ignored")
     elif outcome == "replayed":
         r = answer.get("receipt")
-        if type(r) is not dict or r.get("outcome") not in ("applied", "stale"):
+        if type(r) is not dict or type(r.get("outcome")) is not str or r["outcome"] not in ("applied", "stale"):
             return None
         ignored = r.get("ignored")
     else:
@@ -1032,6 +1043,9 @@ def _receipt(answer: Any, report_id: str, session_id: str, events: list) -> tupl
         if type(x) is not int or not 0 <= x < len(events) or x in seen:
             return None
         e = events[x]
+        if type(i["kind"]) is not str or type(i["why"]) is not str or not (
+                i["message"] is None or type(i["message"]) is int):
+            return None
         if (i["kind"] != "turn_ended" or e.get("kind") != "turn_ended" or i["why"] not in IGNORED_WHY
                 or _dumps(i["message"]) != _dumps(e.get("message"))):
             return None
