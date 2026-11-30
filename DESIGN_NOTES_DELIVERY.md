@@ -1036,6 +1036,43 @@ that cost.
   one', 'D2b R5 view says how long a report has waited', 'D2b R5 view says the value in force'; eight D2a and D2b
   journal rows retargeted (their anchors now carry the setting). Each re-applied by hand on disk, caught.
 
+### The independent review of 1bc377a, and the Codex review bot
+
+1. (Blocker) The fence withdrew a turn being written: `fenced` was True for any staged `turn_ended` of the session,
+   the runner's own included (a cancelled queued task's CANCELLED, a LOST), and the host asks its gate before every
+   write of a turn. Now, precisely: the fence holds only the START of a new turn (nothing being written, nothing in
+   flight), and only on an end the HOST published (in its outbox or a watchdog lane, of the current incarnation, or
+   staged from one of those). An end the runner made never fences: no turn of this host ended in it, and a restart
+   makes it again from `handed`. What each caller of the gate sees now:
+   - session_host `_write_turns` before a new turn (4456: nothing being written or in flight): the fence, then the
+     parent rule;
+   - the same, before every later write of a turn being written (4490): the parent rule only, never the fence;
+   - the steer gate (3030: a turn in flight): the parent rule only;
+   - `_read_gates` at the decision point (2648): the next message, as at 4456; a staged one, as at 4490;
+   - the runner's `_hand_over` (asks `fenced` directly): an idle session's next message waits for its last end, as
+     before; with a turn in flight the next message may be handed (that turn started after its predecessor's end
+     was durable).
+   Pinned with the reviewer's reproduction (a turn written in pieces, a parent's cancel of a queued task behind it;
+   switch off and on), a host-published end pending while a turn is written, a next turn starting in the pass that
+   staged a runner-made end, and the steer into the turn in flight with a cancel staged in the same pass.
+2. (Should) A new report's capability checks and its body now come from ONE snapshot of what the hub takes, taken
+   before `begin` (main's `_takes` included); nothing is stored while it says no. Pinned with the window opened inside
+   `journal.claim` and with a body built while the runner's fields are cleared.
+3. (Nit) `_renew_contact`'s docstring: called from the report workers too; a lost update of its `max` can only bring
+   the self-stop earlier.
+4. (Nit, and the bot) The status a report carries is kept by SESSION, so a fallback rung's new id still finds it: an
+   idle session whose report the hub refuses and takes as a rung sends it once, with no repeat cycle (pinned for 400
+   and 422). The old id's 422 entry goes at the FALLBACK; the said-once memory is bounded (SAID_MAX) and a session's
+   entries go when its report is cleared.
+5. (Nit) An item `journal.commit` did not store (a repeat) leaves the runner's queue by its identity; pinned with a
+   forced repeat.
+Rows (key DLF, report_delivery.py against tests/test_delivery_d2b_fence.py): 'D2b Z1 a turn being written or in
+flight is never fenced', 'D2b Z1 an end the runner made never fences', 'D2b Z2 a new report is checked on its
+snapshot before it is begun', 'D2b Z2 the events are built from the snapshot', 'D2b Z2 the modes are built from the
+snapshot', 'D2b Z3 the carried status is the sessions', 'D2b Z3 a fallback lets its old ids entry go', 'D2b Z3 the
+said-once memory is bounded', 'D2b Z3 a cleared report ends what was said of its session', 'D2b Z4 a repeat leaves the
+mirror'. Each re-applied by hand, caught (the first only after the pin with a host-published end was added).
+
 ### Not proven here, or done differently
 
 - Stopped work (refused, or set aside under stop_after_24h) holds its journal slot until a person discards it or the
