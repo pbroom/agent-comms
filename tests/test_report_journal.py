@@ -150,10 +150,10 @@ def test_a_directory_sync_failure_after_the_rename_owes_the_sync_and_the_retry_p
     assert c.session_id == A and [e["message"] for e in c.events] == [2]
 
 
-def test_a_decision_whose_directory_sync_failed_is_offered_once_a_later_claim_has_paid_it(root, clock, monkeypatch):
+def test_a_decision_whose_directory_sync_failed_is_offered_once_repair_has_paid_it(root, clock, monkeypatch):
     """A `record` (or `begin`) whose directory sync failed raised, so its decision is not known durable: the session
-    is not offered while the sync is owed, and the next claim pays it (no other commit needed). A `begin` that
-    failed releases its claim."""
+    is not offered while the sync is owed, and `repair` pays it (no other commit needed). A `begin` that failed
+    releases its claim."""
     j = opened(root, clock)
     j.commit(A, [(1, 1, ev(1))])
     a = take(j, A)
@@ -168,10 +168,13 @@ def test_a_decision_whose_directory_sync_failed_is_offered_once_a_later_claim_ha
     with pytest.raises(OSError):
         j.record(a, 503)
     clock.advance(rj.RETRY_MAX_SECONDS)
-    assert j.claim(10) == []
+    assert j.claim(10) == [] and j.repair() is False
     broken[0] = False
-    assert take(j, A) == a
-    j.record(a, 200, applied(a))
+    assert j.claim(10) == [], "a claim pays nothing"
+    assert j.repair() is True
+    a2 = take(j, A)
+    assert a2 == a
+    assert j.record(a2, 200, applied(a2)).kind == rj.CLEARED
     j.commit(B, [(1, 1, ev(1))])
     [c] = j.claim(10)
     broken[0] = True
@@ -179,8 +182,68 @@ def test_a_decision_whose_directory_sync_failed_is_offered_once_a_later_claim_ha
         j.begin(c, body(c))
     assert rj._name(B) not in j._claims
     broken[0] = False
+    assert j.repair() is True
     b = take(j, B)
     assert json.loads(open(file_of(root, B)).read())["attempt"]["id"] == b.report_id
+
+
+def test_a_publication_whose_directory_sync_failed_is_never_stored_twice_once_repaired_and_sent(root, clock,
+                                                                                                monkeypatch):
+    """(Sol's review, finding 5) A's commit renamed its file but the directory sync failed (not acknowledged). Once
+    `repair` paid that sync, the event is sent and the hub's receipt clears it; the source's retry of the same commit
+    then stores nothing (its key was known as soon as its state was installed), and nothing more is sent."""
+    j = opened(root, clock)
+    j.commit(B, [(1, 1, ev(1))])        # (the journal's directory exists and its parent is synced)
+    b = take(j, B)
+    j.record(b, 200, applied(b))
+    real = rj._sync_dir
+    broken = [True]
+
+    def flaky(p):
+        if broken[0]:
+            raise OSError(5, "I/O error")
+        real(p)
+    monkeypatch.setattr(rj, "_sync_dir", flaky)
+    with pytest.raises(OSError):
+        j.commit(A, [(1, 1, ev(1))])
+    broken[0] = False
+    assert j.repair() is True
+    a = take(j, A)
+    assert j.record(a, 200, applied(a)).kind == rj.CLEARED
+    assert j.commit(A, [(1, 1, ev(1))]) == [False]
+    assert j.claim(10) == [] and j.view()["sessions"] == []
+
+
+def test_a_stalled_repair_never_holds_a_ready_siblings_claim(root, clock, monkeypatch):
+    """(Sol's review, finding 5) `claim` does no I/O: while a repair is stuck in its directory sync on another
+    thread, B is claimed at once (A, whose sync is owed, is not)."""
+    j = opened(root, clock)
+    j.commit(B, [(1, 1, ev(1))])
+    real = rj._sync_dir
+    mode = ["fail"]
+    stuck, go = threading.Event(), threading.Event()
+
+    def sync(p):
+        if mode[0] == "fail":
+            raise OSError(5, "I/O error")
+        if mode[0] == "stall":
+            stuck.set()
+            go.wait(10)
+        real(p)
+    monkeypatch.setattr(rj, "_sync_dir", sync)
+    with pytest.raises(OSError):
+        j.commit(A, [(1, 1, ev(1))])
+    mode[0] = "stall"
+    t = threading.Thread(target=j.repair)
+    t.start()
+    assert stuck.wait(5)
+    t0 = time.monotonic()
+    assert [c.session_id for c in j.claim(10)] == [B]
+    assert time.monotonic() - t0 < 1
+    mode[0] = "ok"
+    go.set()
+    t.join(5)
+    assert [c.session_id for c in j.claim(10)] == [A]
 
 
 def test_a_repeated_source_handoff_stores_nothing_twice_even_after_the_event_was_cleared(root, clock):

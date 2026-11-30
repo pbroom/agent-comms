@@ -510,12 +510,18 @@ class Journal:
                 return out
             new = _Session(session_id, (old.events if old else []) + fresh, old.attempt if old else None,
                            old.diag if old else [], old.diag_dropped if old else 0, bytes_now)
-            self._write(name, old, new, reserve=add)
-            with self._lock:
-                for e in fresh:
-                    self._known[(name, e["key"][1], e["key"][2])] = True
-                while len(self._known) > COMMITTED_MEMORY:
-                    self._known.popitem(last=False)
+            try:
+                self._write(name, old, new, reserve=add)
+            finally:
+                # (Sol's review, finding 5) Whenever the new state is installed (durable, or in place with its
+                # directory sync owed, so it can be sent once that sync is paid), its keys are known first: the
+                # source's retry of this commit then stores nothing twice, even after the hub took and cleared it.
+                with self._lock:
+                    if self._sessions.get(name) is new:
+                        for e in fresh:
+                            self._known[(name, e["key"][1], e["key"][2])] = True
+                        while len(self._known) > COMMITTED_MEMORY:
+                            self._known.popitem(last=False)
             return out
 
     def _count(self) -> int:
@@ -556,11 +562,10 @@ class Journal:
         either its outstanding report is due (`next_at` reached) or it has events and no report out (or no events but
         is named in `status_due`, for a status-only report). `takes_ids` False (the hub's listing no longer names
         report ids: it was rolled back): nothing is claimed; every keyed report waits, never resent without its id.
-        Its only I/O: a directory sync owed by an earlier write that failed after its rename (`_pay_owed`), made
-        before the state lock is taken; a session whose sync is still owed is not offered."""
+        No I/O at all (Sol's review, finding 5): a session whose directory sync is owed is not offered until
+        `repair`, a later write of it, or its source's repeated commit has paid it."""
         if not takes_ids or limit <= 0:
             return []
-        self._pay_owed()
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
         out: list[Claim] = []
         now = self.clock()
@@ -594,18 +599,20 @@ class Journal:
                 out.append(claim)
         return out
 
-    def _pay_owed(self) -> None:
+    def repair(self) -> bool:
         """Sessions whose file was renamed into place but whose directory sync failed: one directory sync, outside
         the state lock; once it returns, those sessions (the same state objects: a newer write replaces the object
-        and pays its own) are durable and offered again. A sync that fails again leaves them owed, unoffered."""
+        and pays its own) are durable and offered again. A sync that fails again leaves them owed, unoffered. The
+        caller runs this off its send path (Sol's review, finding 5: a stalled repair must never hold a ready
+        sibling's claim). True: nothing is owed now."""
         with self._lock:
             owed = [s for s in self._sessions.values() if s.unsynced]
         if not owed:
-            return
+            return True
         try:
             _sync_dir(self.directory)
         except OSError:
-            return
+            return False
         with self._lock:
             for s in owed:
                 s.unsynced = False
@@ -613,6 +620,7 @@ class Journal:
                     name = _name(s.sid)
                     if self._sessions.get(name) is s:
                         del self._sessions[name]
+            return not any(s.unsynced for s in self._sessions.values())
 
     def _next_token(self) -> int:
         self._tokens += 1
