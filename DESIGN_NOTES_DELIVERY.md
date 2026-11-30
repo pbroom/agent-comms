@@ -1007,7 +1007,13 @@ that cost.
   stop_after_24h for its age or tries is sent again: an expiry computed at use time needs nothing, and one written as
   a quarantine (an answer, or a reservation, that came past the limits; or a past-limits 400, 404 or 422 that within
   its limits would have paused or taken its next rung) is marked `expiry` and lifted at restore, the lift made
-  durable by the session's next write. A refusal's quarantine is never lifted. Under stop_after_24h, a report older
+  durable by the session's next write. A refusal's quarantine is never lifted. (Review of 1abae9d) Nor is a
+  refusal ever recorded as set aside: under stop_after_24h a 400, 404 or 422 answered after the cutoff, with no rung
+  to take and no rollback, is quarantined for itself (its reason the status, as within the limits), so the hub's own
+  404 answered after the cutoff still reads "404" and the session's work is forgotten (it held a slot forever
+  before). Pinned in the journal and with a real hub and node (a POST sent before the cutoff, its 404 after);
+  rows 'D2b R3 a refusal past the limits is marked only where it would have paused or taken a rung' (retargeted to
+  the new condition) and 'D2b R3 a pause or rung past the limits is marked as set aside' (new). Under stop_after_24h, a report older
   than 24 hours that keep was still sending stops at once, shown expired, kept whole.
 - What the hub does with a retry later than its receipt window (hosted.REPORT_RECEIPT_SECONDS, 48 hours): its
   receipt is gone, so the report is treated as new and applied again. The settled-message guards drop a second
