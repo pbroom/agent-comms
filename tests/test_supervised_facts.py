@@ -101,9 +101,10 @@ def test_1_two_turns_then_an_exit_by_itself_is_released_on_proof_and_the_session
     attachment. The session is preserved and respawns for a later message only after that, through a NEW launch."""
     w = world
     order = []
-    real_reserve, real_released, real_apply = w.host._reserve, w.host._released, w.host.apply_observation
+    real_reserve, real_detach, real_apply = w.host._reserve, w.host._detach, w.host.apply_observation
     w.host._reserve = lambda s, argv: (order.append(("reserve", s.launch, s.child)), real_reserve(s, argv))[1]
-    w.host._released = lambda s: (order.append(("released", s.launch)), real_released(s))[1]
+    # (C3-2b-4c, review, finding 1) the release's detach, now run inside the lift's registry transition
+    w.host._detach = lambda s: (order.append(("released", s.launch)), real_detach(s))[1]
 
     def apply(s, obs, rel, now):
         got = real_apply(s, obs, rel, now)
@@ -711,19 +712,19 @@ def test_fds_iv_a_settled_lost_launch_keeps_a_bounded_set_open(world):
 
 
 def test_l6_a_release_whose_bookkeeping_raises_still_closes_the_launchs_pipes(world):
-    """(C3-2b-4a, L6(a)) The release is applied and `_released` raises after it cleared the attachment (its state save
-    fails once). The launch phase still closes that released launch's handle (its command pipe's raw descriptor
-    among them): a whole life with that failure leaves no descriptor open."""
+    """(C3-2b-4a, L6(a)) The release is applied and its I/O raises after the attachment was cleared (its state save
+    fails once; C3-2b-4c: `_released_io`, after the detach). The launch phase still closes that released launch's
+    handle (its command pipe's raw descriptor among them): a whole life with that failure leaves no descriptor open."""
     import errno
     w = world
     _life(w)
     before = open_fds()
-    real_save, real_released, armed = w.host._save_state, w.host._released, {"on": False, "n": 0}
+    real_save, real_io, armed = w.host._save_state, w.host._released_io, {"on": False, "n": 0}
 
-    def released(s):
+    def released_io(s, *a, **k):
         armed["on"] = True
         try:
-            return real_released(s)
+            return real_io(s, *a, **k)
         finally:
             armed["on"] = False
 
@@ -732,7 +733,7 @@ def test_l6_a_release_whose_bookkeeping_raises_still_closes_the_launchs_pipes(wo
             armed["n"] = 1
             raise OSError(errno.ENOSPC, "injected: the state save failed")
         return real_save()
-    w.host._released, w.host._save_state = released, save
+    w.host._released_io, w.host._save_state = released_io, save
     la = _life(w)
     assert armed["n"] == 1, "the failure was injected"
     assert la.handle._cmd is None, "its command pipe closed"
@@ -4748,6 +4749,48 @@ def test_q2_no_start_is_admitted_on_the_checkout_between_the_workers_removal_and
     assert spawned == [] and w.host.groups.blocked(w.s.cwd), "the checkout still fenced"
     assert w.until(lambda: w.s.launch is None), "the next pass applied it"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and not w.host.groups.blocked(w.s.cwd), "lifted with the detach"
+
+
+@pytest.mark.parametrize("by", ["a-pass", "stop_all"])
+def test_review_f1_no_start_is_admitted_between_the_lift_and_the_detach(world, tmp_path, by):
+    """(C3-2b-4c, Sol's review F1) A release job done (the record removed, the entry fenced). The receiver lifts it, by a
+    pass or by `stop_all` at shutdown. The instant the registry's lock is let go by that lift, a dispatched run (it
+    takes only the registry's lock) asks to start on the same checkout. It is admitted only once the session has let
+    its launch go: the detach is inside the lift's registry transition, never after it."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send("one exit-after 0.2" if by == "a-pass" else f"hold {hold}")
+    la = attached(w)
+    seen, real = [], w.host.groups.try_lift
+
+    def try_lift(token, during=None):
+        answer = real(token, during)
+        spawned = []
+        admitted, _ = w.host.groups.start(w.s.cwd, ("run", "dispatched"), lambda: spawned.append(1))
+        seen.append((answer, admitted, w.s.launch is la))
+        return answer
+    try:
+        if by == "a-pass":
+            assert w.until(lambda: la.launch_id in w.host.releasers.outstanding or la.removed), "its job handed over"
+            assert wait_for(lambda: la.removed), "the worker done: its record removed"
+            w.host.groups.try_lift = try_lift
+            assert w.until(lambda: w.s.launch is None), "the next pass applied it"
+        else:
+            assert w.until(lambda: w.s.begun), "its turn runs"
+            w.runner.signal()
+            assert wait_for(lambda: not w.runner.unproved(0.1)), "its release job completed"
+            assert la.removed and w.s.launch is la
+            w.host.groups.try_lift = try_lift
+            w.runner.kill()
+            w.runner.shutdown()
+            assert w.s.launch is None
+    finally:
+        hold.write_text("")
+    lifted = [x for x in seen if x[0] == node_groups.Groups.RESERVED]
+    assert lifted, seen
+    assert all(not attached for _, _, attached in lifted), ("a start was asked while the launch was still attached",
+                                                            seen)
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
 
 
 @pytest.mark.parametrize("held", ["the-launch-lock", "the-registry"])

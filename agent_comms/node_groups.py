@@ -419,10 +419,13 @@ class Groups:
                     self._held_if_fenced(token)
         return proved
 
-    def try_lift(self, token: Hashable) -> str:
+    def try_lift(self, token: Hashable, during: Callable[[], None] | None = None) -> str:
         """(C3-2b-4c, Q2) The receiver's half: the entry of a group proved gone (`prove_gone`) is removed, only if the
         registry's lock is free AT ONCE (the receiver holds its runner lock, and the registry's lock can be held across
-        an ordinary spawn): RESERVED (removed now, or nothing was left), BUSY (nothing changed; asked again)."""
+        an ordinary spawn): RESERVED (removed now, or nothing was left), BUSY (nothing changed; asked again).
+        (Review, finding 1) `during()`, the receiver's detach (memory only), runs in the SAME hold of the registry's
+        lock: no start (a session's or a dispatched run's, which takes only this lock) is admitted on the checkout
+        between the entry's removal and the receiver letting its launch go."""
         with hostlog.BOUNDARY:      # (as `try_stopping`: the native acquire and release, inside a boundary)
             if not self.lock.acquire(blocking=False):
                 return self.BUSY
@@ -431,6 +434,8 @@ class Groups:
                     self._drop(k, token)
                 self.held.discard(token)
                 self.refused.pop(token, None)
+                if during is not None:
+                    during()
                 return self.RESERVED
             finally:
                 self.lock.release()

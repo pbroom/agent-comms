@@ -445,21 +445,26 @@ def remove_record(groups: node_groups.Groups, journal: Journal, owners: Owners, 
         return REMOVED
 
 
-def lift(groups: node_groups.Groups, owners: Owners, launch: Launch) -> str:
+def lift(groups: node_groups.Groups, owners: Owners, launch: Launch,
+         during: Callable[[], None] | None = None) -> str:
     """(Ownership C3-2b-4c, Q2) The receiver's half of an attached launch's release, under its own (runner) lock, in the
     same critical section in which it detaches the launch: one admission transition. Never waits: the launch's lock
     (a release worker may hold it, inside its I/O) and the registry's lock are only TRIED (BUSY: nothing changed).
     RELEASED: the fenced entry of a launch whose record was removed (`removed`) is lifted, the launch RELEASED and
-    unparked. KEPT: nothing removed yet. ALREADY_RELEASED: as `release`."""
+    unparked. KEPT: nothing removed yet. ALREADY_RELEASED: as `release`. (Review, finding 1) `during()`, the
+    receiver's detach (memory only), runs inside the registry transition that removes the entry (`Groups.try_lift`);
+    for a launch released already (nothing durable, no entry left) it runs here."""
     with hostlog.BOUNDARY:      # (the native acquire and release of a host lock, inside a boundary)
         if not launch.state_lock.acquire(blocking=False):
             return BUSY
         try:
             if launch.lifecycle == Launch.RELEASED:
+                if during is not None:
+                    during()
                 return ALREADY_RELEASED
             if not launch.removed:
                 return KEPT
-            if groups.try_lift(launch.token) == node_groups.Groups.BUSY:
+            if groups.try_lift(launch.token, during) == node_groups.Groups.BUSY:
                 return BUSY
             launch.lifecycle = Launch.RELEASED
             owners.unpark(launch)

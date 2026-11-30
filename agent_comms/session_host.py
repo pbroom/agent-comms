@@ -4029,10 +4029,12 @@ class SessionHost:
             if la is None or not self._supervised(s) or not (la.removed or la.lifecycle == shimlaunch.Launch.RELEASED):
                 continue
             try:
-                answer = shimlaunch.lift(self.groups, sup.owners, la)
+                io: list = []
+                answer = shimlaunch.lift(self.groups, sup.owners, la, during=lambda s=s: io.append(self._detach(s)))
                 if answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
                     closed.append(la)       # (C3-2b-4a, L6(a): its handle closed whatever applying it does)
-                    self._released(s)
+                    if io:      # (review, finding 1: detached inside the lift's registry transition; I/O after it)
+                        self._released_io(s, *io[0])
             except Exception:
                 log.exception("session %s: its release could not be applied yet; the next pass retries", s.session_id)
         return closed
@@ -4439,34 +4441,53 @@ class SessionHost:
         journal record removed and its registry entry lifted (`shimlaunch.release`). Main's end of the process (the
         reap's, once its group is gone): the attachment cleared, the view's pipe ends closed, the transcript closed;
         the turn was settled at the exit's application. The session stays, and may respawn for its next message.
-        (C3-2b-4b-2, review 2, finding 1) `save` False: `stop_all`, whose own final save records it."""
+        (C3-2b-4b-2, review 2, finding 1) `save` False: `stop_all`, whose own final save records it.
+        (C3-2b-4c, review, finding 1) In two parts: the DETACH, memory only (`_detach`), which an attached launch's
+        release runs inside the registry transition that lifts its entry (`shimlaunch.lift`), then the I/O
+        (`_released_io`: the pipe ends and the transcript closed, the state saved), after it."""
+        self._released_io(s, *self._detach(s), save=save)
+
+    def _detach(self, s: Session) -> tuple:
+        """(C3-2b-4c, review, finding 1; memory only, and never raises) The attachment cleared and the process's
+        bookkeeping reset, as `_released` makes them; returns (the view, the transcript's descriptor) for
+        `_released_io`. Run under the registry's lock by `shimlaunch.lift`, so no start is admitted on the checkout
+        while the session still holds its launch: one admission transition."""
         if s.held is not None and (s.held.fenced_at is not None or s.stopping_since is not None):
-            if s.held.decided is None:
-                self._finalize_hold(s, "the process was stopped", self._outbox)
-            else:
-                self._publish_hold(s, self._outbox, s.held.decided)
-        view = s.child
+            try:
+                if s.held.decided is None:
+                    self._finalize_hold(s, "the process was stopped", self._outbox)
+                else:
+                    self._publish_hold(s, self._outbox, s.held.decided)
+            except Exception:
+                log.exception("session %s: its held end could not be published at its release", s.session_id)
+        view, fd = s.child, s.transcript_fd
         s.sealed_by = s.confirmed_by = None
         s.stopping_since, s.killed, s.interrupted_at, s.parked = None, False, None, False
         s.outbuf.clear()
         if s.steer is not None and s.steer.outcome is not None:
             s.steer = None
+        s.child, s.launch, s.proc_start, s.ready = None, None, None, False
+        s.group_token = s.group_key = None
+        s.sup_seen, s.sup_read, s.sup_settled = None, False, False
+        s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
+        s.sup_cleanup = False
+        s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
+        s.sup_end_wanted, s.sup_stop_for = None, None
+        s.transcript_fd = None
+        self._release_steer(s)
+        self._forget_restart(s)
+        s.held_since = None
+        return view, fd
+
+    def _released_io(self, s: Session, view: Any, fd: int | None, save: bool = True) -> None:
+        """(C3-2b-4c, review, finding 1) A release's I/O, after its detach: the view's pipe ends and the transcript
+        closed, then (`save`) the state saved."""
         try:
-            view.close()
+            if view is not None:
+                view.close()
         finally:
-            s.child, s.launch, s.proc_start, s.ready = None, None, None, False
-            s.group_token = s.group_key = None
-            s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
-            s.sup_cleanup = False
-            s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
-            s.sup_end_wanted, s.sup_stop_for = None, None
-            if s.transcript_fd is not None:
-                os.close(s.transcript_fd)
-                s.transcript_fd = None
-            self._release_steer(s)
-            self._forget_restart(s)
-            s.held_since = None
+            if fd is not None:
+                os.close(fd)
             if save:
                 self._save_state()
 
@@ -4924,14 +4945,17 @@ class SessionHost:
                     self._sup_shutdown_stop(s, now, kill=True)
                     self._fail(s, self.SHUT_DOWN, out)
                     la = s.launch
-                    if la is not None and (la.removed or la.lifecycle == shimlaunch.Launch.RELEASED) and \
-                            shimlaunch.lift(self.groups, self.supervision.owners, la) in (
-                                shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
-                        # (review finding 1; review 2, finding 1; C3-2b-4c, Q2) a release whose job completed (its
-                        # record removed), lifted (never waiting: a busy lock leaves it retained) and applied here,
-                        # after the join: main's end of the process, memory only. No read (its output could reach a
-                        # transcript write that blocks, `_tee`) and no save of its own: the final save below records it
-                        self._released(s, save=False)
+                    if la is not None and (la.removed or la.lifecycle == shimlaunch.Launch.RELEASED):
+                        # (review finding 1; review 2, finding 1; C3-2b-4c, Q2 and its review, finding 1) a release
+                        # whose job completed (its record removed), lifted with its detach in one registry transition
+                        # (never waiting: a busy lock leaves it retained) and applied here, after the join. No read (its
+                        # output could reach a transcript write that blocks, `_tee`) and no save of its own: the final
+                        # save below records it
+                        io: list = []
+                        if shimlaunch.lift(self.groups, self.supervision.owners, la,
+                                           during=lambda s=s: io.append(self._detach(s))) in (
+                                shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and io:
+                            self._released_io(s, *io[0], save=False)
                 except Exception:
                     log.exception("session %s: could not stop it at shutdown", s.session_id)
         finally:
