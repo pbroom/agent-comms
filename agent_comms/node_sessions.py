@@ -1962,12 +1962,12 @@ class SessionRunner:
 
     def start(self) -> None:
         self.start_checkpoint_sender()      # (round 3, ruling P) before the driving thread: no inline window
+        if self.delivery is not None:
+            self.delivery.start()       # (D2b: the publishers and report workers, before the loop: no inline window)
         self.thread = threading.Thread(target=self.run_forever, name="hosted-sessions", daemon=True)
         self.thread.start()
         self.watch_thread = threading.Thread(target=self._watch, name="hosted-sessions-deadlines", daemon=True)
         self.watch_thread.start()
-        if self.delivery is not None:
-            self.delivery.start()       # (D2b: the report workers)
 
     def start_checkpoint_sender(self) -> None:
         """The checkpoint sender's own thread (ruling K)."""

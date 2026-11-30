@@ -103,6 +103,41 @@ def test_a_stalled_commit_holds_neither_the_listing_nor_another_sessions_report(
     assert msg(jenv, a, 1)["state"] == "done"
 
 
+def test_at_startup_a_stalled_repair_never_holds_the_first_listing(jenv, monkeypatch):
+    """(Second review of 612f9dd, finding 2) The runner started as a node starts it (`SessionRunner.start`, its real
+    threads), the journal's repair stuck in its sync (restored sync debt on a stalled disk), and the scheduler slow to
+    come back to the starting thread: the loop's first pass already finds the publisher threads (never the inline
+    publication and repair), fetches the listing and writes the queued message while the repair is still stuck."""
+    import time
+    from agent_comms import report_journal as rj
+    from test_hosted_sessions import children
+    runner = jenv.node.sessions
+    d = runner.delivery
+    start(jenv)
+    stuck, go = threading.Event(), threading.Event()
+
+    def repair(self):
+        stuck.set()
+        go.wait(20)
+    monkeypatch.setattr(rj.Journal, "repair", repair)
+    real_start = d.start
+
+    def slow_start():
+        time.sleep(0.3)         # (the starting thread descheduled: the loop thread, if started, runs first)
+        real_start()
+    d.start = slow_start
+    try:
+        runner.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not [c for c in children(jenv) if c.turns() == ["first"]]:
+            time.sleep(0.05)
+        assert stuck.is_set() and not go.is_set(), "the repair is stuck"
+        assert [c.turns() for c in children(jenv)] == [["first"]], "the first listing went on and its message written"
+    finally:
+        go.set()
+        runner.shutdown()
+
+
 # ------------------------------------------------------------ finding 3: a session's completions, in order
 
 
