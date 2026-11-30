@@ -4374,6 +4374,68 @@ def test_sd15_the_watchs_own_reads_and_releases_start_no_thread(rsup, monkeypatc
     runner.shutdown()
 
 
+def test_sd16_a_refused_watch_read_gives_its_slot_back_without_waiting_for_the_bookkeeping():
+    """(C3-2b-4b-2, review 4, finding 1) The watch asks a fresh read (`take`, `wait` False); its slot is reserved, and
+    the pool REFUSES the job (no worker could be started). At that very moment a loop pass takes the readers' lock.
+    The watch's request returns at once: the refusal is posted as the read's completion, and the next collection (once
+    the lock is free) gives the slot back, with no result and no backoff."""
+    readers = session_host.ProofReaders()
+    held, release = threading.Event(), threading.Event()
+
+    def loop_pass():
+        with readers._book:
+            held.set()
+            release.wait(WAIT)
+
+    class Refusing:
+        def submit(self, job):
+            threading.Thread(target=loop_pass, daemon=True).start()
+            assert held.wait(WAIT)
+            return False
+    readers.workers = Refusing()
+    key = ("s", 1, "L")
+    watch = threading.Thread(target=lambda: readers.take(key, object(), wait=False), daemon=True)
+    try:
+        watch.start()
+        watch.join(1.0)
+        assert not watch.is_alive(), "the refused request never waited for the bookkeeping"
+    finally:
+        release.set()
+    watch.join(WAIT)
+    readers.collect()
+    assert "L" not in readers.outstanding and readers.started == 0 and key not in readers.failed, \
+        (readers.outstanding, readers.started, readers.failed)
+
+
+def test_sd17_a_pool_closed_during_its_start_stays_closed_and_its_workers_exit(monkeypatch):
+    """(C3-2b-4b-2, review 4, finding 2) The loop is inside a worker's `Thread.start` when the shutdown closes the pool
+    (`stop`, at the end of `stop_all`). The closure is STICKY: the worker that was starting exits, no further worker is
+    started (nor by a late `run_attempt`'s `start`), and every later job is refused."""
+    pool = session_host.WatchPool(2, "t-pool")
+    real, entered, go = threading.Thread, threading.Event(), threading.Event()
+
+    class Slow(real):
+        def start(self):
+            if self.name.startswith("t-pool"):
+                entered.set()
+                go.wait(WAIT)
+            super().start()
+    monkeypatch.setattr(session_host.threading, "Thread", Slow)
+    starter = real(target=pool.start, daemon=True)
+    starter.start()
+    try:
+        assert entered.wait(WAIT), "the loop is starting a worker"
+        pool.stop()             # (the shutdown, during that start)
+    finally:
+        go.set()
+    starter.join(WAIT)
+    monkeypatch.undo()
+    pool.start()                # (a late run_attempt)
+    assert len(pool._workers) <= 1, ("no worker started after the closure", pool._workers)
+    assert pool.submit(lambda: None) is False, "closed for good"
+    assert wait_for(lambda: all(not w.is_alive() for w in pool._workers)), "the worker that was starting exited"
+
+
 def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives(world, tmp_path):
     """(C3-2b-4b-2, review finding 3) node.py's own `shut_down`, with a stand-in node whose ordinary dispatched run
     survives the whole grace (`runs_alive` True, so the sessions' `alive` is never asked). The supervised TERM meets

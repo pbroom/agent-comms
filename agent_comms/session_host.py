@@ -366,6 +366,7 @@ class ProofReaders:
     I/O, and never with another lock taken under it. The shutdown's watch only tries it (`take`, `wait` False)."""
 
     FAILED = object()
+    UNSTARTED = object()        # (review 4, finding 1) a reserved read that no worker took
 
     def __init__(self, cap: int = PROOF_READERS_MAX, clock: Callable[[], float] = time.monotonic):
         self.cap, self.clock = cap, clock
@@ -401,10 +402,9 @@ class ProofReaders:
             # (review 3, finding 1) the shutdown's watch starts no thread: its read is a job for a worker started
             # before the shutdown (`workers`); with none, the slot is given back and the read is asked next look
             if self.workers is None or not self.workers.submit(lambda: self._proof_reader(key, snapshot)):
-                with self._book:
-                    if key[2] in self.outstanding and self.outstanding[key[2]] == key:
-                        del self.outstanding[key[2]]
-                        self.started -= 1
+                # (review 4, finding 1) never a wait for `_book` here: the refusal is posted as this read's completion
+                # (UNSTARTED), and the next collection gives its slot back
+                self._done.put((key, self.UNSTARTED))
             return result
         if reader is not None:
             try:
@@ -432,6 +432,9 @@ class ProofReaders:
                 return
             if self.outstanding.get(key[2]) == key:
                 del self.outstanding[key[2]]
+            if res is self.UNSTARTED:
+                self.started -= 1       # (review 4, finding 1: a watch's read no worker took: no result, no backoff)
+                continue
             if res is not self.FAILED:
                 self.results[key] = res
                 self.failed.pop(key, None)
@@ -487,25 +490,32 @@ class WatchPool:
         self.size, self.name = size, name
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._workers: list[threading.Thread] = []
+        self._closed = False
 
     def start(self) -> None:
-        """(The loop's thread; idempotent) Every worker started."""
-        while len(self._workers) < self.size:
+        """(The loop's thread only; idempotent) Every worker started, unless the pool is closed. (Review 4, finding 2)
+        No lock: a closure that comes while a worker is starting is seen just after its start, and that worker is sent
+        its own exit (a spare exit, if `stop` counted it already, is left unused)."""
+        while not self._closed and len(self._workers) < self.size:
             worker = threading.Thread(target=self._work, daemon=True, name=f"{self.name}-{len(self._workers)}")
             worker.start()
             self._workers.append(worker)
+            if self._closed:
+                self._jobs.put(None)        # (closed during its start: it exits)
 
     def submit(self, job: Callable[[], None]) -> bool:
-        """The job enqueued for a worker (True), or refused (False: no worker). Never waits; starts nothing."""
-        if not self._workers:
+        """The job enqueued for a worker (True), or refused (False: no worker, or closed). Never waits; starts
+        nothing."""
+        if self._closed or not self._workers:
             return False
         self._jobs.put(job)
         return True
 
     def stop(self) -> None:
-        for _ in self._workers:
+        """(Review 4, finding 2) Closed for good, then every worker started so far sent its exit. Never waits."""
+        self._closed = True
+        for _ in list(self._workers):
             self._jobs.put(None)
-        self._workers = []
 
     def _work(self) -> None:
         with hostlog.enqueue_only():        # (a lifecycle thread: it only enqueues, never waits for the log writer)

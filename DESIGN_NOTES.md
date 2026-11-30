@@ -23456,3 +23456,26 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
   - Rows: "r3 F2 the shutdown's snapshot takes no reader bookkeeping", new and killed by sd14. "H2 the watch looks at
     parked launches" was re-anchored.
   - "r2 F2 a reader is started outside the readers' lock" was re-applied: still killed (sd15, and its own R4 pins).
+
+### Review 4 (Sol on eb2e192: one blocker, one should, both confirmed and fixed)
+
+- **Neighbouring paths checked first.**
+  - The loop's own rollback when a reader's start raises (C3-2b-4a R4) also re-takes `_book`. It runs on the loop
+    thread, which may wait, so it is unchanged.
+  - `ReleaseWorkers.submit`'s refusal only discards from a set: no lock.
+  - `WatchPool.submit` and `stop` run on the shutdown thread, and are lock-free.
+- **Finding 1 (blocker): a refused watch read re-took `_book` with a blocking `with`.**
+  - The refusal is now posted as that read's completion (`UNSTARTED`) on the readers' queue. The next collection
+    gives its slot back, with no result and no backoff, and the watch never waits.
+  - Pin: `test_sd16_a_refused_watch_read_gives_its_slot_back_without_waiting_for_the_bookkeeping`. The pool refuses
+    while another thread takes `_book`: the request returns at once, and the slot is reclaimed afterwards.
+  - Row: "r4 F1 a refused watch read is given back by the next collection", killed by sd16.
+- **Finding 2 (should): a late `run_attempt` could reopen a stopped pool.**
+  - Closure is now STICKY (`_closed`, no lock): `start` starts nothing once closed. A worker whose start was under
+    way when the pool closed sees the closure right after its start and is sent its own exit (a spare exit, if
+    `stop` already counted it, is left unused), and `submit` refuses every job.
+  - Pin: `test_sd17_a_pool_closed_during_its_start_stays_closed_and_its_workers_exit`. The pool is stopped while the
+    loop is inside a worker's `Thread.start`; then a late `start`. Exactly that one worker was started, and it exits;
+    jobs are refused.
+  - Rows: "r4 F2 a closed pool starts no worker", "r4 F2 a worker started during the closure exits" and "r4 F2 a closed
+    pool takes no job". All killed by sd17 (two workers; the worker never exits; a job accepted).
