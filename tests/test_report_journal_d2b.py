@@ -67,6 +67,38 @@ def test_a_restored_file_open_to_others_is_made_private_again(root, clock):
     assert os.stat(file_of(root, A)).st_mode & 0o777 == 0o600
 
 
+def test_an_event_that_is_not_json_is_a_value_error_and_nothing_is_stored(root, clock):
+    """(Part 0, F5) The commit contract names one error for a bad event: something not serialisable (a set, an
+    object) or not finite is a ValueError, never a TypeError, and nothing of the call is stored."""
+    j = opened(root, clock)
+    for bad in (ev(1) | {"meta": {"s": {1, 2}}}, ev(1) | {"meta": {"o": object()}}, ev(1) | {"ok": float("nan")}):
+        with pytest.raises(ValueError):
+            j.commit(A, [(1, 1, ev(1)), (1, 2, bad)])
+    assert j.view()["sessions"] == []
+
+
+def test_next_due_says_nothing_is_due_while_the_hub_takes_no_ids(root, clock):
+    """(Part 0, F5) `next_due` follows `claim`: while the hub takes no report ids, nothing is claimed, so nothing is
+    due (the sender is not woken for nothing)."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    assert j.next_due() == clock.t and j.next_due(status_due=[B]) == clock.t
+    assert j.next_due(takes_ids=False) is None and j.claim(10, takes_ids=False) == []
+
+
+def test_the_view_counts_the_diagnostics_eviction_dropped(root, clock, monkeypatch):
+    """(Part 0, F5) A session holding diagnostics only, evicted to make room, leaves a count behind in the view."""
+    monkeypatch.setattr(rj, "SESSIONS_MAX", 1)
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.record(a, 200, applied(a, [{"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"}]))
+    assert j.view()["diagnostics_evicted"] == 0
+    j.commit(B, [(1, 1, ev(1))])
+    v = j.view()
+    assert [r["session_id"] for r in v["sessions"]] == [B] and v["diagnostics_evicted"] == 1
+
+
 # ------------------------------------------------------------ F4: every part of a file validated at restore
 
 

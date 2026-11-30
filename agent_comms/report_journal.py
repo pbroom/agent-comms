@@ -332,6 +332,7 @@ class Journal:
         self.stray: list[str] = []                      # names that are not this journal's (left alone)
         self._parent_synced = False
         self._dir_owed = False                          # (D2b, Part 0, F3) restore's removals not yet synced
+        self._evicted_diag = 0                          # (D2b, Part 0, F5) diagnostics eviction dropped (this process)
         self._restore()
         epochs = {e["key"][0] for s in self._sessions.values() for e in s.events}
         while True:
@@ -568,7 +569,12 @@ class Journal:
                 raise ValueError("an event key is (incarnation, publication sequence), two counts")
             if type(event) is not dict:
                 raise ValueError("an event is a JSON object")
-            norm, cut = _fit(json.loads(_dumps(event)))     # (as it is stored, restored and sent)
+            try:
+                encoded = _dumps(event)
+            except (TypeError, RecursionError):
+                # (D2b, Part 0, F5) the contract names one error: an event that is not JSON is a ValueError
+                raise ValueError("an event that is not serialisable as JSON") from None
+            norm, cut = _fit(json.loads(encoded))     # (as it is stored, restored and sent)
             prepared.append(((self.epoch, gen, pub), norm, len(_dumps(norm)), cut))
         with self._session_lock(name):
             self._room(name)
@@ -652,6 +658,9 @@ class Journal:
                     if s is None or s.events or s.attempt is not None:
                         continue
                     self._write(v, s, _Session(s.sid))      # (empty: its file is removed, the directory synced)
+                    with self._lock:
+                        # (D2b, Part 0, F5) what eviction dropped is counted, for `view`
+                        self._evicted_diag += len(s.diag) + s.diag_dropped
                     break
             else:
                 return
@@ -882,11 +891,13 @@ class Journal:
                 return None
             return self._handed(name, claim, new, send)
 
-    def begin(self, claim: Claim, body: dict) -> Attempt:
+    def begin(self, claim: Claim, body: dict) -> Attempt | None:
         """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
         them, as the hub takes them) and the session's status, with its `seq`. Gives it a fresh report id, persists
         its exact bytes and retry state, and only then returns them to send (J2). A body that carries `held` (a
-        checkpoint: those keep their own path) or a `report_id`, or whose events are not the claim's, is ValueError."""
+        checkpoint: those keep their own path) or a `report_id`, or whose events are not the claim's, is ValueError.
+        None (D2b, Part 0, F5: as `resend`): the reservation's write outlasted the report's deadline (`send_by`), so
+        nothing is to be sent, and the claim has ended."""
         name = _name(claim.session_id)
         if claim.attempt is not None:
             raise ValueError("this claim already has its report")
@@ -1060,9 +1071,12 @@ class Journal:
         new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
         return QUARANTINED, Decision(QUARANTINED, reason=reason), new
 
-    def next_due(self, status_due: Iterable[str] = ()) -> float | None:
+    def next_due(self, status_due: Iterable[str] = (), takes_ids: bool = True) -> float | None:
         """When `claim` would next offer something (now, if something is ready), or None: nothing waits. A claimed
-        session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`)."""
+        session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`), and the same
+        `takes_ids` (D2b, Part 0, F5): False, nothing is due, since `claim` would refuse everything."""
+        if not takes_ids:
+            return None
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
         now = self.clock()
         with self._lock:
@@ -1108,7 +1122,7 @@ class Journal:
                     "torn_dropped": len(self.torn), "stray": len(self.stray),
                     # (D2b, Part 0, F3) sync debt and leftovers, shown: repair() pays them
                     "sync_owed": self._dir_owed or any(s.unsynced for s in self._sessions.values()),
-                    "temporary_left": len(self._tmp_left),
+                    "temporary_left": len(self._tmp_left), "diagnostics_evicted": self._evicted_diag,
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
