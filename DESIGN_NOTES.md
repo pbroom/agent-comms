@@ -24028,6 +24028,11 @@ From the independent review of #140; each item verified first. Built on main e1e
   and says so once. Nothing differs when no save fails (the goldens). Pins: the idle retry then a restart that resumes
   and reports nothing lost; an ordinary save paying the debt; a disk full for ten minutes (bounded attempts, no pass
   raises, frames handled). Rows: seven ("PS1b A1 …").
+  (C3-3 Part 0, T4) The first failure's line, "the sessions' state could not be saved (TYPE); it is retried", is
+  written for EVERY recoverable fault, also when the step that failed was another committed step after the frame's
+  commit point (the turn end's `_forget_restart`, redone by the recovery) and not the save itself: the save then did
+  not run at all, and is owed for that reason; the TYPE named is that step's exception's. The line says the state was
+  not saved, which is true either way; it does not say the save was the step that failed.
 - **A2, goldens.** A missing recording or key FAILS; one is written only with the pytest option `--record-goldens`
   (tests/conftest.py, `golden_compare`; an option, since an environment variable would need a command form this
   environment does not allow). The read-path and supervised goldens use it. Checked the other goldens in tests/:
