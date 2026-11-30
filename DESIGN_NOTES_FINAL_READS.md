@@ -437,3 +437,25 @@ this PR at a process's final reads. The merge's four session_host.py resolutions
   lock up to FINAL_READ_SECONDS (5 s) from its submission, once per newly stalled read: the hub's reports and fetches,
   every other session's writes and starts, and the launch phase wait with it (main waited without bound, under the
   lock, the watchdog included).
+
+## Sol's review of 2901f16: the survivor branch while the text is awaited
+
+- **The finding (blocker): right, fixed.** A leader that exits leaving a member of its group: the locked reap reaps
+  the leader, finds the member by its probe and, its stderr text not in memory, waits (the group registered as
+  STOPPING, which `may_signal` allows; nothing signalled). On main the reap stops the survivors (SIGTERM by number)
+  in the SAME hold as that probe, and later stops are no-ops (`stopping_since` set). Here a stop that came during the
+  wait (the self-stop, a close, a cancel, a timeout: `_stop`) sent SIGTERM by number on the older probe (its own
+  `group_alive` check finds a group by number, not by identity) and started the stop clock, so the watchdog's
+  `_kill_if_due` could send SIGKILL after the grace, the last member possibly gone and its pgid a stranger's: the look's
+  wait can put up to FINAL_READ_SECONDS between that probe and the next reap's.
+- **As built.** While the reap waits in that branch (`final_read_wait`, no stop clock), `_stop` sends nothing and
+  starts no clock (so no KILL can follow); the caller's own bookkeeping (the turn's failure, a session's end) is
+  unchanged. The next reap, with the text in memory, probes again and stops the survivors in that same hold (main's
+  `_went_by_itself` and stop), or releases a group found gone. The checkout stays fenced throughout (STOPPING). The
+  shutdown (`stop_all`, after the loop is joined: no later reap) keeps main's path. Identical when the read is prompt
+  (no wait). The three numeric signal sites are `_stop` (TERM), `_kill_if_due` (KILL: needs the stop clock, so it is
+  covered) and the shutdown's bulk KILL (main's).
+- **Pin.** `test_a_reaped_leaders_survivors_are_never_signalled_on_an_older_probe_while_its_text_is_awaited` (the
+  read stuck; the self-stop during the wait; the last member gone; the grace past and `kill_due` run: no TERM, no KILL;
+  the next reap releases the group, still no signal). **Row.** "PS2 a waiting survivor branch signals nothing on its
+  older probe" (hand-checked with parallel workers: caught at "no signal on the older probe, no stop clock").
