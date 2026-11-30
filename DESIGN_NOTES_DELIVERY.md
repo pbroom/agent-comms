@@ -76,8 +76,9 @@ per session (about seven a minute, sustained for 48 hours). The quota is per ses
 with many sessions holds up to 20,000 live receipts for each. No live receipt is ever evicted:
 - before a report with a NEW id is applied (`_receipt_room`, in its transaction, right after the receipt lookup, so
   an exact repeat is still `replayed` and a changed payload still 409 at capacity): at most `REPORT_PRUNE_BATCH`
-  (64) of the session's expired receipts are deleted, and if a live receipt exists at offset 19,999 (one indexed
-  existence check, D3 P4, instead of deleting every expired one and counting) the report is refused with
+  (64) of the session's expired receipts are deleted, and if a live receipt exists at offset 19,999 (D3 P4: one
+  read-only query, `LIMIT 1 OFFSET 19999` over the session's key range, which walks at most 20,000 index entries:
+  bounded, not a single lookup; it replaced deleting every expired one and counting) the report is refused with
   **429 `report_receipts_full`** (`ReceiptsFull`), nothing of it applied.
 - **429 and 409 are per-session requirements for D2 (D3, P3).** Today's node does NOT take a 429 as "try again
   later" for that session: any status other than 400, 404 or 422 makes it end its whole report pass, forget the
@@ -188,6 +189,19 @@ The node sends no id; main's resend-with-a-new-seq behaviour stays for requests 
 concurrency pin uses two threads with their own SQLite connections in one process: the same file lock two hub
 processes would contend on, not two processes.
 
+**D2's first item (pre-existing, found in D3's pre-merge review, not fixed here):** a report that carries a
+`report_id` and a lone surrogate in a string (for example `"detail": "\ud800"`) makes `_report_digest` raise
+`UnicodeEncodeError` (`json.dumps(..., ensure_ascii=False)` then `.encode()`), and the node gets a 500. D1's digest
+used the same function, so main behaves the same (read, not run). It matters only once D2's node sends ids; D2 must
+make the digest total over any JSON the API accepts (for example `.encode("utf-8", "surrogatepass")`, with the
+frozen D1 rule kept as D1 computed it), and pin it.
+
+**The held field (D3's pre-merge review, the review bot):** D1's report model took `held`, and D1's `hosted.report`
+took `"held": null` beside a report id and left it out of its digest. The frozen D1 rule (`_digest_d1`) does the same:
+an explicit null `held` is accepted and not hashed, so a receipt D1 wrote for such a report is replayed (pinned with a
+receipt recorded on c994053, `tests/fixtures/d1_receipt_held_null.json`); a non-null `held`, which D1 refused beside
+an id, never matches.
+
 ## Delivery D3: a parent's result delivery is isolated from the other parents
 
 Hub side only, with today's node protocol (Sol's plan check, item 3: D3 before D2). The hub's durable parent results
@@ -230,10 +244,32 @@ one marked repeat, never silently lost) are unchanged.
    fails that report only. Its effect on other parents is the node's: today's node ends its whole report pass on a
    5xx (D1 notes, P3), which D2 makes per session.
 9. **hosted.py `_settle` (1086): node-lost settlement.** Left: one transaction per session (parent-local).
+10. **(Pre-merge review S1) The dispatcher's run records, read inside every parent's eligibility check**
+    (`_free` -> `hosted_wake._occupied` -> `hosted_wake._run_dir` (the hub's settings) and
+    `dispatch.occupied_run_dirs` (`realpath` over every active run record)). Missing from this list until the
+    pre-merge review: a record that cannot be read raised inside each parent's savepoint and was counted against every
+    parent, so after about 31 minutes every parent's results were stopped for good. **Fixed:** `_held_by_a_run` holds
+    the parent as busy when that read fails, as `hosted._checkout_busy` already did for its own reads: no attempt,
+    nothing stopped, the results wait and go once the records can be read (pinned with the reviewer's reproduction).
+    `waiting_because` uses the same rule, so `show` says the parent waits for a checkout instead of failing.
+
+Every read and call inside a parent's savepoint, by kind (S1's inventory):
+- **Parent-local** (its own rows and data; a failure there is the parent's, counted, backed off, bounded):
+  `_cooling` (its outbox), `_deliverable` and `stopped` (its outbox and result rows), its session record, the record
+  checks in `_free`, `_deliver`'s batch and `render` (its results' text and fields), `hosted._enqueue` (its session
+  and messages: refusals there are guarded by `_free`), its result and message writes, `_failures` and `_recovered`.
+- **Shared, costing no attempt:** the dispatcher's run records and the hub's settings in `_held_by_a_run` (busy, as
+  above); `hosted._checkout_busy`'s claims and active records (busy, as before D3); and the store itself: any
+  `sqlite3.Error` while a parent's turn is made (a full disk, an I/O error, a write fence) undoes that parent's writes
+  and is counted against no parent (`deliver`; pinned), so the results stay pending, as main left them, and go once
+  the store works again.
+- **Shared, left:** `secrets.token_hex` in `render` (the operating system's random source): a failure there would be
+  counted per parent; it is not realistic to see one, and handling it would hide a broken host.
 
 So the guarantee is scoped to **parent-local result failures**: an exception while one parent's eligibility is checked
-or its turn is made. Shared boundaries (enumeration, the wake re-check, task reservation and steer offers, the
-listing's construction, the commit) still fail every parent together, and lose nothing: results stay pending.
+or its turn is made, from its own data. Shared failures (enumeration, the dispatcher's records, the store, the wake
+re-check, task reservation and steer offers, the listing's construction, the commit) fail every parent alike, count
+against none, and lose nothing: results stay pending.
 
 ### The backoff
 
@@ -242,7 +278,8 @@ On the parent's outbox (`host.outbox.<parent>`, written in the listing's transac
 `RETRY_BASE_SECONDS` (5) doubled per failure, at most `RETRY_MAX_SECONDS` (600); until then `due` and `deliver` pass
 the parent over (no hot polling). Every writer of the outbox keeps the record (`_box`; review round 1, finding 1: a
 child's new result during the cooldown used to write the outbox back without it, resetting the count and the wait).
-After `FAILURES_MAX` (10) failures in a row, about 37 minutes from the first, the delivery of the results pending then
+After `FAILURES_MAX` (10) failures in a row, about 31 minutes from the first (the nine waits between them are 5, 10,
+20, 40, 80, 160, 320, 600 and 600 s; pre-merge review N4 corrected an earlier "37"), the delivery of the results pending then
 STOPS, each on its own; the parent itself is never suppressed (review round 4, finding 1). The terminal state is a
 durable boundary, `stopped: {results, count, kind, at}` (`results`: the ids of the results PENDING then, kept by every
 writer of the outbox; round 3 made it this explicit set instead of "every id up to the last", so that a result then in
@@ -277,6 +314,23 @@ run in its checkout: `_free` says no) is never counted: waiting costs no attempt
 (MAX_ATTEMPTS) are only ever spent by turns that were made. What a person sees meanwhile: each waiting result's
 `waiting_because` says the hub failed to make its turn N times in a row (last exception type), when it tries again,
 and that after 10 it keeps the result undelivered; the hub's log says it once a minute per parent.
+
+A new pending result for a parent with nothing else left to deliver (what failed was claimed, delivered or stopped
+since) clears the parent's retry record: it starts a fresh cycle, and nobody is shown a count from another result's
+wait (pre-merge review S2: a claim used to leave `failures: {count: 9}` behind, so one failure of the next result
+stopped it, and `show` showed it the stale count while the parent was merely busy; pinned with the reviewer's
+reproduction). A backoff whose own results still wait is kept (round 1, finding 1).
+
+**Accepted residuals** (pre-merge review):
+- N1. If writing the retry record itself keeps failing (`_failed`'s outbox write, for that parent only), the parent
+  gets no backoff and never reaches the stop: it is tried again at every listing and its results show no failure.
+  Siblings are not affected, and per parent this is main's behaviour (main retried every listing); a store that
+  cannot take that one row is outside what the backoff can record, and an in-memory fallback would differ per hub
+  process and vanish at a restart. Left.
+- N5 was fixed instead: `_deliverable` answers from one indexed row when nothing is stopped (the healthy case), and
+  reads the parent's results only when some are stopped.
+- N2 and N3 were fixed: `deliver`'s docstring says when an exception does escape (a rollback the database refuses,
+  which `listing` catches), and the "message carries results" line is logged only once the parent's turn stands.
 
 ### Healthy parents
 
@@ -316,11 +370,21 @@ this branch's run (D1's `report_id` feature name aside).
 - `test_a_parent_that_closes_before_confirmation_keeps_its_results_and_the_other_parent_is_untouched`.
 - `test_an_ambiguous_consumption_gives_exactly_one_marked_repeat_while_another_parent_fails`.
 - `test_with_healthy_parents_every_listing_and_row_is_mains`.
+- Pre-merge review: `test_a_shared_dispatcher_read_failure_costs_no_parent_an_attempt_and_the_results_go_once_it_clears`
+  (S1, the reviewer's reproduction and the recovery); `test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt`
+  (S1's inventory); `test_a_claimed_result_leaves_no_failure_count_for_the_next_result` (S2, the reviewer's
+  reproduction); `test_no_line_says_a_turn_was_made_when_its_savepoint_undid_it` (N3); and, in
+  tests/test_delivery_d3_part0.py, `test_a_d1_receipt_for_a_report_with_an_explicit_null_held_is_replayed` (the review
+  bot).
 
 ### Mutation rows (key RD, hosted_results.py, run against tests/test_delivery_d3.py only)
 
 Twelve, then twenty after review round 1, twenty-six after round 2, thirty-three after round 3, thirty-six after
-round 4, and thirty-seven after round 5 (`D3 deliver never checks a parent with only stopped results`; two
+round 4, thirty-seven after round 5, and forty-three after the pre-merge review (RD: `D3 an unreadable dispatcher
+record holds the parent as busy`, `D3 show uses delivery's busy rule`, `D3 a store error counts against no parent`,
+`D3 a new result starts a fresh cycle when nothing else waits`, `D3 a backoff whose results still wait is kept`, `D3
+the carries line only for a turn that stands`; HD: `D3 P1 the D1 rule takes an explicit null held`, `D3 P1 the D1 rule
+never matches a non-null held`; one retargeted). Round 5's (`D3 deliver never checks a parent with only stopped results`; two
 retargeted). Round 4's (six new: `D3 exhaustion suppresses no parent`, `D3 the next cycle starts afresh`, `D3 a stopped result is
 retained as an undelivered one`, `D3 a dropped stopped result is counted`, `D3 a dropped stopped result leaves the
 boundary`, `D3 an old stopped result is listed`; three retired with the code they named: `D3 a new result starts an
