@@ -49,6 +49,46 @@ def test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_
     assert msg(jenv, sid, 2)["state"] in ("delivered", "running"), msg(jenv, sid, 2)
 
 
+@pytest.mark.parametrize("durable", [False, True], ids=["before the commit", "after the commit"])
+def test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit(jenv, monkeypatch, durable):
+    """(Second review of 612f9dd, finding 1: kept as it is, and pinned) The host settles turn 1 and saves its state
+    (`turn` None) as the turn ends, BEFORE the end is durable, on main's path as on this one; message 2 is queued.
+    The process dies with the end not durable (the disk fails) or durable. The recovery does not read the host's
+    `turn` for this: a message is LOST when the hub lists it as handed over (`handed`, on disk before its write and
+    never lowered for a written one) with no end pending. So: not durable, turn 1 is LOST and message 2 is written by
+    the next process; durable, turn 1 is done with its reply and message 2 written; never a LOST for message 2."""
+    from agent_comms import report_journal as rj
+    from agent_comms.node_sessions import HANDED_FILE
+    from agent_comms.session_host import STATE_FILE
+    from test_delivery_d2b import restarted
+    from test_hosted_sessions import children, init, result, send
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    send(jenv, sid, "second")
+    [child] = children(jenv)
+    if not durable:
+        monkeypatch.setattr(rj, "_fullsync", lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    child.emit(init(sid), result(sid, text="one"))
+    tick_only(jenv)                         # (the end published, or not; nothing sent: the process dies here)
+    logs = jenv.tmp / "laptop-logs"
+    assert json.loads((logs / STATE_FILE).read_text())[sid]["turn"] is None, "the host saved its turn settled"
+    assert json.loads((logs / HANDED_FILE).read_text()) == {sid: 1}, "message 1 handed; message 2 not"
+    assert jenv.node.sessions.delivery.journal.blocked(sid) is False
+    assert [e.get("kind") for s, evs in jenv.node.sessions.delivery.journal.pending() if s == sid
+            for e in evs].count("turn_ended") == (1 if durable else 0)
+    monkeypatch.undo()
+    node = restarted(jenv)
+    jtick(jenv, node, times=3)
+    m1 = msg(jenv, sid, 1)
+    if durable:
+        assert (m1["state"], show(jenv, sid)["reply"]) == ("done", "one"), m1
+    else:
+        assert m1["state"] == "failed" and m1["detail"].startswith("the node restarted"), m1
+    [fresh] = children(jenv, node)
+    assert fresh.turns() == ["second"]
+    assert msg(jenv, sid, 2)["state"] in ("delivered", "running"), msg(jenv, sid, 2)
+
+
 # ------------------------------------------------------------ finding 2: a stalled commit holds no listing, no sibling
 
 
