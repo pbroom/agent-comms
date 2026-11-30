@@ -764,9 +764,11 @@ directory) stops the runner at start with its reason: never a silent switch to m
 
 ### What changed in node_sessions.py and session_host.py
 
-session_host.py: nothing. Its outbox already keeps each event until the runner acknowledges it, and its `turn_gate`
-is asked before every write of a turn (its inbox inside `tick` included): the fence below lives in the gate the runner
-already gives it. node_sessions.py, each a guard that takes main's path when the switch is off:
+session_host.py: `_save_state` only (Sol's third review, finding 1): with the switch on the runner sets the host's
+`unsettled` hook, and the state file keeps the `turn` of an end not yet durable (also once its process stopped); with
+it off no hook is set and the file is main's. Its outbox already keeps each event until the runner acknowledges it,
+and its `turn_gate` is asked before every write of a turn (its inbox inside `tick` included): the fence below lives in
+the gate the runner already gives it. node_sessions.py, each a guard that takes main's path when the switch is off:
 - `__init__`: the switch, read once; the Delivery made (and the journal opened and restored) there.
 - `_add`, `_deliver`, `_flush`: to report_delivery when on (one line each).
 - `_turn_allowed`: the fence (one line).
@@ -864,15 +866,32 @@ written whole); a quarantine, an expiry and a damaged file are each said once, w
    (`record(..., transient=True)`: backoff, never a quarantine); pinned for a bare proxy page, a generic `not_found`
    and a framework's route 404, then the hub back (delivered once).
 
-### Sol's second review (612f9dd): three fixed, one kept and pinned
+### Sol's third review (53fd292): both fixed
 
-1. Kept: the host still clears `in_flight` and saves its state as a turn ends, before the end is durable (as on
-   main, where the end was only in memory until its POST). The host's saved `turn` is read once, by the runner's
-   `recover`, and only to raise `handed`; `handed` is on disk before the host gets a message and is never lowered
-   for one that was written, so it is never below the host's `turn`. LOST is decided from `handed` and what is
-   pending (durable), never from the host's file: nothing is lost by the early save, and holding it back would
-   change main's host for no evidence. Pinned on both sides of the commit, the saved state read
-   (`test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit`).
+1. The host still saved `turn` None as a turn ended, before its end was durable; `recover` reads that `turn` to
+   raise `handed` when the runner's own record is missing (unreadable) or behind. My second-round answer assumed
+   `handed` intact: wrong. Now, with the switch on, the runner's `unsettled` hook (report_delivery) names, per
+   session, the latest message whose end the host published and is not yet committed (its outbox, a watchdog lane,
+   or staged from those, never an end the runner made itself, such as a cancel's), remembered until that commit so a
+   save made while the host has its outbox set aside keeps it too; the host's `_save_state` keeps it as the
+   session's `turn`, also once its process stopped. Nothing waits on it: stop and release are untouched. Pinned with
+   nothing reaching the hub and the handed record missing, and behind (message 1 LOST, never written a second time:
+   without the fix it is written again), and the evidence let go once the end is durable.
+2. The report workers POST while the loop's fetch is out: a listing built before the hub took an end could be
+   reconciled after the runner's queue lost it, and its synthetic LOST made. The same fault, checked in the
+   neighbouring makers that read the queue: a cancelled queued message's end (made again), and a session's `ended`
+   (made again for a session `ending`). The delivery now remembers each end the hub took (a turn's by its message,
+   a session's `ended`) with when its answer came (`taken`, recorded in the same hold of the lock that clears the
+   queue), until a listing fetched after that is in (pruned every pass); the three makers ask `took` (node_sessions.py
+   `_reconcile_listing`, three guards). Pinned with a listing captured before the POST and applied after the queue
+   was cleared, for a turn's LOST and for `ended`; the cancel's guard is the same check, not pinned on its own. Also
+   checked and not affected: the checkpoint release (reads the queue, no listing), main's own POST path (switch off),
+   `_steer_listed` (judges by the fetch's own acknowledgement snapshot, R3-03).
+
+### Sol's second review (612f9dd): three fixed, one answered (reversed in the third review)
+
+1. Answered, not changed: the host's saved `turn` was argued to be no recovery evidence, since `handed` is never
+   below it. The third review showed `recover` uses it exactly when `handed` is missing or behind: fixed there.
 2. `SessionRunner.start` started the loop before the publishers existed: its first pass could publish and repair
    inline and stall on restored sync debt before its listing. The delivery threads now start first, as the
    checkpoint sender does (node_sessions.py `start`, a line moved); pinned with the real threads, a stuck repair and a
@@ -887,8 +906,13 @@ written whole); a quarantine, an expiry and a damaged file are each said once, w
 
 ### Pins (real hub, real node, fresh temp directories)
 
-tests/test_delivery_d2b_review.py (the second review):
-`test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit` (2 cases);
+tests/test_delivery_d2b_review.py (the third review):
+`test_with_the_handed_record_missing_or_behind_the_hosts_state_still_makes_the_turn_lost` (2 cases);
+`test_once_the_end_is_durable_the_hosts_state_lets_the_turn_go`;
+`test_a_listing_fetched_before_the_end_was_taken_makes_no_lost`;
+`test_a_listing_fetched_before_the_sessions_ended_was_taken_makes_no_second_ended`.
+(the second review):
+`test_the_hosts_saved_state_on_either_side_of_the_commit` (2 cases; now: `turn` kept by the save before the commit);
 `test_at_startup_a_stalled_repair_never_holds_the_first_listing`;
 `test_a_forget_on_the_hubs_404_drops_from_the_queue_only_what_it_forgot`;
 `test_a_stalled_status_write_parks_no_sender_nor_the_shutdown`.
@@ -953,6 +977,13 @@ loses only what the forget dropped', 'D2b X4 a sender only wakes the status thre
 never waits on a status write'; RJB 'D2b X3 forget says how many events it dropped') and retargets two ('D2b W4 a 404
 forgets the session', 'D2b V4 one status write at a time'). Re-applied by the same harness: every ND, DL, RJ, RJB
 and RJD row (136), each caught, after the unmutated controls.
+
+The third review adds a key SHB (session_host.py, against the review file) and seven Y rows: SHB 'D2b Y1 the host
+keeps the turn of an end not yet durable'; DL 'D2b Y1 an end in the hosts outbox is evidence', 'D2b Y1 the evidence
+goes once the end is durable', 'D2b Y2 an end the hub took is remembered', 'D2b Y2 a fresher listing lets the
+evidence go'; ND 'D2b Y2 no LOST from a listing older than a taken end', 'D2b Y2 no second ended from a listing older
+than a taken one'. Re-applied: SHB by hand on disk; every DL and ND row (37) and the RJD rows by the harness, after the
+controls; each caught. The journal was not changed this round.
 
 ### Not proven here, or done differently
 
