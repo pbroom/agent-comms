@@ -1,0 +1,278 @@
+"""Final reads off the runner lock (DESIGN_NOTES_FINAL_READS.md): a process's stderr log, read for its start-mode
+correction, and the provider ids' file are never read under the runner lock on a node; a stalled read delays no
+sibling's deadline; the outcome is main's when the read is prompt."""
+from __future__ import annotations
+
+import builtins
+import inspect
+import json
+import logging
+import pathlib
+import threading
+import time
+import uuid
+
+import httpx
+import pytest
+
+import golden_final_reads as golden
+from agent_comms import session_host
+from agent_comms.dispatch import DispatchConfig
+from agent_comms.node_sessions import SessionRunner
+from conftest import PROJECT
+from test_hosted_sessions import children, init, install_stand_in, msg, result, send, show, start, tick
+from test_session_host import SHIPPED
+
+FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "final_reads_main.json"
+A, B = str(uuid.UUID(int=0xA1)), str(uuid.UUID(int=0xB2))
+
+
+class NoHub:
+    """The hub, unreachable: every call fails as a refused connection (nothing reaches anyone)."""
+
+    def request(self, method, path, **kw):
+        raise httpx.ConnectError("connection refused")
+
+
+class Stuck:
+    """The stderr log's open, blocked for one session until `release` (an injected slow open: a dead mount, a FIFO
+    nobody writes). Every other open is the real one."""
+
+    def __init__(self, sid):
+        self.sid, self.entered, self.release, self.began, self.threads = sid, threading.Event(), threading.Event(), None, []
+
+    def __call__(self, path, mode="r", *a, **kw):
+        if str(path).endswith(f"{self.sid}.stderr.log") and "r" in mode:
+            self.threads.append(threading.current_thread().name)
+            if not self.entered.is_set():
+                self.began = time.monotonic()
+                self.entered.set()
+            self.release.wait(60)       # (every open of that log, whoever makes it, until the test lets it go)
+        return builtins.open(path, mode, *a, **kw)
+
+
+def real_runner(tmp_path, self_stop=90.0, grace=1):
+    """A real node's session runner and host: the stand-in CLI as each session's real process, two checkouts, a hub
+    that cannot be reached (so nothing but the host's own work and the deadlines happen)."""
+    exe = install_stand_in(tmp_path / "bin")
+    work, other = tmp_path / "checkout", tmp_path / "other"
+    work.mkdir()
+    other.mkdir()
+    config = DispatchConfig.from_dict({"runners": {"claude-code": [str(exe)] + SHIPPED[1:]},
+                                       "worktrees": {PROJECT: str(work)}, "timeout_minutes": 30,
+                                       "kill_grace_seconds": grace})
+    runner = SessionRunner(NoHub(), config, tmp_path / "logs", self_stop_seconds=self_stop, watch_seconds=0.1,
+                           long_poll=0, sync_seconds=0)
+    with runner.lock:
+        runner.host.open(A, agent="claude", runtime="claude-code", project=PROJECT)
+        runner.host.open(B, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
+    return runner
+
+
+def put(runner, sid, text, n="1"):
+    with runner.lock:
+        runner.host.send(sid, text, message_id=n)
+
+
+def ends(runner, sid):
+    return [e for x, e in list(runner.pending) if x == sid and e["kind"] == "turn_ended"]
+
+
+def until(cond, seconds=15.0, step=0.02) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(step)
+    return cond()
+
+
+# ------------------------------------------------------------ prompt: main's outcome, recorded on main
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_a_prompt_start_mode_correction_is_mains_request_for_request(tmp_path, provider):
+    """The scripted run (tests/golden_final_reads.py) on this branch equals main's (recorded on an untouched
+    checkout of 0d7a8df): every request and answer, every stored row, the session's view, each process's start mode,
+    the saved state and the provider ids' file. Claude: its stderr says the session does not exist (a real file), so
+    the next process creates it. Codex: its thread/resume is refused, so the fresh start is put on record."""
+    got = (golden.run_claude if provider == "claude" else golden.run_codex)(tmp_path)
+    assert got == json.loads(FIXTURE.read_text())[provider]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_the_correction_reads_no_file_under_the_runner_lock(tmp_path, monkeypatch, provider):
+    """In the same runs: the stderr log is opened only by a final-reads worker, never by a thread holding the runner
+    lock (Claude); Codex's correction reads no stderr at all; and the provider ids' file is never read by the
+    fresh start's record (`_record_fresh_start` takes the copy in memory)."""
+    opened, ids_readers = [], []
+    real_open = builtins.open
+
+    def spy_open(path, mode="r", *a, **kw):
+        if str(path).endswith(".stderr.log") and "r" in mode:
+            opened.append(threading.current_thread().name)
+        return real_open(path, mode, *a, **kw)
+    monkeypatch.setattr(session_host, "open", spy_open, raising=False)
+
+    def hook(env):
+        host = env.node.sessions.host
+        real_ids = host._provider_ids
+
+        def spy_ids():
+            ids_readers.append(inspect.stack()[1].function)
+            return real_ids()
+        host._provider_ids = spy_ids
+    (golden.run_claude if provider == "claude" else golden.run_codex)(tmp_path, hook=hook)
+    if provider == "claude":
+        assert opened and all(n.startswith("hosted-sessions-final-reads-") for n in opened), opened
+    else:
+        assert opened == [], "Codex decides from its protocol: no stderr read"
+    assert "_record_fresh_start" not in ids_readers, ids_readers
+
+
+# ------------------------------------------------------------ a stalled read: the watchdog, the bound, a stale result
+
+
+def test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real_watchdog(tmp_path, monkeypatch):
+    """A's real process exits before it was ready (the stand-in's `crash`), so its stderr log is read for its
+    start-mode correction; that read's open is stuck (an injected slow open). Meanwhile B's real process is in a long
+    turn and the hub cannot be reached: B's self-stop falls due while A's read is stuck, after the read's bound (cut to
+    1 s here) has passed and A was settled without it. The REAL watchdog thread sends B's stop on time (within its
+    interval and the lock slack): the read was waited for with the runner lock let go, and nothing read it under the
+    lock afterwards; on main the read held the lock and the watchdog with it. A settles, bounded."""
+    stuck = Stuck(A)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    runner = real_runner(tmp_path, self_stop=2.5)
+    runner.host.final_reads.seconds = 1.0
+    put(runner, B, "sleep 30 a long turn")
+    put(runner, A, "crash")
+    runner.start()
+    try:
+        assert until(lambda: stuck.entered.is_set()), "A's stderr read began, and is stuck"
+        b = runner.host.sessions[B]
+        assert until(lambda: b.stopping_since is not None, 10), "B's self-stop was sent"
+        late = b.stopping_since - runner._self_stop_due()
+        assert stuck.entered.is_set() and not stuck.release.is_set(), "A's read was still stuck then"
+        assert 0 <= late <= runner.watch_seconds + 0.5, f"B's self-stop came {late:.2f} s after its deadline"
+        assert all(n.startswith("hosted-sessions-final-reads-") for n in stuck.threads), stuck.threads
+    finally:
+        stuck.release.set()
+    try:
+        assert until(lambda: runner.host.sessions[A].child is None and ends(runner, A), 15), "A settles"
+        assert len(ends(runner, A)) == 1 and not ends(runner, A)[0]["ok"]
+    finally:
+        runner.shutdown()
+
+
+def test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main(tmp_path, monkeypatch):
+    """A's stderr read is stuck for a second, then completes (well within its bound): the loop waited for it with the
+    lock let go, and A's reap applies it in that same pass. A's turn fails once as main fails it ("the process exited
+    (code 3) before the turn ended"), its process is let go and its checkout admits again."""
+    stuck = Stuck(A)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    runner = real_runner(tmp_path)
+    put(runner, A, "crash")
+    timer = threading.Timer(1.0, stuck.release.set)
+    timer.start()
+    try:
+        assert until(lambda: (runner.pass_once(), bool(ends(runner, A)))[1], 15)
+        assert stuck.entered.is_set(), "the read was stuck, then completed"
+        [end] = ends(runner, A)
+        assert (end["ok"], end["detail"]) == (False, "the process exited (code 3) before the turn ended")
+        s = runner.host.sessions[A]
+        assert s.child is None and not runner.host.groups.blocked(s.cwd)
+        assert stuck.release.is_set() and all(n.startswith("hosted-sessions-final-reads-") for n in stuck.threads)
+    finally:
+        stuck.release.set()
+        timer.cancel()
+        runner.shutdown()
+
+
+def test_a_read_that_never_completes_is_bounded_and_a_late_result_after_a_respawn_changes_nothing(
+        tmp_path, monkeypatch, caplog):
+    """A's stderr read never returns (until the test lets it go at the end). At its bound (FINAL_READ_SECONDS, cut to
+    1 s here) it is given up: one content-free line, main's decision for an unreadable log (no correction), and A
+    settles as main settles a failed read: its turn fails once, its process is let go, its checkout admits again. The
+    wedged read keeps its worker. A's next message starts a fresh process. Then the stuck read returns, with a text
+    that WOULD correct the start mode ("Session ID ... is already in use"): it is for a process since replaced, so it
+    is dropped: A's start mode is unchanged, its new turn goes on."""
+    caplog.set_level(logging.WARNING)
+    stuck = Stuck(A)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    runner = real_runner(tmp_path)
+    fr = runner.host.final_reads
+    fr.seconds = 1.0
+    put(runner, A, "crash")
+    try:
+        began = time.monotonic()
+        assert until(lambda: (runner.pass_once(), bool(ends(runner, A)))[1], 15)
+        took = time.monotonic() - began
+        [end] = ends(runner, A)
+        assert (end["ok"], end["detail"]) == (False, "the process exited (code 3) before the turn ended")
+        s = runner.host.sessions[A]
+        assert s.child is None and not runner.host.groups.blocked(s.cwd), "let go; its checkout admits again"
+        assert took < 10, took
+        lines = [r.getMessage() for r in caplog.records if "stderr log" in r.getMessage()]
+        assert lines == [f"session {A}: its process's stderr log could not be read within 1 s; its start mode is "
+                         "decided without it"], lines
+        assert len(fr.running) == 1 and not stuck.release.is_set(), "the wedged read keeps its worker"
+        resume = s.resume
+        put(runner, A, "hello again", n="2")
+        assert until(lambda: (runner.pass_once(), s.child is not None and s.in_flight is not None)[1], 15)
+        with open(runner.host.sessions_dir / f"{A}.stderr.log", "a") as f:
+            f.write(f"Error: Session ID {A} is already in use.\n")
+    finally:
+        stuck.release.set()
+    try:
+        assert until(lambda: (fr.collect(), not fr.running)[1], 10), "the stuck read returned"
+        for _ in range(5):
+            runner.pass_once()
+        assert not any(r.getMessage().startswith(f"session {A}: its process said") for r in caplog.records), \
+            "a result for a replaced process is never applied: no correction"
+        assert not any("already in use" in text for text in fr.results.values()), "the stale text was dropped"
+        assert resume is False and s.child is not None, "A's new process goes on (its own start, untouched)"
+    finally:
+        runner.shutdown()
+
+
+def test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once(tmp_path, caplog):
+    """The pool is FIXED: two wedged reads hold both workers; a third read is not queued behind them, nor given a new
+    worker: it is given up at once (main's unreadable decision), with one content-free line."""
+    caplog.set_level(logging.WARNING)
+    fifo = tmp_path / "nobody-writes"
+    import os
+    os.mkfifo(fifo)
+    fr = session_host.FinalReads(size=2, seconds=30)
+    try:
+        fr.submit(("a",), "sa", fifo, 0)
+        fr.submit(("b",), "sb", fifo, 0)
+        assert len(fr.running) == 2 and fr.result(("a",)) is None
+        fr.submit(("c",), "sc", tmp_path / "missing.log", 0)
+        assert fr.result(("c",)) == "" and len(fr.pool._workers) == 2
+        assert [r.getMessage() for r in caplog.records] == [
+            "session sc: no reader was free for its process's stderr log; its start mode is decided without it"]
+    finally:
+        # (the test's cleanup: one writer opens and closes the FIFO, so both wedged reads open, read EOF and return)
+        assert until(lambda: len(fr.running) == 2 or not fr.running, 5)
+        os.close(os.open(fifo, os.O_WRONLY))
+        assert until(lambda: (fr.collect(), not fr.running)[1], 5)
+        fr.pool.stop()
+
+
+# ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
+
+
+def test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node(tmp_path):
+    """(Unchanged by this PR; passes on main too) A process writes its turn's result and exits (code 1) before the
+    node's next pass: the reap's final read takes the result first, so the turn is done with its reply, not failed by
+    the exit."""
+    from test_hosted_sessions import session_env
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    child.emit(init(sid), result(sid, text="made it"))
+    child.code = 1
+    tick(env, times=2)
+    v = show(env, sid)
+    assert (msg(env, sid, 1)["state"], v["reply"]) == ("done", "made it")
