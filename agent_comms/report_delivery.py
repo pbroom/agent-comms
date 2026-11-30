@@ -523,9 +523,12 @@ class Delivery:
             self.status_of.pop(rid, None)
             self._say(sid, ("quarantined", d.reason or ""), logging.WARNING,
                       "session %s: a report is held for a person (%s)", sid, d.reason)
-            if d.reason == "404" and self.journal.forget(sid, rj.UNKNOWN_SESSION):
+            if d.reason == "404" and (gone := self.journal.forget(sid, rj.UNKNOWN_SESSION)) is not None:
+                # (Second review of 612f9dd, finding 3) the mirror loses exactly the events the forget dropped (the
+                # session's oldest), never one still staged, nor one a publisher committed since: that is durable
+                # work, kept in view of the reconciliation, and sent (and, on the same answer, forgotten) in its turn
+                self._cleared(sid, gone)
                 with hostlog.BOUNDARY, r.lock:
-                    r.pending = [(x, e) for x, e in r.pending if x != sid]
                     if sid in r.status:
                         # (as main's `_post_pending` on a 404: the status is not reported again for a session the
                         # hub does not know; a later event of it is, and is forgotten again on the same answer)

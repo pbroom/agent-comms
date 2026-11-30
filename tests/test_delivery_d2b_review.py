@@ -239,6 +239,40 @@ def test_a_404_that_is_not_the_hubs_word_forgets_nothing_and_the_report_goes_onc
     assert (msg(jenv, sid, 1)["state"], view["turns"], view["reply"]) == ("done", 1, "done it")
 
 
+def test_a_forget_on_the_hubs_404_drops_from_the_queue_only_what_it_forgot(jenv):
+    """(Second review of 612f9dd, finding 3) A's report is answered with the hub's own 404 while a later event of A
+    is staged and not yet committed. The forget drops the committed batch only; the staged event stays in the
+    runner's queue (the journal's mirror, what the reconciliation looks at) and, once a publisher commits it, it is
+    durable AND in view: never durable work the runner cannot see."""
+    runner = jenv.node.sessions
+    d = runner.delivery
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    tick_only(jenv)                         # (the end committed, not yet sent)
+    later_event = {"kind": "turn_ended", "message": 7, "ok": False, "delivered": False, "detail": "staged"}
+    staged = []
+
+    def plan(m, path, body):
+        if not path.endswith(sid):
+            return None
+        if not staged:
+            with runner.lock:               # (staged while the report is on its way, never committed before the forget)
+                runner._add(sid, dict(later_event))
+            staged.append(1)
+        return (404, {"error": "report_session_unknown", "message": "not hosted"})
+    wire(jenv, plan)
+    sends(jenv)
+    rows = [r for r in d.view()["sessions"] if r["session_id"] == sid]
+    assert rows and rows[0]["ignored"][-1]["outcome"] == "forgotten", "the committed batch was forgotten"
+    mine = [e for x, e in runner.pending if x == sid]
+    assert [e.get("message") for e in mine] == [7], "the staged event is still in the runner's queue, alone"
+    d.publish()
+    [(_, durable)] = [p for p in d.journal.pending() if p[0] == sid]
+    assert [e.get("message") for e in durable] == [7], "durable"
+    assert [e.get("message") for x, e in runner.pending if x == sid] == [7], "and in view"
+
+
 def test_the_hub_says_its_own_code_for_a_keyed_report_of_a_session_it_does_not_host(jenv):
     """(Finding 6) The hub's report route: a keyed report for a session it does not host for this node is refused
     404 `report_session_unknown`; an unkeyed one keeps main's `not_found`."""

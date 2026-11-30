@@ -114,7 +114,7 @@ def test_a_session_the_hub_does_not_know_is_forgotten_keeping_what_was_dropped_f
     a = take(j, A)
     assert j.record(a, 404).kind == rj.QUARANTINED
     j.commit(A, [(1, 2, ev(2) | {"kind": "ended"})])
-    assert j.forget(A, rj.UNKNOWN_SESSION)
+    assert j.forget(A, rj.UNKNOWN_SESSION) == 2, "the number of events dropped (second review, finding 3)"
     [row] = opened(root, clock).view()["sessions"]
     assert row["events"] == 0 and "report" not in row
     [d] = row["ignored"]
@@ -146,7 +146,7 @@ def test_nothing_is_forgotten_without_the_hubs_404(root, clock, state):
             j.record(a, 404)                        # (the evidence is there, but a sender holds the session)
             j._claims[rj._name(A)] = [999, None]
     before = open(file_of(root, A)).read()
-    assert j.forget("sess-zz" if state == "unknown" else A, rj.UNKNOWN_SESSION) is False
+    assert j.forget("sess-zz" if state == "unknown" else A, rj.UNKNOWN_SESSION) is None
     assert open(file_of(root, A)).read() == before
     with pytest.raises(ValueError):
         j.forget(A, "the listing omits it")
@@ -162,7 +162,7 @@ def test_a_refusal_the_caller_says_is_not_the_hubs_is_retried_never_quarantined(
     assert d.kind == rj.RETRY
     [row] = j.view()["sessions"]
     assert row["report"]["quarantined"] is None and row["report"]["history"][-1]["what"] == "404"
-    assert j.forget(A, rj.UNKNOWN_SESSION) is False
+    assert j.forget(A, rj.UNKNOWN_SESSION) is None
 
 
 # ------------------------------------------------------------ F2: the 24-hour cutoff, retention apart from retry

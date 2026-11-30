@@ -1077,16 +1077,18 @@ class Journal:
             self._write(name, s, new)
             return True
 
-    def forget(self, session_id: str, evidence: str) -> bool:
+    def forget(self, session_id: str, evidence: str) -> int | None:
         """(D2b, Part 0, F1; Sol's plan check, item 3) Drop a session's work for which delivery can no longer
         proceed, on AUTHORITATIVE evidence only (never because a listing omits the session: listings omit ended
         sessions, and the hub still takes their ends, their worktree removals and replays of earlier commits).
         `evidence` UNKNOWN_SESSION: the hub answered this session's report 404 (it does not know the session, so it
         keeps no receipt for it either), and that report is quarantined for it. Serialised with the sender and with
-        publication: taken under the session's write lock, refused (False) while the session is claimed or when the
+        publication: taken under the session's write lock, refused (None) while the session is claimed or when the
         evidence is not there. What a person keeps: one diagnostic (`outcome` "forgotten") naming the report and,
         for every event dropped, its kind and message number, with the disposition; the session then holds
-        diagnostics only (evictable at the cap, counted when evicted)."""
+        diagnostics only (evictable at the cap, counted when evicted). Returns the number of events dropped: the
+        session's oldest, so that a caller's mirror loses exactly those (a later event, committed once this returns,
+        is a new batch the forget never covered; second review of 612f9dd, finding 3)."""
         if evidence != UNKNOWN_SESSION:
             raise ValueError("forget takes the hub's 404 for the session as its evidence")
         name = _name(session_id)
@@ -1095,7 +1097,7 @@ class Journal:
                 s = self._sessions.get(name)
                 if (s is None or name in self._claims or s.attempt is None or s.attempt["quarantine"] is None
                         or s.attempt["quarantine"]["reason"] != "404"):
-                    return False
+                    return None
                 items = [{"kind": e["event"].get("kind") if type(e["event"].get("kind")) is str else None,
                           "message": e["event"].get("message") if type(e["event"].get("message")) is int else None,
                           "why": FORGOTTEN_WHY} for e in s.events]
@@ -1104,7 +1106,7 @@ class Journal:
                 dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
                 new = _Session(s.sid, [], None, diag[-DIAG_MAX:], dropped, 0)
             self._write(name, s, new)
-            return True
+            return len(s.events)
 
     @staticmethod
     def _quarantine(s: _Session, a: dict, reason: str, now: float):
