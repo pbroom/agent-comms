@@ -24089,10 +24089,10 @@ journal behaves as on main. Sol's plan check is binding; the map and the decisio
 
 | State at node start | What the node does | What a person sees |
 |---|---|---|
-| R-a: a v2 record whose marker carries a restart attestation that VERIFIES (`empty` or `never_started`, its boot the record's) | the record removed and synced on a bounded worker; then, on the loop, the fence of THAT restored token lifted | nothing held; the checkout's queued work starts |
+| R-a: a v2 record of THIS boot whose marker carries a restart attestation that VERIFIES (`empty` or `never_started`, its boot the record's), taken by the loop before the watch's deadline | the removal authorized on the loop; the record removed and synced on a bounded worker (retried until durable, after the deadline too); then, on the loop, the fence of THAT restored token lifted | nothing held; the checkout's queued work starts |
 | R-b: a v2 record, no marker yet, this boot | WATCHED: the marker polled off the loop on a bounded schedule, up to the supervisor's own bound (its grace, repeated, plus a margin); released as R-a the moment its attestation verifies | held "waiting for its supervisor's proof" until then |
 | R-c: R-b's watch expired with no proof | stays HELD, handed to a person | held, with the reason and the release action |
-| R-d: a v2 record, no marker, another boot (the machine restarted) | stays HELD (no reboot-based release in this PR: Sol's #3) | held, with the reason and the action |
+| R-d: a record of another boot (the machine restarted), with or without a valid marker | HELD for a person at the watch's start, nothing read (no reboot-based release in this PR: Sol's #3; Sol's review, finding 1) | held, with the reason and the action |
 | R-e: a marker that does not verify (a v1/v2 marker with no attestation, a forged or swapped one, unparseable, a partial file, another boot's) | stays HELD | held, with the reason and the action |
 | R-f: a version-1 record (written before this PR: no verifier) | stays HELD | held, with the reason and the action |
 | R-g: the journal unreadable | admission closed for the whole node (unchanged); offline repair | the node says so (unchanged) |
@@ -24139,16 +24139,29 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
 - **The restore watch** (agent_comms/shimrestore.py, new). `Node.__init__` builds it right after `shimjournal.restore`
   (which stays the first statement after the registry), and only for a non-empty journal: with none, `None`, and
   nothing is read, not even the boot identity. `Node.tick` steps it in its `finally`, before `_reap`.
-  - `step()` is the loop's: it never reads a file and never waits. It applies each completion to the launch it was
-    made for, only if that launch is still pending here. A removed record's fence is lifted by `Groups.try_lift` of
-    THAT record's token (if the registry is busy, it is asked again next step). Due jobs are handed to daemon workers,
-    at most JOBS_MAX (4) at a time, every POLL_SECONDS (1 s).
-  - The workers: `_check` (the proof, then `journal.remove`, which unlinks and syncs), `_person` (the identity
-    recheck, then the same removal), and the INBOX (below). A worker that raises counts as a retry: the fence stays.
-    A stalled worker holds only its own launch.
-  - The watch's bound is KILL_ROUNDS (3) times the node's kill grace, plus WATCH_MARGIN (30 s). At the bound, a
-    launch with no proof becomes final, EXPIRED ("its supervisor left no proof within N s of this node's start"):
-    still held, for a person.
+  - (Reworked after Sol's review: the loop decides everything; workers only read, check and remove.)
+  - At the watch's start, a record of another boot is handed to a person (REBOOTED) before anything is read, even
+    if its marker is valid (finding 1). Every other record is watched.
+  - `step()` is the loop's: it never reads a file and never waits. It applies each completion only if its launch is
+    still eligible for it:
+    - a proof authorizes the removal only while the launch is watched and the deadline has not passed (finding 2);
+    - a person's passed check authorizes it only while the request stands;
+    - a removal's success counts only for an authorized removal.
+  - The DEADLINE is the loop's own (finding 2): KILL_ROUNDS (3) times the node's kill grace, plus WATCH_MARGIN
+    (30 s). At it, every launch still watched becomes final, EXPIRED ("its supervisor left no proof within N s of
+    this node's start"), whether or not any read has come back: still held, for a person.
+  - An AUTHORIZED removal is retried until it is durable, after the deadline too. A retry after an unlink whose sync
+    failed completes it (`Journal.remove` tolerates a record already gone), and nothing is checked again (finding 3).
+    Then THAT record's token's fence is lifted by `Groups.try_lift`; if the registry is busy, it is asked again on
+    the next step.
+  - The workers:
+    - READS: `_check`, the proof only;
+    - ACTIONS: `_remove`, and `_person`, which compares the journal's record with the WHOLE restored record: one
+      replaced or gone is refused (finding 3);
+    - the INBOX (below).
+  - Reads and actions each have their own pool of JOBS_MAX (4), keyed by launch and pool. Due jobs are started every
+    POLL_SECONDS (1 s). So stalled reads never hold up a removal or a person's release, not even of the same launch.
+    A worker that raises counts as a retry: the fence stays.
 - **The person's view and release** (agent_comms/node_release.py, new; cli.py `_node_held`).
   - `board node-held` lists each held launch: id, checkout, "being proved" or "for a person", the reason, the session,
     and the shim's pid, marked diagnostic. It reads `supervised-held.json` in the node's log directory, which the
@@ -24180,9 +24193,9 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
 - **R1:** `shimjournal.restore` stays the first statement after the registry. Nothing is admitted in a restored
   checkout until its launch is released. `test_the_restore_is_the_first_thing_after_the_registry_exists_and_before_any_admission`
   is unchanged; `fenced(...)` right after each restart pins it on a real restart.
-- **R2:** a verified attestation releases: the record is removed and synced on a worker, then THAT token's fence is
-  lifted on the loop, through `try_lift`, with no waiting. This is the same shape as the live release
-  (`remove_record`, then the lift).
+- **R2:** a verified attestation, taken by the loop in time, authorizes the removal. The record is removed and
+  synced on a worker, retried until durable, then THAT token's fence is lifted on the loop, through `try_lift`, with
+  no waiting. This is the same shape as the live release (`remove_record`, then the lift).
 - **R3:** a launch whose supervisor may still be running is WATCHED. Its marker is polled off the loop, up to its
   bound. No pid is probed or signalled; the shim's pid is shown to a person as diagnostic only.
 - **R4:** with no proof by the bound, a bad proof, a legacy record, or another boot, the launch stays HELD, for a
@@ -24190,8 +24203,9 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
   The action is `board node-release` (above).
 - **R5: a reboot is not proof.** `kern.bootsessionuuid` changing says the machine restarted. It is not authenticated
   by anything the launch holds, and it is unforgeable only against processes that cannot write the journal, which a
-  same-user process can. A record of another boot with no verified attestation is handed to a person at once
-  (REBOOTED), never watched to a deadline. A reboot-based proof rule is left to a separately reviewed PR (Sol's #3).
+  same-user process can. A record of another boot is handed to a person at once (REBOOTED), with or without a valid
+  attestation, and never watched (corrected after Sol's review, finding 1: a valid marker from before the reboot
+  used to release). A reboot-based proof rule is left to a separately reviewed PR (Sol's #3).
 - **R6:** a completion applies only to a launch still pending here; a request only to a launch held here, then
   rechecked against the journal. A record's verifier binds its own launch id and boot, so another launch's marker,
   or another incarnation's, cannot satisfy it.
@@ -24210,7 +24224,14 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
   - a failed removal (the fence kept; asked again);
   - a stale completion; a crash between removal and lift; held across two restarts;
   - **a REAL node process** (this test's child) launching through `shimlaunch` and SIGKILLed through its own handle,
-    then a new node over the same directories, in both the finished case and the still-in-grace case.
+    then a new node over the same directories, in both the finished case and the still-in-grace case;
+  - (Sol's review) `test_sol_1_a_valid_proof_from_before_a_reboot_does_not_release`;
+    `test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing` (more stalled reads than read
+    workers; all expire; a person's release goes through meanwhile; the late proofs authorize nothing);
+    `test_sol_2_a_proof_taken_after_the_deadline_authorizes_nothing_even_in_the_step_that_expires`;
+    `test_sol_2_a_removal_authorized_in_time_completes_after_the_deadline`;
+    `test_sol_3_a_replaced_record_refuses_the_persons_release`;
+    `test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_completes_on_the_retry`.
 - **tests/test_shim_held.py** (the real Node, the hub and the CLI, with fake processes):
   - R7 end to end (the hub's view, the waiting message, the CLI's refusals, no timeout release, the person's release,
     then a new process);
@@ -24245,6 +24266,13 @@ scripts/mutation_rows_c3_3.py: 25 rows, one per decision, each run against its f
 - the session view.
 
 Applied by hand (`steering-mutation-check.py . "<the 25 names>"`): 25 CAUGHT, none stale, broken or missed.
+
+After Sol's review (findings 1 to 3), the rows on the watch were re-anchored and rows added: the whole-record
+check, the authorization kept across a failed sync, the loop's own deadline, a proof taken after it, a removal
+authorized in time completing after it, the separate pools, and a stalled read never holding its own launch's action.
+Checked in parallel by hand (`-n auto`, on tests/test_shim_restart.py and tests/test_shim_held.py), each applied alone:
+11 caught. The stale-completion row is retired as an equivalent mutant: each kind in `_apply` now checks its own
+eligibility, so the `pending` check is defence only. The rows now number 31.
 
 ### Runs
 
