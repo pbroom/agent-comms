@@ -49,6 +49,60 @@ def test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_
     assert msg(jenv, sid, 2)["state"] in ("delivered", "running"), msg(jenv, sid, 2)
 
 
+# ------------------------------------------------------------ finding 2: a stalled commit holds no listing, no sibling
+
+
+def test_a_stalled_commit_holds_neither_the_listing_nor_another_sessions_report(jenv, monkeypatch):
+    """(Finding 2) The publisher threads and the report workers run, as in a node. A's commit is stuck in its write:
+    every pass of the loop still returns at once (it only wakes the publishers), B's end is committed by another
+    publisher and delivered, and B's next message is listed, handed over and written; A stays fenced. Once A's
+    write returns, A's end goes too."""
+    import time
+    from agent_comms import report_journal as rj
+    from test_delivery_d2b import two_sessions
+    from test_hosted_sessions import init, result, send
+    runner = jenv.node.sessions
+    d = runner.delivery
+    a, b, by = two_sessions(jenv)
+    stuck, go = threading.Event(), threading.Event()
+    real = rj.Journal._store
+    name_a = rj._name(a)
+
+    def store(self, name, s):
+        if name == name_a:
+            stuck.set()
+            go.wait(20)
+        return real(self, name, s)
+    monkeypatch.setattr(rj.Journal, "_store", store)
+    d.start()
+    try:
+        by[a].emit(init(a), result(a, text="for a"))
+        by[b].emit(init(b), result(b, text="for b"))
+        send(jenv, b, "b again")
+        slowest = 0.0
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (msg(jenv, b, 1)["state"] == "done"
+                                                   and by[b].turns() == ["first", "b again"]):
+            t0 = time.monotonic()
+            runner.pass_once()
+            slowest = max(slowest, time.monotonic() - t0)
+            time.sleep(0.05)
+        assert stuck.is_set(), "A's commit is stuck"
+        assert msg(jenv, b, 1)["state"] == "done" and by[b].turns() == ["first", "b again"]
+        assert slowest < 1.0, f"a pass waited {slowest:.2f} s on a commit"
+        assert by[a].turns() == ["first"] and msg(jenv, a, 1)["state"] != "done", "A fenced, not sent"
+    finally:
+        go.set()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and msg(jenv, a, 1)["state"] != "done":
+        runner.pass_once()
+        time.sleep(0.05)
+    runner.stopping.set()
+    for t in d.publishers + d.workers:
+        t.join(5)
+    assert msg(jenv, a, 1)["state"] == "done"
+
+
 # ------------------------------------------------------------ finding 3: a session's completions, in order
 
 

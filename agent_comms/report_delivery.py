@@ -44,6 +44,8 @@ SEND_WORKERS = 4            # reports in flight at once, across sessions (one pe
 SEND_TIMEOUT = 30.0         # one POST, from connect to answer
 FINAL_SECONDS = 10.0        # shutdown's bound on its last commit and send pass (W6): a wedged disk or hub holds it no more
 IDLE_WAIT = 1.0             # a worker with nothing due looks again at most this late (`wake` brings it sooner)
+PUBLISHERS = 4              # (review, finding 2) commits at once, across sessions (one per session)
+COMMIT_RETRY_SECONDS = 1.0  # a publisher tries a session's failed commit again no sooner
 STATUS_FILE = "report-journal-status.json"      # the journal's view, for a person (W6), in the node's log directory
 TERMINAL = frozenset({"turn_ended"})            # what fences its session's next turn until it is durable
 SYNTH_GEN = 2 ** 53         # the incarnation part of a key for an event the runner made itself (no host identity)
@@ -71,9 +73,13 @@ class Delivery:
         self.staged: list[_Staged] = []         # under the runner lock
         self.synth = 0
         self._source = None                     # the source of the event `_put` is taking now (deliver)
-        self._publishing = threading.Lock()     # one commit pass at a time (the loop's, or shutdown's)
         self.wake = threading.Event()
         self.workers: list[threading.Thread] = []
+        # (Review, finding 2) publication off the listing path: publisher threads, one session's commit at a time
+        self.publishers: list[threading.Thread] = []
+        self.pub_wake = threading.Event()
+        self._committing: set[str] = set()      # sessions a commit is under way for (under the runner lock)
+        self._retry_at: dict[str, float] = {}   # session -> when its failed commit is tried again (publishers)
         self.status_of: dict[str, tuple] = {}   # report id -> (the status it carries, its seq): for `reported`
         self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
         self.waiting: dict[str, int] = {}       # session -> the generation a newer listing must pass (finding 5)
@@ -187,31 +193,75 @@ class Delivery:
         is acknowledged by its identity (the incarnation it was published in is the one acknowledged: an event of a
         session opened again since was never the new one's). A session whose commit fails keeps its events staged
         and in their sources (fenced), said once; its later events wait behind it; the others go on. True: nothing is
-        left staged."""
+        left staged. (Review, finding 2) Inline: a node driven pass by pass, and shutdown's last pass; with the
+        publisher threads running (`start`), the loop only wakes them (`flush`), and each session's commit is its
+        own unit (`_pick`, `_commit_one`), never waited for by another session's."""
         r = self.r
-        with self._publishing:
+        seen: set[str] = set()
+        while True:
             with hostlog.BOUNDARY, r.lock:
-                todo = [s for s in self.staged if not s.committed]
-            by: dict[str, list[_Staged]] = {}
-            for s in todo:
-                by.setdefault(s.sid, []).append(s)
-            done: list[_Staged] = []
-            for sid, items in by.items():
-                try:
-                    self.journal.commit(sid, [(s.key[0], s.key[1], s.event) for s in items])
-                except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
-                    self._say(sid, ("commit", type(e).__name__), logging.WARNING,
-                              "session %s: its report could not be made durable here (%s); the session waits for "
-                              "it", sid, type(e).__name__)
+                picked = self._pick(exclude=seen, now=None)
+            if picked is None:
+                break
+            seen.add(picked[0])
+            self._commit_one(*picked)
+        with hostlog.BOUNDARY, r.lock:
+            return not self.staged
+
+    def _pick(self, exclude=(), now: float | None = None) -> tuple[str, list] | None:
+        """(Under the runner lock; finding 2) The next session to commit: its staged events not yet committed, in
+        order, the session marked as being committed (one commit per session at a time). Never one being committed
+        by another thread, nor (`now` given: a publisher thread) one whose last commit failed less than
+        COMMIT_RETRY_SECONDS ago."""
+        for s in self.staged:
+            if (s.committed or s.sid in self._committing or s.sid in exclude
+                    or (now is not None and self._retry_at.get(s.sid, 0.0) > now)):
+                continue
+            items = [x for x in self.staged if x.sid == s.sid and not x.committed]
+            self._committing.add(s.sid)
+            return s.sid, items
+        return None
+
+    def _commit_one(self, sid: str, items: list) -> bool:
+        """(Outside the runner lock) One session's staged events into the journal; then, under the lock, their
+        sources let go (or, failing, the session waits and is said)."""
+        r, ok = self.r, False
+        try:
+            self.journal.commit(sid, [(s.key[0], s.key[1], s.event) for s in items])
+            ok = True
+        except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
+            self._say(sid, ("commit", type(e).__name__), logging.WARNING,
+                      "session %s: its report could not be made durable here (%s); the session waits for it", sid,
+                      type(e).__name__)
+        finally:
+            with hostlog.BOUNDARY, r.lock:
+                self._committing.discard(sid)
+                if ok:
+                    for s in items:
+                        s.committed = True
+                        if s.source is not None:
+                            self._let_go(s.source)
+                    self.staged = [s for s in self.staged if not s.committed]
+                    self._retry_at.pop(sid, None)
+                else:
+                    self._retry_at[sid] = time.monotonic() + COMMIT_RETRY_SECONDS
+        return ok
+
+    def _publish_work(self) -> None:
+        """(Finding 2) A publisher thread: commits one session at a time, off the loop (a stalled sync holds this
+        thread and that session only), and pays the journal's owed syncs when nothing is staged."""
+        r = self.r
+        with hostlog.enqueue_only():
+            while not r.stopping.is_set():
+                with hostlog.BOUNDARY, r.lock:
+                    picked = self._pick(now=time.monotonic())
+                if picked is None:
+                    self.journal.repair()
+                    self.pub_wake.wait(IDLE_WAIT)
+                    self.pub_wake.clear()
                     continue
-                done.extend(items)
-            with hostlog.BOUNDARY, r.lock:
-                for s in done:
-                    s.committed = True
-                    if s.source is not None:
-                        self._let_go(s.source)
-                self.staged = [s for s in self.staged if not s.committed]
-                return not self.staged
+                if self._commit_one(*picked):
+                    self.wake.set()
 
     def fenced(self, s) -> bool:
         """(The host's `turn_gate`, under the runner lock) The session's next turn waits while an end of its
@@ -262,9 +312,12 @@ class Delivery:
             return bool(box and box[0])
         if self.r.stopping.is_set():
             return False
-        self.publish()
+        if self.publishers:
+            self.pub_wake.set()     # (finding 2: the publisher threads commit and repair; the listing waits on none)
+        else:
+            self.publish()          # (a node driven pass by pass: inline)
+            self.journal.repair()
         self._release_checkpoints()
-        self.journal.repair()       # (an owed sync, off the send path: the workers never pay it)
         self.wake.set()
         # True: no hub call was made here, so none failed. (The loop reads False as "the hub could not be reached"
         # and holds its listing back: a disk that fails a commit must never hold the listing; it fences its session
@@ -287,6 +340,10 @@ class Delivery:
     # -------------------------------------------------------- W4, W5: sending
 
     def start(self) -> None:
+        for i in range(PUBLISHERS):
+            t = threading.Thread(target=self._publish_work, name=f"hosted-sessions-publish-{i}", daemon=True)
+            t.start()
+            self.publishers.append(t)
         for i in range(SEND_WORKERS):
             t = threading.Thread(target=self._work, name=f"hosted-sessions-reports-{i}", daemon=True)
             t.start()
