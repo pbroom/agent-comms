@@ -632,7 +632,7 @@ def shut_down(node: Node) -> None:
                 # (Ownership C3-2b-4b-2, review finding 3) a supervised stop still owed (a PENDING TERM, a busy
                 # registry) is asked again on EVERY grace step, also while an ordinary run keeps `runs_alive` True and
                 # `alive` is not asked; never a wait (the runner lock is only tried), and the probes' order is main's
-                quietly(sessions.retry_stops)
+                quietly(lambda: sessions.retry_stops())     # (even its lookup guarded: the runs come first)
             node.sleep(0.2)
         node.kill_runs()
         if sessions is not None:
@@ -650,7 +650,7 @@ def shut_down(node: Node) -> None:
                 if sessions is not None:
                     def others(budget: float) -> bool:
                         return quietly(lambda: sessions.unproved(budget), True)     # (cannot tell: still unproved)
-                    if quietly(sessions.watches_supervised, False):
+                    if quietly(lambda: sessions.watches_supervised(), False):     # (even its lookup guarded)
                         # (C3-2b-4b-2, PR review) the supervised watch also advances while a run is unproved
                         supervised = others
                 watched.append(quietly(lambda: node.await_kills(others, supervised)))

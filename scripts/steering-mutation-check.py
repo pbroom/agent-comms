@@ -609,7 +609,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's settlement makes no final read and no save", '            self._settle(s, now, io=False)', '            self._settle(s, now, io=True)'),
     ('NF', "C3-2b-4b-2 pr the supervised watch advances while an ordinary run is unproved", '            if waiting and supervised is not None:\n                supervised(max(min(left, POST_KILL_STEP), 0.0))', '            if False:\n                supervised(max(min(left, POST_KILL_STEP), 0.0))'),
     ('NF', "C3-2b-4b-2 pr a node with supervision hands its window the supervised step", '                        supervised = others', '                        pass'),
-    ('NF', 'C3-2b-4b-2 r1 F3 every grace step asks the owed supervised stops again', '                quietly(sessions.retry_stops)', '                pass'),
+    ('NF', 'C3-2b-4b-2 r1 F3 every grace step asks the owed supervised stops again (re-anchored: PR review)', '                quietly(lambda: sessions.retry_stops())', '                pass'),
     ('NSF', 'C3-2b-4b-2 r1 F3 the retry asks every owed stop', '            try:\n                self.host.sup_shutdown_stops()\n            finally:', '            try:\n                pass\n            finally:'),
     ('HSF', "C3-2b-4b-2 r1 F2 the proof readers' requests are serialized (re-anchored: review 2)", '            result, reader = self._take(key, snapshot)\n        finally:\n            self._book.release()', '            self._book.release()\n            result, reader = self._take(key, snapshot)\n            self._book.acquire()\n        finally:\n            self._book.release()'),
     # (Review 2, finding 2: no blocking handoff under the readers' lock)

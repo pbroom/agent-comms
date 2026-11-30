@@ -23533,3 +23533,10 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
   - **The direct shutdown, and the fallback when the runs' signal or KILL raised** (`node.stop_all()`, no window):
     no watch runs for anyone, ordinary or supervised; the supervised launch is stopped by command and retained (sd6).
     This is the same for every session, not a skip caused by an ordinary one.
+- **Found by the runs:** test_hosted_sessions's "whatever the sessions do, the runs are stopped and reported" uses a
+  stand-in sessions object without the new methods. `quietly(sessions.watches_supervised, False)` looked the method up
+  before `quietly` could guard it, and the AttributeError escaped `shut_down`. The grace loop's
+  `quietly(sessions.retry_stops)` (review finding 3) had the same shape. Both lookups are now inside `quietly`
+  (`lambda: sessions.…()`): a sessions object that lacks them, or raises, never keeps the runs from their shutdown.
+  "r1 F3 every grace step asks the owed supervised stops again" was re-anchored and re-applied serially: killed by
+  sd12.
