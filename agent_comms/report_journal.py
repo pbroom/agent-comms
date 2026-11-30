@@ -72,6 +72,10 @@ RETRY_MAX_SECONDS = 60.0
 RETRY_FOR_SECONDS = 24 * 3600.0         # from the attempt's first send, persisted: then quarantined
 RETRY_TRIES_MAX = 2000                  # ... and a count, so a wall clock set back cannot make it unbounded
 
+# (D2b, Part 0, F1) `forget`'s one evidence: the hub answered the session's report 404 (it does not know it)
+UNKNOWN_SESSION = "unknown_session"
+FORGOTTEN_WHY = "the hub does not know the session (404)"
+
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
     "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
 # (Sol's review, finding 1) Answers that say THIS request was not applied (hosted.report refuses before it applies
@@ -1064,6 +1068,35 @@ class Journal:
                 dropped = s.diag_dropped + max(0, len(s.diag) + 1 - DIAG_MAX)
                 new = _Session(s.sid, s.events[n:], None, diag, dropped,
                                s.event_bytes - sum(e["size"] for e in s.events[:n]))
+            self._write(name, s, new)
+            return True
+
+    def forget(self, session_id: str, evidence: str) -> bool:
+        """(D2b, Part 0, F1; Sol's plan check, item 3) Drop a session's work for which delivery can no longer
+        proceed, on AUTHORITATIVE evidence only (never because a listing omits the session: listings omit ended
+        sessions, and the hub still takes their ends, their worktree removals and replays of earlier commits).
+        `evidence` UNKNOWN_SESSION: the hub answered this session's report 404 (it does not know the session, so it
+        keeps no receipt for it either), and that report is quarantined for it. Serialised with the sender and with
+        publication: taken under the session's write lock, refused (False) while the session is claimed or when the
+        evidence is not there. What a person keeps: one diagnostic (`outcome` "forgotten") naming the report and,
+        for every event dropped, its kind and message number, with the disposition; the session then holds
+        diagnostics only (evictable at the cap, counted when evicted)."""
+        if evidence != UNKNOWN_SESSION:
+            raise ValueError("forget takes the hub's 404 for the session as its evidence")
+        name = _name(session_id)
+        with self._session_lock(name):
+            with self._lock:
+                s = self._sessions.get(name)
+                if (s is None or name in self._claims or s.attempt is None or s.attempt["quarantine"] is None
+                        or s.attempt["quarantine"]["reason"] != "404"):
+                    return False
+                items = [{"kind": e["event"].get("kind") if type(e["event"].get("kind")) is str else None,
+                          "message": e["event"].get("message") if type(e["event"].get("message")) is int else None,
+                          "why": FORGOTTEN_WHY} for e in s.events]
+                diag = s.diag + [{"report_id": s.attempt["id"], "at": self.clock(), "outcome": "forgotten",
+                                  "ignored": items[:IGNORED_MAX], "more": max(0, len(items) - IGNORED_MAX)}]
+                dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
+                new = _Session(s.sid, [], None, diag[-DIAG_MAX:], dropped, 0)
             self._write(name, s, new)
             return True
 

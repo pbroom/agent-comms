@@ -99,6 +99,59 @@ def test_the_view_counts_the_diagnostics_eviction_dropped(root, clock, monkeypat
     assert [r["session_id"] for r in v["sessions"]] == [B] and v["diagnostics_evicted"] == 1
 
 
+# ------------------------------------------------------------ F1: forgetting, on authoritative evidence only
+
+
+def test_a_session_the_hub_does_not_know_is_forgotten_keeping_what_was_dropped_for_a_person(root, clock,
+                                                                                            monkeypatch):
+    """(Part 0, F1; Sol's plan check, item 3) A's report is answered 404 (the hub does not know the session) and
+    quarantined; a later event waits behind it. `forget` with that evidence drops the work and keeps one diagnostic
+    naming the report and each dropped event (kind, message) with the disposition; the session then holds
+    diagnostics only, and at the cap it is the one evicted for a new session (counted)."""
+    monkeypatch.setattr(rj, "SESSIONS_MAX", 2)
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    assert j.record(a, 404).kind == rj.QUARANTINED
+    j.commit(A, [(1, 2, ev(2) | {"kind": "ended"})])
+    assert j.forget(A, rj.UNKNOWN_SESSION)
+    [row] = opened(root, clock).view()["sessions"]
+    assert row["events"] == 0 and "report" not in row
+    [d] = row["ignored"]
+    assert d["outcome"] == "forgotten" and d["report_id"] == a.report_id
+    assert [(i["kind"], i["message"]) for i in d["items"]] == [("turn_ended", 1), ("ended", 2)]
+    assert {i["why"] for i in d["items"]} == {rj.FORGOTTEN_WHY}
+    j.commit(B, [(1, 1, ev(1))])
+    j.commit("sess-c", [(1, 1, ev(1))])
+    v = j.view()
+    assert sorted(r["session_id"] for r in v["sessions"]) == [B, "sess-c"] and v["diagnostics_evicted"] == 1
+
+
+@pytest.mark.parametrize("state", ["waiting", "quarantined for 409", "expired", "claimed", "unknown"])
+def test_nothing_is_forgotten_without_the_hubs_404(root, clock, state):
+    """(Part 0, F1; Sol's plan check, item 3) Without the hub's 404 for the session there is no forgetting: not for
+    work still waiting (an omission from a listing is no evidence), not for another refusal, not for expired work,
+    not while the session is claimed (serialised with the sender), and not for a session the journal does not
+    hold. Nothing changes."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    if state != "waiting" and state != "unknown":
+        a = take(j, A)
+        if state == "quarantined for 409":
+            j.record(a, 409)
+        elif state == "expired":
+            j.record(a, None)
+            clock.advance(rj.RETRY_FOR_SECONDS)
+        elif state == "claimed":
+            j.record(a, 404)                        # (the evidence is there, but a sender holds the session)
+            j._claims[rj._name(A)] = [999, None]
+    before = open(file_of(root, A)).read()
+    assert j.forget("sess-zz" if state == "unknown" else A, rj.UNKNOWN_SESSION) is False
+    assert open(file_of(root, A)).read() == before
+    with pytest.raises(ValueError):
+        j.forget(A, "the listing omits it")
+
+
 # ------------------------------------------------------------ F2: the 24-hour cutoff, retention apart from retry
 
 
