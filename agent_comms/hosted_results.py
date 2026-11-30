@@ -545,8 +545,13 @@ def waits(x: dict, stopped_ids: set[int]) -> bool:
 
 
 def _deliverable(conn, pid: str) -> bool:
-    """(D3) A pending result for this parent whose delivery has not stopped."""
+    """(D3) A pending result for this parent whose delivery has not stopped. (Pre-merge review N5) With nothing
+    stopped, the healthy case, one indexed row answers it, as before D3; the results are read only when some are."""
     ids = stopped(conn, pid)
+    if not ids:
+        return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                               AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
+                            hosted._range(f"{RESULT_PREFIX}{pid}.")).fetchone() is not None
     return any(x.get("state") == "pending" and x["n"] not in ids for x in _results(conn, pid))
 
 
