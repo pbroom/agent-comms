@@ -21481,7 +21481,9 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - *Removed by C3-2b-4c:* a supervised CLI that exits by itself while a member of its group lives (Q1), and the
     release's journal removal and sync on the loop (Q2): both built (see that section);
   - **hub visibility of held checkouts** (Sol, on the C3-2b-4c plan): the node exposes `stopping_checkouts()`, but
-    the hub has no field for a held checkout; part of the reporting work, before the switch;
+    the hub has no field for a held checkout; part of the reporting work, before the switch. *Partly built by C3-3:*
+    a launch restored at a node's start and held reaches the hub (`held_launches`, a session's `held_by_node`); a
+    LIVE node's stopping or held checkouts still have no hub field;
   - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
@@ -21491,9 +21493,10 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
     (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
     waits behind that file I/O;
-  - **restore after restart** (C3-3): a node that restarts finds its supervised launches in the journal (restored
-    HELD) and must prove or hand them to a person; an ended LOST or expired session's launch is where C3-2b-4a leaves
-    it, on the session (`s.launch`).
+  - *Removed by C3-3:* restore after restart: a restarted node proves each journalled launch gone, or hands it to a
+    person (see "Ownership C3-3: restore after restart (test-driven only)"). Still open from it: an ended LOST or
+    expired session's launch in a LIVE node stays where C3-2b-4a leaves it, on the session (`s.launch`), until that
+    node restarts; and a reboot-based proof rule (R5), for a separately reviewed PR.
   - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
@@ -24118,9 +24121,125 @@ anything but its own launch incarnation (R6).
 
 ### The operator action, and the session side (Sol's #4; R4, R7)
 
-To be built after the protocol and the restore workers: a node-local administrative release keyed to the exact
-launch id and checkout, with the operator's explicit confirmation that the group is gone, applied by the running node
-(the record's identity rechecked at application, then the same durable removal and fence lift); the held checkouts
-and their reasons in the node's status and a compatible hub field (empty-journal payloads unchanged); a restored
-launch's session keeps its queued messages waiting (nothing launched, no interrupted turn replayed) until the release,
-then ordinary admission.
+The plan, written before the code: a node-local administrative release keyed to the exact launch id and checkout,
+with the operator's explicit confirmation that the group is gone, applied by the running node (the record's identity
+rechecked at application, then the same durable removal and fence lift); the held checkouts and their reasons in the
+node's status and a compatible hub field (empty-journal payloads unchanged); a restored launch's session keeps its
+queued messages waiting (nothing launched, no interrupted turn replayed) until the release, then ordinary admission.
+
+### As built
+
+- **The evidence.** groupshim.py `restart_value` and marker version 3; shimchild.py `read_marker` checks `restart`
+  under K like the MAC, and `peek_marker` (the restarted node's read: the same file discipline, no K, no
+  authentication); `ShimChild.restart_attestations`. shimjournal.py record version 2 (`verifiers`, `session`;
+  version 1 still loads, as legacy); shimlaunch.py `restart_verifiers` (computed from the handle before the commit)
+  and `restart_proof` (the restarted node's check, answering an outcome or RESTART_LEGACY / NO_PROOF / BAD_PROOF).
+  The session host passes the owning session's id to `launch` (its only change, outside the functions another
+  builder is editing).
+- **The restore watch** (agent_comms/shimrestore.py, new). `Node.__init__` builds it right after `shimjournal.restore`
+  (which stays the first statement after the registry), and only for a non-empty journal: with none, `None`, and
+  nothing is read, not even the boot identity. `Node.tick` steps it in its `finally`, before `_reap`.
+  - `step()` is the loop's: it never reads a file and never waits. It applies each completion to the launch it was
+    made for, only if that launch is still pending here. A removed record's fence is lifted by `Groups.try_lift` of
+    THAT record's token (if the registry is busy, it is asked again next step). Due jobs are handed to daemon workers,
+    at most JOBS_MAX (4) at a time, every POLL_SECONDS (1 s).
+  - The workers: `_check` (the proof, then `journal.remove`, which unlinks and syncs), `_person` (the identity
+    recheck, then the same removal), and the INBOX (below). A worker that raises counts as a retry: the fence stays.
+    A stalled worker holds only its own launch.
+  - The watch's bound is KILL_ROUNDS (3) times the node's kill grace, plus WATCH_MARGIN (30 s). At the bound, a
+    launch with no proof becomes final, EXPIRED ("its supervisor left no proof within N s of this node's start"):
+    still held, for a person.
+- **The person's view and release** (agent_comms/node_release.py, new; cli.py `_node_held`).
+  - `board node-held` lists each held launch: id, checkout, "being proved" or "for a person", the reason, the session,
+    and the shim's pid, marked diagnostic. It reads `supervised-held.json` in the node's log directory, which the
+    watch's inbox worker writes whenever the view changes.
+  - `board node-release <launch> --checkout <dir> --confirm-gone` is the ONE explicit action (R4). It lives on the
+    node's machine and never touches the hub. It refuses without `--confirm-gone`, and refuses a launch that the
+    node's view does not hold for that checkout.
+  - It then writes `supervised-release/<launch>.json` (mode 0600, written whole, then renamed): `{v, launch,
+    checkout, group_gone: true}`.
+  - The inbox worker takes and removes each request (a malformed one is removed, never acted on) and hands it to
+    `release_by_person`. That refuses a launch not pending here (R6: counted in `ignored`). Otherwise a worker
+    rechecks that the journal still holds that launch id with that checkout (real paths), then removes the record.
+    The loop lifts that token's fence.
+  - A request read and not applied (the node died first) is lost, and the launch stays held: the safe direction.
+- **The hub** (R4, R7).
+  - The node's hello carries `held_launches` (`{launch, checkout, session, reason, final}` each) only while the watch
+    holds any. An empty journal sends exactly main's body.
+  - An older hub's 422 drops the field first; it is said once and not sent again in that process.
+  - nodes.py keeps the well-formed entries in the node's info, and DROPS a malformed one rather than refusing the
+    hello: the field is advisory, and a checkout path the hub cannot show must not cut the node off.
+  - A hosted session's view gains `held_by_node: {checkout, reason, final}` when its node holds a launch of that
+    session; otherwise there is no such key.
+- **The session side (R7).** A held checkout admits nothing (the C3-2b-1 reservation; `_start_blocked`), so a
+  session's queued message waits: no process, nothing replayed. Once the release lifts the fence, the next pass starts
+  a new process by ordinary admission.
+
+### R1 to R7, as built
+
+- **R1:** `shimjournal.restore` stays the first statement after the registry. Nothing is admitted in a restored
+  checkout until its launch is released. `test_the_restore_is_the_first_thing_after_the_registry_exists_and_before_any_admission`
+  is unchanged; `fenced(...)` right after each restart pins it on a real restart.
+- **R2:** a verified attestation releases: the record is removed and synced on a worker, then THAT token's fence is
+  lifted on the loop, through `try_lift`, with no waiting. This is the same shape as the live release
+  (`remove_record`, then the lift).
+- **R3:** a launch whose supervisor may still be running is WATCHED. Its marker is polled off the loop, up to its
+  bound. No pid is probed or signalled; the shim's pid is shown to a person as diagnostic only.
+- **R4:** with no proof by the bound, a bad proof, a legacy record, or another boot, the launch stays HELD, for a
+  person, with its reason, in `board node-held`, on the hub and in the node's log (once each). NO timeout releases.
+  The action is `board node-release` (above).
+- **R5: a reboot is not proof.** `kern.bootsessionuuid` changing says the machine restarted. It is not authenticated
+  by anything the launch holds, and it is unforgeable only against processes that cannot write the journal, which a
+  same-user process can. A record of another boot with no verified attestation is handed to a person at once
+  (REBOOTED), never watched to a deadline. A reboot-based proof rule is left to a separately reviewed PR (Sol's #3).
+- **R6:** a completion applies only to a launch still pending here; a request only to a launch held here, then
+  rechecked against the journal. A record's verifier binds its own launch id and boot, so another launch's marker,
+  or another incarnation's, cannot satisfy it.
+- **R7:** above. The hub shows `held_by_node`; queued messages wait; a new process starts only after the release.
+
+### Pins
+
+- **tests/test_shim_restart.py** (REAL supervisors):
+  - the supervisor finished after the node died;
+  - the supervisor still in its grace (watched, then released, its member gone);
+  - killed, with no proof (held at the bound; no timeout releases it; a release for another checkout does nothing;
+    the person's release does);
+  - forged, damaged and legacy proofs;
+  - an empty journal (no watch, no boot read);
+  - a stalled removal and a stalled proof read (steps under 0.1 s; the other launch released; the fence kept);
+  - a failed removal (the fence kept; asked again);
+  - a stale completion; a crash between removal and lift; held across two restarts;
+  - **a REAL node process** (this test's child) launching through `shimlaunch` and SIGKILLed through its own handle,
+    then a new node over the same directories, in both the finished case and the still-in-grace case.
+- **tests/test_shim_held.py** (the real Node, the hub and the CLI, with fake processes):
+  - R7 end to end (the hub's view, the waiting message, the CLI's refusals, no timeout release, the person's release,
+    then a new process);
+  - R6 requests (another launch, an unconfirmed request, another checkout);
+  - R5 (another boot: REBOOTED at once);
+  - an empty journal's hello as on main;
+  - the hub dropping malformed entries;
+  - an older hub's 422.
+- **Found while pinning:** tests/test_shim_restore.py's `BOOT` constant is this machine's current boot session id.
+  The R5 pin uses a boot id that cannot be any machine's.
+
+### Mutation rows
+
+scripts/mutation_rows_c3_3.py: 25 rows, one per decision, each run against its file's C3-3 pins (`ONLY`). They cover:
+
+- the attestation's outcome binding;
+- the living reader's check;
+- the verifiers and the session in the record;
+- legacy, no-proof and bad-proof answers;
+- the record's load checks;
+- expiry holding (a timeout that releases is a row);
+- the reboot hand-over;
+- stale completions;
+- a worker failure keeping the fence;
+- the person's identity recheck;
+- the empty journal's None;
+- the inbox's status;
+- the request's confirmation and consumption;
+- the CLI's two refusals;
+- the hub's dropping and storing;
+- the hello's field and its 422 order;
+- the session view.
