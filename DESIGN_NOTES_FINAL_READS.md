@@ -342,3 +342,39 @@ this PR at a process's final reads. The merge's four session_host.py resolutions
   final read. Fixed in the harness, not the expectation: `World.step` makes the look first, as `pass_once` does.
   Without the variable, 40 of 40 pass; both supervised files, 200 passed. The tests that build their own step
   functions (tick and launch phase) are unchanged and passing; they model a pass without the look.
+
+## After main's read-path follow-ups (#141, 58e8081; the orchestrator's merge c03bd05)
+
+- **The release's proof (the one conflict).** #141 keeps the absence check's answer apart from a retained tail's
+  deferral, so the "could not be proved gone" line is not written (nor its clock armed) when the group WAS proved
+  gone and only a tail held it. The merge put this PR's stderr wait first in that proof (no absence check while the
+  final reads wait for their text): right, but it then left the line's clock to be armed, and the line written after
+  the kill grace, by a release held back by the stderr wait alone, about a group no check had looked at. That line
+  would be untrue, as A4's would be for a tail. Now the stderr wait, like the tail, neither writes the line nor arms
+  its clock; it is bounded (FINAL_READ_SECONDS), and the next pass's real proof arms the clock if the group is still
+  there. Pin: `test_a_release_held_only_by_the_stderr_wait_never_says_its_group_could_not_be_proved_gone` (the wait
+  across more than the kill grace on the fake clock; then released, no line). Row: "PS2 a release held by the stderr
+  wait alone arms no unproved line"; "PS2 a released process without its text takes no proof" retargeted onto the
+  proof function.
+- **Five rows the script missed on 177aa20 (serially, per row, without AGENT_COMMS_MANAGED).** The cause was the
+  harness fix above: with `World.step` making the pass's look, the look had the text before the settlement, so the
+  settlement never waited and the waiting branches were not reached; and this PR's early return in
+  `finish_observation` made the other builder's Q1 row unreachable.
+  - "PS2 a supervised correction that waits is remembered for its process" and "PS2 a supervised settlement waits
+    while its correction does": kept, pinned deterministically. `test_a_supervised_settlement_reads_its_pipes_once_…`
+    now holds the stderr read stuck from the pass that observes the exit: that pass's settlement waits out the pass's
+    0.25 s budget and must defer (pipes read once, the correction remembered for this process, unsettled, nothing
+    published, no cleanup stop); the test then lets the read go and a later pass settles it as main. 26 of 26 runs
+    pass with and without the variable; each mutant fails it (by hand, `-x`, its key's file only).
+  - "PS2 nothing after a waiting settlement runs before it": retired WITH its code. The early return was implied by
+    what follows it (the LOST end checks `sup_settled`; `_sup_cleanup` has its own `sup_settled` guard, #140), and it
+    hid the other builder's row.
+  - "PS1 third review the Q1 cleanup stop waits for the settlement" (the other builder's): reachable again, its
+    meaning kept, including a settlement that waits for its stderr text. Caught by hand on its own files (`-x`): by
+    `test_r1_one_sessions_…` first, and by its recorded R4 final-reads case; and by this PR's supervised pin (member
+    left: "no cleanup stop before it"), anchored to a row of this PR with the same mutation, "PS2 the cleanup stop
+    waits for a settlement that waits for its text".
+  - "PS2 a supervised launch starts the readers too": retired, implied. `run_attempt` has one caller, the runner's
+    launch phase, which only `pass_once` calls, after its look (skipped only when stopping, and then the pass returns
+    before its launch phase); the look starts the readers first. The start in `run_attempt` stays as defence for a
+    driver that skips the look (the supervised tests' own step functions).
