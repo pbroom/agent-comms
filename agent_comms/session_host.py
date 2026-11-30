@@ -544,25 +544,35 @@ class ReleaseWorkers:
 
     (Ownership C3-2b-4c, Q2; Sol's plan check #3) ONE mechanism, in normal operation too: the loop's proof phase and
     its sweep hand their releases here as the shutdown's watch does; no journal removal or directory sync is ever made
-    on the loop or the watchdog. ONE job per launch (incarnation: a launch id is never reused) across both paths, the
-    slot reserved atomically (`dict.setdefault`, no lock: the shutdown thread waits for nothing here), at most
-    RELEASE_JOBS_MAX outstanding (more: asked again on a later pass). A job's effect is recorded ON THE LAUNCH (an
+    on the loop or the watchdog. ONE job per launch (incarnation: a launch id is never reused) across both paths, at
+    most RELEASE_JOBS_MAX outstanding (more: asked again on a later pass). (Sol's review, F3) The cap's check and the
+    slot's reservation are ONE operation under `_slots` (held only for those dict operations, never across a
+    submission or any I/O): the loop takes it; the shutdown's watch only tries it (`wait=False`: busy, nothing is
+    submitted and it is asked again on its next look). A slot is freed (`collect`, a refused submission) without it:
+    a free only lowers the count. A job's effect is recorded ON THE LAUNCH (an
     attached one's `removed`, a parked one's RELEASED), so whoever collects its completion (the loop, or the watch once
     stopping), nothing is lost and nothing is done twice."""
 
     def __init__(self, pool: WatchPool):
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self.outstanding: dict[str, object] = {}
+        self._slots = threading.Lock()      # (review F3: the cap's check and the reservation, one operation)
         self.pool = pool        # (review 3, finding 1: workers started before the shutdown; none started here)
 
-    def submit(self, launch_id: str, release: Callable[[], str]) -> None:
+    def submit(self, launch_id: str, release: Callable[[], str], wait: bool = True) -> None:
         """`release()` handed to a worker of the pool, unless one is outstanding for this launch (or the cap is
-        reached). Never waits, and starts no thread. With no worker, nothing is released: asked again later."""
-        if len(self.outstanding) >= RELEASE_JOBS_MAX:
+        reached). Waits on no I/O and starts no thread. With no worker, nothing is released: asked again later.
+        `wait` False: the slots' lock only tried (busy: nothing submitted, asked again)."""
+        if not self._slots.acquire(blocking=wait):
             return
-        mine = object()
-        if self.outstanding.setdefault(launch_id, mine) is not mine:
-            return      # (one job per launch: another path reserved it first)
+        try:
+            if len(self.outstanding) >= RELEASE_JOBS_MAX:
+                return
+            mine = object()
+            if self.outstanding.setdefault(launch_id, mine) is not mine:
+                return      # (one job per launch: another path reserved it first)
+        finally:
+            self._slots.release()
         if not self.pool.submit(lambda: self._run_release(launch_id, release)):
             self.outstanding.pop(launch_id, None)
 
@@ -4001,20 +4011,21 @@ class SessionHost:
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
                         # (C3-2b-4b-1, P2: a journal removal that raises is no proof to `Groups.release`, which then
                         # answers KEPT with the token HELD; the observation, its proof included, is applied as usual)
-                        self._submit_release(la, evidence)      # (C3-2b-4c, Q2: on a worker, never here)
+                        self._submit_release(la, evidence, wait=not watch)      # (C3-2b-4c, Q2: on a worker)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
             results.append((sid, gen, la, obs, rel))
         return results
 
-    def _submit_release(self, la: Any, evidence: Any) -> None:
+    def _submit_release(self, la: Any, evidence: Any, wait: bool = True) -> None:
         """(C3-2b-4c, Q2) An attached launch's supported release, handed to a release worker (`ReleaseWorkers`, one job
         per launch): `shimlaunch.remove_record` there (the proof taken, the record removed and its directory synced, the
-        entry left fenced). Never waits; its result is applied by `apply_removed`, or at shutdown by `stop_all`."""
+        entry left fenced). Never waits on I/O; its result is applied by `apply_removed`, or at shutdown by `stop_all`.
+        `wait` False (the shutdown's watch): the slot's lock only tried (review F3)."""
         sup = self.supervision
         self.releasers.submit(la.launch_id, lambda: shimlaunch.remove_record(self.groups, sup.journal, sup.owners, la,
-                                                                           evidence=evidence))
+                                                                           evidence=evidence), wait=wait)
 
     def apply_removed(self) -> list:
         """(C3-2b-4c, Q2; under the runner lock, the loop's) Completed release jobs are collected (their slots freed),
@@ -4864,7 +4875,7 @@ class SessionHost:
                 if not waiting and (isinstance(evidence, shimchild.ProofRead)
                                     or evidence == shimlaunch.REFUSED_EVIDENCE):
                     self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
-                        self.groups, sup.journal, sup.owners, la, evidence=ev))
+                        self.groups, sup.journal, sup.owners, la, evidence=ev), wait=False)
                     self._swept[la.launch_id] = la      # (review F2: its handle closed by whoever settles it)
             except Exception:
                 log.exception("a parked supervised start could not be looked at during the shutdown")

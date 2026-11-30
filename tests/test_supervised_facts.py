@@ -4919,6 +4919,100 @@ def test_q2_release_jobs_are_bounded():
     assert len(taken) == session_host.RELEASE_JOBS_MAX == len(workers.outstanding), len(taken)
 
 
+def test_review_f3_two_submissions_racing_for_the_last_slot_take_one():
+    """(C3-2b-4c, Sol's review F3) One slot left under the cap. Two threads (the loop's and the watch's) submit
+    different launches at once; each one's look at the count is held until the other arrives, or for 0.3 s. The cap's
+    check and the reservation are one operation: exactly one job is taken, never RELEASE_JOBS_MAX + 1."""
+    taken, arrived, both = [], [], threading.Event()
+
+    class Pool:
+        def submit(self, job):
+            taken.append(job)
+            return True
+
+    class Counted(dict):
+        def __len__(self):
+            n = dict.__len__(self)      # (counted first: the other's reservation may land during the hold)
+            arrived.append(1)
+            if len(arrived) >= 2:
+                both.set()
+            both.wait(0.3)
+            return n
+    workers = session_host.ReleaseWorkers(Pool())
+    workers.outstanding = Counted({f"held-{i}": object() for i in range(session_host.RELEASE_JOBS_MAX - 1)})
+    threads = [threading.Thread(target=workers.submit, args=(f"launch-{i}", lambda: shimlaunch.RELEASED),
+                                daemon=True) for i in range(2)]
+    threads[0].start()
+    threads[1].start()
+    for t in threads:
+        t.join(WAIT)
+    assert len(taken) <= 1 and dict.__len__(workers.outstanding) <= session_host.RELEASE_JOBS_MAX, \
+        (len(taken), dict.__len__(workers.outstanding))
+
+
+def test_review_f3_the_watch_only_tries_the_slots_lock(world, tmp_path):
+    """(C3-2b-4c, Sol's review F3) The release slots' lock is held by another thread. A submission with `wait` False
+    returns at once, nothing taken. A running supervised CLI is stopped by the node's shutdown (`signal`): while the
+    lock is held, every post-KILL look (`unproved`, its step `sup_shutdown_step`) returns at once and hands nothing
+    over. Once the lock is let go, a look hands its release over and it completes."""
+    workers = session_host.ReleaseWorkers(None)
+    with workers._slots:
+        started = time.monotonic()
+        workers.submit("launch-x", lambda: shimlaunch.RELEASED, wait=False)
+        assert time.monotonic() - started < 0.5 and workers.outstanding == {}
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        with w.host.releasers._slots:
+            w.runner.signal()
+            assert wait_for(lambda: la.handle.shim_poll() is not None), "its CLI went on its TERM"
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                t = threading.Thread(target=w.runner.unproved, args=(0.1,), daemon=True)
+                t.start()
+                t.join(1.0)
+                assert not t.is_alive(), "the watch's step waited for the slots' lock"
+                assert la.launch_id not in w.host.releasers.outstanding and not la.removed
+                time.sleep(0.05)
+        assert wait_for(lambda: not w.runner.unproved(0.1)), "handed over once the lock was let go"
+        assert la.removed
+        w.runner.kill()
+        w.runner.shutdown()
+    finally:
+        hold.write_text("")
+
+
+def test_review_f3_the_watch_only_tries_the_slots_lock_for_a_parked_launch(rsup):
+    """(C3-2b-4c, Sol's review F3) As sd8, a launch parked during the shutdown, its shim over. While the release slots'
+    lock is held by another thread, every post-KILL look returns at once and hands nothing over; once let go, a look
+    hands its release over and the launch is released."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "given up owned"
+    assert wait_for(lambda: la.handle.shim_poll() is not None)
+    with runner.host.releasers._slots:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            look = threading.Thread(target=runner.unproved, args=(0.1,), daemon=True)
+            look.start()
+            look.join(1.0)
+            assert not look.is_alive(), "the watch's step waited for the slots' lock"
+            assert la.launch_id not in runner.host.releasers.outstanding
+            assert la.lifecycle == shimlaunch.Launch.ABANDONED
+            time.sleep(0.05)
+    assert wait_for(lambda: not runner.unproved(0.1)), "released once the lock was let go"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED
+    runner.shutdown()
+
+
 def test_q2_a_sweeps_hung_journal_sync_never_stalls_the_loop(rsup, monkeypatch):
     """(C3-2b-4c, Q2) A supervised start given up while GO was in flight (its session closed): parked, ABANDONED, its
     writer closed, its shim ends. Its release, the sweep's, BLOCKS in the journal removal: on a worker. The loop's launch

@@ -259,6 +259,10 @@ NOT_BOUNDARIES = {
     # (C3-2b-4b-2, review finding 2) the proof readers' bookkeeping, shared by the loop and the shutdown's watch
     ("session_host.py", "self._book"): "held only for the proof readers' dictionary updates; a reader is started "
                                        "outside it (nothing is logged, no I/O, no lock taken under it)",
+    # (C3-2b-4c, Sol's review F3) the release jobs' slots, shared by the loop and the shutdown's watch
+    ("session_host.py", "self._slots"): "held only for the release cap's check and the slot's reservation (a dict "
+                                        "lookup and a setdefault); the job is submitted outside it (nothing is logged, "
+                                        "no I/O, no lock taken under it); the watch only tries it",
     ("node_sessions.py", "self.latch_lock"): "held only for a comparison and an assignment",
     ("node_sessions.py", "self.checkpoint_cond"): "held only to queue, pop or clear checkpoints, and to wait or notify",
     ("node_sessions.py", "class _Stopping"): "an Event: its lock is held only inside set/wait (steer_stopping first)",
