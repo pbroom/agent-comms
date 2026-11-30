@@ -1130,8 +1130,9 @@ THREADS = {"hosted-sessions": ("run_forever", "the session loop"),
            "WRITER_NAME": ("_write_loop", "the writer"),
            # (Ownership C3-2b-4a, review round 1, R2) a proof reader, one per outstanding marker read
            "f'proof-reader-{key[2]}'": ("_proof_reader", "a proof reader"),
-           # (Ownership C3-2b-4b-2, H3) a release the node's shutdown hands off, one per launch at a time
-           "f'supervised-release-{launch_id}'": ("_run_release", "a shutdown's release worker")}
+           # (Ownership C3-2b-4b-2, review 3, finding 1) a worker of the shutdown watch's pools (its reads, its
+           # releases), started by the loop before any shutdown
+           "f'{self.name}-{len(self._workers)}'": ("_work", "a shutdown watch worker")}
 
 
 def test_every_thread_the_host_side_modules_start_is_a_lifecycle_thread():

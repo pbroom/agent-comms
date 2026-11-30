@@ -377,6 +377,7 @@ class ProofReaders:
         self.failed: dict[tuple, tuple[int, float]] = {}
         self.started = 0                            # reads started (for the tests: one per launch, no more)
         self._book = threading.Lock()
+        self.workers: WatchPool | None = None       # (review 3, finding 1) the shutdown watch's reads run here
 
     def collect(self) -> None:
         """The completed reads, taken without waiting (`get_nowait`)."""
@@ -396,6 +397,15 @@ class ProofReaders:
             result, reader = self._take(key, snapshot)
         finally:
             self._book.release()
+        if reader is not None and not wait:
+            # (review 3, finding 1) the shutdown's watch starts no thread: its read is a job for a worker started
+            # before the shutdown (`workers`); with none, the slot is given back and the read is asked next look
+            if self.workers is None or not self.workers.submit(lambda: self._proof_reader(key, snapshot)):
+                with self._book:
+                    if key[2] in self.outstanding and self.outstanding[key[2]] == key:
+                        del self.outstanding[key[2]]
+                        self.started -= 1
+            return result
         if reader is not None:
             try:
                 reader.start()
@@ -464,6 +474,51 @@ class ProofReaders:
             del self.failed[key]
 
 
+class WatchPool:
+    """(Ownership C3-2b-4b-2, review 3, finding 1) Worker threads for the node shutdown's OWN jobs: its fresh proof reads
+    (`ProofReaders.take`, `wait` False) and its releases (`ReleaseWorkers`). They are STARTED BEFORE any shutdown, by
+    the loop, when it launches a supervised start (`SessionHost.run_attempt`: every supervised launch begins there),
+    never by the shutdown's thread. A job is only ENQUEUED (`queue.SimpleQueue.put`, which never waits), so no thread's
+    start can hold the watch. With no worker (no supervised launch was ever made) a job is refused (False): its launch
+    stays unproved, and its record is retained. `stop` (at the end of `stop_all`) lets each idle worker go; a worker in
+    a hung job stays with it, as a hung reader would."""
+
+    def __init__(self, size: int, name: str):
+        self.size, self.name = size, name
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._workers: list[threading.Thread] = []
+
+    def start(self) -> None:
+        """(The loop's thread; idempotent) Every worker started."""
+        while len(self._workers) < self.size:
+            worker = threading.Thread(target=self._work, daemon=True, name=f"{self.name}-{len(self._workers)}")
+            worker.start()
+            self._workers.append(worker)
+
+    def submit(self, job: Callable[[], None]) -> bool:
+        """The job enqueued for a worker (True), or refused (False: no worker). Never waits; starts nothing."""
+        if not self._workers:
+            return False
+        self._jobs.put(job)
+        return True
+
+    def stop(self) -> None:
+        for _ in self._workers:
+            self._jobs.put(None)
+        self._workers = []
+
+    def _work(self) -> None:
+        with hostlog.enqueue_only():        # (a lifecycle thread: it only enqueues, never waits for the log writer)
+            while True:
+                job = self._jobs.get()
+                if job is None:
+                    return
+                try:
+                    job()
+                except BaseException:       # (each job answers for itself: a reader FAILED, a release None)
+                    pass
+
+
 class ReleaseWorkers:
     """(Ownership C3-2b-4b-2, H3 and H5; Sol's plan check #4) The node's SHUTDOWN makes no synchronous release: it
     never removes a journal record, syncs a directory or waits on a launch's `state_lock` on its own thread. A release
@@ -476,22 +531,19 @@ class ReleaseWorkers:
     the directory: the next start finds no record, and reserves nothing. That happens only after a genuine proof (a
     release is made on one only), so no unproved group is given away."""
 
-    def __init__(self):
+    def __init__(self, pool: WatchPool):
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self.outstanding: set[str] = set()
+        self.pool = pool        # (review 3, finding 1: workers started before the shutdown; none started here)
 
     def submit(self, launch_id: str, release: Callable[[], str]) -> None:
-        """Start `release()` on its own thread, unless one is outstanding for this launch. Never waits."""
+        """`release()` handed to a worker of the pool, unless one is outstanding for this launch. Never waits, and
+        starts no thread. With no worker, nothing is released: the launch stays unproved (asked again next look)."""
         if launch_id in self.outstanding:
             return
-        worker = threading.Thread(target=self._run_release, args=(launch_id, release), daemon=True,
-                                  name=f"supervised-release-{launch_id}")
         self.outstanding.add(launch_id)
-        try:
-            worker.start()
-        except BaseException:
-            self.outstanding.discard(launch_id)     # (as R4: no worker exists to complete it; asked again)
-            raise
+        if not self.pool.submit(lambda: self._run_release(launch_id, release)):
+            self.outstanding.discard(launch_id)
 
     def _run_release(self, launch_id: str, release: Callable[[], str]) -> None:
         with hostlog.enqueue_only():        # (a lifecycle thread: it only enqueues)
@@ -1090,8 +1142,10 @@ class SessionHost:
         self.proof_deadline: float | None = None
         # (C3-2b-4a, review round 1, R2) the proof reads, off the loop thread: requested and collected by the loop only
         self.readers = ProofReaders()
-        # (C3-2b-4b-2, H3) the shutdown's releases, off its own thread
-        self.releasers = ReleaseWorkers()
+        # (C3-2b-4b-2, H3) the shutdown's releases, off its own thread; (review 3, finding 1) its reads and its releases
+        # run on workers the loop starts before any shutdown (`run_attempt`)
+        self.readers.workers = WatchPool(PROOF_READERS_MAX, "supervised-watch-reader")
+        self.releasers = ReleaseWorkers(WatchPool(2, "supervised-watch-release"))
         # (review finding 1) launch id -> the answer of its release COMPLETED during the shutdown's watch, applied by
         # `stop_all` after the join
         self.sup_released: dict[str, str] = {}
@@ -3651,8 +3705,15 @@ class SessionHost:
         syncs and GO, bounded by the supervision's `go_timeout`). It reads and writes nothing of the session: only the
         attempt (its result) and what the launch itself touches (the registry under its own lock, the journal, the
         owners). Withdrawn before it begins: nothing is launched. Withdrawn before GO: `proceed` answers False at the
-        GO boundary and nothing is started (WITHDRAWN). A launch that raises is still owned (parked in `Owners`)."""
+        GO boundary and nothing is started (WITHDRAWN). A launch that raises is still owned (parked in `Owners`).
+        (C3-2b-4b-2, review 3, finding 1) First, the shutdown watch's workers are started here, on the loop thread,
+        before any supervised launch exists: the shutdown's thread never starts one."""
         sup = self.supervision
+        try:
+            self.readers.workers.start()
+            self.releasers.pool.start()
+        except Exception:
+            log.exception("the shutdown watch's workers could not all be started; the next start tries again")
         try:
             if a.withdrawn() is not None:
                 return
@@ -3824,12 +3885,18 @@ class SessionHost:
         to see. Memory only. (C3-2b-4a, review round 1, R1) A launch whose deadline expired AFTER its release was
         authorized stays a target (its genuine proof may still release it, once); one expired unsettled is held for
         good. (R2; the loop thread) The proof readers' kept results of launches no longer targets are dropped."""
+        targets = self._targets()
+        self.readers.collect()      # (every completed read frees its reader, wanted or not)
+        self.readers.retain({(sid, gen, la.launch_id) for sid, gen, la, *_ in targets}, sweep=False)
+        return targets
+
+    def _targets(self) -> list[tuple]:
+        """(C3-2b-4b-2, review 3, finding 2) `proof_targets`' list alone: memory only, no reader bookkeeping. The node
+        shutdown's snapshot (`sup_shutdown_watch`) takes this, so the watch never waits on the readers' lock."""
         targets = [(s.session_id, s.gen, s.launch, s.sup_settled and s.sup_seen in ("exit", "refused"),
                     (s.child.leader_code, s.child.shim_status, s.child.proof))
                    for s in self.sessions.values()
                    if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]
-        self.readers.collect()      # (every completed read frees its reader, wanted or not)
-        self.readers.retain({(sid, gen, la.launch_id) for sid, gen, la, *_ in targets}, sweep=False)
         return targets
 
     def held_for_good(self, s: Session) -> bool:
@@ -4655,10 +4722,11 @@ class SessionHost:
         """(C3-2b-4b-2, H2; under the runner lock) What the post-KILL watch looks at, taken now (admission is closed:
         `withdraw_starts`, and the loop attaches nothing once stopping): every attached supervised launch (its proof
         target, with its authorization; a CLI that ended with its group unproved included) and every parked launch
-        (`Owners`: an abandoned start, also one parked after an earlier look). Memory only."""
+        (`Owners`: an abandoned start, also one parked after an earlier look). Memory only: (review 3, finding 2) no
+        reader bookkeeping (`_targets`, not `proof_targets`), so it never waits on the readers' lock."""
         if self.supervision is None:
             return [], []
-        return self.proof_targets(), list(self.supervision.owners.parked())
+        return self._targets(), list(self.supervision.owners.parked())
 
     def sup_shutdown_step(self, targets: list, parked: list) -> tuple[list, list]:
         """(C3-2b-4b-2, H3; OFF the runner lock, on the shutdown's thread) One bounded step of the watch: each target
@@ -4853,4 +4921,6 @@ class SessionHost:
                 s.sealed_by = s.confirmed_by = None     # this host is done: what its processes said goes with it
         finally:
             self._save_state()
+        self.readers.workers.stop()     # (review 3, finding 1: each idle watch worker let go; nothing waited for)
+        self.releasers.pool.stop()
         return self._take_outbox()

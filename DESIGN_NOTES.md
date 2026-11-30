@@ -23421,3 +23421,38 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
     back" (its rollback moved; its own pins) and "C3-2b-4a r1 R2 the marker is read by a reader, never on the loop"
     (its line gained `wait`; many pins). All killed.
   - Three older tests replaced `readers.take` with fakes taking `(key, snap)`; they now accept `wait`.
+
+### Review 3 (Sol on 5faab70: two blockers, both confirmed and fixed)
+
+- **Neighbouring paths checked first.**
+  - Every `Thread.start` the shutdown thread could make: the watch's fresh read (`ProofReaders.take`, `wait` False)
+    and its release (`ReleaseWorkers.submit`). Nothing in `signal`, `alive`, `kill`, `unproved` or `stop_all` starts a
+    thread otherwise.
+  - Every reader-bookkeeping call under the watch's runner lock: only `proof_targets()`, through
+    `sup_shutdown_watch` (from `signal` and from each `unproved`). `sup_shutdown_apply`, `sup_shutdown_stops` (and
+    `_kill_if_due`) and `sup_shutdown_unproved` do not touch the readers.
+- **Finding 1: the watch still started threads itself.**
+  - `Thread.start` waits for the new thread, so a start delayed on the shutdown thread held the watch before its
+    timed lock.
+  - Both jobs now go to `WatchPool` workers that the LOOP starts when it launches a supervised start
+    (`run_attempt`: every supervised launch begins there): `supervised-watch-reader` (PROOF_READERS_MAX workers) and
+    `supervised-watch-release` (2). The watch only enqueues a job.
+  - With no worker (no supervised launch was ever made), a job is refused: the slot is given back, and the launch
+    stays unproved, its record retained.
+  - The loop's own reads still start a reader per request, as before. `stop_all` lets the idle workers go at its
+    end; a worker in a hung job stays with it.
+  - Pin: `test_sd15_the_watchs_own_reads_and_releases_start_no_thread`. From the watch on, every thread start is held;
+    the post-KILL looks request the read and then the release themselves, none waits or asks for a start, and the
+    launch is released.
+  - Rows: "r3 F1 the watch's fresh read is a job for a worker started before the shutdown", "r3 F1 the watch's release
+    is a job for a worker…" and "r3 F1 the loop starts the watch's workers at its launch". All killed: sd15 (a 20 s
+    wait on a start), and sd1, sd8 and sd15 (never released).
+  - test_hostlog's thread list: the per-release thread is replaced by the pool's worker (`_work`, a lifecycle thread).
+- **Finding 2: the snapshot still took the readers' lock.**
+  - The watch's snapshot (`sup_shutdown_watch`) called `proof_targets()`, whose `collect` and `retain` wait for
+    `_book`. Now it takes `_targets()`: the same list, memory only. `proof_targets()` is `_targets()` plus the
+    loop's bookkeeping, unchanged.
+  - Pin: sd14's second part now runs the whole `SessionRunner.unproved()` with `_book` held: it returns at once.
+  - Rows: "r3 F2 the shutdown's snapshot takes no reader bookkeeping", new and killed by sd14. "H2 the watch looks at
+    parked launches" was re-anchored.
+  - "r2 F2 a reader is started outside the readers' lock" was re-applied: still killed (sd15, and its own R4 pins).

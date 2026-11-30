@@ -4281,8 +4281,10 @@ def test_sd14_a_delayed_reader_start_never_holds_the_watch(rsup, monkeypatch):
     """(C3-2b-4b-2, review 2, finding 2) A launch parked during the shutdown, its shim over. The loop's sweep reserves
     its reader, whose START is then delayed (`Thread.start` waits for the new thread). Meanwhile the watch steps on the
     same launch: it never waits for that start (the slot is reserved under the readers' lock, the reader started
-    outside it), sees the read outstanding, and starts no second reader. Then, with the bookkeeping lock itself held,
-    the watch's step defers (asks next look) instead of waiting for it."""
+    outside it), sees the read outstanding, and starts no second reader. Then, with the bookkeeping lock itself held
+    (as by a loop pass paused in it), the node's whole post-KILL look (`SessionRunner.unproved`: its step, then its
+    snapshot under the runner lock) returns at once: the step defers, and the snapshot is memory only (review 3,
+    finding 2)."""
     runner = rsup.runner
     host = runner.host
     sid, la, t, errors = blocked_in_go(rsup)
@@ -4308,8 +4310,7 @@ def test_sd14_a_delayed_reader_start_never_holds_the_watch(rsup, monkeypatch):
     loop.start()
     try:
         assert entered.wait(WAIT), "the loop's reader start is under way"
-        # (the node's post-KILL look: its step on the launch, then its locked look, whose collect takes the readers'
-        # bookkeeping lock)
+        # (the node's post-KILL look: its step on the launch, then its locked look)
         watch = real(target=lambda: runner.unproved(0.5), daemon=True)
         t0 = time.monotonic()
         watch.start()
@@ -4320,13 +4321,56 @@ def test_sd14_a_delayed_reader_start_never_holds_the_watch(rsup, monkeypatch):
         go.set()
         loop.join(WAIT)
         monkeypatch.undo()
-    with host.readers._book:        # (the bookkeeping held, as by a loop pass in it)
-        watch = real(target=lambda: host.sup_shutdown_step([], [la]), daemon=True)
+    with host.readers._book:        # (the bookkeeping held, as by a loop pass paused in it)
+        watch = real(target=lambda: runner.unproved(0.5), daemon=True)
         watch.start()
         watch.join(1.0)
         deferred = not watch.is_alive()
     watch.join(WAIT)
-    assert deferred, "the watch's step deferred on the held bookkeeping, never waited for it"
+    assert deferred, "the whole post-KILL look returned on the held bookkeeping, never waited for it"
+    runner.shutdown()
+
+
+def test_sd15_the_watchs_own_reads_and_releases_start_no_thread(rsup, monkeypatch):
+    """(C3-2b-4b-2, review 3, finding 1) A launch parked during the shutdown, its shim over. From the moment the watch
+    takes over, every thread START is held for longer than the whole shutdown (as a scheduler stalled on thread
+    creation would hold it). The node's post-KILL looks request its proof read and then its release themselves: both
+    are jobs for workers the loop started before the shutdown (at its launch), so no look waits for a thread's start,
+    none is even asked to start one, and the launch is proved and released by the watch."""
+    runner = rsup.runner
+    host = runner.host
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [] and la in rsup.owners.parked(), errors
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "its supervisor stopped it: a proof can be read"
+    real, asked, go = threading.Thread, [], threading.Event()
+
+    class Held(real):
+        def start(self):
+            asked.append(self.name)
+            go.wait(WAIT)
+            super().start()
+    monkeypatch.setattr(session_host.threading, "Thread", Held)
+    slowest, released = 0.0, False
+    try:
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
+            t0 = time.monotonic()
+            still = runner.unproved(0.5)
+            slowest = max(slowest, time.monotonic() - t0)
+            if not still:
+                released = True
+                break
+            time.sleep(0.05)
+    finally:
+        go.set()
+        monkeypatch.undo()
+    assert asked == [] and slowest < 1.0, ("the watch started no thread and never waited for one", asked, slowest)
+    assert released and la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids(), \
+        "proved and released by jobs on workers started before the shutdown"
     runner.shutdown()
 
 
