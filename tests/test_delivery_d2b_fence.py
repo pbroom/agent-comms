@@ -10,6 +10,7 @@ import pytest
 from agent_comms import hosted_spawn as hs
 
 from test_hosted_sessions import msg, send, session_env, show, tick
+from test_delivery_d2b import jenv  # noqa: F401
 from test_hosted_spawn import _no_codex_home_of_the_users, bound, grant, spawn  # noqa: F401
 from test_hosted_tree import TREE, answer, proc_of, root, tree_config
 
@@ -258,6 +259,41 @@ def test_an_event_the_journal_does_not_store_again_leaves_the_mirror(tmp_path):
     mirror = [e for x, e in runner.pending if x == sid]
     [(_, durable)] = [p for p in d.journal.pending() if p[0] == sid]
     assert mirror == durable == [end]
+
+
+def test_a_commit_retried_after_its_directory_sync_failed_keeps_its_end_in_the_queue(jenv, monkeypatch):
+    """(Sol's review of 0876d81) Turn 1's end is committed: its file renamed into place, its directory sync fails
+    (the commit raises; the journal holds the end, its sync owed). The retry pays the sync and stores nothing again
+    (False): that False is the journal's copy of THIS event, so it stays in the runner's queue. A reconciliation
+    before any send makes no LOST of turn 1; once sent, the turn is done with its reply, once."""
+    from agent_comms import report_journal as rj
+    from test_delivery_d2b import jtick, sends, turn_ends
+    from test_hosted_sessions import start
+    runner = jenv.node.sessions
+    d = runner.delivery
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    real = rj._sync_dir
+    failing = [True]
+
+    def sync_dir(path):
+        if failing[0]:
+            failing[0] = False
+            raise OSError(5, "I/O error")
+        return real(path)
+    turn_ends(jenv, sid)
+    monkeypatch.setattr(rj, "_sync_dir", sync_dir)
+    for _ in range(3):                      # (the failed sync, the retry, and reconciliations: no send)
+        tick(jenv)
+    assert not failing[0], "the directory sync failed once"
+    ends = [e for x, e in runner.pending if x == sid and e.get("kind") == "turn_ended"]
+    assert [e.get("message") for e in ends] == [1] and not ends[0]["detail"].startswith("the node restarted"), ends
+    [(_, durable)] = [p for p in d.journal.pending() if p[0] == sid]
+    assert [e.get("message") for e in durable if e.get("kind") == "turn_ended"] == [1]
+    sends(jenv)
+    jtick(jenv, times=2)
+    v = show(jenv, sid)
+    assert (msg(jenv, sid, 1)["state"], v["reply"], v["turns"]) == ("done", "done it", 1)
 
 
 def test_a_staged_end_the_runner_made_never_refuses_a_steer_into_the_turn_in_flight(tmp_path):

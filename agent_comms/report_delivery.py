@@ -96,6 +96,9 @@ class Delivery:
         self.pub_wake = threading.Event()
         self._committing: set[str] = set()      # sessions a commit is under way for (under the runner lock)
         self._retry_at: dict[str, float] = {}   # session -> when its failed commit is tried again (publishers)
+        # (Sol's review of 0876d81) session -> the keys of its commits that raised since its last one that returned:
+        # the journal may hold them (renamed, sync owed); under the runner lock
+        self._raised: dict[str, set] = {}
         # session -> (the status its report out carries, its seq): for `reported`. (The Codex review bot; independent
         # review nit 4) By SESSION, not report id: a fallback rung is the same report under a new id, and a session
         # has one report out at a time; the entry goes when that report is cleared or quarantined
@@ -276,15 +279,22 @@ class Delivery:
                         if (s.event.get("kind") in TERMINAL
                                 and self._unsettled.get(sid, -1) == s.event.get("message")):
                             del self._unsettled[sid]    # (third review, finding 1: durable; the evidence may go)
-                    # (Independent review nit 5) an item the journal did not store now (a key it holds or committed
-                    # already) leaves the mirror, by its own identity: the mirror never keeps what the journal does not
-                    repeats = [s.event for s, new in zip(items, stored) if new is False]
+                    # (Independent review nit 5) an item the journal did not store now leaves the mirror, by its own
+                    # identity, when it is a REPEAT of a key committed before: the mirror never keeps what the journal
+                    # does not. (Sol's review of 0876d81) Not when the key was this item's own, in a commit of this
+                    # session that raised (its file renamed into place, its directory sync failed: the journal holds
+                    # it, its sync owed, and the retry that pays it says False): that False is the journal's copy of
+                    # THIS event, and its mirror entry is its only one
+                    own = self._raised.pop(sid, set())
+                    repeats = [s.event for s, new in zip(items, stored) if new is False and s.key not in own]
                     if repeats:
                         r.pending = [p for p in r.pending if not any(p[1] is e for e in repeats)]
                     self.staged = [s for s in self.staged if not s.committed]
                     self._retry_at.pop(sid, None)
                 else:
                     self._retry_at[sid] = time.monotonic() + COMMIT_RETRY_SECONDS
+                    # (whatever raised, the write may have been installed: these keys may be the journal's now)
+                    self._raised.setdefault(sid, set()).update(s.key for s in items)
         return ok
 
     def _publish_work(self) -> None:
