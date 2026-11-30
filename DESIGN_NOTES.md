@@ -23921,3 +23921,41 @@ rewritten to reach it).
   child's retained tail", "PS1 review F2 the supervised settlement's final reads finish the retained tail" (HSF).
   Removed with its code: "PS1 review F2 the reap's last reads are a final read". Not pinned separately: the
   leader-left-members reap (the same helper, after its drain).
+
+### Third review (Sol, on 722f84e)
+
+- **The finding (blocker): fixed as asked.** Finishing a final read's retained tail inline ran its handlers (saves
+  included) after the drain's budget was spent. On main the same frames are handled in the same lock hold when nothing
+  raises (a batch is never cut by the deadline), so the work is not new in amount; but the binding plan (#3) asks for
+  the unread tail to be DEFERRED to a later bounded step and the drain's budget kept, so it is deferred.
+- **As built.** A tail a FINAL read (or its drain) leaves is marked with the host pass it was kept in (`_defer_tail`,
+  `unread_after`; `_passes` counts `tick`s). Until a later pass: `_read` handles nothing and reads nothing newer for
+  that child (returns 0), and a drain stops there (`_unread_due`); the child stays attached and fenced, nothing is
+  settled or released:
+  - the reap's last reads: the release's proof also requires no tail (`_tail_of`), so the token is HELD (fenced) and
+    the next pass's reap asks again, after that pass's own read has handled the tail;
+  - the reap of a leader that left members: its group is registered as stopping (admission fenced, no signal) and the
+    reap returns before `_went_by_itself` and the members' stop;
+  - the supervised settlement: `_settle` returns before `sup_read` (fenced since the exit; attached until the release,
+    which needs the settlement).
+  `stop_all` (after the loop is joined: no later pass) still finishes a tail in its last read (`_read_final`,
+  `_finish_retained`: only what was already read). Tails kept on ordinary pass reads are unmarked and handled by the
+  next consumer as before.
+- **Neighbouring paths checked** (the same "settle or release with work retained" fault): the reap's last reads, the
+  reap of a leader that left members, the supervised `_settle`, `stop_all`'s last read, and the code that runs after a
+  settlement. That last one had the fault: the C3-2b-4c Q1 cleanup stop (`_sup_cleanup`, after `_settle` in
+  `finish_observation`) relied on `_settle` having completed or raised; a deferred `_settle` returns unsettled, and
+  the stop then made the retained turn events be dropped as a stopping process's. It now checks `sup_settled`.
+- **Pins.** `test_a_result_retained_by_a_fault_on_the_last_drain_read_is_handled_before_the_release` (the retained
+  handlers not run in that pass, no further read, one shared deadline never moved, the child attached and fenced;
+  handled, settled and released in the next) and `test_a_fault_first_met_in_the_final_reads_…` (the same for the
+  reap's last reads), both rewritten; new: `test_a_leader_that_went_leaving_members_waits_a_pass_…` (no stop, the
+  checkout fenced, then handled and stopped) and `test_the_shutdowns_last_read_finishes_a_retained_tail_…`. The
+  supervised R4 pin takes one more tick to see the end its release's own pass now settles.
+- **Rows.** Added (HRP): the last reads mark the tail for a later pass; a child with a retained tail is not released;
+  a read, and a drain, handle a deferred tail only in a later pass; a leader that left members waits a pass. Added
+  (HSF): the supervised settlement waits a pass; the Q1 cleanup stop waits for the settlement. Replaced: the second
+  review's two rows on the finishing that moved. Re-anchored: "C1R5 S2 a failed final read still says the hold" (its
+  `try`/`finally` around the release call; the PS1 comment moved above it). All caught: the HRP ones through the
+  script, serially; the HSF ones and the C1 one by hand with `-n auto` (their pins: the R4 final-reads case;
+  `test_s2_a_failed_final_read_still_says_the_hold_once`).
