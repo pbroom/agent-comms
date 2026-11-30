@@ -87,6 +87,58 @@ def test_an_end_the_runner_made_never_holds_the_start_of_the_next_turn(tmp_path)
     assert msg(env, kid, 3)["state"] != "queued"
 
 
+def test_a_report_begun_while_the_features_are_cleared_is_never_stored_stripped(tmp_path):
+    """(Independent review of 1bc377a, should 2) The loop's failed call clears what the hub takes just after a
+    worker claimed a turn's end (the window, opened inside `journal.claim`). Nothing is stored for it then; once a
+    listing says again what the hub takes, the report is built from that and goes with every field the hub names:
+    the turn's end carries `answered`, never stripped of it for good."""
+    from test_delivery_d2b import turn_ends, wire
+    from test_hosted_sessions import start
+    env = tree_env(tmp_path, True)
+    runner = env.node.sessions
+    d = runner.delivery
+    sid = start(env)["session_id"]
+    tick(env)
+    w = wire(env)
+    turn_ends(env, sid)
+    real = d.journal.claim
+    opened = []
+
+    def claim(*a, **kw):
+        got = real(*a, **kw)
+        if got and not opened:
+            opened.append(1)
+            runner.hub_features, runner.features_known = set(), False     # (the loop's failed call, now)
+        return got
+    d.journal.claim = claim
+    for _ in range(3):                      # (the end committed; the worker claims it inside the window)
+        tick(env)
+        if opened:
+            break
+    assert opened and not [b for _, b, _ in w.posts if b and b.get("events")], "nothing sent in the window"
+    assert not [r for r in d.view()["sessions"] if r.get("report")], "nothing stored in the window"
+    tick(env, times=2)                      # (a listing restores the features; the report is built from it)
+    ends = [e for _, b, _ in w.posts if b for e in b.get("events", []) if e.get("kind") == "turn_ended"]
+    assert ends and all("answered" in e for e in ends), ends
+    assert msg(env, sid, 1)["state"] == "done"
+
+
+def test_a_reports_body_is_built_from_the_snapshot_its_checks_were_made_on(tmp_path):
+    """(Should 2) The body takes every feature-dependent part from the snapshot it was checked on, never from the
+    runner's fields as they are a moment later: built with the hub's features as they were, while the runner's are
+    cleared, the end keeps `answered`, `restarted_by` and the status its modes."""
+    from agent_comms import report_journal as rj
+    env = tree_env(tmp_path, True)
+    runner = env.node.sessions
+    d = runner.delivery
+    features = frozenset({"report_id", "answered", "restart", "steer", "held"})
+    runner.hub_features, runner.features_known = set(), False
+    runner.status["s1"] = ("idle", None, False, None, ["restart"])
+    end = {"kind": "turn_ended", "message": 1, "ok": True, "answered": True, "restarted_by": 2}
+    body, _ = d._body(rj.Claim("s1", None, (end,), 1), features)
+    assert body["events"][0] == end and body["modes"] == ["restart"]
+
+
 def test_a_staged_end_the_runner_made_never_refuses_a_steer_into_the_turn_in_flight(tmp_path):
     """(The reviewer's case not reproduced) A Codex child: the human's turn N (message 2) is in flight, proved; the
     human's steer into it is accepted at the hub; in the same pass the parent's cancel of its queued task behind N

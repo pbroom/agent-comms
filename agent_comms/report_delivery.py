@@ -465,19 +465,35 @@ class Delivery:
         with self._stamp_lock:
             return self.r._stamp()
 
-    def _body(self, claim) -> tuple[dict, tuple | None]:
+    def _features(self) -> tuple[frozenset, bool]:
+        """(Independent review of 1bc377a, should 2) What the hub takes, read ONCE for a new report: its capability
+        checks and its body come from this one snapshot. (The loop clears the two fields one after the other: every
+        mixed reading either fails the checks or is the set as it stood just before the clear.)"""
+        r = self.r
+        return frozenset(r.hub_features), bool(r.features_known)
+
+    @staticmethod
+    def _takes(event: dict, features: frozenset, known: bool) -> bool:
+        """Main's `_takes`, on the snapshot: a turn's end with `restarted_by` waits while what the hub takes is not
+        known."""
+        return "restarted_by" not in event or "restart" in features or known
+
+    def _body(self, claim, features: frozenset) -> tuple[dict, tuple | None]:
         """The report's body as main's `_post_pending` builds it (its events as this hub takes them, a new stamp,
-        the session's status), the report id added by the journal."""
+        the session's status), the report id added by the journal; every feature-dependent part from `features`, the
+        snapshot its checks were made on."""
         r, sid = self.r, claim.session_id
-        body: dict[str, Any] = {"events": [r._for_hub(e) for e in claim.events], "seq": self.stamp()}
+        drop = {k for k, f in r.OPTIONAL_FIELDS.items() if f not in features}
+        body: dict[str, Any] = {"events": [{k: v for k, v in e.items() if k not in drop} for e in claim.events],
+                                "seq": self.stamp()}
         status = r.status.get(sid)
         if status is not None:
             body |= {"state": status[0], "pid": status[1], "resume": status[2]}
             if status[3] is not None:
                 body["provider_id"] = status[3]
             body |= {k: v for k, v in r.tree.get(sid, {}).items() if v is not None}
-            if "restart" in r.hub_features:
-                body["modes"] = r._modes_for(status[4], r.hub_features)
+            if "restart" in features:
+                body["modes"] = r._modes_for(status[4], set(features))
         return body, status
 
     @contextlib.contextmanager
@@ -507,7 +523,13 @@ class Delivery:
         attempt = None
         try:
             if claim.attempt is None:
-                body, status = self._body(claim)
+                # (Should 2) one snapshot, checked before anything is stored: a body built while the features are
+                # being cleared would be stored (and resent under its id) without the fields they name
+                features, known = self._features()
+                if not (known and "report_id" in features
+                        and all(self._takes(e, features, known) for e in claim.events)):
+                    return      # (nothing reserved: the claim is released below, the report built at the next try)
+                body, status = self._body(claim, features)
                 attempt = self.journal.begin(claim, body)
                 if attempt is not None:
                     self.status_of[attempt.report_id] = (status, body["seq"])
