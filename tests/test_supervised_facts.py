@@ -5397,14 +5397,16 @@ def test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry
 # ---------------------------------------------------------------- PS1: the shared read path, the supervised golden
 
 
-def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kept_as_on_main(world):
+def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kept_as_on_main(world, request):
     """(PS1, the shared read path keeps a batch's unprocessed frames) When nothing raises, a supervised session's
     turns, their frames written together (a zero-turn notification, a compaction boundary and a second `init` before
     the result: one read through the supervisor's pipes, or more), are reported, kept in the transcript and saved
     exactly as on main. The recording (tests/fixtures/read_path_multiframe_main.json, key "supervised") was made by THIS
     test run against origin/main's package (0e84952), where it was missing. The host's per-turn message uuids (echoed
-    by the stand-in) are normalized; nothing else."""
+    by the stand-in) are normalized; nothing else. (PS1b, A2) A missing recording FAILS; one is written only with the
+    explicit opt-in `--record-goldens` (conftest)."""
     import re
+    from conftest import golden_compare
     golden_path = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
     uuid4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
     w = world
@@ -5417,10 +5419,5 @@ def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kep
     got = {"reported": [e for _, e in w.runner.pending],
            "transcript": uuid4.sub("<uuid4>", w.host.transcript_path(SID).read_text()),
            "state": json.loads(state)}
-    got = json.loads(json.dumps(got, default=list))
-    golden = json.loads(golden_path.read_text()) if golden_path.exists() else {}
-    if "supervised" not in golden:
-        golden["supervised"] = got
-        golden_path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
-        pytest.skip("recorded the supervised golden (run against main)")
-    assert first == "1" and got == golden["supervised"]
+    assert first == "1"
+    golden_compare(request, golden_path, "supervised", json.loads(json.dumps(got, default=list)))
