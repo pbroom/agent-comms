@@ -419,6 +419,30 @@ def test_an_answer_without_a_valid_matching_receipt_never_clears(root, clock):
         a = again
 
 
+def test_a_receipt_clears_only_when_its_shape_session_and_ignored_items_match_the_report(root, clock):
+    """(Sol's review, finding 8) A matching id is not enough: an `applied` answer naming another session (or none),
+    and ignored items that are not the hub's ({}, an index outside the report or twice, another kind or message,
+    true for 1, a reason the hub never gives, an extra field) never clear the journal's only copy: retried, the
+    same bytes. Items that name the report's own events do clear it, in replays too."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1)), (1, 2, {"kind": "turn_started", "message": 2})])
+    a = take(j, A)
+    good = {"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"}
+    bad_answers = [applied(a) | {"session_id": B}, {k: v for k, v in applied(a).items() if k != "session_id"},
+                   applied(a, [{}]), applied(a, [good | {"index": 2}]), applied(a, [good, good]),
+                   applied(a, [good | {"index": 1, "message": 2}]), applied(a, [good | {"message": 2}]),
+                   applied(a, [good | {"message": True}]), applied(a, [good | {"why": "made-up"}]),
+                   applied(a, [good | {"extra": 1}]), applied(a, [good | {"index": True}]),
+                   replayed(a, [{}]), replayed(a, [good | {"index": -1}])]
+    for answer in bad_answers:
+        d = j.record(a, 200, answer)
+        assert d.kind == rj.RETRY and d.answer is None, answer
+        clock.advance(rj.RETRY_MAX_SECONDS)
+        a = take(j, A)
+    d = j.record(a, 200, replayed(a, [good]))
+    assert d.kind == rj.CLEARED and d.ignored == (good,)
+
+
 def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quarantine_after_24_hours(root, clock):
     """(J3) Each wait in [0.75, 1] of 2, 4, 8 ... capped at 60 s (and never under 2 s); no try before its time; the
     retry age persists across a restart; 24 hours after the first send the report is quarantined, never retried

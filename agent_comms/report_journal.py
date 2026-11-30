@@ -795,7 +795,8 @@ class Journal:
 
     def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now):
         what = "no answer" if status is None else str(status) if type(status) is int else "a malformed status"
-        receipt = _receipt(answer, a["id"]) if type(status) is int and 200 <= status < 300 else None
+        receipt = (_receipt(answer, a["id"], s.sid, [e["event"] for e in s.events[:len(a["keys"])]])
+                   if type(status) is int and 200 <= status < 300 else None)
         if receipt is not None:
             outcome, ignored = receipt
             n = len(a["keys"])
@@ -997,12 +998,22 @@ def _expired(a: dict, now: float) -> str | None:
     return None
 
 
-def _receipt(answer: Any, report_id: str) -> tuple[str, list] | None:
-    """A valid receipt for exactly this report id, as (outcome, ignored items), or None."""
+IGNORED_WHY = frozenset({"unknown", "settled", "ended"})     # hosted._ignored_end's reasons
+
+
+def _receipt(answer: Any, report_id: str, session_id: str, events: list) -> tuple[str, list] | None:
+    """A valid receipt for exactly this report, as (outcome, ignored items), or None (then nothing is cleared).
+    (Sol's review, finding 8) Its shape is the hub's (hosted._report_answer, hosted._replayed): `applied` and
+    `stale` name THIS session (their answer is the session's view, passed to the caller); `replayed` carries its
+    receipt. Every ignored item is the hub's exactly ({index, kind, message, why}) and names one of the events this
+    report carried (`events`, as the journal holds them, in order): its index, once, with that event's kind (a
+    turn's end) and message, for one of the hub's reasons."""
     if type(answer) is not dict or answer.get("report_id") != report_id:
         return None
     outcome = answer.get("outcome")
     if outcome in ("applied", "stale"):
+        if type(answer.get("session_id")) is not str or answer["session_id"] != session_id:
+            return None
         ignored = answer.get("ignored")
     elif outcome == "replayed":
         r = answer.get("receipt")
@@ -1013,7 +1024,17 @@ def _receipt(answer: Any, report_id: str) -> tuple[str, list] | None:
         return None
     if type(ignored) is not list:
         return None
-    clean = [{k: v for k, v in i.items() if k in ("index", "kind", "message", "why")
-              and (type(v) in (int, str) and (type(v) is int or len(v) <= 64))}
-             for i in ignored if type(i) is dict]
-    return outcome, clean
+    seen, out = set(), []
+    for i in ignored:
+        if type(i) is not dict or set(i) != {"index", "kind", "message", "why"}:
+            return None
+        x = i["index"]
+        if type(x) is not int or not 0 <= x < len(events) or x in seen:
+            return None
+        e = events[x]
+        if (i["kind"] != "turn_ended" or e.get("kind") != "turn_ended" or i["why"] not in IGNORED_WHY
+                or _dumps(i["message"]) != _dumps(e.get("message"))):
+            return None
+        seen.add(x)
+        out.append({"index": x, "kind": i["kind"], "message": i["message"], "why": i["why"]})
+    return outcome, out
