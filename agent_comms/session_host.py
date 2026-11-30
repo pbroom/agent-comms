@@ -2579,11 +2579,11 @@ class SessionHost:
             s.child, s.proc_start, s.ready = None, None, False
             s.group_token = s.group_key = None
         fence = (s.group_key if s.group_key is not None else node_groups.key(s.cwd), s.cwd)
+        # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
+        # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
+        # the tail, in its own bounded step, before this release is asked again
         released = False
         try:
-            # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the
-            # drain's included) is not released this pass: it stays attached and HELD (fenced), and the next pass's
-            # read handles the tail, in its own bounded step, before this release is asked again
             released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),
                                            forget, fence, prepare)
         finally:
