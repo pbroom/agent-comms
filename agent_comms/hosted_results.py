@@ -457,15 +457,18 @@ def _held_by_a_run(board: Board, r: dict) -> bool:
     its own runs elsewhere: only the identity check holds it, as for an agent's task.) (D3, pre-merge review S1) Both
     reads are SHARED, every parent reads the same dispatcher records: a failure of either holds the parent as busy
     (`hosted._checkout_busy` already does so for its own), which costs no attempt and stops nothing; the results wait
-    and go once the records can be read again."""
-    from . import hosted_wake
+    and go once the records can be read again. (Round 2, finding 2) Only the shared read is held so: resolving THIS
+    parent's own run directory (its project's path, `hosted_wake._occupied`) is the parent's, and a failure there is
+    its failure, counted and bounded."""
+    from . import dispatch, hosted_wake
     if r.get("isolation") != "worktree":
         try:
-            if hosted_wake._occupied(board, r):
-                return True
+            dirs = dispatch.occupied_run_dirs(board)        # (shared: every parent reads the same records)
         except Exception:
             _complain("hosted sessions: could not read the dispatcher's runs; child sessions' results wait as for a "
                       "checkout in use")
+            return True
+        if hosted_wake._occupied(board, r, dirs=dirs):     # (this parent's own path: its failure is its own)
             return True
     return hosted._checkout_busy(board, r)
 
@@ -895,7 +898,13 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
     if busy is None:
         def busy(p: dict) -> bool:
             return _held_by_a_run(board, p)     # (S1) the same rule as delivery's, an unreadable record included
-    if busy(parent):
+    try:
+        held = busy(parent)
+    except Exception:
+        # (Round 2, finding 2) the parent's own checkout cannot be checked (its delivery counts it as a failure):
+        # said, never raised into `show`
+        return "the hub could not check this parent's checkout (its own run directory); it tries again at its next turn"
+    if held:
         return "a dispatched run is using the parent's checkout: it goes once the run is over"
     return "it goes as the parent's next turn when the parent's node next asks for its sessions"
 

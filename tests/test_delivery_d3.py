@@ -610,7 +610,9 @@ def test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt(env, monk
 
     def put(c, key, value, by, now):
         if key.startswith(hosted_results.RESULT_PREFIX) and value.get("state") == "queued":
-            raise sqlite3.OperationalError("disk I/O error")
+            e = sqlite3.OperationalError("disk I/O error")
+            e.sqlite_errorcode, e.sqlite_errorname = 10, "SQLITE_IOERR"    # (as SQLite reports an I/O error)
+            raise e
         return real(c, key, value, by, now)
     monkeypatch.setattr(hosted_results, "_put", put)
     for _ in range(hosted_results.FAILURES_MAX + 1):
@@ -623,6 +625,46 @@ def test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt(env, monk
     out = listing(env)
     assert_delivered(env, a, out, ["for a"])
     assert_delivered(env, b, out, ["for b"])
+
+
+def test_a_real_constraint_failure_scoped_to_one_parent_is_that_parents_and_reaches_the_cap(env):
+    """(Pre-merge review round 2, finding 1) A real SQLite constraint failure that only A's rows meet (a trigger
+    refusing A's new messages, RAISE(ABORT): SQLITE_CONSTRAINT) is A's failure, not the store's: A is counted and
+    reaches the cap (its result stopped), while B is delivered in the first listing."""
+    a, b = two_parents(env)
+    env.board.conn.execute(f"""CREATE TRIGGER d3_refuse_a BEFORE INSERT ON board_state
+                               WHEN NEW.key LIKE 'host.msg.{a}.%'
+                               BEGIN SELECT RAISE(ABORT, 'refused for this parent'); END""")
+    out = listing(env)
+    assert failures(env, a)["count"] == 1 and failures(env, a)["kind"] == "IntegrityError"
+    assert_delivered(env, b, out, ["for b"])
+    env.clock.t = failures(env, a)["next_at"]
+    assert 1 + exhaust(env, a) == hosted_results.FAILURES_MAX
+    assert hosted_results.stopped(env.board.conn, a) == {1}
+
+
+def test_a_parent_local_path_failure_in_the_checkout_check_is_that_parents_and_reaches_the_cap(env, monkeypatch):
+    """(Pre-merge review round 2, finding 2) Resolving A's OWN run directory fails (its project's path), while the
+    dispatcher's shared records read fine: that is A's failure, not a busy checkout. A is counted and reaches the
+    cap; B is delivered; and `show` does not fail on A meanwhile."""
+    from agent_comms import hosted_wake
+    a, b = two_parents(env)
+    broken = session(env, a)["project"]
+    real = hosted_wake._run_dir
+
+    def run_dir(board, project):
+        if project == broken:
+            raise ValueError("embedded null byte")
+        return real(board, project)
+    monkeypatch.setattr(hosted_wake, "_run_dir", run_dir)
+    [x] = results(env, a)
+    assert hosted_results.waiting_because(env.board, env.board.conn, x)          # (no exception)
+    out = listing(env)
+    assert failures(env, a)["count"] == 1 and failures(env, a)["kind"] == "ValueError"
+    assert_delivered(env, b, out, ["for b"])
+    env.clock.t = failures(env, a)["next_at"]
+    assert 1 + exhaust(env, a) == hosted_results.FAILURES_MAX
+    assert hosted_results.stopped(env.board.conn, a) == {1}
 
 
 def test_a_claimed_result_leaves_no_failure_count_for_the_next_result(env, monkeypatch):
