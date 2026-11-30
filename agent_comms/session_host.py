@@ -1493,14 +1493,21 @@ class SessionHost:
 
     def _provider_ids(self) -> dict[str, str]:
         """session id -> the provider's own id, as recorded when a process confirmed the session. (Final reads off
-        the lock) What it read is also kept in memory (`_ids_mem`), the copy `_record_fresh_start` takes."""
+        the lock) What it read is also kept in memory (`_ids_mem`), the copy `_record_fresh_start` takes: what the
+        file holds (no file, or content that is not a record, are main's `{}`, and stay so). A read that FAILS (any
+        other OSError: a moment's EACCES, EIO, EMFILE) says nothing of what the file holds: the copy is left as it was
+        (Sol's review, finding 2: a correction must not write a failed read's `{}` over its siblings' records)."""
+        known = True
         try:
             data = json.loads((self.log_dir / PROVIDER_FILE).read_text())
-        except (OSError, ValueError):
+        except OSError as e:
+            data, known = None, isinstance(e, FileNotFoundError)
+        except ValueError:
             data = None
         ids = {k: v for k, v in data.items() if isinstance(k, str) and providers.SESSION_ID_RE.fullmatch(k)
                and (v is None or providers.valid_provider_id(v))} if isinstance(data, dict) else {}
-        self._ids_mem = dict(ids)
+        if known:
+            self._ids_mem = dict(ids)
         return ids
 
     def _record_provider_id(self, session_id: str, provider_id: str | None) -> None:
@@ -1526,9 +1533,17 @@ class SessionHost:
         never have heard of the refusal (the node died before its report), and would send the session back into the
         same refused resume."""
         # (final reads off the lock) a node's host takes the file as it last read or wrote it, from memory: on this path
-        # (the start-mode correction, at a process's end, under the runner lock) the file is written, never read
-        ids = (dict(self._ids_mem) if self.final_reads is not None and self._ids_mem is not None
-               else self._provider_ids())
+        # (the start-mode correction, at a process's end, under the runner lock) the file is written, never read. This
+        # host is the file's one writer, so that copy is what the file holds. With no copy (every read of it so far
+        # failed; the pass's look tries again, off the lock) nothing is written: its siblings' records are not known
+        if self.final_reads is not None:
+            if self._ids_mem is None:
+                log.warning("session %s: its fresh start is not put on record: %s could not be read", session_id,
+                            PROVIDER_FILE)
+                return
+            ids = dict(self._ids_mem)
+        else:
+            ids = self._provider_ids()
         if session_id in ids and ids[session_id] is None:
             return
         ids[session_id] = None
@@ -2053,6 +2068,8 @@ class SessionHost:
         if fr is None:
             return
         self._start_final_reads()
+        if self._ids_mem is None:
+            self._provider_ids()        # (no good copy of the provider ids' file yet: read again, off the lock)
         keys = set()
         for s in list(self.sessions.values()):
             if s.child is None:

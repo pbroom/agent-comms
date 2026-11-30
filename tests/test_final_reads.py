@@ -503,6 +503,64 @@ def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_tex
     assert w.until(lambda: w.s.launch is not la), "released, on its proof"
 
 
+# ------------------------------------------------------------ the provider ids' file, from memory
+
+
+@pytest.mark.parametrize("copy", ["a good copy", "no good copy"])
+def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, caplog, copy):
+    """(Sol's review, finding 2) A Codex session and a sibling's record are in the provider ids' file. A read of the
+    file then FAILS for a moment (EACCES): main's reader answers `{}`, and the copy in memory is left as it was. The
+    file is readable again when Codex refuses the session's resume: the fresh start is put on record beside the
+    sibling's record, as main (which rereads the file there) puts it. With no good copy at all (every read failed so
+    far, and the file still unreadable through the refusal), nothing is written (one content-free line): the
+    sibling's record stays; the pass's look reads the file again, off the lock, once it can."""
+    import test_providers_codex as cx
+    from test_hosted_sessions import P2, CODEX_GRANT, codex_config, codex_handshake, codex_turn, session_env
+    caplog.set_level(logging.WARNING)
+    env = session_env(tmp_path, dispatch=CODEX_GRANT, config=codex_config)
+    runner = env.node.sessions
+    host = runner.host
+    path = env.tmp / "laptop-logs" / session_host.PROVIDER_FILE
+    sid = start(env, "first", agent="codex")["session_id"]
+    tick(env)
+    [one] = children(env)
+    codex_handshake(env, one)
+    codex_turn(env, one, "one")
+    one.code = 0
+    tick(env)
+    sib = start(env, "first", agent="codex", project=P2)["session_id"]
+    tick(env)
+    codex_handshake(env, children(env)[-1], thread=cx.CHILD)      # (the sibling's own thread, on record)
+    before = json.loads(path.read_text())
+    assert before[sib] == cx.CHILD and sid in before
+    path.chmod(0)
+    try:
+        assert host._provider_ids() == {}, "the failed read: main's answer"
+        if copy == "no good copy":
+            host._ids_mem = None
+        else:
+            path.chmod(0o600)
+        send(env, sid, "second")
+        tick(env)
+        gone = children(env)[-1]
+        gone.emit(cx.reply(1, cx.INIT_RESULT))
+        tick(env)
+        gone.emit(cx.reply(2, error=cx.NO_ROLLOUT))
+        tick(env, times=2)
+    finally:
+        path.chmod(0o600)
+    lines = [r.getMessage() for r in caplog.records if session_host.PROVIDER_FILE in r.getMessage()]
+    if copy == "a good copy":
+        assert json.loads(path.read_text()) == {**before, sid: None}, "the fresh start, beside the sibling's record"
+        assert lines == []
+    else:
+        assert json.loads(path.read_text()) == before, "nothing written: the sibling's record stays"
+        assert lines == [f"session {sid}: its fresh start is not put on record: {session_host.PROVIDER_FILE} could "
+                         "not be read"], lines
+        tick(env)
+        assert host._ids_mem == before, "read again by the pass's look, off the lock"
+
+
 # ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
 
 
