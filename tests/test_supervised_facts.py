@@ -4204,24 +4204,29 @@ def test_sd9_a_registry_held_through_the_watch_never_holds_the_shutdown(world, t
     assert w.host.groups.state(la.token) == STOPPING, "fenced since the stop"
 
 
-def test_sd10_a_stalled_final_read_never_holds_the_watch(world, tmp_path, monkeypatch):
-    """(C3-2b-4b-2, review finding 1) The final reads of an exit (its pipe, the transcript, the startup stderr log)
-    stall for longer than the whole shutdown. The watch's settlement makes none of them (memory only): the exit is
-    fenced and settled, released on its proof by a worker, and `stop_all` applies the release after the join with
-    main's final read (`_read`, as for an ordinary session at shutdown). The shutdown ends within its budget and the
-    turn is failed with the shutdown's reason."""
+def test_sd10_a_stalled_final_read_never_holds_the_shutdown(world, tmp_path, monkeypatch):
+    """(C3-2b-4b-2, review finding 1; review 2, finding 1) Every read of the session's output stalls for longer than the
+    whole shutdown: its final reads (the startup stderr log), the pipe read itself (`_read`) and the transcript write
+    it makes (`_tee`). The watch's settlement makes none of them (memory only); the exit is fenced and settled,
+    released on its proof by a worker, and `stop_all` applies the release after the join WITHOUT a read (memory only;
+    its final save records it). The shutdown ends within its budget and the turn is failed with the shutdown's
+    reason."""
     w = world
     hold = tmp_path / "hold"
     gate, entered = threading.Event(), []
 
-    def stalled(s, now, out):
-        entered.append(s.session_id)
-        gate.wait(WAIT * 2)
+    def stalled(name):
+        def stall(s, *a):
+            entered.append((name, s.session_id))
+            gate.wait(WAIT * 2)
+            return 0
+        return stall
     w.send(f"hold {hold}")
     la = attached(w)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
-        monkeypatch.setattr(w.host, "_final_reads", stalled)
+        for name in ("_final_reads", "_read", "_tee"):
+            monkeypatch.setattr(w.host, name, stalled(name))
         took = _node_shutdown(w.runner, w.host.kill_grace)
         assert took < _shutdown_budget(w.host.kill_grace), ("no final read under the watch", took)
         assert entered == [], "no stalled final read on the shutdown's path"

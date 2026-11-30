@@ -4276,11 +4276,12 @@ class SessionHost:
         if not s.ready:
             self._correct_start_mode(s)
 
-    def _released(self, s: Session) -> None:
+    def _released(self, s: Session, save: bool = True) -> None:
         """(C3-2b-3b, C; under the runner lock) The matching release result is applied: the group is proved gone, its
         journal record removed and its registry entry lifted (`shimlaunch.release`). Main's end of the process (the
         reap's, once its group is gone): the attachment cleared, the view's pipe ends closed, the transcript closed;
-        the turn was settled at the exit's application. The session stays, and may respawn for its next message."""
+        the turn was settled at the exit's application. The session stays, and may respawn for its next message.
+        (C3-2b-4b-2, review 2, finding 1) `save` False: `stop_all`, whose own final save records it."""
         if s.held is not None and (s.held.fenced_at is not None or s.stopping_since is not None):
             if s.held.decided is None:
                 self._finalize_hold(s, "the process was stopped", self._outbox)
@@ -4307,7 +4308,8 @@ class SessionHost:
             self._release_steer(s)
             self._forget_restart(s)
             s.held_since = None
-            self._save_state()
+            if save:
+                self._save_state()
 
     def _tee(self, s: Session, line: bytes) -> None:
         if s.transcript_fd is None:
@@ -4767,10 +4769,10 @@ class SessionHost:
                     self._fail(s, self.SHUT_DOWN, out)
                     answer = self.sup_released.get(s.launch.launch_id) if s.launch is not None else None
                     if answer is not None:
-                        # (review finding 1) a release the watch saw complete, applied here, after the join, as main
-                        # ends an ordinary process at shutdown: its final read, then the end of the process
-                        self._read(s, now, out)
-                        self.finish_observation(s, answer, now)
+                        # (review finding 1; review 2, finding 1) a release the watch saw complete, applied here,
+                        # after the join: main's end of the process, memory only. No read (its output could reach a
+                        # transcript write that blocks, `_tee`) and no save of its own: the final save below records it
+                        self._released(s, save=False)
                 except Exception:
                     log.exception("session %s: could not stop it at shutdown", s.session_id)
         finally:

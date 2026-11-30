@@ -23177,9 +23177,10 @@ the binding restart, and the no-progress budget's first and second expiry.
 **P2: the 4b-1 list "What C3-2b-4b-2 (shutdown) must add".**
 - *`stop_all` and the node's `signal`, `kill`, `alive` and `unproved`, by command, with a watch on the proof:* **done
   here** (H1 to H6 below).
-  - Final reads: a launch the watch releases gets main's end of process (`_released`, through
-    `finish_observation`). An unproved launch keeps its view attached, and its unread tail is not read at shutdown.
-    Its turn is failed with the shutdown's reason exactly as an ordinary one's (sd1, sd6).
+  - Final reads: none for a supervised session at shutdown (review 2, finding 1). A launch the watch releases gets
+    main's end of process in memory (`_released`, applied by `stop_all`; the final save records it). An unproved
+    launch keeps its view attached. Either way its unread tail is not read at shutdown, and its turn is failed with
+    the shutdown's reason exactly as an ordinary one's (sd1, sd6).
 - *The shutdown's `_stop(shutdown=True)` for a supervised session:* **done here.** It is not reached: `stop_all`'s
   `live` excludes supervised sessions, and `_sup_shutdown_stop` replaces it. The `_unfinished` guard stays in `_stop`
   for the routes no supervised session reaches.
@@ -23352,8 +23353,8 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
     - then the settlement once, memory only (`_settle`, `io` False: no final read, no save). An ordinary session's
       turn is failed at shutdown before anything is read, so the outcome is the same;
     - a completed release is RECORDED (`sup_released`), and the launch counts as proved.
-  - `stop_all` applies the recorded release after the join, as main ends an ordinary process there: `_read`, then
-    `_released`.
+  - `stop_all` applies the recorded release after the join (`_released`; review 2 removed the `_read` first made
+    here).
   - Pins: `test_sd9_a_registry_held_through_the_watch_never_holds_the_shutdown` and
     `test_sd10_a_stalled_final_read_never_holds_the_watch`. Each failed on 2c7e2ac's apply (40 s against a 4 s
     budget).
@@ -23391,3 +23392,32 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
 - **Seen during the runs:** `test_s5_a_handshake_limit_stop_fails_only_its_starting_message` (4b-1) failed once under
   a full parallel run and passed alone. Nothing in this review changes a path it takes (every new parameter defaults
   to the old behaviour), so it looks like a timing flake of its 0.5 s handshake limit under load.
+
+### Review 2 (Sol on 3a320bc: two blockers, both confirmed and fixed)
+
+- **Finding 1: the final read had moved to `stop_all`.**
+  - After a completed release, `stop_all` called `_read` under the runner lock. Buffered output could reach `_tee`
+    and block on a transcript write, so the node might never exit. sd10 stalled `_final_reads` only, which that path no
+    longer called.
+  - Now `stop_all` applies the release in memory only: `_released(s, save=False)`, with no read. Its final save, in
+    its `finally` (main's), records it.
+  - Pin: sd10, renamed `test_sd10_a_stalled_final_read_never_holds_the_shutdown`, now also stalls `_read` and `_tee`.
+    With the `_read` put back it took 40.9 s against a 4 s budget.
+  - Rows: "r1 F1 stop_all applies a completed release after the join" re-anchored, and "r2 F1 stop_all's application of
+    a release makes no read" new. Both killed (sd1 "detached"; sd10 40.9 s).
+- **Finding 2: the readers' lock was held across a thread's start.**
+  - `Thread.start` waits for the new thread, and `_take` started the reader under `_book`. The watch could wait on
+    `_book`: in its step, or in its locked look (`proof_targets` collects), before or under its timed runner lock.
+  - Now `_take` only RESERVES the slot (outstanding, counted) under `_book`, and `take` starts the reader after letting
+    it go. A start that raises gives the slot back under `_book`. The shutdown's watch passes `wait=False` (`prove`
+    with `release_with`, and the parked sweep), so `take` only tries `_book` and defers to the next look if it is
+    held. `_book` is now held for dictionary updates only.
+  - Pin: `test_sd14_a_delayed_reader_start_never_holds_the_watch`. The loop's reader start is delayed while the node's
+    `unproved` looks at the same launch: it returns at once, with one reader. Then, with `_book` held, the watch's step
+    defers. With the start inside `_book`, `unproved` waited; with `wait` ignored, the step waited.
+  - Rows: "r2 F2 a reader is started outside the readers' lock" and "r2 F2 the watch only tries the readers' lock",
+    both new and killed by sd14. Re-anchored and re-applied: "r1 F2 the proof readers' requests are serialized" (now
+    `_take` run with `_book` let go; sd11, two readers), "C3-2b-4a r2 R4 a reader that could not start gives its slot
+    back" (its rollback moved; its own pins) and "C3-2b-4a r1 R2 the marker is read by a reader, never on the loop"
+    (its line gained `wait`; many pins). All killed.
+  - Three older tests replaced `readers.take` with fakes taking `(key, snap)`; they now accept `wait`.
