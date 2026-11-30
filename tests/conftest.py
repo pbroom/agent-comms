@@ -18,14 +18,27 @@ def pytest_addoption(parser):
                      help="write a missing golden recording (run only against main's code) instead of failing")
 
 
-def golden_compare(request, path, key: str, got) -> None:
+def golden_compare(request, path, key: str, got, base: str | None = None) -> None:
     """(PS1b, A2) Compare `got` with the recording `key` in the JSON file `path`. A missing file or key FAILS, unless
-    the run opted in (`--record-goldens`): then it is written and the test is skipped as a recording run."""
+    the run opted in (`--record-goldens`): then it is written and the test is skipped as a recording run. (A3) With
+    `base`, a recording run must be made with main's package: the imported `agent_comms` resolves to ANOTHER checkout
+    than these tests', and that checkout's HEAD is `base`; anything else fails and writes nothing."""
     import json
     golden = json.loads(path.read_text()) if path.exists() else {}
     if key not in golden:
         if not request.config.getoption("--record-goldens"):
             pytest.fail(f"no golden recording {key!r} in {path.name}: record it against main with --record-goldens")
+        if base is not None:
+            import subprocess
+            from pathlib import Path
+            import agent_comms
+            package_root = Path(agent_comms.__file__).resolve().parents[1]
+            tests_root = Path(__file__).resolve().parents[1]
+            head = subprocess.run(["git", "-C", str(package_root), "rev-parse", "HEAD"], capture_output=True,
+                                  text=True).stdout.strip()
+            if package_root == tests_root or head != base:
+                pytest.fail(f"a recording must run against main's package at {base}: imported from {package_root} "
+                            f"at {head or 'no commit'}")
         golden[key] = got
         path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
         pytest.skip(f"recorded the {key} golden (--record-goldens; run against main)")

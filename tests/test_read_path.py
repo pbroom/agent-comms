@@ -783,6 +783,85 @@ def _codex_run(henv) -> dict:
     return _canonical(host, henv.work, child, events)
 
 
+MAIN_E1 = "e1edde39fb805406d438e49477e5a6cb049ec270"    # (PS1b, A3) main, with PS1: the verified cases' baseline
+ANY_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _canonical_ids(host, work, child, events) -> dict:
+    """(PS1b, A3) As `_canonical`, but every uuid (the session's own excepted) is replaced by ONE consistent name per
+    distinct uuid, across stdin, the events, the transcript and the saved state together: a reference that points at
+    another id than main's still differs."""
+    names: dict = {SID: SID}
+    blob = json.dumps({"stdin": child.stdin.decode(),
+                       "events": [{k: v for k, v in dataclasses.asdict(e).items() if k != "ident"} for e in events],
+                       "transcript": host.transcript_path(SID).read_text(),
+                       "state": json.loads((host.log_dir / STATE_FILE).read_text().replace(work, "<work>"))},
+                      sort_keys=True, default=list)
+    return json.loads(ANY_UUID.sub(lambda m: names.setdefault(m.group(0), f"<id{len(names)}>"), blob))
+
+
+def _verified_run(henv, monkeypatch, case) -> dict:
+    """(PS1b, A3) The verified path (turn correlation on: claude.VERIFIED holds the stand-in's version) with
+    multi-frame batches; for the three steer shapes, a verified, steering session with N in flight and S written
+    whole (test_claude_steering's `steered`). Each case asserts its path is the one taken before anything is
+    compared."""
+    from agent_comms.providers import claude
+    from agent_comms.providers.claude import ClaudeSession
+    from test_claude_correlation import V, idle_host, owned, uuid_of, vinit
+    monkeypatch.setattr(SessionHost, "claude_steer", lambda self: True, raising=False)
+    monkeypatch.setattr(ClaudeSession, "steering_on", True, raising=False)
+    events = []
+    if case == "claude_verified":
+        monkeypatch.setattr(claude, "VERIFIED", frozenset({V}))
+        henv.host = make_host(henv)
+        s, child = idle_host(henv)
+        henv.host.send(SID, "first", message_id="1")
+        henv.host.send(SID, "second", message_id="2")
+        events += henv.host.tick()
+        n1 = uuid_of(child)
+        assert n1 and s.provider.verified, "turn correlation engaged: the turn line carries its uuid"
+        child.emit(vinit(n1), tool_use("toolu_01", name="Read"), owned(n1, text="ONE"))
+        events += henv.host.tick()
+        n2 = uuid_of(child)
+        child.emit(vinit(n2), owned(n2, text="TWO"))
+        events += henv.host.tick()
+        assert [(e.kind, e.message_id) for e in events if e.kind == "turn_ended"] == [("turn_ended", "1"),
+                                                                                      ("turn_ended", "2")]
+        assert s.provider.verified, "still verified: every result correlated to its own turn"
+        return _canonical_ids(henv.host, henv.work, child, events)
+    from test_claude_steering import S, steered
+    s, child, n = steered(henv, monkeypatch)
+    if case == "claude_steer_n_with_s":
+        child.emit(tool_use("toolu_01", name="Read"), owned(n, S, text="DONE PINEAPPLE"))
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer == {"outcome": "in_turn", "why": "answered"}, "n_with_s reached"
+    elif case == "claude_steer_n_without_s":
+        child.emit(owned(n, text="the story. DONE"), vinit(S), owned(S, text="PINEAPPLE"))
+        events += henv.host.tick()
+        assert [e.kind for e in events][:1] == ["held"], "n_without_s reached: N's end held"
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer["outcome"] == "next_turn" and end.steer["result"]["text"] == "PINEAPPLE"
+    else:
+        child.emit(owned(S, text="S only"), tool_use("toolu_02", name="Read"))
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer == {"outcome": "unconfirmed", "why": "s_only"}, "s_only reached"
+    return _canonical_ids(henv.host, henv.work, child, events)
+
+
+@pytest.mark.parametrize("case", ["claude_verified", "claude_steer_n_with_s", "claude_steer_n_without_s",
+                                  "claude_steer_s_only"])
+def test_golden_the_verified_claude_path_and_the_three_steer_shapes_are_mains(henv, monkeypatch, case, request):
+    """(PS1b, A3) When nothing raises, the verified Claude path (turn correlation on) and the three steer shapes
+    (N's result with S, N's result without S then S's own turn, the S-only result), each in multi-frame batches,
+    write, report and save exactly what main (e1edde3) did. Recorded with `--record-goldens` by this test against
+    main's package, the recording run checked to import it from main's own checkout at that commit."""
+    got = _verified_run(henv, monkeypatch, case)
+    golden_compare(request, GOLDEN, case, got, base=MAIN_E1)
+
+
 def test_a_missing_golden_fails_unless_recording_is_asked_for_explicitly(tmp_path):
     """(PS1b, A2) Without `--record-goldens` a missing fixture, or a missing key in one, FAILS and the file is not
     touched (a golden never turns into a skip by recording the code under test). With the opt-in, it is written and
