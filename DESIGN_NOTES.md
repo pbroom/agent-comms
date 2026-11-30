@@ -23717,3 +23717,86 @@ setting the view's proof), and the row retired with that reason.
   stub `try_hold`; it now drops the entry through the registry (`Groups.try_lift`), so the expiry runs the real
   `try_hold`, and it also asserts that nothing is installed (no entry, the token not in the HELD index). Through the
   script, serially: R1(a) and R5 both CAUGHT by it. No product code changed.
+
+## The shared read path keeps a batch's unprocessed frames (all sessions)
+
+The pre-switch item "the shared read path's unprocessed frames" (review round 2, R4), for EVERY session: ordinary
+and supervised ones read through the same path. Sol's plan check is binding: the handlers and their commit
+boundaries are mapped FIRST (this subsection, written before any code changed), then retention and recovery.
+
+### The map, as on main (0e84952)
+
+- **Where a batch is read and split.** `PipedChild.read_lines` (dispatch.py:1625; the supervised view's is
+  shimchild.py:109, the same code): up to READ_BUDGET (4 MiB) per call, split on newlines, an unterminated line handed
+  over past MAX_LINE (32 MiB), the unterminated rest at EOF. Two callers hand a batch to `_take_lines`
+  (session_host.py:2094): `_read` (2091), and the steering drain `_drain_reads` (1810; the read under
+  `_steer_stop_lock`, the handling after it). `_read` is called by the tick's first loop (1971), the session's pass
+  (`_steps`, 2040), the reap of a leader that went leaving members (2300), the reap's `last_reads` (2323),
+  `_final_reads` (4464, which the supervised settlement reaches through `_settle`) and `stop_all` (5038).
+- **One frame's steps in `_take_lines`, with their commit points.**
+  1. `transcript_line(line)` (Claude only, claude.py:564): pure over the line and the adapter's `_ask` flag. Commits
+     nothing.
+  2. `_tee` (4524): the transcript write. COMMITS the line to the transcript. Its OSError is caught there (logged
+     once, `tee_failed`); nothing else in it raises in practice.
+  3. `s.ended`: an ended session's lines are teed only.
+  4. `provider.feed(line)` (claude.py:1059, codex.py:491): COMMITS the adapter's correlation state (its bracket, its
+     pending request ids, `ready`, `dead`) and yields events and replies. Malformed JSON is swallowed there (`[], []`);
+     a raise means an adapter bug on an unexpected shape, its state changed part way.
+  5. A stopping process's `ready`: `s.resume = True`, then `_save_state()` (1304: file I/O, raises OSError).
+  6. `s.outbuf += replies`: COMMITS the replies (never raises).
+  7. Each event through `_on_event` (2119), in order. Per kind:
+     - a steer frame: `_steer_adjudicate` (3321) and `_check_access`: steering state, the kill switch;
+     - `ready`: Codex's sandbox check (may `_end`), then `s.ready`, `provider_id`, `resume`, `busy_since`, then
+       `_save_state()` LAST;
+     - `turn_started`: `_check_access` (the kill switch; may `_end`), then `out.append` (the publication);
+     - `sealed`: may `_end`; else `sealed_by`, `busy_since`;
+     - `turn_ended`: `in_flight` taken (2179), `_unwritten`, `_steer_end`, then the PUBLICATION (`out.append`, or
+       `_hold`), then `_forget_restart` (memory, idempotent), then `_save_state()` LAST;
+     - `approval_requested`: `denials`, `waiting`, then the PUBLICATION (`out.append`) LAST;
+     - `usage`: `note_usage`, which never raises;
+     - `fatal`: `_end`; `start_failed`: `_correct_start_mode`, `_save_state()` (early), `_sup_fence_first`,
+       `_fail_start`, `_stop`.
+- **Where a raise goes on main.** Out of `_take_lines`: in the tick to `_served_error` → `_host_error` → `_end`
+  ("host error: TYPE": the session ended, its turn failed, its inbox reported undelivered, a held end published at
+  once), the rest of the batch never teed or fed. In the steering drain, to its own `except` (1814: logged by type,
+  the drain ends), the rest of the batch dropped and the session NOT ended. Either way the tail is lost silently.
+- **What can raise, on what input.** A malformed frame: nothing (the adapters swallow it). A state a handler does
+  not expect: an adapter or handler bug (`feed`, `_on_event`'s branches). An I/O error while acting on a frame:
+  `_save_state` (a full or read-only disk: the realistic production case; on main it ends EVERY session at its next
+  turn end or ready, after that end was already published), and the stops inside `_end` / `_fail_start` (whose
+  `ended` is transferred in a `finally` already).
+
+### Decision per kind (a frame whose handling raises)
+
+A frame is never handled twice: `feed`, the transcript write and any publication are never replayed. Each raise is
+classified by WHERE it happened relative to the commit point of its step:
+
+| Raise in | Committed by then | Frame k itself | Frames after it |
+|---|---|---|---|
+| `transcript_line`, `_tee`, `feed` | adapter state part way (correlation uncertain) | not retried; TERMINAL | teed, counted, not fed |
+| a steer frame's adjudication | steering state part way | not retried; TERMINAL | teed, counted, not fed |
+| `ready` before its save | sandbox check / ready state part way | not retried; TERMINAL | teed, counted, not fed |
+| `ready`'s final save | everything but the save | complete; the save skipped, recorded (the next save writes the whole state) | handled, in order, once (deferred) |
+| `turn_started`, `sealed`, `approval_requested`, `fatal`, `start_failed` | access / settlement part way | not retried; TERMINAL | teed, counted, not fed |
+| `turn_ended` before its publication | the turn may be out of flight unpublished | not retried; TERMINAL, the turn put back in flight so the end fails it ONCE, visibly | teed, counted, not fed |
+| `turn_ended` after its publication | the end published | complete: `_forget_restart` (idempotent) completed, the save skipped, recorded | handled, in order, once (deferred) |
+| the stopping process's `ready` save | `resume` set | complete; the save skipped, recorded | handled, in order, once (deferred) |
+
+- **TERMINAL** is main's boundary, unchanged: the exception goes on to `_host_error` (the session ended "host error:
+  TYPE"). What is new is the accounting before it: the frames after k are teed (the transcript keeps what the process
+  wrote) and their number logged, never their content. In the drain, main's `except` still ends the drain (the
+  session's turn is being stopped by its caller there anyway), after the same accounting.
+- **RECOVERABLE** (the raise came after the step's commit point, and what is unfinished is idempotent): handled at
+  its own step, before main's boundary. The event's remaining events and the frames after it are RETAINED and
+  handled by the next consumer, before anything newer is read (Sol's #3: the unread tail deferred to a later bounded
+  step). The failed save is not retried by itself: re-arming `_save_due` would make `tick` raise on every pass while
+  the disk stays full; the next save of the state (whole, idempotent) records it.
+- **Bounded.** At most FRAME_FAULTS_MAX recoverable faults per process incarnation; the next one is TERMINAL. Each one
+  logs a warning: the session, the event kind and the exception TYPE, never its text or the frame.
+- **What a person sees.** Recoverable: nothing in the hub (the turn end, the approval, the result are delivered);
+  the node log has the warning. Terminal: as on main, the session ended with "host error: TYPE", its turn failed,
+  its waiting messages reported undelivered; the log says how many later frames of that read were not handled.
+- **Retained work** lives on the session with the exact child it came from (its incarnation); it is consumed before
+  any newer read, at EOF and in the final reads; a retained batch whose child is no longer the session's (an exit and
+  a respawn before the resume) is dropped and counted, never fed to another process's stream. At most one batch per
+  child: while work is retained, no new batch is read. No new turn is staged while work is retained.
