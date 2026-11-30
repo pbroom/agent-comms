@@ -471,10 +471,11 @@ class Journal:
                         continue
                     if type(event) is not dict:
                         raise ValueError("an event is a JSON object")
-                    size = len(_dumps(event))
+                    norm = json.loads(_dumps(event))        # (as it is stored, restored and sent)
+                    size = len(_dumps(norm))
                     if size > EVENT_MAX_BYTES:
                         raise ValueError("an event larger than EVENT_MAX_BYTES")
-                    fresh.append({"key": list(key), "event": json.loads(_dumps(event)), "size": size})
+                    fresh.append({"key": list(key), "event": norm, "size": size})
                     out.append(True)
                 owed = old is not None and old.unsynced
                 if fresh:
@@ -544,9 +545,11 @@ class Journal:
         either its outstanding report is due (`next_at` reached) or it has events and no report out (or no events but
         is named in `status_due`, for a status-only report). `takes_ids` False (the hub's listing no longer names
         report ids: it was rolled back): nothing is claimed; every keyed report waits, never resent without its id.
-        No I/O, and no lock but the module's own state lock."""
+        Its only I/O: a directory sync owed by an earlier write that failed after its rename (`_pay_owed`), made
+        before the state lock is taken; a session whose sync is still owed is not offered."""
         if not takes_ids or limit <= 0:
             return []
+        self._pay_owed()
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
         out: list[Claim] = []
         now = self.clock()
@@ -579,6 +582,26 @@ class Journal:
                 self._cursor = name
                 out.append(claim)
         return out
+
+    def _pay_owed(self) -> None:
+        """Sessions whose file was renamed into place but whose directory sync failed: one directory sync, outside
+        the state lock; once it returns, those sessions (the same state objects: a newer write replaces the object
+        and pays its own) are durable and offered again. A sync that fails again leaves them owed, unoffered."""
+        with self._lock:
+            owed = [s for s in self._sessions.values() if s.unsynced]
+        if not owed:
+            return
+        try:
+            _sync_dir(self.directory)
+        except OSError:
+            return
+        with self._lock:
+            for s in owed:
+                s.unsynced = False
+                if s.empty():
+                    name = _name(s.sid)
+                    if self._sessions.get(name) is s:
+                        del self._sessions[name]
 
     def _next_token(self) -> int:
         self._tokens += 1
@@ -647,7 +670,11 @@ class Journal:
                            "quarantine": None}
                 new = _Session(claim.session_id, old.events if old else [], attempt, old.diag if old else [],
                                old.diag_dropped if old else 0, old.event_bytes if old else 0)
-            self._write(name, old, new)
+            try:
+                self._write(name, old, new)
+            except BaseException:
+                self.release(claim)     # (not sent: before the rename nothing changed; after it, its sync is owed)
+                raise
             return self._attempt_of(new)
 
     # -------------------------------------------------------- outcomes (J3)
