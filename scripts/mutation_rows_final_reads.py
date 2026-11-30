@@ -89,8 +89,9 @@ ROWS = [
      '                keys.add(self._stderr_key(s))   # (identity only: nothing is asked of the process)',
      '                keys.add(self._stderr_key(s))\n                s.child.poll()'),
     ('FRH', 'PS2 a live start_failed correction not done is said',
-     '            if not self._correct_start_mode(s):\n                # (Final reads off the lock; the independent',
-     '            if False:\n                # (Final reads off the lock; the independent'),
+     '                log.warning("session %s: its start-mode correction was skipped: its stderr text was not in memory",\n'
+     '                            s.session_id)',
+     '                pass'),
     ('FRH', 'PS2 every reader wedged is said once for the node',
      '        if wedged and not self.all_wedged:',
      '        if False:'),
