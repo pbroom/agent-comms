@@ -259,6 +259,86 @@ def test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once(t
         fr.pool.stop()
 
 
+# ------------------------------------------------------------ a process that ends after the pass's look: it waits
+
+
+def host_tick(env):
+    """The host's tick under the runner lock, WITHOUT the pass's look first (`prefetch_final_reads`): a process that
+    ended after that look, as the loop sees it."""
+    runner = env.node.sessions
+    with runner.lock:
+        runner._emit(runner.host.tick())
+
+
+def read_done(env, sid):
+    fr = env.node.sessions.host.final_reads
+    return until(lambda: (fr.collect(), not fr.outstanding)[1], 5)
+
+
+def say(env, sid, line):
+    with open(env.node.sessions.host.sessions_dir / f"{sid}.stderr.log", "a") as f:
+        f.write(line + "\n")
+
+
+@pytest.mark.parametrize("members", [False, True], ids=["its group gone", "members of its group left"])
+def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenced(tmp_path, members):
+    """The process ends (before it was ever ready, its stderr saying the session already exists) after the pass's
+    look: its reap finds no text in memory. It submits the read and waits for a later pass, doing nothing it cannot
+    repeat: no turn settled, no correction, no signal; its checkout stays fenced meanwhile (its group gone: the
+    release's fence, HELD; members left: registered as stopping); and it takes no other step in that pass. The next
+    pass has the text: the correction (`resume`) and the turn's failure are main's, the checkout admits again (and,
+    members left, the group is stopped then, as main stops it)."""
+    from test_hosted_sessions import session_env
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = runner.host.sessions[sid]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    child.code = 1
+    if members:
+        env.groups.add(child.pid)
+    host_tick(env)
+    assert s.final_read_wait and s.child is child and not ends(runner, sid), "it waits: nothing settled"
+    assert s.resume is False and runner.host.groups.blocked(s.cwd), "no correction yet; its checkout fenced"
+    assert child.terminated == 0 and not [x for x in env.signals if x[0] == child.pid], "no signal"
+    assert read_done(env, sid)
+    tick(env)
+    assert s.resume is True, "the correction, from the text"
+    if members:
+        assert child.terminated or [x for x in env.signals if x[0] == child.pid], "stopped now, as main stops it"
+        env.groups.discard(child.pid)       # (its members gone)
+    tick(env, times=2)
+    assert msg(env, sid, 1)["state"] == "failed" and "exited (code 1)" in msg(env, sid, 1)["detail"]
+    assert s.child is None and not runner.host.groups.blocked(s.cwd)
+
+
+def test_each_process_s_correction_reads_its_own_text(tmp_path):
+    """Two processes of one session end before they were ever ready, each with its own stderr text: the first says the
+    session already exists (the next process resumes it), the second that it does not (the next one creates it). Each
+    correction applies ITS process's text (the key: incarnation, process handle, offset), never the other's: the third
+    process starts with `--session-id`, as on main."""
+    from test_hosted_sessions import session_env
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    one = children(env)[-1]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    one.code = 1
+    tick(env, times=2)
+    send(env, sid, "second")
+    tick(env)
+    two = children(env)[-1]
+    say(env, sid, f"No conversation found with session ID: {sid}")
+    two.code = 1
+    tick(env, times=2)
+    send(env, sid, "third")
+    tick(env)
+    flags = ["--resume" if "--resume" in c["argv"] else "--session-id" for c in env.node.session_spawner.calls]
+    assert flags == ["--session-id", "--resume", "--session-id"], flags
+
+
 # ------------------------------------------------------------ unchanged: a last frame wins over the exit failure
 
 
