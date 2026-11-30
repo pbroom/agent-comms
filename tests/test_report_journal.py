@@ -471,6 +471,78 @@ def test_a_report_whose_age_passes_between_its_claim_and_its_send_is_not_sent(ro
     assert json.loads(open(file_of(root, A)).read())["attempt"]["quarantine"] is not None
 
 
+def test_a_claim_reserves_one_send_and_only_its_handle_completes_or_refunds_it(root, clock):
+    """(Review round 3, finding 1) A claim authorises ONE send: a second `resend` (or a `begin` after it) is refused.
+    The attempt a Claim shows is no send handle: `record` of it is NOT_CURRENT (no outcome without a reservation),
+    and neither it nor the Claim can give a reservation back."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.record(a, 503)
+    clock.advance(rj.RETRY_MAX_SECONDS)
+    [c] = j.claim(10)
+    assert j.record(c.attempt, 200, applied(c.attempt)).kind == rj.NOT_CURRENT, "no reservation: no outcome"
+    sent = j.resend(c)
+    with pytest.raises(ValueError):
+        j.resend(c)
+    with pytest.raises(ValueError):
+        j.begin(c, body(c))
+    before = open(file_of(root, A)).read()
+    assert j.record(c.attempt, None).kind == rj.NOT_CURRENT
+    j.release(c.attempt, maybe_sent=False)
+    assert open(file_of(root, A)).read() == before and rj._name(A) in j._claims, "not its handle: nothing"
+    assert j.record(sent, 200, applied(sent)).kind == rj.CLEARED
+
+
+def test_an_unresolved_send_of_an_earlier_claim_is_never_refunded_by_a_later_one(root, clock):
+    """(Review round 3, finding 1) Claim 1 reserves a send and is released (its send unresolved: pending). Claim 2
+    reserves nothing and is released with `maybe_sent=False`, by its Claim or by the attempt it shows: nothing is
+    given back. The unresolved send stays, so the next reservation writes it down as doubt and a 422 quarantines the
+    report under its one id."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.release(a)                                    # (claim 1: sent, unresolved)
+    pending = json.loads(open(file_of(root, A)).read())["attempt"]
+    assert pending["pending"] is True and pending["tries"] == 1
+    for handle in ("claim", "shown attempt"):
+        clock.advance(rj.RETRY_MAX_SECONDS)
+        [c] = j.claim(10)                           # (claim 2: reserves nothing)
+        j.release(c if handle == "claim" else c.attempt, maybe_sent=False)
+        if handle == "shown attempt":
+            j.release(c)
+        assert json.loads(open(file_of(root, A)).read())["attempt"] == pending, handle
+    clock.advance(rj.RETRY_MAX_SECONDS)
+    a3 = take(j, A)
+    rung = {k: v for k, v in json.loads(a3.data).items() if k not in ("report_id", "pid")}
+    assert j.record(a3, 422, fallback=rung).kind == rj.QUARANTINED
+
+
+def test_a_send_handle_carries_its_deadline_and_a_sync_that_crosses_it_hands_out_nothing(root, clock, monkeypatch):
+    """(Review round 3, finding 2) Every send handle carries `send_by` (the report's first send plus
+    RETRY_FOR_SECONDS), for the caller to check immediately before its POST. A reservation whose write stalls past
+    that deadline hands out nothing: `resend` returns None and the claim ends (the reservation stands, unsent), and
+    the report is never offered again."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    first_at = json.loads(open(file_of(root, A)).read())["attempt"]["first_at"]
+    assert a.send_by == first_at + rj.RETRY_FOR_SECONDS
+    j.record(a, None)
+    clock.t = first_at + rj.RETRY_FOR_SECONDS - 1
+    [c] = j.claim(10)
+    real = rj._fullsync
+
+    def slow(fd):               # (a sync that takes ten seconds of the wall clock)
+        clock.advance(10)
+        real(fd)
+    monkeypatch.setattr(rj, "_fullsync", slow)
+    assert j.resend(c) is None
+    monkeypatch.setattr(rj, "_fullsync", real)
+    assert rj._name(A) not in j._claims and j.claim(10) == [] and j.next_due() is None
+    assert json.loads(open(file_of(root, A)).read())["attempt"]["pending"] is True
+
+
 def test_a_send_released_unsent_keeps_the_fallback_open(root, clock):
     j = opened(root, clock)
     j.commit(A, [(1, 1, ev(1))])
@@ -699,7 +771,8 @@ def test_ready_sessions_take_turns_with_a_bounded_number_of_claims_and_one_repor
     for c in first + second:
         j.release(c)
     served = [c.session_id for c in j.claim(1)]
-    j.release(rj.Claim(served[0], None, (), j._claims[rj._name(served[0])]))
+    j.release(rj.Claim(served[0], None, (), j._claims[rj._name(served[0])][0]))
+    assert rj._name(served[0]) not in j._claims
     nxt = [c.session_id for c in j.claim(1)]
     assert nxt != served, "the one served last goes to the back"
 

@@ -167,8 +167,13 @@ class Attempt:
     data: bytes
     seq: int
     events: int                 # how many of the session's events it carries
-    # (Sol's review, finding 3) the claim it was handed out under: only that claim's `record` or `release` ends it
+    # (Sol's review, finding 3; round 3, finding 1) The SEND it is the handle of: `begin` or `resend` reserved it, one
+    # per claim, and only this handle completes it (`record`) or gives it back (`release(maybe_sent=False)`). An
+    # attempt shown in a Claim carries 0: it is no send handle.
     token: int = field(default=0, compare=False)
+    # (Round 3, finding 2) Do not POST at or after this wall-clock time (the report's first send plus
+    # RETRY_FOR_SECONDS): the caller checks it immediately before the POST; past it, `release` the handle unsent.
+    send_by: float = field(default=float("-inf"), compare=False)
 
     @property
     def path(self) -> str:
@@ -307,7 +312,8 @@ class Journal:
         self._tmp_left: set[str] = set()                # failed writes' temporary files not yet removed (a slot each)
         self._sessions: dict[str, _Session] = {}       # by file name (the session id's hash)
         self._damaged: dict[str, str] = {}             # file name -> why its committed state cannot be read
-        self._claims: dict[str, int] = {}               # file name -> its claim's token
+        # file name -> [its claim's token, the token of the one send it reserved, or None] (round 3, finding 1)
+        self._claims: dict[str, list] = {}
         self._tokens = 0
         self._cursor = ""                               # round robin: the file name served last
         self._known: OrderedDict = OrderedDict()       # (name, gen, pub) committed by this process
@@ -651,12 +657,12 @@ class Journal:
                     continue
                 token = self._next_token()
                 if s is not None and s.attempt is not None:
-                    claim = Claim(s.sid, self._attempt_of(s, token), (), token)
+                    claim = Claim(s.sid, self._attempt_of(s, 0), (), token)     # (no send handle: `resend`)
                 elif s is not None and s.events:
                     claim = Claim(s.sid, None, tuple(self._batch(s.events)), token)
                 else:
                     claim = Claim(status_due[name], None, (), token)
-                self._claims[name] = token
+                self._claims[name] = [token, None]
                 self._cursor = name
                 out.append(claim)
         return out
@@ -727,15 +733,43 @@ class Journal:
     @staticmethod
     def _attempt_of(s: _Session, token: int) -> Attempt:
         a = s.attempt
-        return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]), token)
+        return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]), token,
+                       a["first_at"] + RETRY_FOR_SECONDS)
 
     def _held(self, name: str, token: int) -> bool:
-        return self._claims.get(name) == token
+        """(Under the state lock) The session's claim is this claim token's."""
+        c = self._claims.get(name)
+        return c is not None and c[0] == token
+
+    def _sent(self, name: str, token: int) -> bool:
+        """(Under the state lock; round 3, finding 1) The session's claim reserved a send, and this is its handle."""
+        c = self._claims.get(name)
+        return c is not None and c[1] is not None and c[1] == token
 
     def _end_claim(self, name: str, token: int) -> None:
         with self._lock:
             if self._held(name, token):
                 del self._claims[name]
+
+    def _mark_send(self, name: str, claim: "Claim") -> int:
+        """(Under the state lock; round 3, finding 1) The claim's ONE send: refused if it reserved one already. Its
+        handle's token (marked now, before the reservation's write, so a second call on the claim is refused)."""
+        if not self._held(name, claim.token):
+            raise ValueError("the claim is no longer held")
+        if self._claims[name][1] is not None:
+            raise ValueError("this claim has reserved its send already")
+        self._claims[name][1] = self._next_token()
+        return self._claims[name][1]
+
+    def _handed(self, name: str, claim: "Claim", new: "_Session", send: int) -> "Attempt | None":
+        """(Round 3, finding 2) The send handle, once its reservation is durable, unless its deadline passed while it
+        was written (a stalled sync): then the claim ends and nothing is to be sent (the reservation stands, unsent:
+        doubt at the next reservation, and the report is past its age anyway)."""
+        attempt = self._attempt_of(new, send)
+        if self.clock() >= attempt.send_by:
+            self._end_claim(name, claim.token)
+            return None
+        return attempt
 
     @staticmethod
     def _backoff(tries: int, rng: Any) -> float:
@@ -758,17 +792,22 @@ class Journal:
         only when no byte of the report left): the reservation is given back, written first (if that write fails,
         the reservation stands). (Review round 2, finding 2) Taken under the session's write lock: a `record` being
         made durable finishes first, and this then finds its claim ended. A claim or an attempt whose claim has
-        already ended or been replaced: nothing."""
+        already ended or been replaced: nothing.
+        (Round 3, finding 1) `handle` is the Claim, or the send handle `begin`/`resend` returned under it. Only that
+        send handle can give its reservation back; a Claim (or an attempt shown in it) never gives anything back, so a
+        send left unresolved by an earlier claim can never be refunded by a later one."""
         name = _name(handle.session_id)
-        rid = handle.report_id if isinstance(handle, Attempt) else (
-            handle.attempt.report_id if handle.attempt is not None else None)
         with self._session_lock(name):
             with self._lock:
-                if not self._held(name, handle.token):
+                c = self._claims.get(name)
+                if isinstance(handle, Attempt):
+                    if not self._sent(name, handle.token):
+                        return
+                elif not self._held(name, handle.token):
                     return
                 s = self._sessions.get(name)
-                if (maybe_sent or rid is None or s is None or s.attempt is None or s.attempt["id"] != rid
-                        or not s.attempt["pending"]):
+                if (maybe_sent or not isinstance(handle, Attempt) or s is None or s.attempt is None
+                        or s.attempt["id"] != handle.report_id or not s.attempt["pending"]):
                     del self._claims[name]
                     return
                 a = dict(s.attempt)
@@ -777,13 +816,14 @@ class Journal:
             try:
                 self._write(name, s, new)
             finally:
-                self._end_claim(name, handle.token)
+                self._end_claim(name, c[0])
 
     def resend(self, claim: Claim) -> Attempt | None:
         """The send of a claim's outstanding report (`claim.attempt`): reserved durably first (`_reserve`: a try, the
         backoff, the doubt of an earlier unresolved send), then the same bytes returned to send. None: the report is
-        past its limits now (quarantined, written) and the claim has ended. Raises OSError if the reservation could
-        not be written (the claim then ends; nothing is to be sent)."""
+        past its limits now (quarantined, written), or its deadline passed while the reservation was written, and the
+        claim has ended. Raises OSError if the reservation could not be written (the claim then ends; nothing is to be
+        sent). (Round 3, finding 1) One send per claim: a second `resend` (or a `begin`) on it is ValueError."""
         if claim.attempt is None:
             raise ValueError("this claim has no report out: `begin` it")
         name = _name(claim.session_id)
@@ -793,24 +833,24 @@ class Journal:
                 if (s is None or s.attempt is None or s.attempt["id"] != claim.attempt.report_id
                         or not self._held(name, claim.token)):
                     raise ValueError("the claim is no longer held")
+                send = self._mark_send(name, claim)
                 now = self.clock()
                 a = dict(s.attempt)
                 if (r := _expired(a, now)) is not None:
                     _, _, new = self._quarantine(s, a, r, now)
-                    send = False
+                    send = None
                 else:
                     self._reserve(a, now)
                     new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
-                    send = True
             try:
                 self._write(name, s, new)
             except BaseException:
                 self._end_claim(name, claim.token)
                 raise
-            if not send:
+            if send is None:
                 self._end_claim(name, claim.token)
                 return None
-            return self._attempt_of(new, claim.token)
+            return self._handed(name, claim, new, send)
 
     def begin(self, claim: Claim, body: dict) -> Attempt:
         """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
@@ -842,6 +882,7 @@ class Journal:
                     raise ValueError("the claim's events are not the session's oldest")
                 if not _projections(body["events"], [e["event"] for e in evs]):
                     raise ValueError("the body's events are not the claim's, in order")
+                send = self._mark_send(name, claim)     # (after the caller's checks: a bad body leaves it unused)
                 try:
                     self._admit(name, old)      # (last: nothing after it can raise before the write)
                 except JournalFull:
@@ -859,7 +900,7 @@ class Journal:
             except BaseException:
                 self._end_claim(name, claim.token)  # (not sent: before the rename nothing changed; after it, owed)
                 raise
-            return self._attempt_of(new, claim.token)
+            return self._handed(name, claim, new, send)
 
     # -------------------------------------------------------- outcomes (J3)
 
@@ -882,13 +923,15 @@ class Journal:
         ends, the attempt unchanged on disk or its sync owed).
         (Sol's review, finding 3) Only the claim this attempt was handed out under completes it: a late completion
         from an earlier claim is NOT_CURRENT and changes nothing. The claim is kept until the decision is durable,
-        so no other sender can claim the session's old state while it is being written."""
+        so no other sender can claim the session's old state while it is being written. (Round 3, finding 1) Only
+        the send handle `begin` or `resend` returned completes it: an attempt shown in a Claim, never reserved, is
+        NOT_CURRENT."""
         name = _name(attempt.session_id)
         with self._session_lock(name):
             with self._lock:
                 s = self._sessions.get(name)
                 if (s is None or s.attempt is None or s.attempt["id"] != attempt.report_id
-                        or not self._held(name, attempt.token)):
+                        or not self._sent(name, attempt.token)):
                     return Decision(NOT_CURRENT)
                 now = self.clock()
                 a = dict(s.attempt)
@@ -897,7 +940,7 @@ class Journal:
                 self._write(name, s, new)
             finally:
                 with self._lock:
-                    if self._held(name, attempt.token):
+                    if self._sent(name, attempt.token):
                         del self._claims[name]
             return decision
 
