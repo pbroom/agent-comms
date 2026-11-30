@@ -4031,8 +4031,8 @@ class SessionHost:
             try:
                 answer = shimlaunch.lift(self.groups, sup.owners, la)
                 if answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
+                    closed.append(la)       # (C3-2b-4a, L6(a): its handle closed whatever applying it does)
                     self._released(s)
-                    closed.append(la)
             except Exception:
                 log.exception("session %s: its release could not be applied yet; the next pass retries", s.session_id)
         return closed
@@ -4276,8 +4276,14 @@ class SessionHost:
         - promoted, the exit proved (the view's proof, or the handle's release pair taken on the loop, which a hung
           journal sync keeps from being applied) but its record not removed: PROOF_EXPIRED_UNREMOVED;
         - promoted, no proof, the release authorized (the turn had ended): PROOF_EXPIRED_SETTLED;
-        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED."""
-        promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
+        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED.
+        (C3-2b-4c, Q2) A launch whose release job already REMOVED its record (proved; the entry kept fenced only until
+        the release is applied) is released in substance: nothing is promoted (as MISSING), PROOF_EXPIRED_RELEASED; the
+        application then lifts its entry and detaches it, the session staying ended."""
+        if s.launch is not None and s.launch.removed:
+            promoted = node_groups.Groups.MISSING
+        else:
+            promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
         if promoted == node_groups.Groups.BUSY:
             return                  # (nothing changed: the registry is held, maybe across a spawn; asked again)
         authorized = s.sup_settled and s.sup_seen in ("exit", "refused")

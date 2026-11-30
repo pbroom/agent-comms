@@ -758,15 +758,21 @@ def test_9_the_view_is_reachable_only_through_the_seam():
 
 
 def releases_spy(monkeypatch, w: World, la_of=lambda: None):
-    """Every `shimlaunch.release` the proof phase makes: (the launch, the turn reports seen then, a mark set by the
-    test), in order."""
+    """Every release the proof phase asks (`shimlaunch.release`, or since C3-2b-4c Q2 the worker's half of an attached
+    launch's, `shimlaunch.remove_record`): (the launch, the turn reports seen then, a mark set by the test), in order.
+    (The report count is taken on the worker's thread when it runs: after the request, never before it.)"""
     calls, mark = [], {"after": None}
-    real = shimlaunch.release
+    real, real_remove = shimlaunch.release, shimlaunch.remove_record
 
     def release(groups, journal, owners, la, *a, **k):
         calls.append((la, len(w.reported("turn_ended")), mark["after"]))
         return real(groups, journal, owners, la, *a, **k)
+
+    def remove_record(groups, journal, owners, la, *a, **k):
+        calls.append((la, len(w.reported("turn_ended")), mark["after"]))
+        return real_remove(groups, journal, owners, la, *a, **k)
     monkeypatch.setattr(shimlaunch, "release", release)
+    monkeypatch.setattr(shimlaunch, "remove_record", remove_record)
     return calls, mark
 
 
@@ -2098,47 +2104,46 @@ def _closed(handle) -> bool:
 
 
 def _released_spy(monkeypatch):
+    """(C3-2b-4c, Q2) The answers of every release job's worker half for an attached launch (`remove_record`)."""
     answers = []
-    real = shimlaunch.release
+    real = shimlaunch.remove_record
 
-    def release(*a, **k):
+    def remove_record(*a, **k):
         got = real(*a, **k)
         answers.append(got)
         return got
-    monkeypatch.setattr(shimlaunch, "release", release)
+    monkeypatch.setattr(shimlaunch, "remove_record", remove_record)
     return answers
 
 
 def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detaches(sup, tmp_path, monkeypatch):
-    """R1, RELEASE FIRST: the genuine proof comes and the authorized release is made (the journal record removed, the
-    registry entry lifted) on the loop; BEFORE its result is applied under the runner lock, the deadline watchdog
-    expires the launch. The expiry only PROMOTES an existing reservation (`Groups.hold`): there is none, so NOTHING is
-    installed (no entry, not in the HELD index, the checkout not blocked). The release result is then APPLIED all the
-    same: the launch detached (attachment cleared, pipes closed). Final state: the session ENDED (the expiry's reason),
-    its turn answered once (natively, never resettled), no registry entry, no journal record, the launch RELEASED,
-    nothing respawned."""
+    """R1, RELEASE FIRST: the genuine proof comes and the authorized release job is made (C3-2b-4c, Q2: on a worker,
+    the journal record removed and synced, the registry entry left fenced); BEFORE its result is applied under the
+    runner lock, the deadline watchdog expires the launch. The record already removed, the launch is released in
+    substance: NOTHING is promoted (not HELD, not in the HELD index; its entry still fences the checkout only until the
+    application). The release result is then APPLIED all the same: the entry lifted and the launch detached in one
+    step (attachment cleared, pipes closed). Final state: the session ENDED (the expiry's reason: released), its turn
+    answered once (natively, never resettled), no registry entry, no journal record, the launch RELEASED, nothing
+    respawned."""
     w, reads = _exited_with_a_pending_proof(sup, tmp_path, monkeypatch)
     answers = _released_spy(monkeypatch)
-    at_expiry, real_prove = [], w.host.prove
-
-    def prove(targets):
-        got = real_prove(targets)
-        if any(r[2] is w.la and r[4] == shimlaunch.RELEASED for r in got) and not at_expiry:
-            w.runner.enforce_deadlines()        # (the watchdog, between the release and its application)
-            at_expiry.append((w.a.ended, w.a.sup_expired, w.host.groups.state(w.la.token), w.la.token in
-                              w.host.groups.held, w.host.groups.blocked(w.a.cwd), w.a.launch is w.la))
-        return got
-    w.host.prove = prove
+    at_expiry = []
     try:
         first = w.a.sup_over_since
         assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
         reads.gate.set()
+        assert wait_for(lambda: (w.step(), w.la.launch_id in w.host.releasers.outstanding or w.la.removed)[1]), \
+            "the release job handed to a worker"
+        assert wait_for(lambda: w.la.removed), "the job done: the record removed (no pass has applied it)"
+        w.runner.enforce_deadlines()        # (the watchdog, between the job's completion and its application)
+        at_expiry.append((w.a.ended, w.a.sup_expired, w.host.groups.state(w.la.token), w.la.token in
+                          w.host.groups.held, w.host.groups.blocked(w.a.cwd), w.a.launch is w.la))
+        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_RELEASED, STOPPING, False, True, True)], \
+            "expired (ended) with NOTHING promoted, still fenced and attached until the release is applied"
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release result applied: detached"
-        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_RELEASED, None, False, False, True)], \
-            "expired (ended) with NO entry installed, still attached until the release is applied"
         for _ in range(3):
             w.step()
-        assert answers.count(shimlaunch.RELEASED) == 1 and w.la.lifecycle == shimlaunch.Launch.RELEASED
+        assert answers.count(shimlaunch.REMOVED) == 1 and w.la.lifecycle == shimlaunch.Launch.RELEASED
         assert w.host.groups.state(w.la.token) is None and w.la.token not in w.host.groups.held
         assert not w.host.groups.blocked(w.a.cwd) and w.la.launch_id not in sup.ids(), "no entry, no record"
         assert w.a.ended and w.a.child is None and w.a.attempt is None, "ended, detached, nothing respawned"
@@ -2183,7 +2188,7 @@ def test_rr1_r1_expiry_first_then_the_genuine_proof_clears_once_and_nothing_resp
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the late genuine proof released and applied"
         for _ in range(3):
             w.step()
-        assert answers.count(shimlaunch.RELEASED) == 1 and removed == [w.la.launch_id], (answers, removed)
+        assert answers.count(shimlaunch.REMOVED) == 1 and removed == [w.la.launch_id], (answers, removed)
         assert w.host.groups.state(w.la.token) is None and not w.host.groups.blocked(w.a.cwd)
         assert w.la.launch_id not in sup.ids() and w.la.lifecycle == shimlaunch.Launch.RELEASED
         assert w.a.ended and w.a.attempt is None and w.a.child is None, "still ended; nothing respawned"
@@ -2461,6 +2466,10 @@ def test_rr1_r3_a_released_handle_is_closed_before_the_next_targets_step(sup, tm
         assert real_take(key, la_a.handle.proof_snapshot()) is None
         assert wait_for(lambda: (host.readers.collect(), key in host.readers.results)[1]), "A's proof read done"
         armed.append(1)
+        # (C3-2b-4c, Q2) A's release is a worker's job: one pass hands it over, the worker removes A's record; the
+        # NEXT pass applies it (lifted, detached) and closes A's handle before any target is proven
+        step()
+        assert wait_for(lambda: la_a.removed), "A's release job done: its record removed"
         at_b, real_prove = [], host.prove
 
         def prove(targets):
@@ -2621,11 +2630,11 @@ def test_p2_a_journal_removal_that_raises_forever_is_bounded(sup, tmp_path, monk
 
 
 def test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later(sup, tmp_path, monkeypatch):
-    """P2, apart from repeated errors: the release's journal removal HANGS on the loop thread (its sync), once the
-    proof is taken. The watchdog, not the blocked loop, bounds it at the deadline: ended with PROOF_EXPIRED_UNREMOVED
-    (the handle holds its release pair, not yet applied), HELD, the sibling's due KILL in under a second. When the sync
-    returns, the release completes and is applied: the launch detached, the session still ENDED (one end), nothing
-    respawned."""
+    """P2, apart from repeated errors: the release's journal removal HANGS (its sync), once the proof is taken. (C3-2b-4c,
+    Q2) It hangs on a release WORKER, never on the loop: the loop's passes go on, fast, the launch staying attached and
+    fenced, nothing respawned. The watchdog bounds it at the deadline: ended with PROOF_EXPIRED_UNREMOVED (the proof
+    taken, its record not removed), HELD, the sibling's due KILL in under a second. When the sync returns, the release
+    completes and is applied: the launch detached, the session still ENDED (one end), nothing respawned."""
     w = _proof_pending_world(sup, tmp_path, text="crash")
     gate, inside, real = threading.Event(), threading.Event(), sup.journal.remove
 
@@ -2634,36 +2643,28 @@ def test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later(sup, 
         assert gate.wait(WAIT * 3)
         return real(launch_id)
     monkeypatch.setattr(sup.journal, "remove", remove)
-    errors = []
-    t = None
     try:
         assert wait_for(lambda: (w.step(), w.a.sup_settled and w.a.child.shim_status is not None)[1])
-        def loop():
-            deadline = time.monotonic() + WAIT
-            while not inside.is_set() and time.monotonic() < deadline:
-                w.runner._launch_phase()            # (blocks in the release's removal once the proof is taken)
-                time.sleep(0.02)
-        t = threading.Thread(target=lambda: _run(loop, errors), daemon=True)
-        t.start()
-        assert inside.wait(WAIT), "the release's removal hangs, on the loop thread"
-        assert w.la.handle.proved and w.a.child.proof is None, "the proof taken, not yet applied"
-        first = w.a.sup_over_since
-        assert wait_for(lambda: w.runner.clock() - first >= w.host.proof_deadline, WAIT, 0.02)
+        assert wait_for(lambda: (w.step(), inside.is_set())[1]), "the release's removal hangs, on a worker"
+        assert w.la.handle.proved and not w.la.removed, "the proof taken, the record not removed"
+        slowest, first = 0.0, w.a.sup_over_since
+        while w.runner.clock() - first < w.host.proof_deadline:
+            t0 = time.monotonic()
+            w.step()
+            slowest = max(slowest, time.monotonic() - t0)
+            assert w.a.launch is w.la and w.host.groups.blocked(w.a.cwd) and w.a.attempt is None, "fenced, kept"
+            time.sleep(0.02)
+        assert slowest < 1.0, ("the loop never waited for the sync", slowest)
         _kill_due_sibling_and_watch(w)
-        assert t.is_alive(), "the loop still blocked in the sync when the deadline was enforced"
         ended = _ended(w)
         assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_UNREMOVED[:300], ended
         assert w.host.groups.state(w.la.token) == HELD
         gate.set()
-        t.join(WAIT)
-        assert errors == [], errors
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release completed and was applied"
         assert w.la.lifecycle == shimlaunch.Launch.RELEASED and w.la.launch_id not in sup.ids()
         assert w.a.ended and w.a.attempt is None and len(_ended(w)) == 1, "still ended, once; nothing respawned"
     finally:
         gate.set()
-        if t is not None:
-            t.join(WAIT)
         w.hold.write_text("")
 
 

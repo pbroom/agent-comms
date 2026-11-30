@@ -428,7 +428,7 @@ def remove_record(groups: node_groups.Groups, journal: Journal, owners: Owners, 
         if not (launch.committed or journal.exists(launch.launch_id)):
             return release(groups, journal, owners, launch, evidence=evidence)     # (nothing durable: as `release`)
         if handle is not None and handle.shim_poll() is None:
-            if handle.leader_code is not None:
+            if handle.leader_code is not None:      # (C3-2b-3, Part 0.b, as `release`)
                 groups.stopping(launch.token)
             return KEPT
 

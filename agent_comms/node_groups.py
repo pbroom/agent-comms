@@ -398,13 +398,13 @@ class Groups:
         entry IN PLACE, fenced (a temporary FENCED one becomes STOPPING): its checkout keeps refusing admission until
         the receiver lifts it (`try_lift`) in the same critical section in which it detaches the launch, one admission
         transition. Never removes an entry."""
-        proved = begun = False
+        begun = proved = False
         try:
             with hostlog.BOUNDARY, self.lock:
-                self._admit_fence(token, fence)
+                self._admit_fence(token, fence)     # (as `release`: admission fenced first)
             begun = True
             try:
-                proved = proof() is True
+                proved = (proof() is True)
             except Exception:
                 proved = False
         finally:
