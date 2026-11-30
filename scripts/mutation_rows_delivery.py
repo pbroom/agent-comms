@@ -15,7 +15,9 @@ FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent
          "RJB": "agent_comms/report_journal.py", "RJD": "agent_comms/report_journal.py",
          "DD": "agent_comms/dispatch.py", "ND": "agent_comms/node_sessions.py", "DL": "agent_comms/report_delivery.py",
          # (D2b, Sol's review of 3b47f47) the hub's own code for a keyed report of a session it does not host
-         "HDB": "agent_comms/hosted.py"}
+         "HDB": "agent_comms/hosted.py",
+         # (D2b, Sol's third review) the host's state file keeps a turn whose end is not yet durable
+         "SHB": "agent_comms/session_host.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
@@ -26,7 +28,7 @@ ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "DD": ["tests/test_delivery_d2b_off.py"],
         "ND": ["tests/test_delivery_d2b_off.py", "tests/test_delivery_d2b.py", "tests/test_delivery_d2b_review.py"],
         "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py", "tests/test_delivery_d2b_review.py"],
-        "HDB": ["tests/test_delivery_d2b_review.py"]}
+        "HDB": ["tests/test_delivery_d2b_review.py"], "SHB": ["tests/test_delivery_d2b_review.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -811,4 +813,28 @@ ROWS = [
     ('DL', 'D2b X4 the shutdowns last pass never waits on a status write',
      'if not self._status_lock.acquire(blocking=not final):',
      'if not self._status_lock.acquire(blocking=True):'),
+    # ---------------------------------------------------------------- D2b, Sol's third review (53fd292)
+    ('SHB', 'D2b Y1 the host keeps the turn of an end not yet durable',
+     '        kept = self.unsettled() if getattr(self, "unsettled", None) is not None else {}',
+     '        kept = {}'),
+    ('DL', 'D2b Y1 an end in the hosts outbox is evidence',
+     '            if e.kind in TERMINAL and isinstance(e.message_id, str) and e.message_id.isdigit():',
+     '            if False and isinstance(e.message_id, str) and e.message_id.isdigit():'),
+    ('DL', 'D2b Y1 the evidence goes once the end is durable',
+     '                            del self._unsettled[sid]    # (third review, finding 1',
+     '                            pass    # (third review, finding 1'),
+    ('DL', 'D2b Y2 an end the hub took is remembered',
+     '            self._cleared(sid, n, took=True)',
+     '            self._cleared(sid, n)'),
+    ('DL', 'D2b Y2 a fresher listing lets the evidence go',
+     '        self._prune_taken()     # (finding 2: each pass',
+     '        pass     # (finding 2: each pass'),
+    ('ND', 'D2b Y2 no LOST from a listing older than a taken end',
+     'for x, e in self.pending) and not (\n'
+     '                        self.delivery is not None and self.delivery.took(sid, ("turn_ended", n), fetch_sent)):',
+     'for x, e in self.pending) and not (\n'
+     '                        False):'),
+    ('ND', 'D2b Y2 no second ended from a listing older than a taken one',
+     'self.delivery is not None and self.delivery.took(sid, ("ended",), fetch_sent)):',
+     'False):'),
 ]
