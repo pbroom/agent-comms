@@ -615,7 +615,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', "C3-2b-4b-2 r1 F1 the watch's settlement makes no final read and no save", '            self._settle(s, now, io=False)', '            self._settle(s, now, io=True)'),
     # (Ownership C3-2b-4c) the supervisor-only items before the switch; Q1: a CLI that exits by itself
     ('HSF', 'C3-2b-4c Q1 a CLI that exits by itself while its supervisor runs is stopped by command', '        self._sup_cleanup(s, now)\n        return False\n\n    def _sup_cleanup', '        return False\n\n    def _sup_cleanup'),
-    ('HSF', 'C3-2b-4c Q1 the natural exit is settled before the cleanup stop', '        if not s.sup_settled:\n            self._settle(s, now)\n        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)\n        self._sup_cleanup(s, now)', '        self._sup_cleanup(s, now)\n        if not s.sup_settled:\n            self._settle(s, now)\n        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)'),
+    # (Retired by PS1: "C3-2b-4c Q1 the natural exit is settled before the cleanup stop". Its call order is now implied
+    # by `_sup_cleanup`'s `sup_settled` guard, row "PS1 third review the Q1 cleanup stop waits for the settlement";
+    # the order is kept as stated defence. DESIGN_NOTES, PS1, "The missed Q1 row".)
     # (C3-2b-4c, Q2) the release off the loop: a worker's half and the receiver's, one job per launch
     ('SLF', 'C3-2b-4c Q2 the worker leaves the proved entry fenced until the receiver lifts it', '        if not groups.prove_gone(launch.token, proof, fence=(launch.key, launch.cwd)):', '        if not groups.release(launch.token, proof, lambda: None, fence=(launch.key, launch.cwd)):'),
     ('NSF', 'C3-2b-4c Q2 each pass applies the completed release jobs', '            applied = host.apply_removed()', '            applied = []'),

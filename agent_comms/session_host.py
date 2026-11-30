@@ -4396,6 +4396,8 @@ class SessionHost:
             self._settle(s, now)
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
+        # (C3-2b-4c, Q1) the cleanup stop after the settlement: kept as stated defence; `_sup_cleanup`'s `sup_settled`
+        # guard (PS1) is what now makes it wait for the settlement, whatever the order
         self._sup_cleanup(s, now)
         return False
 

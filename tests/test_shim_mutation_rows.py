@@ -132,11 +132,14 @@ def test_c3_2b4b2_rows_exist():
 
 def test_c3_2b4c_rows_exist():
     """(C3-2b-4c) The supervisor-only items before the switch: Q1 two rows, Q2 nine; each on a key that runs the
-    supervised facts tests."""
+    supervised facts tests. (PS1) Q1's "the natural exit is settled before the cleanup stop" is retired: its call order
+    is now implied by `_sup_cleanup`'s `sup_settled` guard, which has its own row (DESIGN_NOTES, PS1)."""
     rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4c ")]
     names = [r[1] for r in rows]
     assert len(names) == len(set(names)), names
-    assert len([n for n in names if n.startswith("C3-2b-4c Q1 ")]) == 2, names
+    assert len([n for n in names if n.startswith("C3-2b-4c Q1 ")]) == 1, names
+    assert not any("the natural exit is settled before the cleanup stop" in n for n in names)
+    assert any(r[1] == "PS1 third review the Q1 cleanup stop waits for the settlement" for r in check.ROWS)
     assert len([n for n in names if n.startswith("C3-2b-4c Q2 ")]) == 9, names
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
