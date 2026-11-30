@@ -302,6 +302,7 @@ class Journal:
         self._lock = threading.Lock()                 # the in-memory state: never held across a write or a sync
         self._session_locks: dict[str, list] = {}      # file name -> [its write lock, holders and waiters]
         self._admitting: set[str] = set()               # new sessions whose first write is under way (a slot each)
+        self._tmp_left: set[str] = set()                # failed writes' temporary files not yet removed (a slot each)
         self._sessions: dict[str, _Session] = {}       # by file name (the session id's hash)
         self._damaged: dict[str, str] = {}             # file name -> why its committed state cannot be read
         self._claims: dict[str, int] = {}               # file name -> its claim's token
@@ -420,18 +421,41 @@ class Journal:
             return 0
         data = (_dumps(s.to_json()) + "\n").encode("ascii")
         tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            _write_all(fd, data)
-            _fullsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, data)
+                _fullsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except BaseException:
+            self._drop_tmp(name)
+            raise
+        with self._lock:
+            self._tmp_left.discard(name)
         s.unsynced = True
         _sync_dir(self.directory)
         s.unsynced = False
         return len(data)
+
+    def _drop_tmp(self, name: str) -> bool:
+        """(Under the session's write lock; review round 2, finding 4) A write that failed before its rename leaves
+        no temporary file: it is removed (it is this journal's own, in its private directory; restore removes such
+        files too). If it cannot be, its name is charged against SESSIONS_MAX (`_count`) until `repair` removes it,
+        so failed first writes can never fill the directory past the cap. True: nothing is left."""
+        try:
+            os.unlink(os.path.join(self.directory, f"{name}.json.tmp"))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            with self._lock:
+                self._tmp_left.add(name)
+            return False
+        with self._lock:
+            self._tmp_left.discard(name)
+        return True
 
     @contextlib.contextmanager
     def _session_lock(self, name: str, blocking: bool = True):
@@ -572,7 +596,7 @@ class Journal:
             return out
 
     def _count(self) -> int:
-        return len(self._sessions) + len(self._damaged) + len(self._admitting)
+        return len(self._sessions) + len(self._damaged) + len(self._admitting) + len(self._tmp_left)
 
     def _room(self, name: str) -> None:
         """(Holding `name`'s write lock, not the state lock) Before a NEW session is admitted at SESSIONS_MAX: the
@@ -659,11 +683,18 @@ class Journal:
         the state lock; once it returns, those sessions (the same state objects: a newer write replaces the object
         and pays its own) are durable and offered again. A sync that fails again leaves them owed, unoffered. The
         caller runs this off its send path (Sol's review, finding 5: a stalled repair must never hold a ready
-        sibling's claim). True: nothing is owed now."""
+        sibling's claim). Also removes the temporary files failed writes could not remove (review round 2, finding
+        4), each only while no write of its session is under way. True: nothing is owed or left now."""
+        with self._lock:
+            left = sorted(self._tmp_left)
+        for name in left:
+            with self._session_lock(name, blocking=False) as got:
+                if got:
+                    self._drop_tmp(name)
         with self._lock:
             owed = [s for s in self._sessions.values() if s.unsynced]
-        if not owed:
-            return True
+            if not owed:
+                return not self._tmp_left
         try:
             _sync_dir(self.directory)
         except OSError:
@@ -675,7 +706,7 @@ class Journal:
                     name = _name(s.sid)
                     if self._sessions.get(name) is s:
                         del self._sessions[name]
-            return not any(s.unsynced for s in self._sessions.values())
+            return not any(s.unsynced for s in self._sessions.values()) and not self._tmp_left
 
     def _next_token(self) -> int:
         self._tokens += 1

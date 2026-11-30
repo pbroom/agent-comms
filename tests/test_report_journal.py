@@ -103,8 +103,9 @@ def test_a_commit_returns_only_after_the_file_and_the_directory_are_synced_and_a
 
 def test_a_file_sync_failure_acknowledges_nothing_and_leaves_a_torn_write_that_restore_drops(root, clock, monkeypatch):
     """(J1, J6; Sol's items 1 and 5, the other side) The file's sync fails: `commit` raises, nothing is installed or
-    offered, and a restart finds the uncommitted temporary file (torn), drops it and restores nothing. A retry of
-    the same commit once the disk works stores it once."""
+    offered, and its temporary file is removed (review round 2, finding 4). A process that died in the middle of such
+    a write leaves it: a restart finds the uncommitted temporary file (torn), drops it and restores nothing. A retry
+    of the same commit once the disk works stores it once."""
     j = opened(root, clock)
     j.commit(B, [(1, 1, ev(1))])
     real = rj._fullsync
@@ -116,7 +117,9 @@ def test_a_file_sync_failure_acknowledges_nothing_and_leaves_a_torn_write_that_r
         j.commit(A, [(1, 1, ev(1))])
     assert [r["session_id"] for r in j.view()["sessions"]] == [B]
     assert all(c.session_id != A for c in j.claim(10))
-    assert os.path.exists(file_of(root, A) + ".tmp") and not os.path.exists(file_of(root, A))
+    assert not os.path.exists(file_of(root, A) + ".tmp") and not os.path.exists(file_of(root, A))
+    with open(file_of(root, A) + ".tmp", "w") as f:     # (as a process that died before its rename leaves it)
+        f.write('{"v":1,"sid":"sess-a","ev')
     monkeypatch.setattr(rj, "_fullsync", real)
     j2 = opened(root, clock)
     assert j2.view()["torn_dropped"] == 1 and not os.path.exists(file_of(root, A) + ".tmp")
@@ -820,6 +823,48 @@ def test_concurrent_first_writes_at_the_cap_take_one_slot_and_the_lock_registry_
         with pytest.raises(rj.JournalFull):
             j.commit(f"refused-{n}", [(1, 1, ev(1))])
     assert j._session_locks == {} and j._admitting == set()
+
+
+@pytest.mark.parametrize("unlink", ["works", "fails"])
+def test_repeated_failed_first_writes_never_fill_the_directory_past_the_cap(root, clock, monkeypatch, unlink):
+    """(Review round 2, finding 4) Writes fail in their file sync, before the rename, for one new session after
+    another, more than SESSIONS_MAX of them, in one process. Each failed write's temporary file is removed; where it
+    cannot be, its name holds a slot until `repair` removes it: admission is refused at the cap meanwhile, and the
+    directory never holds more than SESSIONS_MAX session files and temporaries together."""
+    monkeypatch.setattr(rj, "SESSIONS_MAX", 3)
+    j = opened(root, clock)
+    j.commit(B, [(1, 1, ev(1))])
+    real_sync, real_unlink = rj._fullsync, os.unlink
+
+    def failing(fd):
+        raise OSError(5, "I/O error")
+
+    def no_tmp_unlink(path, *a, **kw):
+        if str(path).endswith(".tmp"):
+            raise OSError(1, "not permitted")
+        return real_unlink(path, *a, **kw)
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    if unlink == "fails":
+        monkeypatch.setattr(rj.os, "unlink", no_tmp_unlink)
+    refused = 0
+    for n in range(10):
+        try:
+            j.commit(f"new-{n}", [(1, 1, ev(1))])
+        except rj.JournalFull:
+            refused += 1
+        except OSError:
+            pass
+        assert len([f for f in os.listdir(root) if f != ".DS_Store"]) <= rj.SESSIONS_MAX
+    leftover = [f for f in os.listdir(root) if f.endswith(".tmp")]
+    if unlink == "works":
+        assert leftover == [] and refused == 0
+    else:
+        assert len(leftover) == rj.SESSIONS_MAX - 1 and refused == 10 - len(leftover)
+        monkeypatch.setattr(rj.os, "unlink", real_unlink)
+        monkeypatch.setattr(rj, "_fullsync", real_sync)
+        assert j.repair() is True
+        assert [f for f in os.listdir(root) if f.endswith(".tmp")] == []
+        assert j.commit(C, [(1, 1, ev(1))]) == [True]
 
 
 def test_damage_to_committed_state_blocks_only_that_session_and_a_healthy_sibling_goes_on(root, clock):
