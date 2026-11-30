@@ -160,7 +160,9 @@ Sixteen rows, each re-applied by hand and caught. Three survived first and their
 - The PIPE reads and probes stay under the lock (the orchestrator's ruling; nonblocking, 4 MiB per read).
 - `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
   `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
-- The watchdog pin's timing is real time; it failed once in about twenty runs while an unrelated row was applied, and
-  passed on every run of the real code.
+- The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code: its
+  deadline (2.5 s from the runner's construction) could pass before B's real process had its turn written, and past
+  the self-stop nothing new is written, so B had no turn to stop. B's turn is now in flight before A starts, and the
+  deadline is at 6 s (A's read still given up at 1 s, so only a read under the lock could hold the watchdog then).
 - A host's spawn still stats the stderr log for its offset (`os.path.getsize`) under the lock: that is a start, not a
   final read (outside this PR).
