@@ -64,6 +64,35 @@ def test_a_turn_written_in_pieces_is_not_withdrawn_by_a_cancel_of_a_task_behind_
     assert msg(env, kid, 3)["state"] != "queued"
 
 
+def test_a_turn_being_written_is_never_fenced_even_by_an_end_the_host_published(tmp_path, monkeypatch):
+    """(Blocker 1: the fence holds only the START) Message 2 is half-written when an end the HOST published for the
+    session sits in its outbox, not durable (the disk fails every commit): the rest of message 2 is still written,
+    the process runs on. (Such an end is fenced only at the start of the next turn.)"""
+    from agent_comms import report_journal as rj
+    from agent_comms.session_host import HostEvent
+    env = tree_env(tmp_path, True)
+    sid = root(env)
+    answer(env, sid)
+    grant(env)
+    ident = bound(env, sid)
+    kid = spawn(env, ident)["child"]["id"]
+    tick(env)
+    answer(env, kid)
+    _, kid_proc = proc_of(env, kid)
+    first = len(kid_proc.stdin)
+    kid_proc.accept = 1000
+    send(env, kid, "x" * 5000)
+    tick(env)
+    host = env.node.sessions.host
+    s = host.sessions[kid]
+    assert s.writing is not None
+    monkeypatch.setattr(rj, "_fullsync", lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    host._outbox.append(HostEvent(kid, "turn_ended", "1", ok=True, detail="an end not yet durable"))
+    tick(env, times=8)
+    assert kid_proc.terminated == 0 and s.child is kid_proc, "the process runs on"
+    assert len(kid_proc.stdin) > first + 5000 and s.writing is None, "message 2 written whole"
+
+
 def test_an_end_the_runner_made_never_holds_the_start_of_the_next_turn(tmp_path):
     """Child K is idle after its task. The human sends K message 2 and the parent a task behind it (3), which the
     parent cancels before the node next looks. In one pass message 3's CANCELLED is staged (the runner's own end: 3
