@@ -104,6 +104,14 @@ def main(argv: list[str] | None = None) -> None:
                                                 "or http://127.0.0.1:8787 on the hub itself")
     s.add_argument("--name", required=True, help="this node's identity on the hub (board create-agent <name> "
                                                  "--runtime node there); token from ~/.config/agent-comms/<name>.token")
+    sub.add_parser("node-held", help="the supervised launches this machine's node restored at its start and holds "
+                                     "(their checkouts admit no work), with why; nothing is changed")
+    s = sub.add_parser("node-release", help="release ONE held supervised launch on this machine, once you have checked "
+                                            "that its processes are gone (the running node rechecks the record first)")
+    s.add_argument("launch", help="the launch id, as board node-held lists it")
+    s.add_argument("--checkout", required=True, help="the launch's checkout, as board node-held lists it")
+    s.add_argument("--confirm-gone", action="store_true",
+                   help="you checked that no process of this launch is left (e.g. none runs in its checkout)")
     s = sub.add_parser("mcp", help="run the MCP server on stdio (token from $AGENT_COMMS_TOKEN or --agent)")
     s.add_argument("--agent", help="load ~/.config/agent-comms/<agent>.token when $AGENT_COMMS_TOKEN is unset")
     s.add_argument("--channel", action="store_true",
@@ -474,6 +482,37 @@ def _stdin_session_id() -> str | None:
         return None
 
 
+def _node_held(a, out, data_dir=None) -> None:
+    """(Ownership C3-3, R4) `board node-held` and `board node-release`: node-local, through the files the running node's
+    restore watch writes and reads (node_release.py). Never the hub, never a process."""
+    from . import node_release
+    d = data_dir if data_dir is not None else node_release.log_dir()
+    held = node_release.held(d)
+    if a.cmd == "node-held":
+        if not held:
+            print("no supervised launch is held on this machine")
+            return
+        for h in held:
+            print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
+                  f"{h.get('reason')}" + (f"  (session {h['session']})" if h.get("session") else "")
+                  + (f"  (supervisor pid was {h['shim_pid']}: diagnostic only, it may be reused)"
+                     if h.get("shim_pid") else ""))
+        return
+    if not a.confirm_gone:
+        raise SystemExit("not asked: first check that no process of this launch is left (none runs in its checkout), "
+                         "then run this again with --confirm-gone")
+    checkout = os.path.realpath(a.checkout)
+    if not any(h["launch"] == a.launch and os.path.realpath(h["checkout"]) == checkout for h in held or []):
+        raise SystemExit("not asked: this machine's node holds no such launch for that checkout (board node-held "
+                         "lists what it holds)")
+    try:
+        node_release.ask(d, a.launch, checkout)
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"not asked: {e}")
+    print("asked: the running node rechecks the launch's record and releases it on its next pass; board node-held "
+          "no longer lists it once it is released")
+
+
 def _brief(a, out) -> None:
     key = a.state_key or (_stdin_session_id() if a.session_from_stdin else None)
     if not key and not a.seed and (a.state_key is not None or a.session_from_stdin):
@@ -719,6 +758,8 @@ def _run(a, out) -> None:
     if a.cmd == "node":
         from .node import run as run_node
         return run_node(a.hub, os.environ.get("AGENT_COMMS_TOKEN") or load_agent_token(a.name))
+    if a.cmd in ("node-held", "node-release"):
+        return _node_held(a, out)
     if a.cmd == "mcp":
         from .mcp_server import run_stdio
         if a.agent and not os.environ.get("AGENT_COMMS_TOKEN"):

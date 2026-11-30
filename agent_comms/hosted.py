@@ -255,6 +255,9 @@ def _human_view(board: Board, r: dict) -> dict:
         out["steer_unsettled"] = {"into": steering["into"]}
     if isinstance(r.get("pool"), dict):     # the pool its agent was chosen from, and why (account_pools.py)
         out["pool"] = {"name": r["pool"].get("name"), "why": r["pool"].get("why")}
+    held = nodes.held_for_session(board.conn, r.get("node"), r.get("session_id"))
+    if held is not None:    # (C3-3) its node restored a supervised launch of it and holds it: no process starts there
+        out["held_by_node"] = held      # until it is proved gone or a person releases it (board node-release there)
     from . import hosted_tree
     return out | hosted_tree.view(r)        # parent, access and the rest; nothing for a session from before trees
 

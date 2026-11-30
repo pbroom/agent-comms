@@ -124,6 +124,7 @@ class Node:
         from . import shimrestore
         self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds)
         self._restore_said: set[str] = set()
+        self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
         self.report_usage = False       # the hub's last hello answer asked for usage (account_pools.py)
@@ -270,7 +271,13 @@ class Node:
         usage = self.sessions.usage_report() if self.sessions is not None and self.report_usage else {}
         if usage:       # only for a hub whose last answer asked (`report_usage`: it has account pools)
             body["usage"] = usage
-        optional = [k for k in ("usage", "homes") if k in body]     # newest first: what an older hub refuses
+        # (Ownership C3-3) the supervised launches restored at the start and still held, with why: only while there
+        # are any (a node with an empty journal sends exactly what it sent before), for the human's view on the hub
+        held = self.restored.held() if self.restored is not None and not self._held_refused else []
+        if held:
+            body["held_launches"] = [{k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
+                                     for h in held]
+        optional = [k for k in ("held_launches", "usage", "homes") if k in body]    # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -284,7 +291,13 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "usage":
+            if field == "held_launches":
+                # A hub from before C3-3: the held launches stay held here, said in this node's log and by
+                # `board node-held`; only the hub's view lacks them, and they are not sent to this process's hub again
+                log.warning("the hub refused this node's held supervised launches: it runs an older version of "
+                            "agent-comms. They stay held here (board node-held lists them)")
+                self._held_refused = True
+            elif field == "usage":
                 # A hub that asked for usage and refuses it now was rolled back: the hello goes again without it, and
                 # none is sent until a hub asks again. Usage only orders a pool's members there.
                 log.info("the hub refused this node's usage report: it no longer takes one; not sending it")

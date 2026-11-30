@@ -1,0 +1,147 @@
+"""Ownership C3-3: what a person sees of, and does about, a supervised launch the node restored and holds (R4, R7).
+DESIGN_NOTES "Ownership C3-3: restore after restart (test-driven only)".
+
+The real `Node`, its restore watch, the hub and `board node-held` / `board node-release` (cli `_node_held`, over the
+node-local files of node_release.py), with the hosted-session tests' fake processes: no process is started. A record
+with no restart evidence (a version-1-like record: no verifiers) is handed to a person at once, which is the case a
+person's release is for; tests/test_shim_restart.py has the real supervisors."""
+from __future__ import annotations
+
+import json
+import os
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from agent_comms import cli, node_release, nodes, shimlaunch, shimrestore
+
+from test_groupshim import wait_for
+from test_hosted_sessions import make_node, msg, session_env, show, start, tick
+from test_shim_restore import journal_of, record_for
+
+
+def step(env, node, cond, timeout=10.0) -> bool:
+    """The node's loop stepping its restore watch (the fake clock moved past each poll) until `cond`."""
+    def once():
+        env.clock.advance(shimrestore.POLL_SECONDS)
+        node._restore_step()
+        return cond()
+    return wait_for(once, timeout, 0.02)
+
+
+def held_node(tmp_path, with_session=True):
+    """A hub, a session queued for the node's checkout, and the node RESTARTED over a journal holding a launch of that
+    session in that checkout with no restart evidence."""
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]     # (the first node never took a pass: no process for it)
+    log_dir = env.tmp / "laptop-logs"
+    r = record_for(env.work, session=sid if with_session else None)
+    journal_of(log_dir).commit(r)
+    env.node = node = make_node(env, log_dir=log_dir)
+    assert step(env, node, lambda: node.restored.held() and node.restored.held()[0]["final"])
+    return env, node, sid, r, log_dir
+
+
+def cmd(log_dir, name, **kw):
+    return cli._node_held(SimpleNamespace(cmd=name, **kw), None, data_dir=log_dir)
+
+
+def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_release_starts_a_process(
+        tmp_path, capsys):
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    node.hello()
+    assert show(env, sid)["held_by_node"] == {"checkout": str(env.work), "reason": shimlaunch.RESTART_LEGACY,
+                                              "final": True}, "the hub shows the session held, and why"
+    tick(env, times=3)
+    assert node.session_spawner.calls == [] and msg(env, sid, 1)["delivered_at"] is None, "the message waits"
+    assert step(env, node, lambda: node_release.held(log_dir))
+    cmd(log_dir, "node-held")
+    out = capsys.readouterr().out
+    assert r.launch_id in out and str(env.work) in out and shimlaunch.RESTART_LEGACY in out and "for a person" in out
+    with pytest.raises(SystemExit, match="--confirm-gone"):
+        cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=False)
+    with pytest.raises(SystemExit, match="holds no such launch"):
+        cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(tmp_path), confirm_gone=True)
+    with pytest.raises(SystemExit, match="holds no such launch"):
+        cmd(log_dir, "node-release", launch="e" * 32, checkout=str(env.work), confirm_gone=True)
+    assert not (log_dir / node_release.REQUESTS).exists() or os.listdir(log_dir / node_release.REQUESTS) == [], \
+        "nothing asked"
+    for _ in range(3):
+        env.clock.advance(shimrestore.POLL_SECONDS)
+        node._restore_step()
+    tick(env, times=2)
+    assert node.session_spawner.calls == [] and node.groups.blocked(str(env.work)), "no timeout releases it"
+    cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+    assert step(env, node, lambda: r.launch_id in node.restored.released)
+    assert journal_of(log_dir).load() == [] and not node.groups.blocked(str(env.work))
+    node.hello()
+    assert "held_by_node" not in show(env, sid)
+    tick(env, times=2)
+    assert len(node.session_spawner.calls) == 1, "a new process only after the release"
+    assert step(env, node, lambda: node_release.held(log_dir) == [])
+    cmd(log_dir, "node-held")
+    assert "no supervised launch is held" in capsys.readouterr().out
+
+
+def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_nothing(tmp_path):
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    node_release.ask(log_dir, "e" * 32, str(env.work))      # (another launch: one this node does not hold)
+    bad = log_dir / node_release.REQUESTS / f"{r.launch_id}.json"
+    bad.write_text(json.dumps({"v": 1, "launch": r.launch_id, "checkout": str(env.work)}) + "\n")   # (no confirmation)
+    assert step(env, node, lambda: os.listdir(log_dir / node_release.REQUESTS) == [])
+    for _ in range(3):
+        env.clock.advance(shimrestore.POLL_SECONDS)
+        node._restore_step()
+    assert node.restored.ignored == ["e" * 32] and node.restored.released == []
+    assert [x.launch_id for x in journal_of(log_dir).load()] == [r.launch_id] and node.groups.blocked(str(env.work))
+    node_release.ask(log_dir, r.launch_id, str(tmp_path))     # (its id, another checkout)
+    assert step(env, node, lambda: "another checkout" in node.restored.held()[0]["reason"])
+    assert node.restored.released == [] and node.groups.blocked(str(env.work)), "the record's identity rechecked"
+
+
+def test_a_node_with_an_empty_journal_sends_the_hello_it_sent_before(tmp_path):
+    env = session_env(tmp_path)
+    bodies, real = [], env.node.client.request
+
+    def request(method, path, **kw):
+        if path == "/api/nodes/hello":
+            bodies.append(dict(kw.get("json") or {}))
+        return real(method, path, **kw)
+    env.node.client = SimpleNamespace(request=request)
+    assert env.node.restored is None
+    env.node.hello()
+    assert bodies and "held_launches" not in bodies[-1]
+    assert "held_launches" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")
+
+
+def test_the_hub_keeps_only_well_formed_held_launches_and_never_refuses_the_hello_for_them(tmp_path):
+    env = session_env(tmp_path)
+    good = {"launch": "a" * 32, "checkout": "/work/x", "session": None, "reason": "why", "final": True}
+    body = {"projects": ["/work/second"], "runners": ["claude-code"],
+            "held_launches": [good, good | {"launch": "A" * 32}, good | {"checkout": "rel"},
+                              good | {"reason": "a\nb"}, good | {"extra": 1}, "nope"]}
+    r = env.laptop.post("/api/nodes/hello", json=body)
+    assert r.status_code == 200, r.text
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["held_launches"] == [good]
+    r = env.laptop.post("/api/nodes/hello", json=body | {"held_launches": "nope"})
+    assert r.status_code == 200 and "held_launches" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")
+
+
+def test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_and_not_again(tmp_path, caplog):
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    real, bodies = node.client.request, []
+
+    def request(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == "/api/nodes/hello":
+            bodies.append("held_launches" in body)
+            if "held_launches" in body:
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    node.client = SimpleNamespace(request=request)
+    assert node.hello()["node"] == "laptop"
+    node.hello()
+    assert bodies == [True, False, False]
+    assert "refused this node's held supervised launches" in caplog.text
+    assert node.groups.blocked(str(env.work)), "still held here"
