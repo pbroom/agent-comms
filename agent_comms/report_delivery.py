@@ -73,6 +73,7 @@ class Delivery:
         self.workers: list[threading.Thread] = []
         self.status_of: dict[str, tuple] = {}   # report id -> (the status it carries, its seq): for `reported`
         self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
+        self.waiting: dict[str, int] = {}       # session -> the generation a newer listing must pass (finding 5)
         self._said: set = set()                 # (session, what) said once: a failure, a quarantine, an expiry
         # (Review, finding 4) one stamp at a time across the workers (the runner's `seq` and its file, written through
         # one fixed temporary path), and one status-file write at a time; never a lock the watchdog takes
@@ -297,10 +298,18 @@ class Delivery:
                     log.warning("a report send failed (%s)", type(e).__name__)
                     n = 0
                 if not n:
-                    due = self.journal.next_due(self._status_due(), takes_ids=self._takes_ids())
+                    due = self.journal.next_due(self._status_due(), takes_ids=self._takes_ids(),
+                                                skip=self._held_back())
                     wait = IDLE_WAIT if due is None else max(0.0, min(IDLE_WAIT, due - self.wall()))
                     self.wake.wait(wait)
                     self.wake.clear()
+
+    def _held_back(self) -> list[str]:
+        """(Finding 5) Sessions whose report waits for a listing newer than the one its 422 came under."""
+        gen = self.r.features_gen
+        for sid in [s for s, g in list(self.waiting.items()) if gen > g]:
+            self.waiting.pop(sid, None)
+        return list(self.waiting)
 
     def _takes_ids(self) -> bool:
         return self.r.features_known and "report_id" in self.r.hub_features
@@ -315,7 +324,8 @@ class Delivery:
         r = self.r
         if not r.features_known or (r.stopping.is_set() and not final):
             return 0
-        claims = self.journal.claim(limit, status_due=self._status_due(), takes_ids=self._takes_ids())
+        claims = self.journal.claim(limit, status_due=self._status_due(), takes_ids=self._takes_ids(),
+                                    skip=self._held_back())
         for c in claims:
             self._send(c, final)
         self._write_status()
@@ -405,6 +415,10 @@ class Delivery:
                 self.asked.setdefault(attempt.report_id, gen)
                 r.last_sync = float("-inf")
                 rolled_back = True
+                # (Review, finding 5) and the session is held back until a NEWER listing is applied: without that,
+                # the paused report (no try spent, due at once) would be sent again and again while the listing
+                # stalls; its siblings are not held
+                self.waiting[sid] = r.features_gen
             elif status_code in (400, 422):
                 rungs = r._rungs({k: v for k, v in json.loads(attempt.data).items() if k != "report_id"})
                 fallback = rungs[1] if len(rungs) > 1 else None

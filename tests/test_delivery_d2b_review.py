@@ -61,6 +61,31 @@ def tick_only(env):
     tick(env)
 
 
+# ------------------------------------------------------------ finding 5: a 422 waits for a newer listing
+
+
+def test_a_report_refused_422_waits_for_a_newer_listing_while_its_siblings_go_on(jenv):
+    """(Finding 5) A's keyed report is refused 422 and the listing stalls (no pass runs). However often the workers
+    look, A's report is not sent again (no try is spent, so it is due at once: it is held back until a NEWER listing
+    is applied); B's report goes. Once a newer listing is applied, A's report goes once more."""
+    from test_delivery_d2b import two_sessions
+    from test_hosted_sessions import init, result
+    a, b, by = two_sessions(jenv)
+    w = wire(jenv, lambda m, path, body: 422 if path.endswith(a) and body and "report_id" in body else None)
+    by[a].emit(init(a), result(a, text="for a"))
+    by[b].emit(init(b), result(b, text="for b"))
+    tick_only(jenv)                         # (one listing applied, the ends committed; then the listing stalls)
+    for _ in range(5):
+        later(jenv.node, 70)
+        sends(jenv)
+    posts_a = [1 for path, _, _ in w.posts if path.endswith(a)]
+    assert len(posts_a) == 1, "sent once, then held back while no newer listing came"
+    assert msg(jenv, b, 1)["state"] == "done", "B was not held back"
+    tick_only(jenv)                         # (a newer listing: A may go once more)
+    sends(jenv)
+    assert len([1 for path, _, _ in w.posts if path.endswith(a)]) == 2
+
+
 # ------------------------------------------------------------ finding 4: stamps and the status file, one at a time
 
 

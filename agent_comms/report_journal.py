@@ -671,17 +671,20 @@ class Journal:
 
     # -------------------------------------------------------- the sender's turns (J4)
 
-    def claim(self, limit: int, status_due: Iterable[str] = (), takes_ids: bool = True) -> list[Claim]:
+    def claim(self, limit: int, status_due: Iterable[str] = (), takes_ids: bool = True,
+              skip: Iterable[str] = ()) -> list[Claim]:
         """Up to `limit` ready sessions, one claim each, taking turns: the sessions after the one served last come
         first (round robin by file name). Ready: not claimed, not blocked, not quarantined, its file synced, and
         either its outstanding report is due (`next_at` reached) or it has events and no report out (or no events but
         is named in `status_due`, for a status-only report). `takes_ids` False (the hub's listing no longer names
         report ids: it was rolled back): nothing is claimed; every keyed report waits, never resent without its id.
         No I/O at all (Sol's review, finding 5): a session whose directory sync is owed is not offered until
-        `repair`, a later write of it, or its source's repeated commit has paid it."""
+        `repair`, a later write of it, or its source's repeated commit has paid it. `skip`: sessions the caller holds
+        back for now (D2b review, finding 5: a report that waits for a newer listing), its siblings unaffected."""
         if not takes_ids or limit <= 0:
             return []
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
+        held = {_name(s) for s in skip if type(s) is str and s}
         out: list[Claim] = []
         now = self.clock()
         with self._lock:
@@ -691,7 +694,7 @@ class Journal:
                 if len(out) >= limit:
                     break
                 s = self._sessions.get(name)
-                at = self._due_at(name, s, now, status_due)
+                at = None if name in held else self._due_at(name, s, now, status_due)
                 if at is None or at > now:
                     continue
                 token = self._next_token()
@@ -1106,17 +1109,19 @@ class Journal:
         new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
         return QUARANTINED, Decision(QUARANTINED, reason=reason), new
 
-    def next_due(self, status_due: Iterable[str] = (), takes_ids: bool = True) -> float | None:
+    def next_due(self, status_due: Iterable[str] = (), takes_ids: bool = True,
+                 skip: Iterable[str] = ()) -> float | None:
         """When `claim` would next offer something (now, if something is ready), or None: nothing waits. A claimed
         session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`), and the same
-        `takes_ids` (D2b, Part 0, F5): False, nothing is due, since `claim` would refuse everything."""
+        `takes_ids` (D2b, Part 0, F5): False, nothing is due, since `claim` would refuse everything; and its `skip`."""
         if not takes_ids:
             return None
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
+        held = {_name(s) for s in skip if type(s) is str and s}
         now = self.clock()
         with self._lock:
             best = None
-            for name in set(self._sessions) | set(status_due):
+            for name in (set(self._sessions) | set(status_due)) - held:
                 t = self._due_at(name, self._sessions.get(name), now, status_due)
                 if t is not None:
                     t = max(now, t)
