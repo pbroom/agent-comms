@@ -29,6 +29,9 @@ bounds nothing. So any read below that stalls delays every session's self-stop a
    the watchdog wait with it; nothing bounds it.
 2. **PROVIDER_FILE**, `_record_fresh_start` -> `_provider_ids` (:2453 -> :1363 -> :1335): read, then rewritten
    (`_write_provider_ids`, :1369). Only for a Codex fresh start found by (1). Same callers, same consumers.
+   (Missed by this list until Sol's review of f04c435, finding 1) the same file is also read under the runner lock by
+   `_record_provider_id` from an ended session's cleanup (`_after_tick` -> `forget`) and from a Codex session's first
+   turn (`_write`), by every listing's `keep_provider_ids`, and by `open`. All are now made from the copy (below).
 
 ### B. Pipe reads (nonblocking: dispatch.PipedChild sets O_NONBLOCK on stdout, :1631; each `read_lines` takes at
 most READ_BUDGET, 4 MiB, :1623 and :1642; the supervised view the same, shimchild.py:109)
@@ -105,10 +108,16 @@ pipe capture off the lock.
   a read, no file, or content that is not a record (main's `{}` for those two, lasting states). A read that FAILS
   (any other OSError: EACCES, EIO, EMFILE) says nothing of the content and leaves the copy as it was, so a correction
   made once the file is readable again keeps its siblings' records, as main's reread at the correction keeps them.
-  With no good copy at all (every read so far failed), the fresh start is not written (a content-free line: its
-  siblings' records are unknown, and writing `{id: null}` alone would erase them); the session's `resume` is still
-  corrected in memory, so this run starts the next process fresh; only a restart before the next successful record
-  loses the mark. The pass's look reads the file again, off the lock, while there is no copy.
+  (Sol's review of f04c435, findings 1 and 2) On a node the file is NEVER read under the runner lock: every record
+  (`_record_provider_id`: an ended session's cleanup, a first turn; `keep_provider_ids`; `open`) is made from the
+  copy, which is main's outcome since this host is the file's one writer. It is read at the runner's start and by
+  the pass's look (no lock) while there is no copy. With no copy at all (every read so far failed), a start-mode
+  correction reads the whole file on a worker within the pass's 0.25 s budget: readable, the fresh-start mark is
+  written beside its siblings' records BEFORE the failure is published, as main. Still unknown (unreadable, or past
+  the budget): the mark, like any record made meanwhile, waits (`_ids_pending`, a content-free line) and is never
+  written over records it does not know; the pass's look writes it once it can read the file. In that case alone the
+  mark is on record after the failure was published (main would have written `{id: null}` alone, erasing the
+  siblings' records); a restart in between would resume the refused session once.
 - **A process that ended after the list was taken (a race; the orchestrator's option 1).** No result yet: the read is
   submitted, and the reap waits for the WORKER's result under the runner lock, out of ONE budget for the whole pass
   (FINAL_READ_LOCKED_BUDGET, 0.25 s, granted by the pass's look and shared by every reap of the pass that needs it;
@@ -197,6 +206,12 @@ saved state, the provider ids' file and each process's start mode.
   cost the budget together (the measured wait asserted between 0.23 s and 0.40 s: not 0.5 s); `enforce_deadlines`, called again and again on
   another thread meanwhile, waits at most the budget plus 0.15 s; both settle once their reads complete.
 - tests/test_structured_results.py's three goldens against schema_free_main.json, untouched, pass.
+- `test_an_ended_session_s_cleanup_never_reads_the_provider_ids_file_under_the_lock` (Sol's review of f04c435,
+  finding 1): a Codex session closed, reaped and forgotten, another opened, every read of the file stalled: no pass
+  waits; the record is dropped as main drops it.
+- `test_a_failed_provider_ids_read_never_costs_a_siblings_record[...|no copy, readable at the correction|no copy,
+  unreadable through it]` (finding 2): the worker read within the budget, the write before the failure's
+  publication; unreadable, the mark waits and the look writes it.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
 - `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
 - `test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node` (unchanged by this PR).
@@ -215,7 +230,10 @@ bound's row is caught as a hang (the never-completing read is never given up), s
 Option 1 added six rows (thirty-four in all): the budget's size (0.25 s, asserted as a number: the pins read the
 constant), its grant by each pass's look, its sharing across the pass, the defer once it is spent, and each reap
 branch's wait (group gone; members left); "the look starts the readers" was retargeted again. Each re-applied by hand
-and caught. Five existing rows of scripts/steering-mutation-check.py whose anchors this PR's lines had moved (A3, C1,
+and caught. Sol's review of f04c435 added six (forty in all): a record, the listing's drop and an open made from the
+copy; the correction's worker read with no copy; a mark that waits; the look writing what waited. Four were
+retargeted (the fresh start's record, a failed read keeping the copy, "not written" now meaning written from `{}`, a
+submission starting a reader). Each re-applied by hand and caught. Five existing rows of scripts/steering-mutation-check.py whose anchors this PR's lines had moved (A3, C1,
 C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each re-applied and caught.
 
 ## Not proven, or done differently
@@ -229,8 +247,10 @@ C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each r
   so a sibling's delivery came a tick late), at 692331a already; they had not been run. The budget above (option 1)
   removes it for a prompt read: the goldens pass, untouched. What remains: a STALLED read in that case (past the pass's
   0.25 s) still defers its reap to a later pass; that is a stall main would have waited out under the lock.
-- `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
-  `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
+- `_on_event` (the live `start_failed`) is untouched (the orchestrator's ruling): Codex reads no stderr. A future
+  provider that emits `start_failed` AND decides from stderr would wait for its text within the pass's budget, then,
+  past it, go on without the correction on that path (no such provider). Sol's review of f04c435, finding 3, asks for
+  that path's deferral; it is open for the orchestrator's decision (it needs `_on_event` changed).
 - The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code (a deadline
   that could pass before B's turn was written); its second form could miss the stop (it watched `stopping_since`,
   which B's prompt reap clears) and put the deadline after the wait. Now B's turn is in flight before A starts, B's
