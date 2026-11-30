@@ -164,6 +164,11 @@ STEER_S_CUT = "its own turn was cut: {why}"     # S's result when its proved own
 # save) per process incarnation; the next one is TERMINAL (main's host error). DESIGN_NOTES "The shared read path keeps
 # a batch's unprocessed frames (all sessions)".
 FRAME_FAULTS_MAX = 3
+# (PS1b, A1) A state save that failed after a frame's commit point is OWED: retried by `tick`'s guarded step, first
+# after SAVE_RETRY_FIRST seconds on the host's clock, the wait doubling up to SAVE_RETRY_MAX (one cheap attempt a
+# minute while a disk stays full). Any successful state-file replacement pays it.
+SAVE_RETRY_FIRST = 1.0
+SAVE_RETRY_MAX = 60.0
 
 
 class _AfterCommit(Exception):
@@ -1308,6 +1313,11 @@ class SessionHost:
         self._gens = itertools.count(1)     # (ruling M) each opened session's incarnation, for the outbox's entries
         self._defer_save = False    # (ruling H) a stop of every turn: held publications persist after every SIGTERM
         self._save_due = False      # (round 4, ruling T) a save the watchdog's path left to the loop's next tick
+        # (PS1b, A1) a save owed after a recoverable fault (never `_save_due`: its unguarded save in `tick` would raise
+        # on every pass while a disk stays full): when the guarded retry may next try, and its current wait
+        self._save_owed = False
+        self._save_retry_at = 0.0
+        self._save_wait = SAVE_RETRY_FIRST
 
     # ------------------------------------------------------------ local state (survives a host restart)
 
@@ -1355,6 +1365,30 @@ class SessionHost:
         finally:
             os.close(fd)
         os.replace(tmp, self._state_path())
+        if self._save_owed:
+            # (PS1b, A1) the state file was replaced: an owed save is paid, whoever made this save
+            self._save_owed, self._save_wait = False, SAVE_RETRY_FIRST
+            log.info("the sessions' state is saved again")
+
+    def _owe_save(self, e: BaseException) -> None:
+        """(PS1b, A1) A state save after a frame's commit point failed: a save is owed. The first failure is said once
+        (the exception's TYPE only); the guarded retry (`_retry_owed_save`) writes the CURRENT state later."""
+        if not self._save_owed:
+            self._save_owed, self._save_wait = True, SAVE_RETRY_FIRST
+            self._save_retry_at = self.clock() + SAVE_RETRY_FIRST
+            log.warning("the sessions' state could not be saved (%s); it is retried", type(e).__name__)
+
+    def _retry_owed_save(self) -> None:
+        """(PS1b, A1; on the loop, in `tick`, before the pass) The owed save, when its wait is over: the current state
+        written (`_save_state`); a failure is never raised out of the pass, it doubles the wait (up to SAVE_RETRY_MAX)
+        and says nothing more. Nothing when nothing is owed."""
+        if not self._save_owed or self.clock() < self._save_retry_at:
+            return
+        try:
+            self._save_state()
+        except Exception:
+            self._save_wait = min(self._save_wait * 2, SAVE_RETRY_MAX)
+            self._save_retry_at = self.clock() + self._save_wait
 
     def _provider_ids(self) -> dict[str, str]:
         """session id -> the provider's own id, as recorded when a process confirmed the session."""
@@ -1958,6 +1992,7 @@ class SessionHost:
             if self._save_due:      # (ruling T) what the watchdog's path published is persisted here, by the loop
                 self._save_due = False
                 self._save_state()
+            self._retry_owed_save()     # (PS1b, A1: guarded; nothing when no save is owed)
             self._tick(self.clock(), self._outbox)
         finally:
             self._in_tick = False
@@ -2269,6 +2304,7 @@ class SessionHost:
         (its idempotent steps redone; its save left to the next save); its later events and the read's later lines are
         RETAINED with this child and handled next, before any newer read. Past FRAME_FAULTS_MAX in this incarnation, or
         a redo that raises: TERMINAL (the cause on to main's boundary, the tail accounted)."""
+        self._owe_save(e.cause)     # (PS1b, A1: the state save did not complete; it is retried)
         if s.frame_faults_of is not s.child:
             s.frame_faults_of, s.frame_faults = s.child, 0
         s.frame_faults += 1

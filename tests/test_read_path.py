@@ -24,7 +24,7 @@ import test_providers_codex as cx
 from conftest import PROJECT
 from test_claude_transcripts import tool_use
 from test_session_host import (ROOT, SID, FakeSessionChild, codex_host, codex_ready, henv, init, kinds,  # noqa: F401
-                               open_session, real_codex_host, real_host, result, turn_end, written)
+                               make_host, open_session, real_codex_host, real_host, result, turn_end, written)
 
 GOLDEN = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
 INJECTED = "injected: no space left on the device"
@@ -592,6 +592,93 @@ def test_the_drain_handles_a_retained_tail_first_without_a_read_and_keeps_its_sh
         assert host._drain_deadline_now() == shared, "the sibling's deadline is the same, not moved"
     assert s.unread is None and [e.kind for e in out] == ["turn_started"]
     assert reads, "after the tail, the drain read on"
+
+
+# ------------------------------------------------------------ PS1b, A1: an owed save is retried
+
+
+def _state(henv):
+    return json.loads((henv.log_dir / STATE_FILE).read_text())[SID]
+
+
+def test_an_owed_save_is_retried_while_idle_and_a_restart_then_resumes_and_loses_nothing(henv, caplog):
+    """(PS1b, A1) `ready`'s save and the turn end's save both fail (recoverable): the file still says what it held at
+    the delivery (not resumable, the turn in flight). The session goes idle: nothing else would save. The guarded
+    retry writes the CURRENT state on a later pass (resumable, no turn), and says so once; a node restart then
+    recovers a resumable session with nothing lost. Each line logged carries the exception type only."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    fault = failing_saves(henv.host, 2)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert fault["failed"] == 2 and s.state == "idle" and henv.host._save_owed
+    assert _state(henv) == {**_state(henv), "resume": False, "turn": mid}, "stale: what it held at the delivery"
+    henv.host.tick()
+    assert _state(henv)["turn"] == mid, "not before its wait is over"
+    henv.clock.advance(session_host.SAVE_RETRY_FIRST)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["resume"] is True and _state(henv)["turn"] is None
+    left = make_host(henv).recover()
+    assert left[SID]["resume"] is True and left[SID]["turn"] is None, left
+    said = [r.getMessage() for r in caplog.records if "state" in r.getMessage() and "sessions'" in r.getMessage()]
+    assert said == ["the sessions' state could not be saved (OSError); it is retried",
+                    "the sessions' state is saved again"], said
+    no_content_logged(caplog)
+
+
+def test_an_ordinary_save_pays_an_owed_save(henv):
+    """(PS1b, A1) A save is owed after the turn end's failed save; the next message's delivery makes its own
+    (mandatory) save, which replaces the file with the current state: the debt is paid there and the guarded retry
+    makes no attempt of its own."""
+    s, child, [first, second] = started(henv, "first", "second")
+    fault = failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    retries, real_retry = [], henv.host._retry_owed_save
+    henv.host._retry_owed_save = lambda: (retries.append(henv.host._save_owed), real_retry())[1]
+    child.emit(init(), result())
+    events = henv.host.tick()
+    assert fault["failed"] == 1 and ("delivered", second) in kinds(events)
+    assert not henv.host._save_owed and _state(henv)["turn"] == second, "paid by the delivery's own save"
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert True not in retries[1:], "nothing owed: no retry attempt"
+
+
+def test_a_disk_that_stays_full_costs_a_bounded_number_of_attempts_and_never_breaks_the_pass(henv, caplog):
+    """(PS1b, A1) After the owed save, every save fails for ten minutes (a disk that stays full). The retry backs off
+    to SAVE_RETRY_MAX: at most a few attempts a minute; no pass raises; the session goes on handling its frames; the
+    failure is said once. When the disk recovers, one attempt writes the current state and that is said once."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert henv.host._save_owed
+    attempts, real_save = [], henv.host._save_state
+    full = {"on": True}
+
+    def save():
+        attempts.append(henv.clock())
+        if full["on"]:
+            raise OSError(errno.ENOSPC, INJECTED)
+        return real_save()
+    henv.host._save_state = save
+    start = henv.clock()
+    for second in range(600):
+        henv.clock.advance(1)
+        if second == 300:
+            child.emit(tool_use("toolu_05", name="Read"))       # (its frames are still handled)
+        henv.host.tick()                                        # (never raises)
+    assert not s.ended and henv.host._save_owed
+    last_minutes = [t for t in attempts if t - start > 300]
+    assert len(attempts) <= 16 and len(last_minutes) <= 6, (len(attempts), len(last_minutes))
+    full["on"] = False
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["turn"] is None
+    said = [r.getMessage() for r in caplog.records if "sessions' state" in r.getMessage()]
+    assert said == ["the sessions' state could not be saved (OSError); it is retried",
+                    "the sessions' state is saved again"], said
+    no_content_logged(caplog)
 
 
 # ------------------------------------------------------------ recoverable: Codex
