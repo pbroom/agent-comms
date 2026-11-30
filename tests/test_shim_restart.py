@@ -180,6 +180,83 @@ def test_a_stalled_removal_never_holds_the_loop_nor_the_other_launches(env, tmp_
     assert time.monotonic() - t0 < WAIT * 2
 
 
+def test_a_stalled_proof_read_never_holds_the_loop_nor_the_other_launches(env, tmp_path, monkeypatch):
+    """The first launch's proof read HANGS on its worker (a marker on a stalled disk). The loop's steps return at once,
+    the other launch is released, and the stalled one stays held (WAITING, its fence kept) until its read returns."""
+    other = tmp_path / "other"
+    other.mkdir()
+    a = env.launch(["/bin/sh", "-c", "exit 0"])
+    b = env.launch(["/bin/sh", "-c", "exit 0"], cwd=str(other))
+    assert shim_exit(a.handle) == groupshim.EXIT_EMPTY and shim_exit(b.handle) == groupshim.EXIT_EMPTY
+    groups, watch = restart(env)
+    gate, real = threading.Event(), shimlaunch.restart_proof
+
+    def proof(record):
+        if record.launch_id == a.launch_id:
+            assert gate.wait(WAIT * 2)
+        return real(record)
+    monkeypatch.setattr(shimlaunch, "restart_proof", proof)
+    try:
+        assert step_until(watch, lambda: b.launch_id in watch.released)
+        took = []
+        for _ in range(10):
+            s = time.monotonic()
+            watch.step()
+            took.append(time.monotonic() - s)
+        assert max(took) < 0.1, ("a step never waits", took)
+        assert [h["reason"] for h in watch.held()] == [shimrestore.WAITING] and fenced(groups, env.cwd)
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: a.launch_id in watch.released) and not fenced(groups, env.cwd)
+
+
+OLD_NODE = """
+import json, sys, time
+sys.path.insert(0, {root!r})
+from agent_comms import node_groups, shimchild, shimjournal, shimlaunch
+spec = json.loads(sys.argv[1])
+launch = shimlaunch.launch(groups=node_groups.Groups(), journal=shimjournal.Journal(spec["journal"]),
+                           owners=shimlaunch.Owners(), marker_dir=shimchild.make_marker_dir(spec["markers"]),
+                           cwd=spec["cwd"], argv=spec["argv"], env=spec["env"], kill_grace=spec["grace"],
+                           log=spec["log"], stderr_log=spec["stderr"], session=spec["session"])
+print(json.dumps({{"outcome": launch.outcome, "launch": launch.launch_id}}), flush=True)
+time.sleep(600)
+"""
+
+
+@pytest.mark.parametrize("argv,grace", [(["/bin/sh", "-c", "sleep 60"], 0.5),
+                                        (["/bin/sh", "-c", "trap '' TERM; sleep 60"], 2.0)],
+                         ids=["finished-after-the-node-died", "still-in-its-grace-at-the-start"])
+def test_a_real_node_process_killed_mid_launch_and_a_new_one_over_the_same_directories(env, argv, grace):
+    """A REAL node restart: a node process (this test's child) launches a supervised CLI and is SIGKILLed (through its
+    own handle) while the CLI runs. Its supervisor sees its command pipe end, stops the group and leaves its proof
+    (the CLI that ignores TERM is KILLed a grace later). A new node (this process) over the same directories restores
+    the launch HELD before anything else and releases it on that proof alone."""
+    import json
+    import select
+    import subprocess
+    script = env.kit.tmp / "old_node.py"
+    script.write_text(OLD_NODE.format(root=str(Path(__file__).resolve().parents[1])))
+    spec = {"journal": str(env.journal.directory), "markers": str(env.kit.tmp / "old-markers"), "cwd": env.cwd,
+            "argv": argv, "env": {"PATH": "/usr/bin:/bin"}, "grace": grace, "log": str(env.kit.tmp / "old.log"),
+            "stderr": str(env.kit.tmp / "old-stderr.log"), "session": SESSION}
+    old = subprocess.Popen([sys.executable, str(script), json.dumps(spec)], stdout=subprocess.PIPE,
+                           cwd=str(env.kit.tmp))
+    env.kit.procs.append(old)
+    ready, _, _ = select.select([old.stdout], [], [], WAIT)
+    assert ready, "the old node launched"
+    said = json.loads(old.stdout.readline())
+    assert said["outcome"] == shimlaunch.STARTED and env.ids() == [said["launch"]]
+    old.kill()                                  # (the node process dies; its own child, through its handle)
+    old.wait(timeout=WAIT)
+    groups, watch = restart(env)
+    assert fenced(groups, env.cwd), "restored HELD before any admission"
+    watch.step()
+    assert [h["session"] for h in watch.held()] == [SESSION] or said["launch"] in watch.released
+    assert step_until(watch, lambda: said["launch"] in watch.released, WAIT * 2), watch.held()
+    assert not fenced(groups, env.cwd) and env.ids() == []
+
+
 def test_a_stale_completion_acts_on_nothing_and_two_restarts_in_a_row_hold_what_they_must(env, tmp_path):
     """A completion for a launch not pending here (already released, or another node's) lifts nothing. A crash between
     the record's durable removal and its fence's lift: the next start finds no record and fences nothing (the removal
