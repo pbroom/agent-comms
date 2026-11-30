@@ -952,6 +952,9 @@ class Session:
     # (final reads off the lock) its process ended and its stderr text is not in memory yet: its reap waits for the
     # next pass, and it takes no other step in this one (set by `_reap` only, cleared by its next call)
     final_read_wait: bool = False
+    # (final reads off the lock) a supervised settlement whose final pipe reads were made (once) and whose start-mode
+    # correction waits for its stderr text: the key of the process it is for (`_stderr_key`; another key is stale)
+    start_mode_due: tuple | None = None
     # Access (session_access): `asked`, the word it was opened with (None: a session of its own, which runs its
     # runner as configured); `access`, what it HAS, computed from its command line when it was opened and never
     # changed by anything its process says afterwards (that can only end it).
@@ -1974,31 +1977,34 @@ class SessionHost:
         self.final_reads = FinalReads()
         self._provider_ids()
 
-    def prefetch_final_reads(self, lock: Any) -> None:
-        """(The loop's thread, before its pass's locked section) Under `lock` (the runner's) only to look: each process
-        that has ended (an ordinary one's `poll()`; a supervised one's exit or loss applied, its final reads not made)
-        and whose stderr text its start-mode correction would read has that read submitted; results for processes no
-        session has any more go. Then, with the lock LET GO, the outstanding reads are waited for, each up to its
-        deadline: the pass's reaps then find the text in memory. The watchdog takes the lock meanwhile."""
+    def prefetch_final_reads(self) -> None:
+        """(The loop's thread, before its pass's locked section, WITHOUT the runner lock) Each process that has ended
+        (an ordinary one's `poll()`; a supervised one's exit or loss applied, its correction not made) and whose stderr
+        text its start-mode correction would read has that read submitted; results for processes no session has any
+        more go. Then the outstanding reads are waited for, each up to its deadline: the pass's reaps then find the
+        text in memory. The watchdog takes the lock whenever it needs it meanwhile.
+        A look without the lock: the loop's thread is the one that adds and removes sessions and replaces a process
+        handle, so what it sees here can be stale only in fields another thread sets (a watchdog's read can make a
+        process `ready`): that costs a read nobody uses (dropped with its key) or a reap that waits a pass, never a
+        result applied to another process (`_stderr_key`)."""
         fr = self.final_reads
         if fr is None:
             return
-        with hostlog.BOUNDARY, lock:
-            keys = set()
-            for s in list(self.sessions.values()):
-                if s.child is None:
-                    continue
-                key = self._stderr_key(s)
-                keys.add(key)
-                if not self._stderr_due(s):
-                    continue
-                if self._supervised(s):
-                    ended = s.sup_seen in ("exit", "lost") and not s.sup_read
-                else:
-                    ended = s.child.poll() is not None
-                if ended:
-                    fr.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
-            fr.prune(keys)
+        keys = set()
+        for s in list(self.sessions.values()):
+            if s.child is None:
+                continue
+            key = self._stderr_key(s)
+            keys.add(key)
+            if not self._stderr_due(s):
+                continue
+            if self._supervised(s):
+                ended = s.sup_seen in ("exit", "lost") and (not s.sup_read or s.start_mode_due == key)
+            else:
+                ended = s.child.poll() is not None
+            if ended:
+                fr.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
+        fr.prune(keys)
         fr.wait()
 
     def holds(self, session_id: str) -> bool:
@@ -4610,9 +4616,15 @@ class SessionHost:
             self._refused_start(s, now, out)
         else:
             if not s.sup_read and io:
-                if not self._final_reads(s, now, out):      # (THEN: what arrived with the exit)
-                    return      # (final reads off the lock: its stderr text not in memory yet; a later pass settles)
+                if not self._final_reads(s, now, out):          # (THEN: what arrived with the exit)
+                    s.start_mode_due = self._stderr_key(s)
                 s.sup_read = True
+            if io and s.start_mode_due is not None:
+                # (Final reads off the lock) its pipes were read once, above; its start-mode correction waits for its
+                # stderr text (read off the lock): a later pass settles it, nothing of it read again
+                if s.start_mode_due == self._stderr_key(s) and not self._correct_start_mode(s):
+                    return
+                s.start_mode_due = None
             if s.sup_end_wanted is not None and not s.ended:
                 # (review 2, finding 1) a session end asked while its stop met a busy registry, the exit come first:
                 # made now (its CLI is over, so its stop is a no-op), answering its turn and queue once

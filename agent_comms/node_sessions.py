@@ -994,9 +994,9 @@ class SessionRunner:
         self._refused = []      # (C3-2b-3, R2: this pass's refusals for supervised sessions, raised at its end)
         prefetch = getattr(self.host, "prefetch_final_reads", None)
         if prefetch is not None and not self.stopping.is_set():
-            # (DESIGN_NOTES_FINAL_READS.md) an ended process's stderr log is read off the lock, waited for with the
-            # lock let go (bounded), so this pass's reaps find its text in memory
-            prefetch(self.lock)
+            # (DESIGN_NOTES_FINAL_READS.md) an ended process's stderr log is read off the lock and waited for without
+            # it (bounded), so this pass's reaps find its text in memory; the lock is not taken for it
+            prefetch()
         with hostlog.BOUNDARY, self.lock, self.host.one_drain_budget():   # (R5-04) one drain deadline for this whole hold of the lock
             if self.stopping.is_set():
                 return ok
