@@ -363,6 +363,43 @@ def test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_an
     assert watch.held()[0]["final"] and r.launch_id not in watch._unlinked
 
 
+def test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read(env, tmp_path, monkeypatch):
+    """(Sol's third review) The record comes back AFTER the sync-only retry has read the journal (its read saw nothing):
+    the retry only syncs, so the record put back is left in place."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    _sync_fails_once(watch, monkeypatch)
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
+    real_load = watch.journal.load
+
+    def load():
+        out = real_load()
+        env.journal.commit(r)           # (put back just after this read)
+        return out
+    monkeypatch.setattr(watch.journal, "load", load)
+    assert step_until(watch, lambda: r.launch_id in watch.released)
+    assert env.ids() == [r.launch_id], "the sync-only retry unlinked nothing"
+
+
+def test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal(env, tmp_path, monkeypatch):
+    """(Sol's third review) The record vanishes (someone else) just before this removal's unlink, and the sync
+    succeeds: this call unlinked nothing, so nothing is lifted (GONE)."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    real_remove = watch.journal.remove
+
+    def remove(launch_id, unlink=True):
+        os.unlink(Path(env.journal.directory) / f"{launch_id}.json")      # (someone else, just before)
+        return real_remove(launch_id, unlink=unlink)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
+    assert fenced(groups, r.cwd) and watch.released == []
+
+
 def test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink(env, tmp_path, monkeypatch):
     """(Sol's third review) The record vanishes (someone else) before this removal's unlink, and then the sync fails:
     this call unlinked nothing, so no sync-only retry is armed; the retry finds the record gone (GONE): nothing lifted."""
