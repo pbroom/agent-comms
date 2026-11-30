@@ -796,6 +796,11 @@ def main() -> int:
     FILES.update(delivery.FILES)
     ONLY.update(delivery.ONLY)
     ROWS.extend(delivery.ROWS)
+    # (Final reads off the lock) its rows, in a module of their own: scripts/mutation_rows_final_reads.py
+    import mutation_rows_final_reads as final_reads
+    FILES.update(final_reads.FILES)
+    ONLY.update(final_reads.ONLY)
+    ROWS.extend(final_reads.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []
