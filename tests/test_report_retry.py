@@ -76,6 +76,22 @@ def test_a_refusal_is_quarantined_under_both_values(root, clock, retry, status):
     assert again.blocked(A) and again.claim(10) == [] and row_of(again, A)["report"]["quarantined"]
 
 
+@pytest.mark.parametrize("status", [404, 400, 422])
+def test_under_stop_a_refusal_answered_past_the_age_keeps_its_own_reason(root, clock, status):
+    """(Review of 1abae9d) Under RETRY_STOP a report sent before its 24 hours whose refusal is answered after them
+    (no rung to take, no rollback) is quarantined for the refusal itself, never as set aside for its age: a 404
+    stays "404", the evidence `forget` takes, and the session's work is forgotten."""
+    j = opened(root, clock, retry=rj.RETRY_STOP)
+    j.commit(A, [(1, 1, ev(1)), (1, 2, ev(2))])
+    a = take(j, A)
+    clock.advance(DAY + 1)
+    d = j.record(a, status)
+    q = json.loads(open(file_of(root, A)).read())["attempt"]["quarantine"]
+    assert (d.kind, d.reason, q["reason"], "expiry" in q) == (rj.QUARANTINED, str(status), str(status), False)
+    if status == 404:
+        assert j.forget(A, rj.UNKNOWN_SESSION) == 2
+
+
 def test_damage_is_the_same_under_both_values(root, clock):
     j = opened(root, clock, retry=rj.RETRY_KEEP)
     j.commit(A, [(1, 1, ev(1))])
@@ -220,6 +236,35 @@ def stop_env(tmp_path):
     from test_delivery_d2b import jconfig
     from test_hosted_sessions import session_env
     return session_env(tmp_path, config=lambda env: jconfig(env, report_retry="stop_after_24h"))
+
+
+def test_stop_after_24h_the_hubs_404_answered_after_the_cutoff_still_forgets_the_session(stop_env):
+    """(Review of 1abae9d) Under stop_after_24h, a report POSTed before its 24 hours is answered with the hub's own
+    404 (`report_session_unknown`) only once they have passed. That is still the hub's authoritative word: the
+    session's work is replaced by the bounded `forgotten` diagnostic, and it holds no journal report or event."""
+    from test_delivery_d2b import jtick, later, sends, turn_ends, wire
+    from test_hosted_sessions import start
+    env = stop_env
+    sid = start(env)["session_id"]
+    jtick(env)
+    turn_ends(env, sid)
+    node = env.node
+
+    def plan(m, path, body):
+        if path.endswith(sid) and body and "report_id" in body:
+            later(node, DAY + 60)           # (the answer comes back after the cutoff)
+            return (404, {"error": "report_session_unknown", "message": "not hosted"})
+        return None
+    wire(env, plan)
+    from test_hosted_sessions import tick
+    tick(env)
+    sends(env)
+    d = node.sessions.delivery
+    [row] = [r for r in d.view()["sessions"] if r["session_id"] == sid]
+    assert row["events"] == 0 and "report" not in row, row
+    assert row["ignored"][-1]["outcome"] == "forgotten" and row["ignored"][-1]["items"]
+    assert not d.journal.blocked(sid)
+    assert not any(x == sid for x, _ in node.sessions.pending)
 
 
 def test_stop_after_24h_a_report_route_down_for_more_than_24_hours_stops_sending_and_keeps_it(stop_env):

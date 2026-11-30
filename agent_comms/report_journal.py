@@ -1040,12 +1040,14 @@ class Journal:
         if not (type(status) is int and status in NOT_APPLIED):
             # (Sol's review, finding 1) this send may have committed at the hub: written down, never cleared again
             a["doubt"] = True
-        if status in (400, 404, 422) and (r := _expired(a, now, self.stops)) is not None:
+        if status in (400, 404, 422) and (r := _expired(a, now, self.stops)) is not None and (
+                rolled_back or (fallback is not None and not a["doubt"])):
             # (Sol's review, finding 2) past its limits no rung is sent and nothing waits for a hub that takes ids.
             # (The owner's decision) set aside for its age, not refused, when within its limits it would have paused
-            # or taken its next rung: marked `expiry`, so a journal restored under RETRY_KEEP sends it again
-            return self._quarantine(s, a, f"{r} ({what})", now,
-                                    expiry=rolled_back or (fallback is not None and not a["doubt"]))
+            # or taken its next rung: marked `expiry`, so a journal restored under RETRY_KEEP sends it again. Any
+            # other refusal past the limits keeps its own disposition below (review of 1abae9d: the hub's 404 stays
+            # "404", the evidence `forget` takes)
+            return self._quarantine(s, a, f"{r} ({what})", now, expiry=True)
         if status in (400, 404, 422):
             if rolled_back:
                 # (no try is spent: the report waits, unchanged, for a hub that takes ids)
