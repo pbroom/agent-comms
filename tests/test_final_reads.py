@@ -143,15 +143,21 @@ def test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real
     lock afterwards; on main the read held the lock and the watchdog with it. A settles, bounded."""
     stuck = Stuck(A)
     monkeypatch.setattr(session_host, "open", stuck, raising=False)
-    runner = real_runner(tmp_path, self_stop=2.5)
+    runner = real_runner(tmp_path, self_stop=6.0)
     runner.host.final_reads.seconds = 1.0
+    b = runner.host.sessions[B]
     put(runner, B, "sleep 30 a long turn")
-    put(runner, A, "crash")
     runner.start()
     try:
+        # (B's real process started and its turn written first: past the self-stop deadline nothing new is written,
+        # so a slow start would leave no turn to stop)
+        assert until(lambda: b.in_flight is not None and b.child is not None, 5), "B's turn is in flight"
+        put(runner, A, "crash")
         assert until(lambda: stuck.entered.is_set()), "A's stderr read began, and is stuck"
-        b = runner.host.sessions[B]
-        assert until(lambda: b.stopping_since is not None, 10), "B's self-stop was sent"
+        assert until(lambda: b.stopping_since is not None, 10), (
+            "B's self-stop was sent", b.child is not None and b.child.poll(), b.in_flight, b.writing, list(b.inbox),
+            b.busy_since, runner.clock() - runner._self_stop_due(), runner.thread.is_alive(),
+            runner.watch_thread.is_alive())
         late = b.stopping_since - runner._self_stop_due()
         assert stuck.entered.is_set() and not stuck.release.is_set(), "A's read was still stuck then"
         assert 0 <= late <= runner.watch_seconds + 0.5, f"B's self-stop came {late:.2f} s after its deadline"
