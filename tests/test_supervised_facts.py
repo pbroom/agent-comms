@@ -5390,3 +5390,35 @@ def test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry
         assert len(ends) == 1 and ends[0]["ok"], ends
     finally:
         go.write_text("")
+
+
+# ---------------------------------------------------------------- PS1: the shared read path, the supervised golden
+
+
+def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kept_as_on_main(world):
+    """(PS1, the shared read path keeps a batch's unprocessed frames) When nothing raises, a supervised session's
+    turns, their frames written together (a zero-turn notification, a compaction boundary and a second `init` before
+    the result: one read through the supervisor's pipes, or more), are reported, kept in the transcript and saved
+    exactly as on main. The recording (tests/fixtures/read_path_multiframe_main.json, key "supervised") was made by THIS
+    test run against origin/main's package (0e84952), where it was missing. The host's per-turn message uuids (echoed
+    by the stand-in) are normalized; nothing else."""
+    import re
+    golden_path = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
+    uuid4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+    w = world
+    first = w.send("hello notify-in reinit")
+    attached(w)
+    assert w.until(lambda: len(w.reported("turn_ended")) == 1)
+    w.send("second notify-after")
+    assert w.until(lambda: len(w.reported("turn_ended")) == 2)
+    state = (w.sup.log_dir / session_host.STATE_FILE).read_text().replace(str(w.s.cwd), "<work>")
+    got = {"reported": [e for _, e in w.runner.pending],
+           "transcript": uuid4.sub("<uuid4>", w.host.transcript_path(SID).read_text()),
+           "state": json.loads(state)}
+    got = json.loads(json.dumps(got, default=list))
+    golden = json.loads(golden_path.read_text()) if golden_path.exists() else {}
+    if "supervised" not in golden:
+        golden["supervised"] = got
+        golden_path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
+        pytest.skip("recorded the supervised golden (run against main)")
+    assert first == "1" and got == golden["supervised"]
