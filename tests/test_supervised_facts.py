@@ -3937,13 +3937,15 @@ def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_pa
 # ---------------------------------------------------------------- C3-2b-4b-2: the node's shutdown
 
 
-def _node_shutdown(runner, grace: float, alive: list | None = None) -> float:
+def _node_shutdown(runner, grace: float, alive: list | None = None, after_signal=None) -> float:
     """The sessions' part of the node's own shutdown, in node.py `shut_down`'s order and windows: `signal`; the grace
     wait while anything is `alive`; `kill`; ONE post-KILL watch of `unproved`, POST_KILL_SECONDS from then, looked at
     every POST_KILL_STEP (`Node.await_kills`); then `shutdown`, sharing that watch's deadline. Returns its duration;
-    `alive` collects each answer of the grace wait."""
+    `alive` collects each answer of the grace wait; `after_signal` runs once `signal` has returned."""
     began = time.monotonic()
     runner.signal()
+    if after_signal is not None:
+        after_signal()
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         going = runner.alive()
@@ -4165,6 +4167,71 @@ def test_sd8_a_launch_parked_during_the_watch_is_unproved_until_the_watch_releas
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids(), "released on its proof"
     assert runner.host.sessions[sid].launch is None, "never attached"
     runner.shutdown()
+
+
+def test_sd9_a_registry_held_through_the_watch_never_holds_the_shutdown(world, tmp_path):
+    """(C3-2b-4b-2, review finding 1) The supervised stop commits at `signal` (TERM delivered); then the registry's
+    lock is held by another thread (as an ordinary spawn holds it across process creation) for the rest of the
+    shutdown. The CLI exits on TERM and the watch observes it, but its fence cannot be made at once: the watch applies
+    nothing of it (`try_stopping` BUSY) and never waits. The node's shutdown ends within its budget, the launch is
+    unproved, and its record is retained. The fence was committed at `signal`: the checkout stays STOPPING."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    held, release = threading.Event(), threading.Event()
+
+    def registry():
+        with w.host.groups.lock:
+            held.set()
+            release.wait(WAIT * 2)
+    t = threading.Thread(target=registry, daemon=True)
+
+    def grab():
+        t.start()
+        assert held.wait(WAIT)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        took = _node_shutdown(w.runner, w.host.kill_grace, after_signal=grab)
+        assert took < _shutdown_budget(w.host.kill_grace), ("the watch never waited for the registry", took)
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "its CLI went on its TERM"
+        assert w.s.launch is la and la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in w.sup.ids()
+        assert w.s.sup_seen is None, "nothing of the exit applied without its fence"
+    finally:
+        release.set()
+        hold.write_text("")
+    t.join(WAIT)
+    assert w.host.groups.state(la.token) == STOPPING, "fenced since the stop"
+
+
+def test_sd10_a_stalled_final_read_never_holds_the_watch(world, tmp_path, monkeypatch):
+    """(C3-2b-4b-2, review finding 1) The final reads of an exit (its pipe, the transcript, the startup stderr log)
+    stall for longer than the whole shutdown. The watch's settlement makes none of them (memory only): the exit is
+    fenced and settled, released on its proof by a worker, and `stop_all` applies the release after the join with
+    main's final read (`_read`, as for an ordinary session at shutdown). The shutdown ends within its budget and the
+    turn is failed with the shutdown's reason."""
+    w = world
+    hold = tmp_path / "hold"
+    gate, entered = threading.Event(), []
+
+    def stalled(s, now, out):
+        entered.append(s.session_id)
+        gate.wait(WAIT * 2)
+    w.send(f"hold {hold}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        monkeypatch.setattr(w.host, "_final_reads", stalled)
+        took = _node_shutdown(w.runner, w.host.kill_grace)
+        assert took < _shutdown_budget(w.host.kill_grace), ("no final read under the watch", took)
+        assert entered == [], "no stalled final read on the shutdown's path"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids(), "released on proof"
+        assert w.s.launch is None, "applied by stop_all"
+        ends = w.reported("turn_ended", 1)
+        assert [e["detail"] for e in ends] == [SessionHost.SHUT_DOWN], ends
+    finally:
+        gate.set()
+        hold.write_text("")
 
 
 _SECOND_SIGTERM_SCRIPT = r"""

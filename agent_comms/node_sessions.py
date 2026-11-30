@@ -2026,9 +2026,11 @@ class SessionRunner:
         lock, one bounded step on what the last look saw (`SessionHost.sup_shutdown_step`: non-blocking observations,
         proof reads collected from their readers, releases handed to workers and the completed ones collected; no
         marker read, journal sync, `state_lock`, GO or loop waited for); then, under the lock taken as above, that step
-        applied (fence, settle once, a completed release detached), the stops still owed asked again (never a wait),
-        and the next look taken (attached and parked launches). A supervised launch is unproved until its release is
-        APPLIED; completed releases the lock could not be taken for are kept for the next call."""
+        applied from cached evidence with non-blocking transitions only (review finding 1: the fence by the registry's
+        `try_` calls, the settlement once in memory; no final read, no save, no wait for the registry), the stops
+        still owed asked again (never a wait), and the next look taken (attached and parked launches). A supervised
+        launch is unproved until its release has COMPLETED (`stop_all` applies it after the join); completed releases
+        the lock could not be taken for are kept for the next call."""
         targets, parked = self._sup_watch
         results, done = self.host.sup_shutdown_step(targets, parked)
         self._sup_done += done

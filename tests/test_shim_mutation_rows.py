@@ -115,8 +115,10 @@ def test_c3_2b4b2_rows_exist():
     each runs the supervised facts tests. (`_going`'s supervised `return False` has no row: an equivalent mutant.)"""
     rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-2 ")]
     names = [r[1] for r in rows]
-    assert len(names) == len(set(names)) == 17, names
-    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF")] == [7, 10], names
+    # (Sol's review, finding 1: three new rows, "r1 F1 ", and one re-anchored)
+    assert len(names) == len(set(names)) == 20, names
+    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF")] == [7, 13], names
+    assert len([n for n in names if n.startswith("C3-2b-4b-2 r1 F1 ")]) == 3, names
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
 
