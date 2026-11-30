@@ -3057,12 +3057,13 @@ class SessionHost:
         # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
         # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
         # the tail, in its own bounded step, before this release is asked again
-        absent = {"proved": False}
+        absent = {"proved": False, "waited": False}
 
         def proof() -> bool:
             # (Final reads off the lock) `hold` True after `prepare`: its final reads are not finished (the stderr text
             # not in memory yet), so no proof is taken: the token is HELD, as when final reads raise, and asked again
             if hold is not None and hold():
+                absent["waited"] = True
                 return False
             # (PS1b, A4) the absence check's own answer is kept apart from the retained tail's deferral
             absent["proved"] = self._proved_gone(child)
@@ -3074,8 +3075,11 @@ class SessionHost:
             # (C1, review round 3, S2) the one retention line, also when the final reads raised after the fence (the
             # token is HELD), so no hold is ever silent; (review round 4, R11 and A4) written once the group has
             # stayed unproved for the kill grace, or when the shutdown keeps it (`final`), and only once. (PS1b, A4)
-            # Not asked when the group WAS proved gone and only a retained tail kept it (its line would be untrue)
-            if (not released and not (absent["proved"] and self._tail_of(s, child))
+            # Not asked when the group WAS proved gone and only a retained tail kept it (its line would be untrue).
+            # (Final reads off the lock, after the #141 merge) Nor when only the stderr wait kept it: no absence check
+            # was made, so neither the line nor its clock may come of it; the wait is bounded (FINAL_READ_SECONDS), and
+            # the next pass's real proof arms the clock if the group is still there
+            if (not released and not absent["waited"] and not (absent["proved"] and self._tail_of(s, child))
                     and self.groups.unproved_line(token, self.clock(), self.kill_grace, final)):
                 log.warning("session %s: its process group could not be proved gone: its checkout stays held (no "
                             "signal is sent to it again)", s.session_id)
@@ -4928,12 +4932,11 @@ class SessionHost:
             return True
         if s.sup_seen is None:
             return False
+        # (Final reads off the lock) `_settle` may also return unsettled while its correction waits for its stderr text:
+        # what follows requires a settled turn (the LOST end's check; `_sup_cleanup`'s `sup_settled` guard), so nothing
+        # after a waiting settlement runs before it
         if not s.sup_settled:
             self._settle(s, now)
-            if not s.sup_settled:
-                # (Final reads off the lock) its settlement waits for its stderr text (a later pass): nothing after it
-                # runs before it, as for a settlement that raised (`_sup_cleanup` is asked only once it is settled)
-                return False
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
         # (C3-2b-4c, Q1) the cleanup stop after the settlement: kept as stated defence; `_sup_cleanup`'s `sup_settled`

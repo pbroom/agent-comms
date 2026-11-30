@@ -484,6 +484,47 @@ def test_a_process_that_ended_after_the_look_with_a_stalled_read_waits_a_pass_wi
     assert s.child is None and not runner.host.groups.blocked(s.cwd)
 
 
+def test_a_release_held_only_by_the_stderr_wait_never_says_its_group_could_not_be_proved_gone(tmp_path, monkeypatch,
+                                                                                               caplog):
+    """(After the #141 merge) A process that ended after the pass's look, its stderr read STUCK: its release is held
+    by the stderr wait alone (no absence check is made), across more than the kill grace (the fake clock). The
+    retention line ("could not be proved gone") is never written for it, and its clock is not armed by it: that line
+    would be untrue, as for a retained tail (#141, A4). The read let go, the next pass proves the group gone and
+    releases it, still with no such line."""
+    from test_hosted_sessions import session_env
+    caplog.set_level(logging.WARNING)
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = runner.host.sessions[sid]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    stuck = Stuck(sid)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(5.0, stuck.release.set)
+    safety.start()
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "could not be proved gone" in r.getMessage()]
+    try:
+        looked(env)
+        child.code = 1
+        host_tick(env)
+        assert s.final_read_wait and s.child is child and runner.host.groups.blocked(s.cwd), "HELD, waiting"
+        env.clock.advance(runner.host.kill_grace + 1)
+        host_tick(env)
+        assert s.final_read_wait and not stuck.release.is_set(), "still held by the stderr wait alone"
+        assert lines() == [], lines()
+    finally:
+        stuck.release.set()
+        safety.cancel()
+    assert read_done(env, sid)
+    tick(env)
+    assert s.child is None and not runner.host.groups.blocked(s.cwd), "proved gone, released"
+    assert lines() == [], lines()
+
+
 @pytest.mark.parametrize("members", [False, True], ids=["its group gone", "members of its group left"])
 def test_a_process_that_ended_after_the_look_with_a_prompt_read_is_reaped_in_main_s_tick(tmp_path, members):
     """(The orchestrator's option 1) The same process, its read PROMPT: the reap waits for the worker's result under
@@ -596,13 +637,17 @@ def test_each_process_s_correction_reads_its_own_text(tmp_path):
 
 
 @pytest.mark.parametrize("member", [False, True], ids=["its group gone", "a member of its group left"])
-def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text(sup, tmp_path, member):
+def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text(sup, tmp_path, monkeypatch, member):
     """(Supervised sessions share the path; their proof, stop and release are untouched) The supervised CLI exits
-    before it was ever ready, its stderr saying the session already exists. Its settlement makes its final pipe reads
-    ONCE; its start-mode correction waits for the text (read off the lock), and a later pass applies it: `resume`
-    is corrected, the turn fails once with the process's own exit, and the launch is released after the settlement,
-    on its proof. A member of its group left (its supervisor runs on): nothing after the settlement (its cleanup
-    stop) comes before it, so the natural outcome stands (as tests/test_supervised_facts.py's Q1 pins it)."""
+    before it was ever ready, its stderr saying the session already exists, and its stderr read is STUCK (the test
+    lets it go): the pass that observes the exit settles it (in the proof phase, after the pass's look) and waits for
+    the text out of the pass's 0.25 s budget, no longer. Deterministically then: its final pipe reads were made ONCE;
+    its correction is remembered for its exact process (`start_mode_due`); the settlement WAITS (the turn unsettled, no
+    correction, nothing published); and, a member of its group left (its supervisor runs on), nothing after the
+    settlement runs before it: no cleanup stop (tests/test_supervised_facts.py's Q1: the natural outcome first). The
+    read let go, a later pass applies it: `resume` corrected, the turn failed once with the process's own exit, the
+    pipes not read again, and the launch released after the settlement, on its proof. (Sol's request after approval:
+    the pin no longer depends on a worker's scheduling)"""
     from test_supervised_facts import SID, World, attached
     w = World(sup, tmp_path)
     reads = []
@@ -611,15 +656,30 @@ def test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_tex
     go = tmp_path / "member-go"
     w.send(f"crash leave-member {go}" if member else "crash")
     la = attached(w)
+    stuck = Stuck(SID)
+    safety = threading.Timer(20.0, stuck.release.set)
     try:
         with open(w.host.sessions_dir / f"{SID}.stderr.log", "a") as f:
             f.write(f"Error: Session ID {SID} is already in use.\n")
+        monkeypatch.setattr(session_host, "open", stuck, raising=False)
+        safety.start()
+        assert w.until(lambda: w.s.sup_seen is not None), "the exit observed (and settled, in that same pass)"
+        s = w.s
+        assert stuck.entered.is_set() and not stuck.release.is_set(), "its stderr read was submitted, and is stuck"
+        assert (s.sup_seen, s.sup_read, len(reads)) == ("exit", True, 1), "the final pipe reads, made once"
+        assert s.start_mode_due == w.host._stderr_key(s), "the correction remembered, for this process"
+        assert not s.sup_settled and s.resume is False, "the settlement waits: no correction yet"
+        assert w.reported("turn_ended", 1) == [], "nothing settled or published"
+        assert (s.sup_cleanup, s.stopping_since, s.sup_cmd) == (False, None, None), "no cleanup stop before it"
+        stuck.release.set()
         assert w.until(lambda: w.s.sup_settled)
         assert len(reads) == 1, "the final pipe reads were made once"
         assert w.s.resume is True, "the correction, from the text, applied by a later pass"
         ends_ = w.reported("turn_ended", 1)
         assert len(ends_) == 1 and ends_[0]["detail"].startswith("the process exited (code 3)"), ends_
     finally:
+        stuck.release.set()
+        safety.cancel()
         go.write_text("")
     assert w.until(lambda: w.s.launch is not la), "released, on its proof"
 

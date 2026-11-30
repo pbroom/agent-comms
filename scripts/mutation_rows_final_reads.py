@@ -89,9 +89,10 @@ ROWS = [
     ('FRH', 'PS2 the look starts the readers off the lock',
      '        self._start_final_reads()\n        self._locked_wait_left',
      '        self._locked_wait_left'),
-    ('FRH', 'PS2 a supervised launch starts the readers too',
-     '        self._start_final_reads()       # (final reads off the lock: a supervised',
-     '        pass       # (final reads off the lock: a supervised'),
+    # (Retired after Sol's approval of 177aa20: "PS2 a supervised launch starts the readers too". Implied: the only
+    # caller of `run_attempt` is the runner's launch phase, called only by `pass_once` after its look, which starts
+    # the readers first (the look is skipped only when stopping, and then the pass returns before its launch phase).
+    # The start there stays as defence for a driver that skips the look. DESIGN_NOTES_FINAL_READS.md.)
     ('FRH', 'PS2 a submission starts no reader',
      '        self.pending[key] = (path, offset, whole)\n        self._admit()',
      '        self.pending[key] = (path, offset, whole)\n        self.pool.start()\n        self._admit()'),
@@ -141,8 +142,8 @@ ROWS = [
      '            if False:\n                continue'),
     # a process that ended after the look waits, fenced
     ('FRH', 'PS2 a released process without its text takes no proof',
-     'lambda: not (hold is not None and hold()) and self._proved_gone(child)',
-     'lambda: self._proved_gone(child)'),
+     '            if hold is not None and hold():\n                absent["waited"] = True',
+     '            if False:\n                absent["waited"] = True'),
     ('FRH', 'PS2 a process with members left waits for its text',
      '                if self._stderr_wait(s):\n',
      '                if False:\n'),
@@ -156,9 +157,16 @@ ROWS = [
     ('FRH', 'PS2 a supervised settlement waits while its correction does',
      'if s.start_mode_due == self._stderr_key(s) and not self._correct_start_mode(s):\n                    return',
      'if s.start_mode_due == self._stderr_key(s) and not self._correct_start_mode(s):\n                    pass'),
-    ('FRH', 'PS2 nothing after a waiting settlement runs before it',
-     '            if not s.sup_settled:\n                # (Final reads off the lock)',
-     '            if False:\n                # (Final reads off the lock)'),
+    # (Retired with its code after Sol's approval of 177aa20: "PS2 nothing after a waiting settlement runs before it".
+    # The early return was implied by what follows it (the LOST end's `sup_settled` check, `_sup_cleanup`'s guard) and
+    # made the other builder's row "PS1 third review the Q1 cleanup stop waits for the settlement" unreachable; that
+    # guard now carries the property, pinned for a settlement that waits for its text by the row below.)
+    ('FRH', 'PS2 the cleanup stop waits for a settlement that waits for its text',
+     '                or not s.sup_settled or s.child.shim_status is not None):',
+     '                or s.child.shim_status is not None):'),
+    ('FRH', 'PS2 a release held by the stderr wait alone arms no unproved line',
+     '                absent["waited"] = True\n                return False',
+     '                return False'),
     ('FRH', 'PS2 a waiting session takes no other step',
      '        if s.final_read_wait and s.child is not None and s.stopping_since is None:\n',
      '        if False:\n'),
