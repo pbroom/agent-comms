@@ -661,8 +661,97 @@ def test_an_ended_session_s_cleanup_never_reads_the_provider_ids_file_under_the_
     assert sid not in json.loads(path.read_text()), "its record dropped, as main drops it"
 
 
-@pytest.mark.parametrize("copy", ["a good copy", "no copy, readable at the correction", "no copy, unreadable through it"])
-def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, caplog, copy):
+def test_with_no_copy_a_stalled_provider_ids_read_never_keeps_a_pass_from_its_reaps(tmp_path, monkeypatch, caplog):
+    """(Sol's review of 6115ce9, finding 1) No copy of the provider ids' file, and every read of it STALLED (the
+    worker's open, and any read on the loop's own thread, until the test lets them go). A Claude process ends before
+    it was ready. The pass's look reads the file on a worker, waited for within the reader's bound (cut to 1 s here):
+    the pass goes on to its reaps and the process is reaped and corrected in it; the loop's thread never reads the
+    file; one content-free line. Let go, the file is read by a later look and the copy is known."""
+    import pathlib as pl
+    from test_hosted_sessions import session_env
+    caplog.set_level(logging.WARNING)
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    host = runner.host
+    host.final_reads.seconds = 1.0
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = host.sessions[sid]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    go, on_loop = threading.Event(), []
+    real_read_text = pl.Path.read_text
+
+    def slow_open(path, mode="r", *a, **kw):
+        if str(path).endswith(session_host.PROVIDER_FILE):
+            go.wait(3)
+        return builtins.open(path, mode, *a, **kw)
+
+    def slow_read_text(self, *a, **kw):
+        if self.name == session_host.PROVIDER_FILE:
+            on_loop.append(threading.current_thread().name)
+            go.wait(3)
+        return real_read_text(self, *a, **kw)
+    monkeypatch.setattr(session_host, "open", slow_open, raising=False)
+    monkeypatch.setattr(pl.Path, "read_text", slow_read_text)
+    safety = threading.Timer(3.0, go.set)
+    safety.start()
+    try:
+        host._ids_mem = None
+        child.code = 1
+        began = time.monotonic()
+        tick(env)
+        took = time.monotonic() - began
+        assert not go.is_set() and took < 2.0, f"the pass took {took:.2f} s"
+        assert s.child is None and s.resume is True, "reaped and corrected in that pass"
+        assert on_loop == [], "the file was never read on the loop's thread"
+        assert host._ids_mem is None
+        lines = [r.getMessage() for r in caplog.records if session_host.PROVIDER_FILE in r.getMessage()]
+        assert lines == [f"{session_host.PROVIDER_FILE} could not be read within 1 s; its records wait for a later "
+                         "read"], lines
+        began = time.monotonic()
+        tick(env)       # (still stalled: the read on its worker is not made again)
+        assert time.monotonic() - began < 0.5 and len(host.final_reads.running) == 1, "one worker held, no more"
+    finally:
+        go.set()
+        safety.cancel()
+    assert until(lambda: (tick(env), host._ids_mem is not None)[1], 10), "read by a later look once it can be"
+
+
+def test_a_provider_ids_file_of_invalid_utf8_is_mains_invalid_record(tmp_path):
+    """(Sol's review of 6115ce9, finding 2) The provider ids' file holds bytes that are not UTF-8 (beside a record
+    that would be valid). The runner starts (no exception: main took the decoding error as a ValueError) and its
+    copy is `{}`, main's answer for a file that is not a record; the worker's whole-file read answers the same (a
+    strict decoding: a lenient one would keep the valid-looking record)."""
+    import test_providers_codex as cx
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / session_host.PROVIDER_FILE
+    path.write_bytes(b'{"' + A.encode() + b'": "' + cx.CHILD.encode() + b'", "x": "\xff\xfe"}')
+    runner = real_runner(tmp_path)
+    try:
+        assert runner.host._ids_mem == {}, "main's invalid record"
+        fr = session_host.FinalReads()
+        fr.start()
+        try:
+            fr.submit(("provider-ids", 1), None, path, 0, whole=True)
+            fr.wait()
+            got = fr.result(("provider-ids", 1))
+            assert got.startswith(session_host.WHOLE_READ)
+            assert runner.host._parse_ids(got[len(session_host.WHOLE_READ):]) == {}
+        finally:
+            fr.stop()
+    finally:
+        runner.shutdown()
+
+
+@pytest.mark.parametrize("copy, fail_first_write", [
+    ("a good copy", False), ("no copy, readable at the correction", False), ("no copy, unreadable through it", False),
+    ("no copy, unreadable through it", True)],
+    ids=["a good copy", "no copy, readable at the correction", "no copy, unreadable through it",
+         "no copy, unreadable through it, its first write failing"])
+def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, caplog, monkeypatch, copy,
+                                                                  fail_first_write):
     """(Sol's reviews: of 692331a, finding 2; of f04c435, finding 2) A Codex session and a sibling's record are in
     the provider ids' file. A read of the file then FAILS for a moment (EACCES): main's reader answers `{}`, and the
     copy in memory is left as it was. The file is readable again when Codex refuses the session's resume: the fresh
@@ -744,8 +833,22 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
     assert lines == [f"session {sid}: its provider id's record waits until {session_host.PROVIDER_FILE} can be "
                      "read"], lines
     assert host._ids_mem is None
+    if fail_first_write:
+        # (Sol's review of 6115ce9, finding 3) the file is readable again, but the first write after it fails
+        real_replace, failures = session_host.os.replace, []
+
+        def replace_failing_once(src, dst, *a, **kw):
+            if str(dst).endswith(session_host.PROVIDER_FILE) and not failures:
+                failures.append(1)
+                raise OSError(5, "injected")
+            return real_replace(src, dst, *a, **kw)
+        monkeypatch.setattr(session_host.os, "replace", replace_failing_once)
+        host.prefetch_final_reads()
+        assert failures and json.loads(path.read_text()) == before, "the first write failed"
+        assert host._ids_pending == {sid: None}, "the mark still waits"
     host.prefetch_final_reads()     # (the pass's look alone, no lock held)
     assert json.loads(path.read_text()) == {**before, sid: None}, "the waiting mark written once a copy is known"
+    assert host._ids_pending == {}
 
 
 # ------------------------------------------------------------ the live start_failed path: no stderr correction there

@@ -122,6 +122,7 @@ STATE_FILE = "node-sessions.json"   # session id -> {pid, proc_start, ...}: what
 PROVIDER_FILE = "node-session-providers.json"   # session id -> the provider's own id for it (Codex's thread id)
 _NO_RECORD = object()       # (final reads off the lock) a record waiting for a copy of PROVIDER_FILE: "drop it"
 WHOLE_READ = "\x00"         # ... a whole-file read's text, when the file was read (or is absent: "{}")
+IDS_READ = "provider-ids"   # ... the first item of the key of a read of the provider ids' file
 HANDSHAKE_SECONDS = 60.0            # a process whose provider has a handshake must be ready within this
 # (C3-2b-4a, L5) A supervised start its supervisor REFUSED (it exited before any fork) is retried for the same starting
 # message at most this many starts in all, each after the previous refusal's release, with these waits between them
@@ -658,8 +659,7 @@ class FinalReads:
         wedged = len(self.running) >= self.size and all(d <= now for d in self.running.values())
         if wedged or len(self.pending) >= self.pending_cap or self.closed:
             self.results[key] = ""
-            log.warning("session %s: no reader was free for its process's stderr log; its start mode is decided "
-                        "without it", session_id)
+            self._say(key, session_id, "busy")
             return
         self.outstanding[key] = (session_id, now + self.seconds)
         self.pending[key] = (path, offset, whole)
@@ -690,7 +690,12 @@ class FinalReads:
         try:
             with open(path, "rb") as f:
                 if whole:
-                    got = (WHOLE_READ + f.read().decode("utf-8", "replace"), None)
+                    raw = f.read()
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = ""       # (Sol's review of 6115ce9, finding 2: main's ValueError, not a record: {})
+                    got = (WHOLE_READ + text, None)
                 else:
                     f.seek(offset)
                     got = (f.read(STDERR_READ_BYTES).decode("utf-8", "replace"), None)
@@ -717,12 +722,10 @@ class FinalReads:
             sid, deadline = sid_deadline
             if done_at > deadline:
                 self.results[key] = ""
-                log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
-                            "is decided without it", sid, self.seconds)
+                self._say(key, sid, "late")
                 continue
             if error is not None:
-                log.warning("session %s: its process's stderr log could not be read (%s); its start mode is decided "
-                            "without it", sid, error)
+                self._say(key, sid, "error", error)
             self.results[key] = text
         now = time.monotonic()
         for key, (sid, deadline) in list(self.outstanding.items()):
@@ -731,9 +734,23 @@ class FinalReads:
                 del self.outstanding[key]
                 self.pending.pop(key, None)
                 self.results[key] = ""
-                log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
-                            "is decided without it", sid, self.seconds)
+                self._say(key, sid, "late")
         self._admit()
+
+    def _say(self, key: tuple, sid: str | None, kind: str, error: str | None = None) -> None:
+        """A read given up, or failed, said once with no content: the session, the bound, an exception's TYPE. The
+        provider ids' file's read (key IDS_READ) says its own consequence: its records wait for a later read."""
+        how = (f"could not be read within {self.seconds:g} s" if kind == "late" else f"could not be read ({error})")
+        if key[:1] == (IDS_READ,):
+            if kind == "busy":
+                log.warning("no reader was free for %s; its records wait for a later read", PROVIDER_FILE)
+            else:
+                log.warning("%s %s; its records wait for a later read", PROVIDER_FILE, how)
+        elif kind == "busy":
+            log.warning("session %s: no reader was free for its process's stderr log; its start mode is decided "
+                        "without it", sid)
+        else:
+            log.warning("session %s: its process's stderr log %s; its start mode is decided without it", sid, how)
 
     def wait(self) -> None:
         """(The loop's thread, the runner lock LET GO) Until every outstanding read has completed or passed its
@@ -1538,6 +1555,8 @@ class SessionHost:
             text = (self.log_dir / PROVIDER_FILE).read_text()
         except OSError as e:
             text, known = None, isinstance(e, FileNotFoundError)
+        except ValueError:
+            text = None     # (Sol's review of 6115ce9, finding 2: invalid UTF-8, main's ValueError: not a record, {})
         ids = self._parse_ids(text)
         if known:
             self._ids_mem = dict(ids)
@@ -1578,28 +1597,45 @@ class SessionHost:
         log.warning("session %s: its provider id's record waits until %s can be read", session_id, PROVIDER_FILE)
 
     def _ids_known(self) -> None:
-        """A copy is known now: the records that waited for one are written, on top of it."""
+        """A copy is known now: the records that waited for one are written, on top of it. (Sol's review of 6115ce9,
+        finding 3) They keep waiting until a write that holds them SUCCEEDS (`_write_provider_ids`): a write that fails
+        loses none of them, and the next pass's look tries again."""
         if not self._ids_pending or self._ids_mem is None:
             return
         ids = self._ids_copy()
-        self._ids_pending = {}
-        if ids != self._ids_mem:
-            self._write_provider_ids(ids)
+        if ids == self._ids_mem:
+            self._ids_pending = {}      # (the file holds them already)
+            return
+        self._write_provider_ids(ids)
+
+    def _ids_submit(self, session_id: str | None) -> None:
+        """(A node, no copy; no lock, or under it: only enqueues) The whole file's read handed to `FinalReads`. One at a
+        time: while a read of it is still outstanding, or still holds a worker (given up but never returned), none
+        more is made, so a stalled file holds at most one worker."""
+        fr = self.final_reads
+        key = self._ids_key
+        if key is not None and (key in fr.outstanding or key in fr.running):
+            return
+        self._ids_reads += 1
+        self._ids_key = (IDS_READ, self._ids_reads)
+        fr.submit(self._ids_key, session_id, self.log_dir / PROVIDER_FILE, 0, whole=True)
+
+    def _ids_take(self) -> None:
+        """(A node) A whole-file read's result, if it came and there is still no copy, taken as the copy."""
+        if self._ids_mem is not None or self._ids_key is None:
+            return
+        got = self.final_reads.result(self._ids_key)
+        if got is not None and got.startswith(WHOLE_READ):
+            self._ids_mem = self._parse_ids(got[len(WHOLE_READ):])
 
     def _ids_read_locked(self, session_id: str) -> dict | None:
         """(Under the runner lock, a node, no copy) The file read on a worker (`FinalReads`, the whole file), waited
-        for out of the pass's one budget; a copy if it came (the waiting records written on top), else None. One read
-        at a time: a read still outstanding is waited for again, never doubled."""
-        fr = self.final_reads
-        if self._ids_key is None or (fr.result(self._ids_key) is not None or self._ids_key not in fr.outstanding):
-            self._ids_reads += 1
-            self._ids_key = ("provider-ids", self._ids_reads)
-            fr.submit(self._ids_key, session_id, self.log_dir / PROVIDER_FILE, 0, whole=True)
+        for out of the pass's one budget; a copy if it came (the waiting records written on top), else None."""
+        self._ids_submit(session_id)
         self._wait_locked(self._ids_key)
-        got = fr.result(self._ids_key)
-        if got is None or not got.startswith(WHOLE_READ):
+        self._ids_take()
+        if self._ids_mem is None:
             return None
-        self._ids_mem = self._parse_ids(got[len(WHOLE_READ):])
         self._ids_known()
         return self._ids_copy()
 
@@ -1665,6 +1701,9 @@ class SessionHost:
                 os.close(fd)
             os.replace(tmp, path)
             self._ids_mem = dict(ids)       # (what the file holds now: written whole)
+            # (Sol's review of 6115ce9, finding 3) a record that waited for a copy goes only once a write holds it
+            self._ids_pending = {k: v for k, v in self._ids_pending.items()
+                                 if not ((k not in ids) if v is _NO_RECORD else (k in ids and ids[k] == v))}
         except OSError as e:
             log.warning("could not record the providers' session ids in %s (%s)", PROVIDER_FILE, hostlog.facts(e))
 
@@ -2182,8 +2221,9 @@ class SessionHost:
         self._start_final_reads()
         self._locked_wait_left = FINAL_READ_LOCKED_BUDGET      # (this pass's one budget, shared by all its reaps)
         if self._ids_mem is None:
-            self._provider_ids()        # (no good copy of the provider ids' file yet: read again, off the lock)
-        self._ids_known()               # (a copy known now: the records that waited for one are written)
+            # (no copy of the provider ids' file yet: read again on a worker, waited for below, bounded; Sol's review
+            # of 6115ce9, finding 1: never a read on this thread, whose stall would keep every reap waiting)
+            self._ids_submit(None)
         keys = {self._ids_key} if self._ids_key is not None else set()
         for s in list(self.sessions.values()):
             if s.child is None:
@@ -2200,6 +2240,8 @@ class SessionHost:
                 fr.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
         fr.prune(keys)
         fr.wait()
+        self._ids_take()                # (the provider ids' file, if it was read: the copy)
+        self._ids_known()               # (a copy known now: the records that waited for one are written)
 
     def holds(self, session_id: str) -> bool:
         """The session's adapter is one whose steers are held (Claude's, `steer_named`): its steering is offered and
