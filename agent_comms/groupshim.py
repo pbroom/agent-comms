@@ -71,10 +71,13 @@ from . import node_groups
 PROTOCOL = 1                    # the command pipe's frames: `NONCE 1 <hex>\n`, then `GO 1 <json>\n`
 # (C3-2a) The marker record's version. 2: every field authenticated by HMAC-SHA256 under the launch secret (1 was
 # C3-1's unauthenticated record, which the reader refuses). A later, stronger verifier takes a new number.
-MARKER_VERSION = 2
+# (C3-3) 3 adds `restart` (`restart_value`): the attestation a RESTARTED node verifies against the record's one-way
+# verifier, since it no longer holds the secret. Still authenticated by the MAC like every field.
+MARKER_VERSION = 3
 KEY_BYTES = 32                  # the launch secret: fresh random bytes per launch, carried only by the NONCE frame
 MAX_NONCE = 128                 # bytes of the NONCE frame at most, newline included (a valid one is 73)
 MARKER_MAC_DOMAIN = b"agent-comms groupshim marker v2\0"
+RESTART_DOMAIN = b"agent-comms groupshim restart v1\0"
 # (C3-2a, F4) This boot's identity: the UUID the kernel draws at every boot. Never a wall-clock value.
 BOOT_SYSCTL = b"kern.bootsessionuuid"
 # <sys/event.h>: ask EVFILT_PROC's NOTE_EXIT to carry the wait(2) status in `data`. Python 3.12's select module does not
@@ -174,6 +177,15 @@ def marker_mac(key: bytes, fields: dict) -> str:
     body = {k: v for k, v in fields.items() if k != "mac"}
     data = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     return hmac.new(key, MARKER_MAC_DOMAIN + data, hashlib.sha256).hexdigest()
+
+
+def restart_value(key: bytes, outcome: str) -> str:
+    """(C3-3) The restart attestation of `outcome` for the launch whose secret is `key`: HMAC-SHA256 under the secret
+    over a domain tag and the outcome, as 64 lowercase hex digits. Published only in the marker, which the shim writes
+    only once the group is proved absent or the CLI was never forked; the node commits a one-way verifier of it in the
+    launch's record before GO (shimjournal `verifier_of`), so a restarted node, which no longer holds the secret, can
+    check it, and nothing that reads the record can make one."""
+    return hmac.new(key, RESTART_DOMAIN + outcome.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def decode_status(status: int) -> int | None:
@@ -633,7 +645,7 @@ class Shim:
             self.emit("MARKER_FAILED 0")
             return EXIT_MARKER_FAILED
         record = {"v": MARKER_VERSION, "outcome": outcome, "cli_pid": self.pgid, "leader_exit": self.leader_code,
-                  "boot": self.boot}
+                  "boot": self.boot, "restart": restart_value(self.key, outcome)}     # (C3-3: the restart attestation)
         record["mac"] = marker_mac(self.key, record)
         result, err = write_marker(self.marker, record, fail_dir_sync=self._gate_file("fail-dir-sync"),
                                    fail_file_sync=self._gate_file("fail-file-sync"),

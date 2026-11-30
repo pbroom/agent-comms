@@ -217,7 +217,7 @@ def wait_writable(fd: int, timeout: float) -> None:
     p.poll(max(0, int(timeout * 1000)))
 
 
-_MARKER_KEYS = frozenset({"v", "outcome", "cli_pid", "leader_exit", "boot", "mac"})
+_MARKER_KEYS = frozenset({"v", "outcome", "cli_pid", "leader_exit", "boot", "restart", "mac"})    # (C3-3: v3)
 _HEX = frozenset("0123456789abcdef")
 # (C3-2a, F1.4) The release pairs: the shim's own terminal exit status, and the outcome of the authenticated marker
 # that belongs with it. Every other pair proves nothing.
@@ -342,6 +342,10 @@ def read_marker(path: str, key: bytes, boot: str) -> dict | None:
             if pid is not None or code is not None:
                 return None
         else:
+            return None
+        restart = rec["restart"]        # (C3-3) the restart attestation: this launch's, for this outcome
+        if (type(restart) is not str or len(restart) != 64 or not set(restart) <= _HEX
+                or not hmac.compare_digest(groupshim.restart_value(key, rec["outcome"]), restart)):
             return None
         mac = rec["mac"]
         if type(mac) is not str or len(mac) != 64 or not set(mac) <= _HEX:
