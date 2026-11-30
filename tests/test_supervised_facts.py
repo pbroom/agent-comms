@@ -4090,6 +4090,61 @@ def test_sd4_a_launch_in_go_parked_after_the_snapshot_outlives_the_join_owned_an
     assert wait_for(lambda: la.handle.shim_poll() is not None), "its writer closed: its supervisor stopped it"
 
 
+@pytest.mark.parametrize("before", ["nothing", "signal"])
+def test_sd6_a_direct_shutdown_and_the_fallback_stop_by_command_and_retain(sup, tmp_path, before):
+    """(C3-2b-4b-2; Sol's plan check #2) `SessionRunner.shutdown()` with nothing before it (node.py's loop exit), and
+    the node's fallback (its `signal` ran, its `kill` raised: `shut_down` goes straight to `sessions.shutdown()` with no
+    watch). The host's `stop_all` stops the supervised CLI by COMMAND (its TERM, then its KILL owed: never a number) and
+    fails its turn as the ordinary sibling's; with no watch, nothing proves it: its record and fence are RETAINED for
+    the next start, and its supervisor ends the CLI by itself."""
+    p = Pair(sup, tmp_path)
+    hold = tmp_path / "hold"
+    try:
+        p.send(f"hold {hold}")
+        assert p.until(lambda: all(p.host.sessions[s].begun for s in (SID, SIB))), "both turns run"
+        s = p.host.sessions[SID]
+        la = s.launch
+        began = time.monotonic()
+        if before == "signal":
+            p.runner.signal()
+            assert s.stopping_since is not None and not s.killed, "signal: its TERM, by command"
+        p.runner.shutdown()
+        assert time.monotonic() - began < _shutdown_budget(p.host.kill_grace)
+        assert s.stopping_since is not None and s.killed and s.sup_cmd is None, "its TERM, then its KILL, queued"
+        sup_out, ord_out = p.outcome(SID), p.outcome(SIB)
+        assert sup_out == ord_out == ([(1, False, SessionHost.SHUT_DOWN)], []), (sup_out, ord_out)
+        assert s.launch is la and la.launch_id in sup.ids(), "unproved: attached, its record retained"
+        assert p.host.groups.state(la.token) == STOPPING, "fenced"
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "its supervisor stopped the CLI"
+    finally:
+        hold.write_text("")
+
+
+def test_sd7_once_stopping_the_loop_leaves_the_sweep_and_the_proof_phase_to_the_shutdowns_watch(rsup, monkeypatch):
+    """(C3-2b-4b-2, H3, H4) ONE owner of the proof readers and of the releases at a time: once `stopping` is set, the
+    loop's launch phase (a late pass, or one the join gave up on) still gives up a late attempt on its own thread, but
+    makes no sweep (its parked launches are the shutdown watch's: `sup_shutdown_step`), and a second sub-phase already
+    under way proves no further target once `stopping` is set during it."""
+    runner = rsup.runner
+    host = runner.host
+    swept, proved = [], []
+    monkeypatch.setattr(host, "sweep", lambda: swept.append(1))
+    runner.stopping.set()
+    runner._launch_phase()
+    assert swept == [], "stopping: no sweep on the loop"
+    runner.stopping.clear()         # (test only: the same phase, stopping set DURING its second sub-phase)
+    monkeypatch.setattr(host, "proof_targets", lambda: ["t1", "t2"])
+    monkeypatch.setattr(host, "observe_targets", lambda targets: [])
+
+    def prove(targets, release_with=None):
+        proved.append(list(targets))
+        runner.stopping.set()       # (the shutdown's `signal`, meanwhile)
+        return []
+    monkeypatch.setattr(host, "prove", prove)
+    runner._launch_phase()
+    assert swept == [1] and proved == [["t1"]], (swept, proved)
+
+
 _SECOND_SIGTERM_SCRIPT = r"""
 import os, signal, sys, threading, time
 from pathlib import Path
