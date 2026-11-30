@@ -71,6 +71,16 @@ RETRY_MIN_SECONDS = 2.0
 RETRY_MAX_SECONDS = 60.0
 RETRY_FOR_SECONDS = 24 * 3600.0         # from the attempt's first send, persisted: then quarantined
 RETRY_TRIES_MAX = 2000                  # ... and a count, so a wall clock set back cannot make it unbounded
+# (D2b; the owner's decision of 2026-11-30) Whether those two limits stop automatic sending: the journal's `retry`,
+# given once when it is opened (the node's `[dispatch.sessions] report_retry`), the one place the sender reads it
+# from. RETRY_KEEP (the default): a report is sent, same id and bytes, at the capped backoff, for as long as the node
+# runs and across restarts, never set aside for its age or tries. RETRY_STOP: both limits stop it (kept whole and
+# visible for a person). A refusal (409; 400, 404, 422 past the fallbacks) and damage are the same under both.
+RETRY_KEEP, RETRY_STOP = "keep", "stop_after_24h"
+
+# (D2b, Part 0, F1) `forget`'s one evidence: the hub answered the session's report 404 (it does not know it)
+UNKNOWN_SESSION = "unknown_session"
+FORGOTTEN_WHY = "the hub does not know the session (404)"
 
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
     "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
@@ -276,18 +286,28 @@ def _from_json(rec: Any, name: str) -> _Session:
                 or not _int(attempt["dropped"]) or type(attempt["doubt"]) is not bool
                 or type(attempt["pending"]) is not bool):
             raise ValueError("a malformed attempt")
-        if [tuple(k) for k in attempt["keys"] if _valid_key(k)] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]:
+        # (Delivery D2b, Part 0, F4) every key valid, no more of them than events: an invalid one is never filtered
+        if (not all(_valid_key(k) for k in attempt["keys"]) or len(attempt["keys"]) > len(events)
+                or [tuple(k) for k in attempt["keys"]] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]):
             raise ValueError("an attempt that is not its session's oldest events")
+        for h in attempt["history"]:
+            if type(h) is not dict or set(h) != {"at", "what"} or not _num(h["at"]) or type(h["what"]) is not str:
+                raise ValueError("a malformed history entry")
         body = json.loads(attempt["data"])
         if (type(body) is not dict or body.get("report_id") != attempt["id"] or body.get("seq") != attempt["seq"]
                 or type(body.get("events")) is not list or len(body["events"]) != len(attempt["keys"])):
             raise ValueError("an attempt whose bytes are not its own")
         q = attempt["quarantine"]
-        if q is not None and (type(q) is not dict or set(q) != {"reason", "at"} or type(q["reason"]) is not str
-                              or not _num(q["at"])):
+        if q is not None and (type(q) is not dict or set(q) - {"expiry"} != {"reason", "at"}
+                              or type(q["reason"]) is not str or not _num(q["at"]) or q.get("expiry", True) is not True):
             raise ValueError("a malformed quarantine")
     for d in diag:
-        if type(d) is not dict or type(d.get("report_id")) is not str or type(d.get("ignored")) is not list:
+        # (D2b, Part 0, F4) whole, as `view` reads it: so a malformed one marks only its own session damaged
+        if (type(d) is not dict or set(d) != {"report_id", "at", "outcome", "ignored", "more"}
+                or type(d["report_id"]) is not str or not _num(d["at"]) or type(d["outcome"]) is not str
+                or type(d["ignored"]) is not list or not _int(d["more"])
+                or any(type(i) is not dict or any(type(k) is not str or not (v is None or type(v) in (int, str))
+                                                  for k, v in i.items()) for i in d["ignored"])):
             raise ValueError("a malformed diagnostic")
     s = _Session(rec["sid"], events, attempt, diag, rec["diag_dropped"], total)
     return s
@@ -302,7 +322,11 @@ def journal_for(data_dir: Any, **kw) -> "Journal":
 
 
 class Journal:
-    def __init__(self, directory: Any, clock: Callable[[], float], rng: Any = None):
+    def __init__(self, directory: Any, clock: Callable[[], float], rng: Any = None, retry: str = RETRY_KEEP):
+        if retry not in (RETRY_KEEP, RETRY_STOP):
+            raise ValueError("retry is RETRY_KEEP or RETRY_STOP")
+        self.retry = retry
+        self.stops = retry == RETRY_STOP        # (the age and tries limits stop automatic sending)
         self.directory = os.path.abspath(os.fspath(directory))
         self.clock = clock
         self.rng = rng if rng is not None else random.SystemRandom()
@@ -321,7 +345,17 @@ class Journal:
         self.torn: list[str] = []                       # uncommitted writes dropped at restore (file names)
         self.stray: list[str] = []                      # names that are not this journal's (left alone)
         self._parent_synced = False
+        self._dir_owed = False                          # (D2b, Part 0, F3) restore's removals not yet synced
+        self._evicted_diag = 0                          # (D2b, Part 0, F5) diagnostics eviction dropped (this process)
         self._restore()
+        if not self.stops:
+            # (The owner's decision) restored under RETRY_KEEP: a report set aside for its age or tries under
+            # RETRY_STOP (its quarantine marked `expiry`) sends again; the next write of its session makes that
+            # durable. A refusal's quarantine stays.
+            for s in self._sessions.values():
+                q = s.attempt["quarantine"] if s.attempt is not None else None
+                if q is not None and q.get("expiry") is True:
+                    s.attempt = dict(s.attempt) | {"quarantine": None}
         epochs = {e["key"][0] for s in self._sessions.values() for e in s.events}
         while True:
             self.epoch = "%032x" % self.rng.getrandbits(128)
@@ -348,11 +382,16 @@ class Journal:
         for n in names:
             if n == FINDER_FILE:
                 continue
-            if _TMP.fullmatch(n):
+            if (t := _TMP.fullmatch(n)) is not None:
                 try:
                     os.unlink(os.path.join(self.directory, n))
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    # (D2b, Part 0, F3) one entry that cannot be removed fails nothing: it holds a slot (`_count`)
+                    # until `repair` removes it, and `view` shows it
+                    self._tmp_left.add(t.group(1))
+                    continue
                 self.torn.append(n)
                 continue
             m = _NAME.fullmatch(n)
@@ -370,7 +409,11 @@ class Journal:
                 s.attempt = dict(s.attempt, doubt=True, pending=False)
             self._sessions[m.group(1)] = s
         if self.torn:
-            _sync_dir(self.directory)
+            try:
+                _sync_dir(self.directory)
+            except OSError:
+                # (D2b, Part 0, F3) the removals are owed a sync: shown by `view`, paid by `repair`; the open goes on
+                self._dir_owed = True
 
     def _read(self, n: str) -> _Session:
         path = os.path.join(self.directory, n)
@@ -383,6 +426,12 @@ class Journal:
             got = os.fstat(fd)
             if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
                 raise ValueError("not the file that was looked at")
+            # (D2b, Part 0, F5) this user's file, private: another user's is damage; one open to its group or to
+            # others (a copy, a restore from backup) is made 0600 again before it is read
+            if got.st_uid != os.geteuid():
+                raise ValueError("a session record owned by another user")
+            if stat.S_IMODE(got.st_mode) & 0o077:
+                os.fchmod(fd, 0o600)
             chunks = []
             while True:
                 b = os.read(fd, 1 << 20)
@@ -542,7 +591,12 @@ class Journal:
                 raise ValueError("an event key is (incarnation, publication sequence), two counts")
             if type(event) is not dict:
                 raise ValueError("an event is a JSON object")
-            norm, cut = _fit(json.loads(_dumps(event)))     # (as it is stored, restored and sent)
+            try:
+                encoded = _dumps(event)
+            except (TypeError, RecursionError):
+                # (D2b, Part 0, F5) the contract names one error: an event that is not JSON is a ValueError
+                raise ValueError("an event that is not serialisable as JSON") from None
+            norm, cut = _fit(json.loads(encoded))     # (as it is stored, restored and sent)
             prepared.append(((self.epoch, gen, pub), norm, len(_dumps(norm)), cut))
         with self._session_lock(name):
             self._room(name)
@@ -626,23 +680,29 @@ class Journal:
                     if s is None or s.events or s.attempt is not None:
                         continue
                     self._write(v, s, _Session(s.sid))      # (empty: its file is removed, the directory synced)
+                    with self._lock:
+                        # (D2b, Part 0, F5) what eviction dropped is counted, for `view`
+                        self._evicted_diag += len(s.diag) + s.diag_dropped
                     break
             else:
                 return
 
     # -------------------------------------------------------- the sender's turns (J4)
 
-    def claim(self, limit: int, status_due: Iterable[str] = (), takes_ids: bool = True) -> list[Claim]:
+    def claim(self, limit: int, status_due: Iterable[str] = (), takes_ids: bool = True,
+              skip: Iterable[str] = ()) -> list[Claim]:
         """Up to `limit` ready sessions, one claim each, taking turns: the sessions after the one served last come
         first (round robin by file name). Ready: not claimed, not blocked, not quarantined, its file synced, and
         either its outstanding report is due (`next_at` reached) or it has events and no report out (or no events but
         is named in `status_due`, for a status-only report). `takes_ids` False (the hub's listing no longer names
         report ids: it was rolled back): nothing is claimed; every keyed report waits, never resent without its id.
         No I/O at all (Sol's review, finding 5): a session whose directory sync is owed is not offered until
-        `repair`, a later write of it, or its source's repeated commit has paid it."""
+        `repair`, a later write of it, or its source's repeated commit has paid it. `skip`: sessions the caller holds
+        back for now (D2b review, finding 5: a report that waits for a newer listing), its siblings unaffected."""
         if not takes_ids or limit <= 0:
             return []
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
+        held = {_name(s) for s in skip if type(s) is str and s}
         out: list[Claim] = []
         now = self.clock()
         with self._lock:
@@ -652,7 +712,7 @@ class Journal:
                 if len(out) >= limit:
                     break
                 s = self._sessions.get(name)
-                at = self._due_at(name, s, now, status_due)
+                at = None if name in held else self._due_at(name, s, now, status_due)
                 if at is None or at > now:
                     continue
                 token = self._next_token()
@@ -679,8 +739,10 @@ class Journal:
             return None
         if s is not None and s.attempt is not None:
             a = s.attempt
-            if a["quarantine"] is not None or _expired(a, now) is not None:
+            if a["quarantine"] is not None or _expired(a, now, self.stops) is not None:
                 return None
+            if self.stops and a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:
+                return None     # (D2b, Part 0, F2: its next send would fall past its deadline: never due)
             return a["next_at"]
         if (s is not None and s.events) or name in status_due:
             return now
@@ -701,20 +763,24 @@ class Journal:
                     self._drop_tmp(name)
         with self._lock:
             owed = [s for s in self._sessions.values() if s.unsynced]
-            if not owed:
+            dir_owed = self._dir_owed
+            if not owed and not dir_owed:
                 return not self._tmp_left
         try:
             _sync_dir(self.directory)
         except OSError:
             return False
         with self._lock:
+            if dir_owed:
+                self._dir_owed = False      # (D2b, Part 0, F3: restore's removals, now durable)
             for s in owed:
                 s.unsynced = False
                 if s.empty():
                     name = _name(s.sid)
                     if self._sessions.get(name) is s:
                         del self._sessions[name]
-            return not any(s.unsynced for s in self._sessions.values()) and not self._tmp_left
+            return (not any(s.unsynced for s in self._sessions.values()) and not self._tmp_left
+                    and not self._dir_owed)
 
     def _next_token(self) -> int:
         self._tokens += 1
@@ -730,11 +796,10 @@ class Journal:
             size += e["size"]
         return out
 
-    @staticmethod
-    def _attempt_of(s: _Session, token: int) -> Attempt:
+    def _attempt_of(self, s: _Session, token: int) -> Attempt:
         a = s.attempt
         return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]), token,
-                       a["first_at"] + RETRY_FOR_SECONDS)
+                       a["first_at"] + RETRY_FOR_SECONDS if self.stops else float("inf"))
 
     def _held(self, name: str, token: int) -> bool:
         """(Under the state lock) The session's claim is this claim token's."""
@@ -836,8 +901,8 @@ class Journal:
                 send = self._mark_send(name, claim)
                 now = self.clock()
                 a = dict(s.attempt)
-                if (r := _expired(a, now)) is not None:
-                    _, _, new = self._quarantine(s, a, r, now)
+                if (r := _expired(a, now, self.stops)) is not None:
+                    _, _, new = self._quarantine(s, a, r, now, expiry=True)
                     send = None
                 else:
                     self._reserve(a, now)
@@ -852,11 +917,13 @@ class Journal:
                 return None
             return self._handed(name, claim, new, send)
 
-    def begin(self, claim: Claim, body: dict) -> Attempt:
+    def begin(self, claim: Claim, body: dict) -> Attempt | None:
         """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
         them, as the hub takes them) and the session's status, with its `seq`. Gives it a fresh report id, persists
         its exact bytes and retry state, and only then returns them to send (J2). A body that carries `held` (a
-        checkpoint: those keep their own path) or a `report_id`, or whose events are not the claim's, is ValueError."""
+        checkpoint: those keep their own path) or a `report_id`, or whose events are not the claim's, is ValueError.
+        None (D2b, Part 0, F5: as `resend`): the reservation's write outlasted the report's deadline (`send_by`), so
+        nothing is to be sent, and the claim has ended."""
         name = _name(claim.session_id)
         if claim.attempt is not None:
             raise ValueError("this claim already has its report")
@@ -905,7 +972,7 @@ class Journal:
     # -------------------------------------------------------- outcomes (J3)
 
     def record(self, attempt: Attempt, status: int | None, answer: Any = None, *, fallback: dict | None = None,
-               rolled_back: bool = False) -> Decision:
+               rolled_back: bool = False, transient: bool = False) -> Decision:
         """What the hub answered to `attempt` (`status` None: no answer: a timeout or a connection that failed), made
         durable before it returns, and the claim ended:
         - 2xx with a valid receipt for THIS report id (`applied`, `stale`, or `replayed` with its receipt): CLEARED,
@@ -935,7 +1002,10 @@ class Journal:
                     return Decision(NOT_CURRENT)
                 now = self.clock()
                 a = dict(s.attempt)
-                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)
+                # (D2b review, finding 6) `transient`: the caller's word that this refusal is not the hub's (a bare
+                # 404 of a proxy or a route): retried as a failed call, never taken as definitive
+                kind, decision, new = self._decide(s, a, None if transient else status, answer, fallback,
+                                                   rolled_back, now, what=str(status) if transient else None)
             try:
                 self._write(name, s, new)
             finally:
@@ -944,8 +1014,8 @@ class Journal:
                         del self._claims[name]
             return decision
 
-    def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now):
-        what = "no answer" if status is None else str(status) if type(status) is int else "a malformed status"
+    def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now, what: str | None = None):
+        what = what or ("no answer" if status is None else str(status) if type(status) is int else "a malformed status")
         receipt = (_receipt(answer, a["id"], s.sid, [e["event"] for e in s.events[:len(a["keys"])]])
                    if type(status) is int and 200 <= status < 300 else None)
         if receipt is not None:
@@ -970,9 +1040,14 @@ class Journal:
         if not (type(status) is int and status in NOT_APPLIED):
             # (Sol's review, finding 1) this send may have committed at the hub: written down, never cleared again
             a["doubt"] = True
-        if status in (400, 404, 422) and (r := _expired(a, now)) is not None:
-            # (Sol's review, finding 2) past its limits no rung is sent and nothing waits for a hub that takes ids
-            return self._quarantine(s, a, f"{r} ({what})", now)
+        if status in (400, 404, 422) and (r := _expired(a, now, self.stops)) is not None and (
+                rolled_back or (fallback is not None and not a["doubt"])):
+            # (Sol's review, finding 2) past its limits no rung is sent and nothing waits for a hub that takes ids.
+            # (The owner's decision) set aside for its age, not refused, when within its limits it would have paused
+            # or taken its next rung: marked `expiry`, so a journal restored under RETRY_KEEP sends it again. Any
+            # other refusal past the limits keeps its own disposition below (review of 1abae9d: the hub's 404 stays
+            # "404", the evidence `forget` takes)
+            return self._quarantine(s, a, f"{r} ({what})", now, expiry=True)
         if status in (400, 404, 422):
             if rolled_back:
                 # (no try is spent: the report waits, unchanged, for a hub that takes ids)
@@ -998,8 +1073,8 @@ class Journal:
             return self._quarantine(s, a, what, now)
         if status == 409:
             return self._quarantine(s, a, what, now)
-        if (r := _expired(a, now)) is not None:
-            return self._quarantine(s, a, f"{r} ({what})", now)
+        if (r := _expired(a, now, self.stops)) is not None:
+            return self._quarantine(s, a, f"{r} ({what})", now, expiry=True)
         a["next_at"] = now + self._backoff(a["tries"], self.rng)
         new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
         return RETRY, Decision(RETRY, reason=what, next_at=a["next_at"]), new
@@ -1013,7 +1088,7 @@ class Journal:
             with self._lock:
                 s = self._sessions.get(name)
                 if (s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims
-                        or not (s.quarantined() or _expired(s.attempt, self.clock()) is not None)):
+                        or not (s.quarantined() or _expired(s.attempt, self.clock(), self.stops) is not None)):
                     return False
                 n = len(s.attempt["keys"])
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
@@ -1024,25 +1099,81 @@ class Journal:
             self._write(name, s, new)
             return True
 
+    def forget(self, session_id: str, evidence: str) -> int | None:
+        """(D2b, Part 0, F1; Sol's plan check, item 3) Drop a session's work for which delivery can no longer
+        proceed, on AUTHORITATIVE evidence only (never because a listing omits the session: listings omit ended
+        sessions, and the hub still takes their ends, their worktree removals and replays of earlier commits).
+        `evidence` UNKNOWN_SESSION: the hub answered this session's report 404 (it does not know the session, so it
+        keeps no receipt for it either), and that report is quarantined for it. Serialised with the sender and with
+        publication: taken under the session's write lock, refused (None) while the session is claimed or when the
+        evidence is not there. What a person keeps: one diagnostic (`outcome` "forgotten") naming the report and,
+        for every event dropped, its kind and message number, with the disposition; the session then holds
+        diagnostics only (evictable at the cap, counted when evicted). Returns the number of events dropped: the
+        session's oldest, so that a caller's mirror loses exactly those (a later event, committed once this returns,
+        is a new batch the forget never covered; second review of 612f9dd, finding 3)."""
+        if evidence != UNKNOWN_SESSION:
+            raise ValueError("forget takes the hub's 404 for the session as its evidence")
+        name = _name(session_id)
+        with self._session_lock(name):
+            with self._lock:
+                s = self._sessions.get(name)
+                if (s is None or name in self._claims or s.attempt is None or s.attempt["quarantine"] is None
+                        or s.attempt["quarantine"]["reason"] != "404"):
+                    return None
+                items = [{"kind": e["event"].get("kind") if type(e["event"].get("kind")) is str else None,
+                          "message": e["event"].get("message") if type(e["event"].get("message")) is int else None,
+                          "why": FORGOTTEN_WHY} for e in s.events]
+                diag = s.diag + [{"report_id": s.attempt["id"], "at": self.clock(), "outcome": "forgotten",
+                                  "ignored": items[:IGNORED_MAX], "more": max(0, len(items) - IGNORED_MAX)}]
+                dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
+                new = _Session(s.sid, [], None, diag[-DIAG_MAX:], dropped, 0)
+            self._write(name, s, new)
+            return len(s.events)
+
     @staticmethod
-    def _quarantine(s: _Session, a: dict, reason: str, now: float):
-        a["quarantine"] = {"reason": reason, "at": now}
+    def _quarantine(s: _Session, a: dict, reason: str, now: float, expiry: bool = False):
+        # (`expiry`: set aside under RETRY_STOP for its age or tries, not refused: RETRY_KEEP sends it again)
+        a["quarantine"] = {"reason": reason, "at": now} | ({"expiry": True} if expiry else {})
         new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
         return QUARANTINED, Decision(QUARANTINED, reason=reason), new
 
-    def next_due(self, status_due: Iterable[str] = ()) -> float | None:
+    def next_due(self, status_due: Iterable[str] = (), takes_ids: bool = True,
+                 skip: Iterable[str] = ()) -> float | None:
         """When `claim` would next offer something (now, if something is ready), or None: nothing waits. A claimed
-        session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`)."""
+        session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`), and the same
+        `takes_ids` (D2b, Part 0, F5): False, nothing is due, since `claim` would refuse everything; and its `skip`."""
+        if not takes_ids:
+            return None
         status_due = {_name(s): s for s in status_due if type(s) is str and s}
+        held = {_name(s) for s in skip if type(s) is str and s}
         now = self.clock()
         with self._lock:
             best = None
-            for name in set(self._sessions) | set(status_due):
+            for name in (set(self._sessions) | set(status_due)) - held:
                 t = self._due_at(name, self._sessions.get(name), now, status_due)
                 if t is not None:
                     t = max(now, t)
                     best = t if best is None else min(best, t)
             return best
+
+    def blocked(self, session_id: str) -> bool:
+        """(D2b) Nothing of this session can be sent until a person acts: its file is damaged, or its report out is
+        quarantined or past its limits (its later events, a status-only report included, wait behind it)."""
+        name, now = _name(session_id), self.clock()
+        with self._lock:
+            if name in self._damaged:
+                return True
+            s = self._sessions.get(name)
+            a = s.attempt if s is not None else None
+            return a is not None and (a["quarantine"] is not None or _expired(a, now, self.stops) is not None)
+
+    def pending(self) -> list[tuple[str, list[dict]]]:
+        """(D2b, W1) Every session's events not yet taken by the hub, oldest first (copies), for the runner to see at
+        its start what is already durable here, before any listing is reconciled (so no LOST is made for a turn
+        whose end is held). In memory only: never logged."""
+        with self._lock:
+            return [(s.sid, [json.loads(_dumps(e["event"])) for e in s.events])
+                    for _, s in sorted(self._sessions.items()) if s.events]
 
     # -------------------------------------------------------- a person's view (J5)
 
@@ -1063,8 +1194,14 @@ class Journal:
                     row["report"] = {"report_id": a["id"], "events": len(a["keys"]), "tries": a["tries"],
                                      "first_at": a["first_at"], "next_at": a["next_at"],
                                      "history": [dict(h) for h in a["history"]], "history_dropped": a["dropped"],
-                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else (
-                                         {"reason": r, "at": None} if (r := _expired(a, now)) else None)}
+                                     # (D2b, Part 0, F2; Sol's plan check, item 1) refused and expired apart: a
+                                     # refusal is the hub's word; expiry only stops automatic sending (24 hours),
+                                     # the report kept whole and visible until a person discards it
+                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else None,
+                                     "expired": ({"reason": r, "since": a["first_at"] + RETRY_FOR_SECONDS}
+                                                 if (r := _expired(a, now, self.stops)) else None),
+                                     # (the owner's decision) how long it has waited, so a long outage shows
+                                     "waiting_seconds": max(0.0, now - a["first_at"])}
                 if s.diag or s.diag_dropped:
                     row["ignored"] = [{"report_id": d["report_id"], "at": d.get("at"), "outcome": d.get("outcome"),
                                        "items": [dict(i) for i in d["ignored"] if type(i) is dict],
@@ -1075,7 +1212,11 @@ class Journal:
                 out.append(row)
             return {"sessions": out, "damaged": [{"file": f"{n}.json", "why": why} for n, why in
                                                   sorted(self._damaged.items())],
+                    "retry": self.retry,
                     "torn_dropped": len(self.torn), "stray": len(self.stray),
+                    # (D2b, Part 0, F3) sync debt and leftovers, shown: repair() pays them
+                    "sync_owed": self._dir_owed or any(s.unsynced for s in self._sessions.values()),
+                    "temporary_left": len(self._tmp_left), "diagnostics_evicted": self._evicted_diag,
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
@@ -1130,12 +1271,14 @@ def _projections(sent: Any, stored: list) -> bool:
     return True
 
 
-def _expired(a: dict, now: float) -> str | None:
+def _expired(a: dict, now: float, stops: bool) -> str | None:
     """(Sol's review, finding 2) A report past its limits, as of `now`: never handed out again, whatever happened
     since (a restart after days offline, a rollback, a fallback), since the hub keeps its receipt for
     hosted.REPORT_RECEIPT_SECONDS (48 h) only and a resend after that could apply it twice. An answer to a send
-    already under way is still taken (`record` reads a valid receipt first). The reason, or None."""
-    if a["quarantine"] is not None:
+    already under way is still taken (`record` reads a valid receipt first). The reason, or None. (The owner's
+    decision of 2026-11-30) Only under RETRY_STOP (`stops`): under RETRY_KEEP there are no such limits, the cost
+    accepted (a retry past the hub's 48 hours is taken as new)."""
+    if a["quarantine"] is not None or not stops:
         return None
     if now - a["first_at"] >= RETRY_FOR_SECONDS:
         return f"past its {RETRY_FOR_SECONDS / 3600:g} hours after {a['tries']} tries"
