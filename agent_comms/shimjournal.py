@@ -374,13 +374,14 @@ def journal_for(data_dir: Any) -> Journal:
     return Journal(os.path.join(os.fspath(data_dir), JOURNAL_DIR))
 
 
-def restore(groups: "node_groups.Groups", data_dir: Any) -> str | None:
+def restore(groups: "node_groups.Groups", data_dir: Any, records_out: list | None = None) -> str | None:
     """(C3-2b-1) The node's start-up restore: the journal loaded, and for every record a HELD reservation installed in
     the shared registry under its supervised token, under the checkout's recorded key AND its key now (a checkout
     replaced since is fenced too), so that neither a hosted session nor a dispatched run is admitted there. Called by
     `Node.__init__` before any thread starts, any hub contact and any admission, whether or not hosting or
     supervision is on. Nothing is released (a restored reservation stays for the life of the process). Unreadable:
-    admission is closed for the WHOLE node and the reason is returned (the caller logs it once); else None."""
+    admission is closed for the WHOLE node and the reason is returned (the caller logs it once); else None. (C3-3)
+    `records_out`: given, the records restored are appended to it, for the node's restore watch (`shimrestore`)."""
     try:
         records = journal_for(data_dir).load()
     except JournalUnreadable as e:
@@ -392,4 +393,6 @@ def restore(groups: "node_groups.Groups", data_dir: Any) -> str | None:
         if now != r.checkout_key:
             keys.append(now)
         groups.restore_held(r.token, keys, r.cwd)
+        if records_out is not None:
+            records_out.append(r)
     return None

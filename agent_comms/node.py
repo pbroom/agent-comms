@@ -105,8 +105,9 @@ class Node:
         # The node's one registry of the process groups it started and has not seen gone (node_groups): its hosted
         # sessions' and its dispatched runs'. Nothing is started in a directory that holds one being stopped.
         from .node_groups import Groups
+        restored: list = []     # (C3-3) the records the restore below installs HELD, for the restore watch
         self.groups = self.sessions.host.groups if self.sessions is not None else Groups()
-        closed = shimjournal.restore(self.groups, log_dir)
+        closed = shimjournal.restore(self.groups, log_dir, restored)
         # (Ownership C3-2b-1) RESTORE AND RESERVE, the first thing once the shared registry exists: before any thread
         # starts, any hub contact and any admission of work (`recover`, the session runner's start, `hello`, `tick`
         # all come after `Node(...)` returns: `_run`), whether or not hosting is on. Every supervised launch in the
@@ -117,6 +118,12 @@ class Node:
         if closed is not None:
             log.warning("the supervised-launch journal cannot be read (%s): this node admits no work (no session "
                         "and no run starts) until it is repaired and the node restarted", closed)
+        # (Ownership C3-3) the restored launches, PROVED gone (or handed to a person) after the start: a watch the node's
+        # loop steps (`tick`), whose reads and removals run on its own workers. None with an empty journal: nothing
+        # differs from before then (not even the boot identity is read)
+        from . import shimrestore
+        self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds)
+        self._restore_said: set[str] = set()
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
         self.report_usage = False       # the hub's last hello answer asked for usage (account_pools.py)
@@ -338,7 +345,29 @@ class Node:
             if self.clock() - self.last_contact >= SELF_STOP_SECONDS:
                 for local in self.running.values():
                     self._stop(local, "terminate")
+            if self.restored is not None:
+                self._restore_step()
             self._reap()
+
+    def _restore_step(self) -> None:
+        """(Ownership C3-3) One step of the restore watch (never waits; its reads are its workers'), and each release
+        and each launch handed to a person said once."""
+        try:
+            self.restored.step()
+        except Exception:
+            log.exception("the restore of the supervised launches could not take a step; the next pass tries again")
+            return
+        for lid in self.restored.released:
+            if lid not in self._restore_said:
+                self._restore_said.add(lid)
+                log.info("a supervised launch restored from the journal (%s) is released on its supervisor's proof",
+                         lid)
+        for held in self.restored.held():
+            key = "held:" + held["launch"]
+            if held["final"] and key not in self._restore_said:
+                self._restore_said.add(key)
+                log.warning("a supervised launch restored from the journal (%s) stays held for a person: its "
+                            "checkout %s admits nothing (%s)", held["launch"], held["checkout"], held["reason"])
 
     def _start(self, r: dict) -> None:
         rid, agent, project = r["run_id"], r.get("agent"), r.get("project")
