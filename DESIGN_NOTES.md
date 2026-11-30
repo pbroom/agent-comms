@@ -24178,6 +24178,15 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
     - Checked and left unchanged: the live release paths (shimlaunch `release` and `remove_record`). Each attempt
       there re-proves from the launch's own handle, under its lock, and carries no authorization over from an earlier
       attempt.
+  - (Sol's fourth review) Once its sync returns, and before it reports the removal, each removal path checks the
+    record's path again on the worker (`_durable`: an lstat, through `Journal.exists`, which answers "present" on any
+    doubt). This covers both the first unlink-and-sync and the sync-only retry. A record restored while the sync
+    waited is REAPPEARED: no removal is reported, the entry and the fence are kept, and the launch is a person's.
+    - What remains is the window between this check and the loop's lift, open to a same-user writer: the same-user
+      limit.
+    - Checked and left unchanged: the live release paths. Their lift rests on the handle's own proof that this exact
+      launch's group is gone, not on the record's absence; a record restored there is held at the next start and
+      proved again from its marker.
   - (Sol's second review, finding 2) If a worker's thread cannot be started, what it reserved is undone at once: the
     action's slot, or the inbox's busy flag and its published view. The job is asked again on the next poll, and the
     fence is kept meanwhile.
@@ -24322,6 +24331,15 @@ Pins:
 - `test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink`;
 - `test_c3_3_remove_says_whether_it_unlinked_and_a_sync_only_call_never_unlinks`;
 - the sync-failure pin now drives the REAL removal, whose directory sync fails once.
+
+After Sol's fourth review, three rows were added: the post-sync check itself, and its call on each of the two paths.
+Checked in parallel by hand, in the same way: 3 caught. The rows now number 44.
+
+Pins:
+
+- `test_sol_r4_a_record_restored_during_a_blocked_sync_keeps_its_entry_and_fence[unlink-and-sync | sync-only-retry]`;
+- `test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read` now expects REAPPEARED (it first
+  expected a release in exactly the window Sol named).
 
 ### Runs
 
