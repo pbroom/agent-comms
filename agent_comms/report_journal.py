@@ -276,8 +276,13 @@ def _from_json(rec: Any, name: str) -> _Session:
                 or not _int(attempt["dropped"]) or type(attempt["doubt"]) is not bool
                 or type(attempt["pending"]) is not bool):
             raise ValueError("a malformed attempt")
-        if [tuple(k) for k in attempt["keys"] if _valid_key(k)] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]:
+        # (Delivery D2b, Part 0, F4) every key valid, no more of them than events: an invalid one is never filtered
+        if (not all(_valid_key(k) for k in attempt["keys"]) or len(attempt["keys"]) > len(events)
+                or [tuple(k) for k in attempt["keys"]] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]):
             raise ValueError("an attempt that is not its session's oldest events")
+        for h in attempt["history"]:
+            if type(h) is not dict or set(h) != {"at", "what"} or not _num(h["at"]) or type(h["what"]) is not str:
+                raise ValueError("a malformed history entry")
         body = json.loads(attempt["data"])
         if (type(body) is not dict or body.get("report_id") != attempt["id"] or body.get("seq") != attempt["seq"]
                 or type(body.get("events")) is not list or len(body["events"]) != len(attempt["keys"])):
@@ -287,7 +292,12 @@ def _from_json(rec: Any, name: str) -> _Session:
                               or not _num(q["at"])):
             raise ValueError("a malformed quarantine")
     for d in diag:
-        if type(d) is not dict or type(d.get("report_id")) is not str or type(d.get("ignored")) is not list:
+        # (D2b, Part 0, F4) whole, as `view` reads it: so a malformed one marks only its own session damaged
+        if (type(d) is not dict or set(d) != {"report_id", "at", "outcome", "ignored", "more"}
+                or type(d["report_id"]) is not str or not _num(d["at"]) or type(d["outcome"]) is not str
+                or type(d["ignored"]) is not list or not _int(d["more"])
+                or any(type(i) is not dict or any(type(k) is not str or not (v is None or type(v) in (int, str))
+                                                  for k, v in i.items()) for i in d["ignored"])):
             raise ValueError("a malformed diagnostic")
     s = _Session(rec["sid"], events, attempt, diag, rec["diag_dropped"], total)
     return s
