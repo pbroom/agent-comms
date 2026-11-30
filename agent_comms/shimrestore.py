@@ -57,6 +57,7 @@ GONE = "this launch's record is no longer in the journal: nothing was released"
 # Worker answers
 _PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
 _REMOVED, _ALLOWED, _REFUSED = "removed", "allowed", "refused"      # an action
+_UNLINKED, _VOID = "unlinked", "void"   # a removal: unlinked but not synced yet; its authorization void (record changed)
 _RETRY, _ASKED = "retry", "asked"
 _INBOX = "\0inbox"          # the inbox job's key (never a launch id)
 _READ, _ACT = "read", "act"
@@ -77,6 +78,7 @@ class Restored:
         self.final: dict[str, str] = {}         # launch id -> why it is handed to a person (no automatic release)
         self.waiting: set[str] = set()          # watched: a proof read in time authorizes its removal
         self.removing: set[str] = set()         # its removal AUTHORIZED: retried until durable
+        self._unlinked: set[str] = set()        # removals that unlinked their record and owe only the sync
         self.lift_owed: set[str] = set()        # removed durably; its fence not lifted yet (the registry was busy)
         self.released: list[str] = []           # in the order they were released (for the node's log and tests)
         self.watch_seconds = KILL_ROUNDS * kill_grace + WATCH_MARGIN
@@ -135,7 +137,7 @@ class Restored:
             if (lid, _ACT) in self._jobs or lid in self.lift_owed:
                 continue
             if lid in self.removing:
-                self._start(lid, _ACT, lambda r=r: self._remove(r))
+                self._start(lid, _ACT, lambda r=r, u=lid in self._unlinked: self._remove(r, u))
             elif lid in self._asked:
                 self._start(lid, _ACT, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
         for lid, r in list(self.pending.items()):       # reads, in their own pool
@@ -170,7 +172,17 @@ class Restored:
         elif kind == _REMOVED:
             if lid in self.removing:
                 self.removing.discard(lid)
+                self._unlinked.discard(lid)
                 self.lift_owed.add(lid)
+        elif kind == _UNLINKED:
+            if lid in self.removing:
+                self._unlinked.add(lid)     # (this removal unlinked it: its retry only syncs)
+        elif kind == _VOID:
+            if lid in self.removing:
+                self.removing.discard(lid)
+                self._unlinked.discard(lid)
+                self.final[lid] = why       # (the record changed under the authorization: a person's, fence kept)
+                self.waiting.discard(lid)
         # (_NO_PROOF: watched on, until the deadline; _RETRY: asked again on the next poll, the fence kept)
 
     def held(self) -> list[dict]:
@@ -221,8 +233,23 @@ class Restored:
             return _PROVED, outcome
         return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
 
-    def _remove(self, r: Record) -> tuple[str, Any]:
-        self.journal.remove(r.launch_id)        # (unlink, then the directory's sync; already unlinked: synced again)
+    def _remove(self, r: Record, unlinked: bool) -> tuple[str, Any]:
+        """(Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary: the
+        journal's record for this launch must still be the one restored (every field), else nothing is removed and the
+        authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only
+        when THIS removal already unlinked it (`unlinked`, from its earlier attempt); otherwise GONE. (What remains is
+        the window between this read and the unlink, open to a same-user writer: the same-user limit.)"""
+        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
+        if current is None and not unlinked:
+            return _VOID, GONE
+        if current is not None and current != r:
+            return _VOID, REPLACED
+        try:
+            self.journal.remove(r.launch_id)    # (unlink, then the directory's sync; already unlinked: synced again)
+        except Exception:
+            if not self.journal.exists(r.launch_id):
+                return _UNLINKED, None          # (unlinked, the sync failed: the next attempt syncs only)
+            raise
         return _REMOVED, None
 
     def _person(self, r: Record, checkout: str) -> tuple[str, Any]:

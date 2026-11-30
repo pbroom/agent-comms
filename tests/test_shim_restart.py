@@ -331,6 +331,74 @@ def test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_complete
     assert not fenced(groups, r.cwd) and env.ids() == []
 
 
+def _replace_between_authorization_and_removal(env, watch, r, monkeypatch, steps_until_authorized):
+    """Hold the removal job at its own journal read; replace the record meanwhile (a same-user writer); let it go."""
+    import dataclasses
+    gate, reached, real = threading.Event(), threading.Event(), watch._remove
+
+    def remove(rec, unlinked):
+        reached.set()
+        assert gate.wait(WAIT * 2)
+        return real(rec, unlinked)
+    monkeypatch.setattr(watch, "_remove", remove)
+    try:
+        assert step_until(watch, steps_until_authorized)
+        assert step_until(watch, reached.is_set)
+        os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")
+        env.journal.commit(dataclasses.replace(r, shim_pid=4242))
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REPLACED)
+    assert [x.shim_pid for x in env.journal.load()] == [4242], "the replacement is not removed"
+
+
+def test_sol_r2_1_a_record_replaced_after_a_persons_authorization_is_not_removed(env, tmp_path, monkeypatch):
+    """(Sol's second review, finding 1) The person's request passes its check; before the removal job runs, the
+    record is REPLACED. The removal checks the exact record at its own boundary: nothing removed, the fence kept, the
+    launch a person's again."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    _replace_between_authorization_and_removal(env, watch, r, monkeypatch, lambda: r.launch_id in watch.removing)
+    for _ in range(5):
+        watch.step()
+        time.sleep(0.05)
+    assert fenced(groups, r.cwd) and watch.released == [] and watch.held()[0]["final"]
+
+
+def test_sol_r2_1_a_record_replaced_after_its_proof_authorized_the_removal_is_not_removed(env, monkeypatch):
+    """(Sol's second review, finding 1) The same for an automatic removal: the proof verified (removal authorized),
+    then the record is replaced before the removal runs: nothing removed, the fence kept."""
+    import dataclasses
+    launch = env.launch(["/bin/sh", "-c", "exit 0"])
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+    [r] = env.journal.load()
+    groups, watch = restart(env)
+    _replace_between_authorization_and_removal(env, watch, r, monkeypatch,
+                                               lambda: launch.launch_id in watch.removing)
+    assert fenced(groups, env.cwd) and watch.released == [] and watch.held()[0]["final"]
+    assert dataclasses.replace(r, shim_pid=4242) in env.journal.load()
+
+
+def test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_nothing(env, tmp_path, monkeypatch):
+    """(Sol's second review, finding 1) A missing record is a sync-only retry ONLY for the removal that unlinked it:
+    here someone else removed it before this removal ran: nothing is lifted (GONE, a person's)."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    gate, real = threading.Event(), watch._remove
+    monkeypatch.setattr(watch, "_remove", lambda rec, unlinked: (gate.wait(WAIT * 2), real(rec, unlinked))[1])
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    try:
+        assert step_until(watch, lambda: (r.launch_id, "act") in watch._jobs and r.launch_id in watch.removing)
+        os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
+    assert fenced(groups, r.cwd) and watch.released == []
+
+
 def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatch):
     """The proof verifies but the record's removal FAILS (its directory's sync): the fence stays and the record with
     it; the next poll asks again, and only that removal's success lifts the fence."""
