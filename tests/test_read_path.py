@@ -108,6 +108,70 @@ def test_a_raise_after_the_last_frames_publication_keeps_nothing_and_the_next_tu
     assert child.turns() == ["first", "second"]
 
 
+def test_an_idempotent_step_after_the_publication_that_raises_is_completed_by_the_recovery(henv):
+    """The turn end is published, then its idempotent step (`_forget_restart`, the restart's mark) raises once: the
+    recovery completes it (the mark is forgotten), the turn ends once, and the session goes on."""
+    s, child, [first, second] = started(henv, "first", "second")
+    s.restart_by = "someone"
+    real_forget, raised = henv.host._forget_restart, []
+
+    def forget(s_):
+        if not raised:
+            raised.append(1)
+            raise RuntimeError("once")
+        return real_forget(s_)
+    henv.host._forget_restart = forget
+    after_read, real_take = [], henv.host._take_lines
+    henv.host._take_lines = lambda *a: (real_take(*a), after_read.append(s.restart_by))[0]
+    child.emit(init(), result())
+    events = henv.host.tick()
+    assert raised and after_read[0] is None, "completed by the recovery itself, in the read that faulted"
+    assert s.restart_by is None and s.frame_faults == 1 and not s.ended
+    assert kinds(events) == [("turn_started", first), ("turn_ended", first), ("delivered", second)]
+
+
+def test_the_fault_bound_counts_per_process_incarnation(henv):
+    """FRAME_FAULTS_MAX recoverable faults in one process; that process exits and the next message starts a new one;
+    one more fault there is recoverable again (the count is the incarnation's, not the session's)."""
+    s, child, mids = started(henv, "one", "two")
+    fault = failing_saves(henv.host, session_host.FRAME_FAULTS_MAX + 1)
+    child.emit(init(), result())                 # two faults: `ready`'s save and the turn end's
+    henv.host.tick()
+    child.emit(init(), result())                 # a third: the second turn's end
+    henv.host.tick()
+    assert fault["failed"] == session_host.FRAME_FAULTS_MAX and not s.ended
+    child.code = 0                               # the process exits; the next message starts another
+    henv.host.tick()
+    third = henv.host.send(SID, "three")
+    henv.host.tick()
+    new = henv.spawner.children[-1]
+    assert new is not child and s.child is new
+    new.emit(init(), result())                   # a fourth fault, the new process's first
+    events = henv.host.tick()
+    assert fault["failed"] == session_host.FRAME_FAULTS_MAX + 1 and not s.ended and s.frame_faults == 1
+    assert ("turn_ended", third) in kinds(events)
+
+
+def test_a_stopping_processs_ready_whose_save_raises_keeps_the_resume_and_its_read(henv):
+    """A process whose turn was given up (cancelled: it is being stopped) writes its first `init` and a result. Main
+    keeps that the provider's session now exists (`resume`) and saves it; that save fails AFTER `resume` is set:
+    recoverable. The session is not ended, `resume` holds (the next process resumes, never starts anew), the late
+    result is dropped as main drops a stopping process's turn events, and both lines are in the transcript once."""
+    s, child, [mid] = started(henv, "first")
+    child.exits_on_terminate = False
+    henv.host.cancel(SID, mid, "cancelled by its sender")
+    assert s.stopping_since is not None and not s.resume
+    fault = failing_saves(henv.host, 1, lambda: s.resume)
+    child.emit(init(), result(text="LATE"))
+    events = henv.host.tick()
+    assert fault["failed"] == 1 and s.resume and not s.ended
+    assert s.unread is not None, "a stopping process is read once a pass (its own step): its result waits for the next"
+    events += henv.host.tick()
+    assert s.unread is None and not s.ended
+    assert [e for e in events if e.kind == "turn_ended"] == [], "its late turn events dropped, as on main"
+    assert len(henv.host.transcript_path(SID).read_text().splitlines()) == 2, "each line teed once"
+
+
 def test_two_raises_in_one_batch_each_frame_is_handled_once(henv):
     """Two raises in one batch: `ready`'s save (in the tick's first read) and the turn end's save (in the pass's own
     read, handling the retained tail). Both are recoverable: every frame is handled once, in order, and the fault
@@ -145,6 +209,22 @@ def test_a_raise_in_a_turn_ends_handling_then_the_next_turns_frames_correlate_to
     events = henv.host.tick()
     assert kinds(events) == [("turn_started", second), ("turn_ended", second)]
     assert events[1].text == "TWO" and events[1].ok
+
+
+def test_no_new_turn_is_staged_while_a_tail_is_still_retained_after_the_passs_own_read(henv):
+    """A second fault while the pass's own read handles the retained tail leaves part of it retained at the point
+    where the pass would stage the next turn: nothing is staged or written in that pass; the next pass handles the tail
+    first, then stages the next turn."""
+    s, child, [first, second] = started(henv, "first", "second")
+    fault = failing_saves(henv.host, 2)
+    child.emit(init(), result(text="ONE"), tool_use("toolu_01", name="Read"), tool_use("toolu_02", name="Read"))
+    events = henv.host.tick()
+    assert fault["failed"] == 2 and s.unread is not None
+    assert kinds(events) == [("turn_started", first), ("turn_ended", first)], "the second turn not staged"
+    assert child.turns() == ["first"]
+    events = henv.host.tick()
+    assert s.unread is None and kinds(events) == [("delivered", second)]
+    assert child.turns() == ["first", "second"]
 
 
 def test_a_batch_split_across_two_reads_the_retained_tail_comes_first_and_no_newer_batch_while_retained(henv):
