@@ -177,9 +177,10 @@ class Attempt:
 
 @dataclass(frozen=True)
 class Claim:
-    """A session's turn to send. `attempt`: its outstanding report, to send again as it is. Else `events` (oldest
-    first; possibly none, for a status-only report the caller asked for): the caller builds the report's body from
-    them and calls `begin`. Either way the claim must end in `record` or `release` (in a `finally`): a claim is
+    """A session's turn to send. `attempt`: its outstanding report, to send again as it is, after `resend(claim)` has
+    reserved the send (only the attempt it returns is sent). Else `events` (oldest first; possibly none, for a
+    status-only report the caller asked for): the caller builds the report's body from them and calls `begin`, which
+    reserves the first send. Either way the claim must end in `record` or `release` (in a `finally`): a claim is
     never taken back by age, since its send may still be under way (Sol's review, finding 3); a restart ends them all."""
     session_id: str
     attempt: Attempt | None
@@ -260,14 +261,15 @@ def _from_json(rec: Any, name: str) -> _Session:
         total += e["size"]
     if attempt is not None:
         need = {"id", "data", "seq", "keys", "first_at", "tries", "next_at", "history", "dropped", "quarantine",
-                "doubt"}
+                "doubt", "pending"}
         if type(attempt) is not dict or set(attempt) != need:
             raise ValueError("a malformed attempt")
         if (type(attempt["id"]) is not str or str(uuid.UUID(attempt["id"])) != attempt["id"]
                 or type(attempt["data"]) is not str or not attempt["data"].isascii() or type(attempt["seq"]) is not int
                 or type(attempt["keys"]) is not list or not _num(attempt["first_at"]) or not _int(attempt["tries"])
                 or not _num(attempt["next_at"]) or type(attempt["history"]) is not list
-                or not _int(attempt["dropped"]) or type(attempt["doubt"]) is not bool):
+                or not _int(attempt["dropped"]) or type(attempt["doubt"]) is not bool
+                or type(attempt["pending"]) is not bool):
             raise ValueError("a malformed attempt")
         if [tuple(k) for k in attempt["keys"] if _valid_key(k)] != [tuple(e["key"]) for e in events[:len(attempt["keys"])]]:
             raise ValueError("an attempt that is not its session's oldest events")
@@ -356,10 +358,10 @@ class Journal:
             except (OSError, ValueError, UnicodeDecodeError, RecursionError, KeyError, TypeError) as e:
                 self._damaged[m.group(1)] = (f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__)
                 continue
-            if s.attempt is not None:
-                # (Sol's review, finding 1) The process before may have sent it after its last durable write (a send
-                # is not written down first): from here on it may have been applied (written with the next write).
-                s.attempt = dict(s.attempt, doubt=True)
+            if s.attempt is not None and s.attempt["pending"]:
+                # (Review round 2, finding 1) A send the process before reserved and never resolved: it may have been
+                # applied (written with the next write). Every send is reserved, durably, before it goes.
+                s.attempt = dict(s.attempt, doubt=True, pending=False)
             self._sessions[m.group(1)] = s
         if self.torn:
             _sync_dir(self.directory)
@@ -730,22 +732,85 @@ class Journal:
     def _held(self, name: str, token: int) -> bool:
         return self._claims.get(name) == token
 
+    def _end_claim(self, name: str, token: int) -> None:
+        with self._lock:
+            if self._held(name, token):
+                del self._claims[name]
+
+    @staticmethod
+    def _backoff(tries: int, rng: Any) -> float:
+        base = min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * 2 ** min(max(tries, 1) - 1, 32))
+        return max(RETRY_MIN_SECONDS, base * (0.75 + 0.25 * rng.random()))
+
+    def _reserve(self, a: dict, now: float) -> None:
+        """(Review round 2, findings 1 and 2) A send of this report, reserved before it goes and written with it: a
+        try counted and the backoff set NOW (so a send whose outcome is never recorded, or whose claim is released,
+        still costs its try and its wait), and an earlier send still unresolved (`pending`) written down as doubt."""
+        a["doubt"] = a["doubt"] or a["pending"]
+        a["pending"] = True
+        a["tries"] += 1
+        a["next_at"] = now + self._backoff(a["tries"], self.rng)
+
     def release(self, handle: "Claim | Attempt", maybe_sent: bool = True) -> None:
         """The caller's send under this claim has ENDED (or never started) without an answer to record: the claim
-        ends, and the report keeps its bytes and retry state. `maybe_sent` (the default: say False only when no byte
-        of it left): it may have been applied, so no new id is ever minted for it (Sol's review, finding 1; held in
-        memory, and a restart assumes it anyway). A claim or an attempt whose claim has already ended or been
-        replaced: nothing."""
+        ends. Its send was reserved (`begin`, `resend`): its try and its backoff are spent and, unresolved, it is
+        doubt at the next send (review round 2, finding 2: no send escapes the bounds). `maybe_sent=False` (say it
+        only when no byte of the report left): the reservation is given back, written first (if that write fails,
+        the reservation stands). (Review round 2, finding 2) Taken under the session's write lock: a `record` being
+        made durable finishes first, and this then finds its claim ended. A claim or an attempt whose claim has
+        already ended or been replaced: nothing."""
         name = _name(handle.session_id)
         rid = handle.report_id if isinstance(handle, Attempt) else (
             handle.attempt.report_id if handle.attempt is not None else None)
-        with self._lock:
-            if self._held(name, handle.token):
-                del self._claims[name]
+        with self._session_lock(name):
+            with self._lock:
+                if not self._held(name, handle.token):
+                    return
                 s = self._sessions.get(name)
-                if maybe_sent and rid is not None and s is not None and s.attempt is not None \
-                        and s.attempt["id"] == rid:
-                    s.attempt = dict(s.attempt, doubt=True)
+                if (maybe_sent or rid is None or s is None or s.attempt is None or s.attempt["id"] != rid
+                        or not s.attempt["pending"]):
+                    del self._claims[name]
+                    return
+                a = dict(s.attempt)
+                a |= {"pending": False, "tries": a["tries"] - 1, "next_at": self.clock()}
+                new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+            try:
+                self._write(name, s, new)
+            finally:
+                self._end_claim(name, handle.token)
+
+    def resend(self, claim: Claim) -> Attempt | None:
+        """The send of a claim's outstanding report (`claim.attempt`): reserved durably first (`_reserve`: a try, the
+        backoff, the doubt of an earlier unresolved send), then the same bytes returned to send. None: the report is
+        past its limits now (quarantined, written) and the claim has ended. Raises OSError if the reservation could
+        not be written (the claim then ends; nothing is to be sent)."""
+        if claim.attempt is None:
+            raise ValueError("this claim has no report out: `begin` it")
+        name = _name(claim.session_id)
+        with self._session_lock(name):
+            with self._lock:
+                s = self._sessions.get(name)
+                if (s is None or s.attempt is None or s.attempt["id"] != claim.attempt.report_id
+                        or not self._held(name, claim.token)):
+                    raise ValueError("the claim is no longer held")
+                now = self.clock()
+                a = dict(s.attempt)
+                if (r := _expired(a, now)) is not None:
+                    _, _, new = self._quarantine(s, a, r, now)
+                    send = False
+                else:
+                    self._reserve(a, now)
+                    new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
+                    send = True
+            try:
+                self._write(name, s, new)
+            except BaseException:
+                self._end_claim(name, claim.token)
+                raise
+            if not send:
+                self._end_claim(name, claim.token)
+                return None
+            return self._attempt_of(new, claim.token)
 
     def begin(self, claim: Claim, body: dict) -> Attempt:
         """The report for a claim without one: `body` built by the caller from the claim's events (in order, all of
@@ -785,13 +850,14 @@ class Journal:
                 now = self.clock()
                 attempt = {"id": rid, "data": data, "seq": body["seq"], "keys": [e["key"] for e in evs],
                            "first_at": now, "tries": 0, "next_at": now, "history": [], "dropped": 0,
-                           "quarantine": None, "doubt": False}
+                           "quarantine": None, "doubt": False, "pending": False}
+                self._reserve(attempt, now)     # (its first send, reserved in the same write)
                 new = _Session(claim.session_id, old.events if old else [], attempt, old.diag if old else [],
                                old.diag_dropped if old else 0, old.event_bytes if old else 0)
             try:
                 self._write(name, old, new)
             except BaseException:
-                self.release(claim)     # (not sent: before the rename nothing changed; after it, its sync is owed)
+                self._end_claim(name, claim.token)  # (not sent: before the rename nothing changed; after it, owed)
                 raise
             return self._attempt_of(new, claim.token)
 
@@ -852,7 +918,8 @@ class Journal:
             new = _Session(s.sid, s.events[n:], None, diag, dropped, s.event_bytes - sum(e["size"] for e in s.events[:n]))
             fresh = outcome in ("applied", "stale")
             return CLEARED, Decision(CLEARED, outcome, True, answer if fresh else None, tuple(ignored)), new
-        a["tries"] += 1
+        # (Review round 2, finding 1) this send's try was counted at its reservation; its outcome resolves it
+        a["pending"] = False
         a["history"] = (a["history"] + [{"at": now, "what": what}])
         while len(a["history"]) > HISTORY_MAX:
             a["history"].pop(0)
@@ -865,7 +932,8 @@ class Journal:
             return self._quarantine(s, a, f"{r} ({what})", now)
         if status in (400, 404, 422):
             if rolled_back:
-                a["tries"] -= 1     # (no try is spent: the report waits, unchanged, for a hub that takes ids)
+                # (no try is spent: the report waits, unchanged, for a hub that takes ids)
+                a |= {"tries": a["tries"] - 1, "next_at": now}
                 new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
                 return PAUSED, Decision(PAUSED, reason=what), new
             # (Sol's review, finding 1) a refusal speaks for its own request only: a new id is minted for a
@@ -889,9 +957,7 @@ class Journal:
             return self._quarantine(s, a, what, now)
         if (r := _expired(a, now)) is not None:
             return self._quarantine(s, a, f"{r} ({what})", now)
-        base = min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * 2 ** min(a["tries"] - 1, 32))
-        delay = max(RETRY_MIN_SECONDS, base * (0.75 + 0.25 * self.rng.random()))
-        a["next_at"] = now + delay
+        a["next_at"] = now + self._backoff(a["tries"], self.rng)
         new = _Session(s.sid, s.events, a, s.diag, s.diag_dropped, s.event_bytes)
         return RETRY, Decision(RETRY, reason=what, next_at=a["next_at"]), new
 

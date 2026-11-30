@@ -70,7 +70,7 @@ def take(j: rj.Journal, sid: str, seq: int = 7) -> rj.Attempt:
         else:
             j.release(c)
     assert mine is not None, f"{sid} is not ready"
-    return mine.attempt if mine.attempt is not None else j.begin(mine, body(mine, seq))
+    return j.resend(mine) if mine.attempt is not None else j.begin(mine, body(mine, seq))
 
 
 def file_of(root, sid) -> str:
@@ -186,6 +186,7 @@ def test_a_decision_whose_directory_sync_failed_is_offered_once_repair_has_paid_
     assert rj._name(B) not in j._claims
     broken[0] = False
     assert j.repair() is True
+    clock.advance(rj.RETRY_MAX_SECONDS)     # (its first send was reserved in that write: its wait is spent)
     b = take(j, B)
     assert json.loads(open(file_of(root, B)).read())["attempt"]["id"] == b.report_id
 
@@ -298,7 +299,8 @@ def test_a_report_is_persisted_before_it_is_sent_and_every_resend_is_byte_identi
     assert after == a
     j2.release(rj.Claim(A, after, (), 0))       # (a token that is not the claim's: nothing released)
     assert j2.claim(10) == []
-    j2.release(after)                           # (its send ended without an answer: offered again, unchanged)
+    j2.release(after)                           # (its send ended without an answer: offered again, unchanged,
+    clock.advance(rj.RETRY_MAX_SECONDS)         #  once the wait its reservation set has passed)
     assert take(j2, A) == a
 
 
@@ -353,6 +355,90 @@ def test_no_new_id_once_a_send_of_the_report_may_have_committed(root, clock, bef
     assert d.kind == rj.QUARANTINED
     stored = json.loads(open(file_of(root, A)).read())["attempt"]
     assert stored["id"] == a.report_id and stored["doubt"] is True
+
+
+def test_a_timeout_whose_outcome_write_failed_still_mints_no_new_id_without_a_restart(root, clock, monkeypatch):
+    """(Review round 2, finding 1) The first POST times out and recording that timeout fails before its rename
+    (nothing of the outcome on disk, the claim ended). The send was reserved before it went, so the journal still
+    knows it is unresolved: the next send writes that down as doubt, and its 422 quarantines the report under its
+    one id. No restart in between."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    assert json.loads(open(file_of(root, A)).read())["attempt"]["pending"] is True, "reserved before it went"
+    real = rj._fullsync
+
+    def failing(fd):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    with pytest.raises(OSError):
+        j.record(a, None)
+    monkeypatch.setattr(rj, "_fullsync", real)
+    assert rj._name(A) not in j._claims
+    clock.advance(rj.RETRY_MAX_SECONDS)
+    a2 = take(j, A)
+    rung = {k: v for k, v in json.loads(a2.data).items() if k not in ("report_id", "pid")}
+    assert j.record(a2, 422, fallback=rung).kind == rj.QUARANTINED
+    stored = json.loads(open(file_of(root, A)).read())["attempt"]
+    assert stored["id"] == a.report_id and stored["doubt"] is True
+
+
+def test_a_release_waits_for_a_decision_being_made_durable(root, clock, monkeypatch):
+    """(Review round 2, finding 2) A's `record` is stuck in its file sync when its caller (or another thread)
+    releases the claim: the release waits behind the write, a sibling's claim meanwhile never offers A's old state,
+    and once the decision is durable the release finds the claim ended and changes nothing."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    j.commit(B, [(1, 1, ev(1))])
+    a = take(j, A)
+    stuck, go = threading.Event(), threading.Event()
+    real = rj._fullsync
+
+    def slow(fd):
+        if threading.current_thread().name == "record-a":
+            stuck.set()
+            go.wait(10)
+        real(fd)
+    monkeypatch.setattr(rj, "_fullsync", slow)
+    t = threading.Thread(target=lambda: j.record(a, 503), name="record-a")
+    t.start()
+    assert stuck.wait(5)
+    released = threading.Event()
+    r = threading.Thread(target=lambda: (j.release(a), released.set()))
+    r.start()
+    assert not released.wait(0.5), "the release waits for the write"
+    clock.advance(3600)
+    assert [c.session_id for c in j.claim(10)] == [B]
+    go.set()
+    t.join(5)
+    r.join(5)
+    assert released.is_set()
+    assert json.loads(open(file_of(root, A)).read())["attempt"]["history"][-1]["what"] == "503"
+
+
+def test_releasing_possibly_sent_reports_spends_tries_and_waits_and_reaches_the_cap(root, clock, monkeypatch):
+    """(Review round 2, finding 2) A sender that keeps releasing its claims after sending (never recording an
+    outcome) cannot send without bound: each send was reserved (a try and a wait), so the report is offered only
+    after each wait and stops at RETRY_TRIES_MAX, past which it is never handed out again."""
+    monkeypatch.setattr(rj, "RETRY_TRIES_MAX", 4)
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    sends = 0
+    for _ in range(20):
+        clock.advance(rj.RETRY_MAX_SECONDS)
+        mine = [c for c in j.claim(10) if c.session_id == A]
+        if not mine:
+            continue
+        a = j.resend(mine[0]) if mine[0].attempt is not None else j.begin(mine[0], body(mine[0]))
+        if a is None:
+            continue
+        sends += 1
+        assert j.claim(10) == [], "claimed until released"
+        j.release(a)
+        assert j.claim(10) == [], "then its wait"
+    assert sends == 4
+    [row] = j.view()["sessions"]
+    assert row["report"]["tries"] == 4 and row["report"]["quarantined"] is not None
 
 
 def test_a_send_released_unsent_keeps_the_fallback_open(root, clock):
@@ -488,14 +574,16 @@ def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quaran
         assert all(c.session_id != A for c in j.claim(10)), "no try before its time"
         clock.advance(0.01)
         a = take(j, A)
-    j = opened(root, clock)                 # (a restart keeps the count and the age)
+    j = opened(root, clock)                 # (a restart keeps the count and the age; the send in flight then is
+    assert j.claim(10) == []                #  reserved: its try counted and its wait set)
+    clock.advance(rj.RETRY_MAX_SECONDS)
     a = take(j, A)
     clock.t = start + rj.RETRY_FOR_SECONDS - 1
     assert j.record(a, 503).kind == rj.RETRY
     clock.advance(rj.RETRY_MAX_SECONDS)
     assert j.claim(10) == [] and j.next_due() is None, "past 24 hours: never handed out again"
     [row] = opened(root, clock).view()["sessions"]
-    assert "24 hours" in row["report"]["quarantined"]["reason"] and row["report"]["tries"] == 9
+    assert "24 hours" in row["report"]["quarantined"]["reason"] and row["report"]["tries"] == 10
     assert [h["what"] for h in row["report"]["history"]][-2:] == ["no answer", "503"]
 
 
@@ -559,8 +647,9 @@ def test_a_409_is_quarantined_and_a_422_from_a_rolled_back_hub_pauses_without_a_
     assert not j.discard(B, b.report_id), "only a quarantined report can be discarded"
     assert not j.discard(A, b.report_id), "and only by its own id"
     assert j.claim(10, takes_ids=False) == []
+    assert json.loads(open(file_of(root, B)).read())["attempt"]["tries"] == 0, "the paused send's try given back"
     assert take(j, B) == b
-    assert json.loads(open(file_of(root, B)).read())["attempt"]["tries"] == 0
+    assert json.loads(open(file_of(root, B)).read())["attempt"]["tries"] == 1, "the next send's, reserved"
 
 
 # ------------------------------------------------------------ J4: fairness and isolation
@@ -944,7 +1033,11 @@ def test_a_restart_rebuilds_exactly_the_pending_and_quarantined_state(root, cloc
     before = j.view()
     after = opened(root, clock).view()
     assert before["sessions"] == after["sessions"]
-    assert {c.session_id for c in opened(root, clock).claim(10)} == {C}, "A waits for its time, B is quarantined"
+    j2 = opened(root, clock)
+    assert j2.claim(10) == [], "A and C wait for their time (C's send was reserved), B is quarantined"
+    clock.advance(rj.RETRY_MAX_SECONDS)
+    assert {c.session_id for c in j2.claim(10)} == {A, C}
+    assert json.loads(open(file_of(root, C)).read())["attempt"]["pending"] is True
 
 
 # ------------------------------------------------------------ Sol's review, finding 3: completion is the claim's
@@ -985,6 +1078,7 @@ def test_a_late_completion_from_an_earlier_claim_changes_nothing(root, clock):
     j.commit(A, [(1, 1, ev(1))])
     first = take(j, A)
     j.release(first)
+    clock.advance(rj.RETRY_MAX_SECONDS)
     second = take(j, A)
     assert second == first and second.token != first.token
     before = open(file_of(root, A)).read()
