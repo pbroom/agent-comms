@@ -331,3 +331,14 @@ this PR at a process's final reads. The merge's four session_host.py resolutions
   reap's budgeted wait submits the read itself and a later pass settles it, so no pin needed the look. Re-pinned
   pass-exact: `test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main` now has the process exit
   before one pass and its read stuck 1 s; that one pass settles it, having waited off the lock. Caught by hand.
+- **tests/test_supervised_facts.py's `test_r1_lost_bookkeeping_…` (failing on a913c9a and the merge).** It failed
+  only without `AGENT_COMMS_MANAGED` (the builder's shell has it set; 4 to 7 in 10 without it): the shim is killed
+  before the CLI's first frame, so the session is never `ready` and the settlement's correction needs the stderr
+  text. On a node that text is read on a worker; the pass's look waits for it (bounded, off the lock) and grants the
+  pass's 0.25 s budget. The test's `World.step`, documented as "one pass as the loop makes it", made the tick and the
+  launch phase but not the look, so nothing waited and the budget was 0: the four fast steps raced the worker's
+  scheduling (seen: both workers idle, the job still queued). Production is unaffected: every supervised settlement
+  (`apply_proofs`, from the runner's launch phase) follows its pass's look, and the shutdown's settlement makes no
+  final read. Fixed in the harness, not the expectation: `World.step` makes the look first, as `pass_once` does.
+  Without the variable, 40 of 40 pass; both supervised files, 200 passed. The tests that build their own step
+  functions (tick and launch phase) are unchanged and passing; they model a pass without the look.
