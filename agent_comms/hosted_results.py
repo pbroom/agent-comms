@@ -204,6 +204,11 @@ def _add(c, child: dict, fields: dict, now: float, kept: bool = False) -> dict |
         # (D3, round 3) a result whose delivery stopped holds no place: it never goes again
         res |= _undelivered(f"{MAX_WAITING} results were already waiting for the parent session", now)
     box["next"] = k + 1
+    if res["state"] == "pending" and not any(x.get("state") == "pending" and x["n"] not in _stopped(box) for x in held):
+        # (D3, pre-merge review S2) nothing else waits to be delivered (what failed was claimed, delivered or stopped
+        # since): this result starts a fresh cycle, and nobody is shown a count from another result's wait. A backoff
+        # whose own results still wait is kept (review round 1, finding 1).
+        box.pop("failures", None)
     _put(c, _key(pid, k), res, HUB, now)
     _trim(c, box, held, now)
     _put(c, OUTBOX_PREFIX + pid, box, HUB, now)

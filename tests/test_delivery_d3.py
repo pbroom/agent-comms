@@ -567,6 +567,110 @@ def test_a_parent_with_only_stopped_results_is_never_checked_while_a_sibling_is_
     assert [x["state"] for x in results(env, b)] == ["delivered"] * 3
 
 
+def bad_run_record(env, present: bool) -> None:
+    """A dispatcher run record every parent's check reads (dispatch.occupied_run_dirs): its directory makes realpath
+    raise (an embedded NUL)."""
+    with hosted.db.write_tx(env.board.conn) as c:
+        if present:
+            hosted._put(c, "dispatch.run.zz", {"run_id": "zz", "status": "running", "cwd": "/x\u0000y"}, "test",
+                        env.clock.t)
+        else:
+            c.execute("DELETE FROM board_state WHERE key = 'dispatch.run.zz'")
+
+
+def test_a_shared_dispatcher_read_failure_costs_no_parent_an_attempt_and_the_results_go_once_it_clears(env):
+    """(Pre-merge review, S1; the reviewer's reproduction) The dispatcher's run records, which every parent's
+    eligibility check reads, cannot be read. Over ten listings 600 s apart no parent is counted a failure: both stay
+    pending (busy, as `_checkout_busy` treats an unreadable record), nothing is stopped, and a person sees them wait
+    for the checkout. Once the record is gone, both are delivered."""
+    a, b = two_parents(env)
+    bad_run_record(env, True)
+    for _ in range(10):
+        env.clock.advance(hosted_results.RETRY_MAX_SECONDS)
+        out = listing(env)
+        assert not [m for p in (a, b) for m in listed(out, p) if m["kind"] == hosted_results.KIND]
+    for p in (a, b):
+        assert failures(env, p) is None and hosted_results.stopped(env.board.conn, p) == set()
+        [x] = results(env, p)
+        assert x["state"] == "pending"
+        assert "dispatched run" in hosted_results.waiting_because(env.board, env.board.conn, x)
+    bad_run_record(env, False)
+    out = listing(env)
+    assert_delivered(env, a, out, ["for a"])
+    assert_delivered(env, b, out, ["for b"])
+
+
+def test_a_store_error_while_a_turn_is_made_costs_no_parent_an_attempt(env, monkeypatch):
+    """(S1, the inventory) A failure of the database itself (an sqlite3 error, here on every result row's write) is
+    shared, not a parent's: each parent's partial turn is undone, none is counted a failure, nothing is stopped, and
+    once the store works again both are delivered."""
+    import sqlite3
+    a, b = two_parents(env)
+    real = hosted_results._put
+
+    def put(c, key, value, by, now):
+        if key.startswith(hosted_results.RESULT_PREFIX) and value.get("state") == "queued":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(hosted_results, "_put", put)
+    for _ in range(hosted_results.FAILURES_MAX + 1):
+        env.clock.advance(hosted_results.RETRY_MAX_SECONDS)
+        listing(env)
+    for p in (a, b):
+        assert failures(env, p) is None and hosted_results.stopped(env.board.conn, p) == set()
+        assert [x["state"] for x in results(env, p)] == ["pending"]
+    monkeypatch.setattr(hosted_results, "_put", real)
+    out = listing(env)
+    assert_delivered(env, a, out, ["for a"])
+    assert_delivered(env, b, out, ["for b"])
+
+
+def test_a_claimed_result_leaves_no_failure_count_for_the_next_result(env, monkeypatch):
+    """(Pre-merge review, S2; the reviewer's reproduction) A fails nine times; its result is then claimed. A new
+    result for A starts a fresh cycle: while A is merely busy no failure count is shown for it, and once A is free
+    one more failure is the first of a new count, not the tenth (its result stays pending)."""
+    a = parent(env, PROJECT)
+    result(env, a, "one")
+    fail_reservation_of(monkeypatch, a)
+    for _ in range(hosted_results.FAILURES_MAX - 1):
+        listing(env)
+        env.clock.t = failures(env, a)["next_at"]
+    assert failures(env, a)["count"] == hosted_results.FAILURES_MAX - 1
+    assert hosted_results.claim(env.board, a, "test")["state"] == "claimed"
+    env.node.hello()
+    ok(env.human.post(f"/api/hosted-sessions/{a}/messages", json={"message": "busy"}))
+    listing(env)                                    # (A's message is shown: A is busy)
+    ok(post(env, a, events=[{"kind": "delivered", "message": 2}, {"kind": "turn_started", "message": 2}],
+            state="running"))
+    result(env, a, "two")
+    two = results(env, a)[-1]
+    assert failures(env, a) is None, "a new result: a fresh cycle"
+    assert "failed" not in hosted_results.waiting_because(env.board, env.board.conn, two), "no stale count shown"
+    ok(post(env, a, events=[{"kind": "turn_ended", "message": 2, "ok": True, "text": "x", "answered": True}],
+            state="idle"))
+    listing(env)                                    # (A free: the reservation fails once)
+    assert failures(env, a)["count"] == 1 and results(env, a)[-1]["state"] == "pending"
+    assert hosted_results.stopped(env.board.conn, a) == set()
+
+
+def test_no_line_says_a_turn_was_made_when_its_savepoint_undid_it(env, monkeypatch, caplog):
+    """(Pre-merge review N3) A's turn is made, then clearing its earlier failures raises: the turn is undone, and no
+    log line says it carries results. B's turn stands and its line is there."""
+    a, b = two_parents(env)
+    with hosted.db.write_tx(env.board.conn) as c:
+        box = hosted_results._box(c, a) | {"failures": {"count": 1, "kind": "RuntimeError", "at": 0.0, "next_at": 1.0}}
+        hosted._put(c, hosted_results.OUTBOX_PREFIX + a, box, "test", env.clock.t)
+
+    def recovered(c, pid, now):
+        raise KeyError("broken write")
+    monkeypatch.setattr(hosted_results, "_recovered", recovered)
+    with caplog.at_level("INFO", logger="agent_comms.hosted_results"):
+        out = listing(env)
+    lines = [r.getMessage() for r in caplog.records if "carries" in r.getMessage()]
+    assert lines == [f"session {b}: message 2 carries 1 result(s) of its child sessions"], lines
+    assert listed(out, a) == []
+
+
 def test_a_persistent_failure_of_the_retry_lookup_is_still_recorded_and_backed_off(env, monkeypatch):
     """(Review round 2, finding 2) `_failures` raises every time for A (here, where A's turn is made and its earlier
     failures would be cleared). The failure is recorded from the outbox already read, and the cooldown honoured from
