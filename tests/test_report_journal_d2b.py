@@ -20,6 +20,53 @@ def rewrite(root, sid, change) -> None:
         f.write(json.dumps(rec) + "\n")
 
 
+# ------------------------------------------------------------ F3: the open never fails on one entry or a sync
+
+
+def test_an_entry_that_cannot_be_removed_or_a_failed_sync_at_restore_never_fails_the_open(root, clock, monkeypatch):
+    """(Part 0, F3) Restore finds two temporary entries a dead process left: one cannot be unlinked, and the
+    directory sync after the other's removal fails. The open succeeds and restores the sessions; the entry left holds
+    a slot, and both debts are shown by `view` until `repair` pays them."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    for sid in ("left-behind", "removable"):
+        with open(os.path.join(root, f"{rj._name(sid)}.json.tmp"), "w") as f:
+            f.write('{"v":1')
+    real_unlink, real_sync = os.unlink, rj._sync_dir
+
+    def unlink(path, *a, **kw):
+        if str(path).endswith(f"{rj._name('left-behind')}.json.tmp"):
+            raise OSError(1, "not permitted")
+        return real_unlink(path, *a, **kw)
+
+    def sync(path):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(rj.os, "unlink", unlink)
+    monkeypatch.setattr(rj, "_sync_dir", sync)
+    j2 = opened(root, clock)
+    v = j2.view()
+    assert [r["session_id"] for r in v["sessions"]] == [A]
+    assert v["sync_owed"] is True and v["temporary_left"] == 1 and v["torn_dropped"] == 1
+    assert j2.repair() is False
+    monkeypatch.setattr(rj.os, "unlink", real_unlink)
+    monkeypatch.setattr(rj, "_sync_dir", real_sync)
+    assert j2.repair() is True
+    v = j2.view()
+    assert v["sync_owed"] is False and v["temporary_left"] == 0
+    assert [f for f in os.listdir(root) if f.endswith(".tmp")] == []
+
+
+def test_a_restored_file_open_to_others_is_made_private_again(root, clock):
+    """(Part 0, F5) A session file found with group or other bits (a copy, a restore from backup) is read and made
+    0600 again; the session is restored whole."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    os.chmod(file_of(root, A), 0o644)
+    j2 = opened(root, clock)
+    assert [r["session_id"] for r in j2.view()["sessions"]] == [A]
+    assert os.stat(file_of(root, A)).st_mode & 0o777 == 0o600
+
+
 # ------------------------------------------------------------ F4: every part of a file validated at restore
 
 

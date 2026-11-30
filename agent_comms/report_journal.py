@@ -331,6 +331,7 @@ class Journal:
         self.torn: list[str] = []                       # uncommitted writes dropped at restore (file names)
         self.stray: list[str] = []                      # names that are not this journal's (left alone)
         self._parent_synced = False
+        self._dir_owed = False                          # (D2b, Part 0, F3) restore's removals not yet synced
         self._restore()
         epochs = {e["key"][0] for s in self._sessions.values() for e in s.events}
         while True:
@@ -358,11 +359,16 @@ class Journal:
         for n in names:
             if n == FINDER_FILE:
                 continue
-            if _TMP.fullmatch(n):
+            if (t := _TMP.fullmatch(n)) is not None:
                 try:
                     os.unlink(os.path.join(self.directory, n))
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    # (D2b, Part 0, F3) one entry that cannot be removed fails nothing: it holds a slot (`_count`)
+                    # until `repair` removes it, and `view` shows it
+                    self._tmp_left.add(t.group(1))
+                    continue
                 self.torn.append(n)
                 continue
             m = _NAME.fullmatch(n)
@@ -380,7 +386,11 @@ class Journal:
                 s.attempt = dict(s.attempt, doubt=True, pending=False)
             self._sessions[m.group(1)] = s
         if self.torn:
-            _sync_dir(self.directory)
+            try:
+                _sync_dir(self.directory)
+            except OSError:
+                # (D2b, Part 0, F3) the removals are owed a sync: shown by `view`, paid by `repair`; the open goes on
+                self._dir_owed = True
 
     def _read(self, n: str) -> _Session:
         path = os.path.join(self.directory, n)
@@ -393,6 +403,12 @@ class Journal:
             got = os.fstat(fd)
             if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
                 raise ValueError("not the file that was looked at")
+            # (D2b, Part 0, F5) this user's file, private: another user's is damage; one open to its group or to
+            # others (a copy, a restore from backup) is made 0600 again before it is read
+            if got.st_uid != os.geteuid():
+                raise ValueError("a session record owned by another user")
+            if stat.S_IMODE(got.st_mode) & 0o077:
+                os.fchmod(fd, 0o600)
             chunks = []
             while True:
                 b = os.read(fd, 1 << 20)
@@ -711,20 +727,24 @@ class Journal:
                     self._drop_tmp(name)
         with self._lock:
             owed = [s for s in self._sessions.values() if s.unsynced]
-            if not owed:
+            dir_owed = self._dir_owed
+            if not owed and not dir_owed:
                 return not self._tmp_left
         try:
             _sync_dir(self.directory)
         except OSError:
             return False
         with self._lock:
+            if dir_owed:
+                self._dir_owed = False      # (D2b, Part 0, F3: restore's removals, now durable)
             for s in owed:
                 s.unsynced = False
                 if s.empty():
                     name = _name(s.sid)
                     if self._sessions.get(name) is s:
                         del self._sessions[name]
-            return not any(s.unsynced for s in self._sessions.values()) and not self._tmp_left
+            return (not any(s.unsynced for s in self._sessions.values()) and not self._tmp_left
+                    and not self._dir_owed)
 
     def _next_token(self) -> int:
         self._tokens += 1
@@ -1086,6 +1106,9 @@ class Journal:
             return {"sessions": out, "damaged": [{"file": f"{n}.json", "why": why} for n, why in
                                                   sorted(self._damaged.items())],
                     "torn_dropped": len(self.torn), "stray": len(self.stray),
+                    # (D2b, Part 0, F3) sync debt and leftovers, shown: repair() pays them
+                    "sync_owed": self._dir_owed or any(s.unsynced for s in self._sessions.values()),
+                    "temporary_left": len(self._tmp_left),
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
