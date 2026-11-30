@@ -48,9 +48,9 @@ ROWS = [
      '                self.removing.add(lid)\n                self.waiting.discard(lid)'),
     ('RS3', 'C3-3 R5 another boot is handed over at once, even with a valid proof (re-anchored: Sol finding 1)',
      '            if boot is None or r.boot != boot:', '            if False:'),
-    ('RS3', 'C3-3 a stale completion acts on nothing',
-     '            if lid not in self.pending:\n                continue        # (a stale completion',
-     '            if False:\n                continue        # (a stale completion'),
+    # (Retired after Sol's review: "a stale completion acts on nothing" is now an equivalent mutant. Each kind in
+    # `_apply` acts only while its launch is in `removing`, `waiting` or `_asked`, so dropping the `pending` check
+    # changes nothing observable; the check is kept as defence. The pin stays: test_a_stale_completion_...)
     ('RS3', "C3-3 a worker's failure keeps the fence (re-anchored: Sol finding 2)",
      '            except Exception:\n                kind, why = _RETRY, None',
      '            except Exception:\n                kind, why = _REMOVED, None'),
