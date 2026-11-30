@@ -379,16 +379,44 @@ def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quaran
     j = opened(root, clock)                 # (a restart keeps the count and the age)
     a = take(j, A)
     clock.t = start + rj.RETRY_FOR_SECONDS - 1
-    assert j.record(a, None).kind == rj.RETRY
+    assert j.record(a, 503).kind == rj.RETRY
     clock.advance(rj.RETRY_MAX_SECONDS)
-    a = take(j, A)
-    d = j.record(a, 503)
-    assert d.kind == rj.QUARANTINED and "tries" in d.reason
-    clock.advance(10 * rj.RETRY_MAX_SECONDS)
-    assert j.claim(10) == [] and j.next_due() is None
+    assert j.claim(10) == [] and j.next_due() is None, "past 24 hours: never handed out again"
     [row] = opened(root, clock).view()["sessions"]
-    assert row["report"]["quarantined"]["reason"] == d.reason and row["report"]["tries"] == 10
+    assert "24 hours" in row["report"]["quarantined"]["reason"] and row["report"]["tries"] == 9
     assert [h["what"] for h in row["report"]["history"]][-2:] == ["no answer", "503"]
+
+
+@pytest.mark.parametrize("how", ["offline for days", "paused by a rollback", "a fallback past its age"])
+def test_a_report_past_its_age_is_never_sent_again_and_an_answer_already_under_way_is_still_taken(root, clock, how):
+    """(Sol's review, finding 2) The limits hold BEFORE a send: a report restored after days offline, or paused
+    by a rolled-back hub that comes back after its 24 hours, is never handed out (the hub keeps its receipt for 48
+    hours only: a resend after that could apply it twice), and a 422 past the age mints no rung. A valid receipt for
+    a send that was already under way when the age passed still clears it."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    j.commit(B, [(1, 1, ev(1))])
+    a, b = take(j, A), take(j, B)
+    if how == "offline for days":
+        j.record(a, None)
+        clock.advance(3 * 24 * 3600)
+        j = opened(root, clock)
+        assert all(c.session_id != A for c in j.claim(10))
+    elif how == "paused by a rollback":
+        assert j.record(a, 422, rolled_back=True).kind == rj.PAUSED
+        assert j.claim(10, takes_ids=False) == []
+        clock.advance(rj.RETRY_FOR_SECONDS)
+        assert all(c.session_id != A for c in j.claim(10, takes_ids=True))
+    else:
+        clock.advance(rj.RETRY_FOR_SECONDS)
+        rung = {k: v for k, v in json.loads(a.data).items() if k != "report_id"}
+        assert j.record(a, 422, fallback=rung).kind == rj.QUARANTINED
+    row = {r["session_id"]: r for r in j.view()["sessions"]}[A]
+    assert row["report"]["quarantined"] is not None and row["report"]["report_id"] == a.report_id
+    assert j.next_due() is None or all(c.session_id != A for c in j.claim(10))
+    # B was sent before the age passed; its receipt arrives after it: taken
+    if how != "offline for days":
+        assert j.record(b, 200, applied(b)).kind == rj.CLEARED
 
 
 def test_the_retry_count_bounds_a_clock_that_was_set_back(root, clock, monkeypatch):

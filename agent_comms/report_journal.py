@@ -580,7 +580,7 @@ class Journal:
                 token = self._next_token()
                 if s is not None and s.attempt is not None:
                     a = s.attempt
-                    if a["quarantine"] is not None or a["next_at"] > now:
+                    if a["quarantine"] is not None or _expired(a, now) is not None or a["next_at"] > now:
                         continue
                     claim = Claim(s.sid, self._attempt_of(s, token), (), token)
                 elif s is not None and s.events:
@@ -761,6 +761,9 @@ class Journal:
         if not (type(status) is int and status in NOT_APPLIED):
             # (Sol's review, finding 1) this send may have committed at the hub: written down, never cleared again
             a["doubt"] = True
+        if status in (400, 404, 422) and (r := _expired(a, now)) is not None:
+            # (Sol's review, finding 2) past its limits no rung is sent and nothing waits for a hub that takes ids
+            return self._quarantine(s, a, f"{r} ({what})", now)
         if status in (400, 404, 422):
             if rolled_back:
                 a["tries"] -= 1     # (no try is spent: the report waits, unchanged, for a hub that takes ids)
@@ -782,8 +785,8 @@ class Journal:
             return self._quarantine(s, a, what, now)
         if status == 409:
             return self._quarantine(s, a, what, now)
-        if now - a["first_at"] >= RETRY_FOR_SECONDS or a["tries"] >= RETRY_TRIES_MAX:
-            return self._quarantine(s, a, f"still failing after {a['tries']} tries ({what})", now)
+        if (r := _expired(a, now)) is not None:
+            return self._quarantine(s, a, f"{r} ({what})", now)
         base = min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * 2 ** min(a["tries"] - 1, 32))
         delay = max(RETRY_MIN_SECONDS, base * (0.75 + 0.25 * self.rng.random()))
         a["next_at"] = now + delay
@@ -798,7 +801,8 @@ class Journal:
         with self._session_lock(name):
             with self._lock:
                 s = self._sessions.get(name)
-                if s is None or not s.quarantined() or s.attempt["id"] != report_id or name in self._claims:
+                if (s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims
+                        or not (s.quarantined() or _expired(s.attempt, self.clock()) is not None)):
                     return False
                 n = len(s.attempt["keys"])
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
@@ -827,7 +831,7 @@ class Journal:
                 if name in self._claims or name in self._damaged or s.unsynced:
                     continue
                 if s.attempt is not None:
-                    if s.attempt["quarantine"] is None:
+                    if s.attempt["quarantine"] is None and _expired(s.attempt, now) is None:
                         t = max(now, s.attempt["next_at"])
                         best = t if best is None else min(best, t)
                 elif s.events:
@@ -841,6 +845,7 @@ class Journal:
         numbers), its report out (id, tries, first and next time, its history of outcomes), the quarantined one with
         its reason, the items the hub said it ignored, and any damage. NO payload: no event text, detail, meta or
         body bytes, and no exception text (an errno or an exception's type at most)."""
+        now = self.clock()
         with self._lock:
             out = []
             for name, s in sorted(self._sessions.items()):
@@ -852,7 +857,8 @@ class Journal:
                     row["report"] = {"report_id": a["id"], "events": len(a["keys"]), "tries": a["tries"],
                                      "first_at": a["first_at"], "next_at": a["next_at"],
                                      "history": [dict(h) for h in a["history"]], "history_dropped": a["dropped"],
-                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else None}
+                                     "quarantined": dict(a["quarantine"]) if a["quarantine"] else (
+                                         {"reason": r, "at": None} if (r := _expired(a, now)) else None)}
                 if s.diag or s.diag_dropped:
                     row["ignored"] = [{"report_id": d["report_id"], "at": d.get("at"), "outcome": d.get("outcome"),
                                        "items": [dict(i) for i in d["ignored"] if type(i) is dict],
@@ -867,6 +873,20 @@ class Journal:
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
+
+
+def _expired(a: dict, now: float) -> str | None:
+    """(Sol's review, finding 2) A report past its limits, as of `now`: never handed out again, whatever happened
+    since (a restart after days offline, a rollback, a fallback), since the hub keeps its receipt for
+    hosted.REPORT_RECEIPT_SECONDS (48 h) only and a resend after that could apply it twice. An answer to a send
+    already under way is still taken (`record` reads a valid receipt first). The reason, or None."""
+    if a["quarantine"] is not None:
+        return None
+    if now - a["first_at"] >= RETRY_FOR_SECONDS:
+        return f"past its {RETRY_FOR_SECONDS / 3600:g} hours after {a['tries']} tries"
+    if a["tries"] >= RETRY_TRIES_MAX:
+        return f"still failing after {a['tries']} tries"
+    return None
 
 
 def _receipt(answer: Any, report_id: str) -> tuple[str, list] | None:
