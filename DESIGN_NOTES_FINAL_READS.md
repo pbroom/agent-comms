@@ -74,11 +74,14 @@ pipe capture off the lock.
   `hosted-sessions-final-reads-<n>`), started by the loop. One job per (session, incarnation, process handle, stderr
   offset). A job that never returns keeps its slot: no worker replaces it. With every slot taken, a new read is given
   up at once (main's unreadable decision, a content-free line). Completions are collected without waiting.
-- **When it runs: before the pass's locked section, off the lock.** The loop takes the runner lock briefly to list
-  the sessions whose process has ended (`poll()`; a supervised one: its exit applied, its final reads not made) and
-  never confirmed the session, and whose provider reads stderr; it submits their reads and lets the lock go; it waits
-  for the outstanding reads WITHOUT the lock, each up to its deadline (FINAL_READ_SECONDS, 5 s from its submission);
-  then the pass goes on as on main. So main's reap, in the same pass, finds the text in memory: the same decisions,
+- **When it runs: before the pass's locked section, off the lock.** The loop looks, WITHOUT the runner lock (a first
+  version took it briefly, which added a lock hold per pass: tests/test_codex_steering.py r5_04 counts them), for the
+  sessions whose process has ended (`poll()`; a supervised one: its exit applied, its correction not made) and never
+  confirmed the session, and whose provider reads stderr. The loop's thread is the one that adds and removes sessions
+  and replaces process handles, so a stale field (a watchdog's read can make a process `ready`) costs a read nobody
+  uses, or a reap that waits a pass, never a result applied to another process. It submits their reads and waits for
+  the outstanding ones, each up to its deadline (FINAL_READ_SECONDS, 5 s from its submission); then the pass goes on
+  as on main. So main's reap, in the same pass, finds the text in memory: the same decisions,
   reports, saved state and order. A read past its deadline is given up (a content-free line; main's unreadable
   decision), so the wait is once per read, never per pass.
 - **Application, under the lock, from memory only.** `_correct_start_mode` looks up the result for the session's
@@ -95,8 +98,12 @@ pipe capture off the lock.
   - the reap's release: the fence is installed by `Groups.release` as on main, and the proof is not taken this pass,
     so the token is HELD (main's own retry state for final reads that did not finish); next pass's release proves and
     lets it go;
-  - supervised settlement: its final reads stay unfinished (`sup_read` False) and the settlement ends there; the next
-    pass finishes it. The session takes no further step meanwhile (no write, no timer).
+  - supervised settlement: its final PIPE reads are made once, as on main (`sup_read`: what was consumed is never read
+    again); only its correction waits (`start_mode_due`, keyed to the exact process), and the settlement ends there;
+    `finish_observation` then runs nothing after it (its cleanup stop is asked only once it is settled, as when a
+    settlement raises), and a later pass finishes it. Its proof, stop and release code is unchanged.
+  The session takes no further step meanwhile (`_steps`: no write, no timer, no stop), as for a process reaped in
+  that pass: on main the reap comes first in a pass, so the exit's outcome is the turn's.
 - **The bound, and what a session shows meanwhile.** At most FINAL_READ_SECONDS (5 s) after its submission a read is
   given up. Until then the session's turn is unsettled as it is on main between a process's exit and its reap: the
   hub shows the turn still running; nothing new is written or started for the session; its checkout stays fenced. A
@@ -106,3 +113,54 @@ pipe capture off the lock.
   the loop is the thread whose stall this PR exists to bound (Sol's plan check, item 4). The pool's threads are the
   existing `WatchPool` workers (already in tests/test_hostlog.py THREADS), each in `hostlog.enqueue_only()`; no line
   carries stderr text or an exception's message: the session id, and an exception TYPE or "timed out", at most.
+- **A host driven without the runner** (the host's own tests, `recover` on a node with hosting off) keeps main's reads
+  in place: `final_reads` is None until the runner enables it (`enable_final_reads`).
+
+## What changed on an ordinary session's path, and why it is main's when the read is prompt
+
+- `SessionRunner.__init__`: `enable_final_reads()` (the pool, not started; the provider ids read once, off any lock).
+- `SessionRunner.pass_once`: `prefetch_final_reads()` before the locked section (no lock taken). With nothing ended,
+  it submits nothing and waits for nothing.
+- `SessionHost._correct_start_mode`: the text from memory (prompt: the same text main read), then main's body.
+- `SessionHost._reap`: `final_read_wait` cleared; the members-left branch waits only when the text is not in memory
+  (never when the look found it); the release path's `last_reads` the same, its proof held back only then.
+- `SessionHost._release`: `hold` (None from every other caller: main's proof).
+- `SessionHost._steps`: skips only a session marked waiting.
+- `_provider_ids` / `_write_provider_ids` / `_record_fresh_start`: the copy in memory equals the file when only this
+  host writes it; a failed write leaves the copy as the file is.
+- `CodexSession.start_mode_reads_stderr = False`, `ClaudeSession.start_mode_reads_stderr = True`: Codex's decision
+  never used the text.
+Pinned against main's own recording (tests/fixtures/final_reads_main.json, from an untouched 0d7a8df): a Claude
+correction (a real stderr log) and a Codex one (thread/resume refused), request for request, row for row, with the
+saved state, the provider ids' file and each process's start mode.
+
+## Pins (tests/test_final_reads.py)
+
+- `test_a_prompt_start_mode_correction_is_mains_request_for_request[claude|codex]`: equal to main's recording.
+- `test_the_correction_reads_no_file_under_the_runner_lock[claude|codex]`: the log opened only by a final-reads worker;
+  Codex opens none; `_record_fresh_start` never reads the provider ids' file.
+- `test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real_watchdog`: real stand-in processes,
+  the real watchdog thread: B's self-stop within its interval and 0.5 s while A's stderr open is stuck.
+- `test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main`.
+- `test_a_read_that_never_completes_is_bounded_and_a_late_result_after_a_respawn_changes_nothing`.
+- `test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once` (real FIFOs).
+- `test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenced[its group gone|members left]`.
+- `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
+- `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
+- `test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node` (unchanged by this PR).
+
+## Mutation rows (scripts/mutation_rows_final_reads.py; keys FRH, FRN, FRP; all against tests/test_final_reads.py)
+
+Sixteen rows, each re-applied by hand and caught. Three survived first and their pins were strengthened: the key
+(a respawn in the pass that reaps; otherwise a pass with no process prunes the old result anyway), a late result
+(checked before a pass prunes it), and the waiting session's other steps (its turn's timeout due then).
+
+## Not proven, or done differently
+
+- The PIPE reads and probes stay under the lock (the orchestrator's ruling; nonblocking, 4 MiB per read).
+- `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
+  `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
+- The watchdog pin's timing is real time; it failed once in about twenty runs while an unrelated row was applied, and
+  passed on every run of the real code.
+- A host's spawn still stats the stderr log for its offset (`os.path.getsize`) under the lock: that is a start, not a
+  final read (outside this PR).
