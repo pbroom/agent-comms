@@ -443,6 +443,7 @@ class _Steers:
 class ClaudeSession:
     waits_for_ready = False     # `init` only arrives once the first turn has been written
     verifies_mode = True        # ... and says what the turn really runs with: the host's kill switch reads it
+    start_mode_reads_stderr = True      # `session_exists` decides from what the process wrote to stderr
 
     steers = _Steers()
     # (Review round 9, ruling F; the enabling PR) Claude steering as the host's config says (`[dispatch.sessions]

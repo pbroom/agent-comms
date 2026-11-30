@@ -221,6 +221,9 @@ class SessionRunner:
         self.host.keep_outbox = True
         self.receipts: set = set()
         self.host.turn_gate = self._turn_allowed      # a child's turn is held to its parent when it is WRITTEN, too
+        enable = getattr(self.host, "enable_final_reads", None)
+        if enable is not None:
+            enable()        # (DESIGN_NOTES_FINAL_READS.md: a process's final file reads, off this runner's lock)
         self.host.admit = lambda s: self._admit(s, starting=True)    # every process start takes a slot here
         self.host.may_start = self._may_start       # ... and none, nor any new turn, past the self-stop deadline
         self.host.may_start_query = self._may_start_query   # the same, with no side effect (turn correlation's)
@@ -989,6 +992,11 @@ class SessionRunner:
             # turns already running go on, nothing new is handed over until a fetch has succeeded again.
             self.fresh = False
         self._refused = []      # (C3-2b-3, R2: this pass's refusals for supervised sessions, raised at its end)
+        prefetch = getattr(self.host, "prefetch_final_reads", None)
+        if prefetch is not None and not self.stopping.is_set():
+            # (DESIGN_NOTES_FINAL_READS.md) an ended process's stderr log is read off the lock and waited for without
+            # it (bounded), so this pass's reaps find its text in memory; the lock is not taken for it
+            prefetch()
         with hostlog.BOUNDARY, self.lock, self.host.one_drain_budget():   # (R5-04) one drain deadline for this whole hold of the lock
             if self.stopping.is_set():
                 return ok
@@ -2004,6 +2012,8 @@ class SessionRunner:
                 if s.child is not None and self.host._supervised(s):
                     continue        # (C3-2b-4b-2: by command, below; never `may_signal` or a number)
                 if s.child is not None and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
+                    if self._awaiting_text(s):
+                        continue    # (final reads off the lock: nor one whose reap awaits its text)
                     try:
                         s.child.terminate()
                     except Exception:
@@ -2013,6 +2023,13 @@ class SessionRunner:
             # pipe is asked again by the grace wait, `alive`)
             self.host.sup_shutdown_stops()
             self._sup_watch = self.host.sup_shutdown_watch()    # (H2: the first look, admission closed)
+
+    def _awaiting_text(self, s) -> bool:
+        """(Final reads off the lock; Sol's review of 5fa0b90) The session's reap awaits its stderr text with its leader
+        reaped (`SessionHost.awaiting_text`): its group is signalled by number at no shutdown step either. False for a
+        host without it (main's)."""
+        awaiting = getattr(self.host, "awaiting_text", None)
+        return awaiting is not None and awaiting(s)
 
     def _going(self, s) -> bool:
         if s.child is not None and self.host._supervised(s):
@@ -2061,6 +2078,8 @@ class SessionRunner:
                 if s.child is not None and self.host._supervised(s):
                     continue        # (C3-2b-4b-2: by command, below; never a probe, `may_signal`, a veto or a number)
                 if self._going(s) and self.host.groups.may_signal(s.group_token):     # (C1: never a HELD one)
+                    if self._awaiting_text(s):
+                        continue    # (final reads off the lock: nor one whose reap awaits its text)
                     self.host.groups.veto(s.group_token)     # (C1, R5: from this attempt on, proof-only)
                     s.child.kill()
             # (C3-2b-4b-2, H6: after every ordinary KILL, their order unchanged) each supervised stop's KILL owed; the
