@@ -114,6 +114,7 @@ def test_a_turn_goes_through_the_journal_and_its_report_carries_an_id(jenv):
     receipts = jenv.board.conn.execute("SELECT key FROM board_state WHERE key LIKE ?",
                                        (f"{hosted.REPORT_PREFIX}{sid}.%",)).fetchall()
     assert receipts, "the reports carried ids: the hub kept receipts"
+    assert jenv.node.sessions.pending == [], "what the hub took leaves the runner's queue (the journal's mirror)"
     assert jenv.node.sessions.delivery.journal.view()["sessions"] == [] or all(
         r["events"] == 0 for r in jenv.node.sessions.delivery.journal.view()["sessions"])
 
@@ -240,6 +241,74 @@ def test_a_session_whose_report_is_refused_for_good_is_held_for_a_person_and_nev
     send(jenv, b, "b again")
     jtick(jenv)
     assert by[b].turns() == ["first", "b again"]
+    by[b].emit(result(b, text="b two"))
+    jtick(jenv, times=2)
+    assert not jenv.node.sessions.active(), "a report held for a person keeps no short cadence (the long poll)"
+
+
+def test_a_session_refused_at_its_commit_holds_no_other_session(jenv):
+    """(Sol's plan check, item 5: a poisoned session A while B and the listing progress) A's journal file is
+    refused at the commit boundary (SessionBlocked, as for damage): A's end stays in its source and A is fenced; B's
+    end is committed, sent and delivered in the same passes, and B's next message is written."""
+    a, b, by = two_sessions(jenv)
+    runner = jenv.node.sessions
+    runner.delivery.journal._damaged[rj._name(a)] = "ValueError"
+    send(jenv, a, "a again")
+    send(jenv, b, "b again")
+    by[a].emit(init(a), result(a, text="for a"))
+    by[b].emit(init(b), result(b, text="for b"))
+    jtick(jenv, times=2)
+    assert msg(jenv, b, 1)["state"] == "done" and by[b].turns() == ["first", "b again"]
+    assert msg(jenv, a, 1)["state"] != "done" and by[a].turns() == ["first"], "A waits, fenced"
+    assert any(e.session_id == a and e.kind == "turn_ended" for e in runner.host._outbox.current())
+
+
+def test_an_ended_session_is_not_forgotten_before_its_end_is_durable(jenv, monkeypatch):
+    """(W2; Sol's plan check, item 2: no outbox purge before the commit) The human closes a session while the disk
+    fails: the node stops its process and the session ends here, but it is not forgotten (its events would be purged
+    from their source) until they are durable; then it is."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    run = jenv.node.sessions
+    [child] = children(jenv)
+    child.emit(init(sid), result(sid, text="one"))
+    jtick(jenv)
+
+    def failing(fd):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    jenv.human.post(f"/api/hosted-sessions/{sid}/close")
+    jtick(jenv, times=3)
+    s = run.host.sessions.get(sid)
+    assert s is not None and s.ended and s.child is None, "ended here, and kept"
+    assert run.delivery.holds(sid)
+    monkeypatch.undo()
+    jtick(jenv, times=3)
+    assert sid not in run.host.sessions, "durable now: forgotten"
+
+
+def test_a_session_the_hub_stops_listing_keeps_its_durable_work_in_the_queue(jenv):
+    """(Sol's plan check, item 3) The session's end is durable but not yet taken (the hub cannot be reached for
+    reports); the human closes it while the node is away, so the hub stops listing it and the node drops it. Its
+    durable end stays in the runner's queue (the journal's mirror: main would purge it), is sent once the hub takes
+    reports again, and leaves the queue then."""
+    from agent_comms import nodes
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    down = [True]
+    wire(jenv, lambda m, path, body: "down" if down[0] else None)
+    jtick(jenv)
+    jenv.clock.advance(nodes.NODE_STALE_SECONDS + 1)
+    jenv.human.post(f"/api/hosted-sessions/{sid}/close")
+    jtick(jenv)
+    run = jenv.node.sessions
+    assert sid not in run.host.sessions, "dropped, closed and forgotten here"
+    assert any(x == sid and e.get("kind") == "turn_ended" for x, e in run.pending), "kept: it is durable"
+    down[0] = False
+    later(jenv.node, 120)
+    jtick(jenv, times=2)
+    assert not any(x == sid and e.get("kind") == "turn_ended" for x, e in run.pending)
 
 
 # ------------------------------------------------------------ a rolled-back hub, a late end, a replay, a 404
@@ -322,10 +391,13 @@ def test_a_replay_renews_contact_and_gives_no_steer_authority(jenv):
     jtick(jenv)
     node = restarted(jenv)
     later(node, 120)
-    jtick(jenv, node)                       # (the listing, and the resend: replayed)
+    tick(jenv, node)                        # (the listing: the loop's contact is its send time)
+    jenv.clock.advance(30)
     runner = node.sessions
+    listed = runner.last_contact
+    sends(jenv, node)                       # (the resend: replayed)
     assert sid not in runner.report_ack, "no acknowledgement from a replay"
-    assert runner.last_contact >= jenv.clock.t - 1
+    assert runner.last_contact == jenv.clock.t > listed, "contact renewed from the replay's own send time"
     assert runner.delivery.view()["sessions"] == [] or all(r["events"] == 0 for r in runner.delivery.view()["sessions"])
 
 
@@ -341,6 +413,7 @@ def test_a_session_the_hub_answers_404_is_forgotten_with_what_it_held_kept_for_a
     [row] = runner.delivery.view()["sessions"]
     assert row["events"] == 0 and row["ignored"][-1]["outcome"] == "forgotten"
     assert not any(x == sid for x, _ in runner.pending)
+    assert runner.reported.get(sid) == runner.status.get(sid), "as main: its status is not sent again"
     n = len(w.posts)
     jtick(jenv, times=2)
     # (this hub still lists the session, so its reconciliation may report the turn LOST, as main would after

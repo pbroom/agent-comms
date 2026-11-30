@@ -1123,6 +1123,17 @@ class Journal:
                     best = t if best is None else min(best, t)
             return best
 
+    def blocked(self, session_id: str) -> bool:
+        """(D2b) Nothing of this session can be sent until a person acts: its file is damaged, or its report out is
+        quarantined or past its limits (its later events, a status-only report included, wait behind it)."""
+        name, now = _name(session_id), self.clock()
+        with self._lock:
+            if name in self._damaged:
+                return True
+            s = self._sessions.get(name)
+            a = s.attempt if s is not None else None
+            return a is not None and (a["quarantine"] is not None or _expired(a, now) is not None)
+
     def pending(self) -> list[tuple[str, list[dict]]]:
         """(D2b, W1) Every session's events not yet taken by the hub, oldest first (copies), for the runner to see at
         its start what is already durable here, before any listing is reconciled (so no LOST is made for a turn

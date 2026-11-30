@@ -933,7 +933,9 @@ class SessionRunner:
                     or any(q and not self._waits_on_parent(sid) and isinstance(q[0].get("text"), str)
                                         and not self._start_blocked(self.host.sessions.get(sid))
                                         for sid, q in self.queue.items())
-                    or any(self.reported.get(sid) != st for sid, st in self.status.items())
+                    or any(self.reported.get(sid) != st and not (
+                           self.delivery is not None and self.delivery.journal.blocked(sid))     # (D2b: held for a person)
+                           for sid, st in self.status.items())
                     or any(not (s.supervised and s.sup_seen == "lost" and s.sup_settled) and (
                            s.busy or (s.inbox and not self._held_inbox(sid, s) and not self._start_blocked(s)) or s.ended
                            or (s.child is not None and s.stopping_since is not None)
