@@ -96,6 +96,10 @@ class Delivery:
         # through the runner's updates after its answer (`_after`), is one at a time; an entry only while in use
         self._guards: dict[str, list] = {}
         self._guards_lock = threading.Lock()
+        # (Third review, finding 1) recovery evidence: the host's state file keeps the `turn` of an end the host
+        # published that is not yet durable (`unsettled`); session -> that message, until its end is committed
+        self._unsettled: dict[str, int] = {}
+        runner.host.unsettled = self.unsettled
         self._last_view: Any = None
         self._restore()
 
@@ -245,6 +249,9 @@ class Delivery:
                         s.committed = True
                         if s.source is not None:
                             self._let_go(s.source)
+                        if (s.event.get("kind") in TERMINAL
+                                and self._unsettled.get(sid, -1) == s.event.get("message")):
+                            del self._unsettled[sid]    # (third review, finding 1: durable; the evidence may go)
                     self.staged = [s for s in self.staged if not s.committed]
                     self._retry_at.pop(sid, None)
                 else:
@@ -277,6 +284,23 @@ class Delivery:
             if e.session_id == sid and e.kind in TERMINAL and (e.ident is None or e.ident[1] == gen):
                 return True
         return any(x.sid == sid and x.event.get("kind") in TERMINAL for x in self.staged)
+
+    def unsettled(self) -> dict[str, str]:
+        """(Third review, finding 1; the host's `_save_state`, on the runner's thread) Each session's latest message
+        whose end the host published and that is not yet durable: in the host's outbox, a watchdog lane, or staged
+        from one of those (an end the runner made itself, a cancel's, never was a turn here). Remembered until its
+        commit (`_commit_one`), so a save made while the host has its outbox set aside still keeps it. The host keeps
+        it as the session's `turn` in its state file: a restart's `recover` raises the record of what was handed over
+        to it (main's own recovery), never lowers it."""
+        r = self.r
+        for e in (*r.host._outbox.current(), *list(r.watched_steer), *list(r.watched)):
+            if e.kind in TERMINAL and isinstance(e.message_id, str) and e.message_id.isdigit():
+                self._unsettled[e.session_id] = max(self._unsettled.get(e.session_id, 0), int(e.message_id))
+        for x in list(self.staged):
+            n = x.event.get("message")
+            if x.source is not None and x.event.get("kind") in TERMINAL and type(n) is int and n > 0:
+                self._unsettled[x.sid] = max(self._unsettled.get(x.sid, 0), n)
+        return {sid: str(n) for sid, n in self._unsettled.items()}
 
     def holds(self, sid: str) -> bool:
         """(Under the runner lock) Something of this session is staged and not yet durable: it is not forgotten."""

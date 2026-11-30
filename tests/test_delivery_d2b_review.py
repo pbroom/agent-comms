@@ -50,13 +50,12 @@ def test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_
 
 
 @pytest.mark.parametrize("durable", [False, True], ids=["before the commit", "after the commit"])
-def test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit(jenv, monkeypatch, durable):
-    """(Second review of 612f9dd, finding 1: kept as it is, and pinned) The host settles turn 1 and saves its state
-    (`turn` None) as the turn ends, BEFORE the end is durable, on main's path as on this one; message 2 is queued.
-    The process dies with the end not durable (the disk fails) or durable. The recovery does not read the host's
-    `turn` for this: a message is LOST when the hub lists it as handed over (`handed`, on disk before its write and
-    never lowered for a written one) with no end pending. So: not durable, turn 1 is LOST and message 2 is written by
-    the next process; durable, turn 1 is done with its reply and message 2 written; never a LOST for message 2."""
+def test_the_hosts_saved_state_on_either_side_of_the_commit(jenv, monkeypatch, durable):
+    """(Second review of 612f9dd, finding 1; third review, finding 1) The host settles turn 1 as it ends and saves its
+    state BEFORE the end is durable; message 2 is queued. That save keeps `turn` 1 (the end is not durable yet), so
+    the evidence is there whichever way the commit then goes. The process dies with the end not durable (the disk
+    fails) or durable. Not durable: turn 1 is LOST and message 2 is written by the next process; durable: turn 1 is
+    done with its reply and message 2 written; never a LOST for message 2."""
     from agent_comms import report_journal as rj
     from agent_comms.node_sessions import HANDED_FILE
     from agent_comms.session_host import STATE_FILE
@@ -71,7 +70,7 @@ def test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_th
     child.emit(init(sid), result(sid, text="one"))
     tick_only(jenv)                         # (the end published, or not; nothing sent: the process dies here)
     logs = jenv.tmp / "laptop-logs"
-    assert json.loads((logs / STATE_FILE).read_text())[sid]["turn"] is None, "the host saved its turn settled"
+    assert json.loads((logs / STATE_FILE).read_text())[sid]["turn"] == "1", "saved before the commit: kept"
     assert json.loads((logs / HANDED_FILE).read_text()) == {sid: 1}, "message 1 handed; message 2 not"
     assert jenv.node.sessions.delivery.journal.blocked(sid) is False
     assert [e.get("kind") for s, evs in jenv.node.sessions.delivery.journal.pending() if s == sid
@@ -87,6 +86,53 @@ def test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_th
     [fresh] = children(jenv, node)
     assert fresh.turns() == ["second"]
     assert msg(jenv, sid, 2)["state"] in ("delivered", "running"), msg(jenv, sid, 2)
+
+
+@pytest.mark.parametrize("handed", ["missing", "behind"])
+def test_with_the_handed_record_missing_or_behind_the_hosts_state_still_makes_the_turn_lost(jenv, monkeypatch,
+                                                                                             handed):
+    """(Third review of 53fd292, finding 1) Message 1 is handed over and written, and its turn ends, while nothing
+    can be made durable (the disk fails): the hub never heard of it (still `queued`). The host's state file keeps
+    turn 1 while its end is not durable, so when the process dies and the runner's record of what it handed over is
+    lost or behind, the next process's recovery still knows message 1 was written: it is reported LOST, never
+    written a second time."""
+    from agent_comms import report_journal as rj
+    from agent_comms.node_sessions import HANDED_FILE
+    from agent_comms.session_host import STATE_FILE
+    from test_delivery_d2b import restarted
+    from test_hosted_sessions import children, init, result
+    sid = start(jenv)["session_id"]
+    monkeypatch.setattr(rj, "_fullsync", lambda fd: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    tick_only(jenv)
+    [child] = children(jenv)
+    assert child.turns() == ["first"]
+    child.emit(init(sid), result(sid, text="one"))
+    tick_only(jenv)
+    logs = jenv.tmp / "laptop-logs"
+    assert json.loads((logs / STATE_FILE).read_text())[sid]["turn"] == "1", "kept while its end is not durable"
+    assert msg(jenv, sid, 1)["state"] == "queued", "the hub never heard of it"
+    monkeypatch.undo()
+    if handed == "missing":
+        (logs / HANDED_FILE).unlink()
+    else:
+        (logs / HANDED_FILE).write_text(json.dumps({sid: 0}))
+    node = restarted(jenv)
+    jtick(jenv, node, times=3)
+    m1 = msg(jenv, sid, 1)
+    assert m1["state"] == "failed" and m1["detail"].startswith("the node restarted"), m1
+    assert all(c.turns() == [] for c in children(jenv, node)), "message 1 never written a second time"
+
+
+def test_once_the_end_is_durable_the_hosts_state_lets_the_turn_go(jenv):
+    """(Third review, finding 1) The evidence is kept only until the end is durable: once committed, the host's
+    next save has no `turn` for the session."""
+    from agent_comms.session_host import STATE_FILE
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    tick_only(jenv)
+    jenv.node.sessions.host._save_state()
+    assert json.loads((jenv.tmp / "laptop-logs" / STATE_FILE).read_text())[sid]["turn"] is None
 
 
 # ------------------------------------------------------------ finding 2: a stalled commit holds no listing, no sibling

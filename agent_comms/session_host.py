@@ -1287,10 +1287,15 @@ class SessionHost:
         # (C3-2b-3) A supervised process is recorded with NO pid: its record is the supervised-launch journal (restored
         # HELD at the next start), and the legacy recovery (`recover`: `stop_verified`) signals a recorded pid by
         # number, which must never reach a shim
+        # (Delivery D2b) With the report journal on, the node's runner sets `unsettled` (session id -> the message
+        # whose turn ended here and whose end is not yet durable): that `turn` is kept until the end is, so a
+        # restart's recovery has it even when the runner's own record of what it handed over is missing or behind.
+        kept = self.unsettled() if getattr(self, "unsettled", None) is not None else {}
         data = {s.session_id: {"pid": None if s.supervised else getattr(s.child, "pid", None),
                                "proc_start": None if s.supervised else s.proc_start, "cwd": s.cwd,
-                               "resume": s.resume, "turn": (s.in_flight or s.writing).id if s.busy else None}
-                for s in self.sessions.values() if s.child is not None}
+                               "resume": s.resume,
+                               "turn": (s.in_flight or s.writing).id if s.busy else kept.get(s.session_id)}
+                for s in self.sessions.values() if s.child is not None or s.session_id in kept}
         tmp = self._state_path().with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
