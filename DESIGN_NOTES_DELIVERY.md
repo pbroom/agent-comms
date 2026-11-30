@@ -1065,7 +1065,14 @@ that cost.
    and 422). The old id's 422 entry goes at the FALLBACK; the said-once memory is bounded (SAID_MAX) and a session's
    entries go when its report is cleared.
 5. (Nit) An item `journal.commit` did not store (a repeat) leaves the runner's queue by its identity; pinned with a
-   forced repeat.
+   forced repeat. (Sol's review of 0876d81) Not when the False is the journal's copy of THAT item: a commit whose
+   file was renamed into place and whose directory sync failed raises, and its retry pays the sync and stores
+   nothing again (False). The cleanup removed the mirror's only copy then (a reconciliation made a synthetic LOST
+   while the durable end waited; the hub's later receipt cleared a later event from the mirror). The Delivery now
+   remembers the keys of a session's commits that raised (`_raised`, until one returns); a False for one of those
+   keeps its entry, any other repeat still leaves. Pinned: the directory sync fails once, the retry, reconciliations
+   before any send (no LOST), the turn then done once. Rows 'D2b Z5 a retried commits own key keeps its mirror entry'
+   and 'D2b Z5 a commit that raised remembers its keys' (with Z4 re-applied), each caught by hand.
 Rows (key DLF, report_delivery.py against tests/test_delivery_d2b_fence.py): 'D2b Z1 a turn being written or in
 flight is never fenced', 'D2b Z1 an end the runner made never fences', 'D2b Z2 a new report is checked on its
 snapshot before it is begun', 'D2b Z2 the events are built from the snapshot', 'D2b Z2 the modes are built from the
