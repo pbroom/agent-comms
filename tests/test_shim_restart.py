@@ -180,6 +180,157 @@ def test_a_stalled_removal_never_holds_the_loop_nor_the_other_launches(env, tmp_
     assert time.monotonic() - t0 < WAIT * 2
 
 
+def crafted(env, tmp_path, n, **over) -> list:
+    """`n` records of THIS boot, each in its own checkout, committed to the journal (no supervisor behind them)."""
+    from test_shim_restore import record_for
+    out = []
+    for i in range(n):
+        d = tmp_path / f"c{i}"
+        d.mkdir()
+        fields = dict(boot=groupshim.boot_id(), verifiers={"empty": "0" * 64, "never_started": "0" * 64})
+        fields.update(over)
+        r = record_for(d, **fields)
+        env.journal.commit(r)
+        out.append(r)
+    return out
+
+
+def test_sol_1_a_valid_proof_from_before_a_reboot_does_not_release(env, monkeypatch):
+    """(Sol, finding 1) The supervisor finished and left a VALID proof; then the machine restarted. The new node holds
+    the launch for a person at once (a restart is not proof in this PR), reads nothing for it and never releases it;
+    the person's release still does."""
+    launch = env.launch(["/bin/sh", "-c", "exit 0"])
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+    [r] = env.journal.load()
+    assert shimlaunch.restart_proof(r) == ("empty", ""), "the proof is valid"
+    monkeypatch.setattr(groupshim, "boot_id", lambda: "00000000-0000-4000-8000-000000000000")
+    read = []
+    real = shimlaunch.restart_proof
+    monkeypatch.setattr(shimlaunch, "restart_proof", lambda rec: (read.append(1), real(rec))[1])
+    groups, watch = restart(env)
+    for _ in range(5):
+        watch.step()
+        time.sleep(0.05)
+    [held] = watch.held()
+    assert held["reason"] == shimrestore.REBOOTED and held["final"] and read == []
+    assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id] and watch.released == []
+    assert watch.release_by_person(launch.launch_id, env.cwd)
+    assert step_until(watch, lambda: launch.launch_id in watch.released) and not fenced(groups, env.cwd)
+
+
+def test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing(env, tmp_path, monkeypatch):
+    """(Sol, finding 2) Every proof read STALLS (more launches than read workers). At the deadline the loop hands every
+    watched launch to a person, read or not. A person's release goes through meanwhile (its own workers). The stalled
+    reads then come back with a proof: too late, they authorize nothing."""
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.5)
+    records = crafted(env, tmp_path, shimrestore.JOBS_MAX + 2)
+    gate = threading.Event()
+
+    def proof(rec):
+        assert gate.wait(WAIT * 2)
+        return "empty", ""
+    monkeypatch.setattr(shimlaunch, "restart_proof", proof)
+    groups, watch = restart(env)
+    try:
+        watch.step()
+        assert sum(1 for _, p in watch._jobs if p == "read") == shimrestore.JOBS_MAX
+        assert step_until(watch, lambda: all(h["final"] for h in watch.held()))
+        assert {h["reason"] for h in watch.held()} == {shimrestore.EXPIRED.format(seconds=watch.watch_seconds)}
+        first = records[0]
+        assert watch.release_by_person(first.launch_id, first.cwd)
+        assert step_until(watch, lambda: first.launch_id in watch.released), "a person's release is not starved"
+    finally:
+        gate.set()
+    time.sleep(0.3)
+    for _ in range(10):
+        watch.step()
+        time.sleep(0.02)
+    assert watch.removing == set() and watch.released == [records[0].launch_id], "late proofs authorize nothing"
+    assert sorted(env.ids()) == sorted(r.launch_id for r in records[1:])
+    assert all(fenced(groups, r.cwd) for r in records[1:])
+
+
+def test_sol_2_a_proof_taken_after_the_deadline_authorizes_nothing_even_in_the_step_that_expires(env, tmp_path,
+                                                                                                  monkeypatch):
+    """(Sol, finding 2) A proof answer waiting in the queue when the deadline has passed (the loop takes it in the same
+    step that will expire the watch): it authorizes nothing; the launch is handed to a person."""
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.2)
+    gate = threading.Event()
+    monkeypatch.setattr(shimlaunch, "restart_proof", lambda rec: (gate.wait(WAIT), (None, "x"))[1])
+    [r] = crafted(env, tmp_path, 1)
+    groups, watch = restart(env)
+    try:
+        watch.step()
+        time.sleep(watch.deadline - time.monotonic() + 0.1)
+        watch._done.put((r.launch_id, "read", "proved", "empty"))
+        watch.step()
+        assert watch.removing == set() and watch.held()[0]["final"] and fenced(groups, r.cwd)
+    finally:
+        gate.set()
+
+
+def test_sol_2_a_removal_authorized_in_time_completes_after_the_deadline(env, monkeypatch):
+    """(Sol, finding 2) The proof verified in time, so the removal is authorized; its sync stalls past the deadline. It
+    is not expired: held as being removed (not for a person), and released once the removal is durable."""
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.3)
+    launch = env.launch(["/bin/sh", "-c", "exit 0"], grace=0.1)
+    assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
+    groups, watch = restart(env)
+    gate, real = threading.Event(), watch.journal.remove
+
+    def remove(launch_id):
+        assert gate.wait(WAIT * 2)
+        return real(launch_id)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    try:
+        assert step_until(watch, lambda: launch.launch_id in watch.removing)
+        time.sleep(watch.deadline - time.monotonic() + 0.1)
+        watch.step()
+        [held] = watch.held()
+        assert held["reason"] == shimrestore.REMOVING and not held["final"] and fenced(groups, env.cwd)
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: launch.launch_id in watch.released) and not fenced(groups, env.cwd)
+
+
+def test_sol_3_a_replaced_record_refuses_the_persons_release(env, tmp_path):
+    """(Sol, finding 3) The journal's record for the launch was REPLACED after the restore (same launch id and
+    checkout, another identity field): the person's release is refused, nothing removed, the fence kept."""
+    import dataclasses
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")     # (the file replaced: a same-user writer)
+    env.journal.commit(dataclasses.replace(r, shim_pid=4242))
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REPLACED)
+    assert fenced(groups, r.cwd) and env.ids() == [r.launch_id] and watch.released == []
+
+
+def test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_completes_on_the_retry(env, tmp_path,
+                                                                                             monkeypatch):
+    """(Sol, finding 3) The person's release passes its check; the record is unlinked but the directory's sync FAILS
+    once. The retry completes the removal (the authorization is kept, the journal not checked again) and only then is
+    the fence lifted."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    real, calls = watch.journal.remove, []
+
+    def remove(launch_id):
+        calls.append(launch_id)
+        if len(calls) == 1:
+            os.unlink(Path(env.journal.directory) / f"{launch_id}.json")
+            raise OSError("the journal directory's sync failed")
+        return real(launch_id)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: len(calls) == 1 and (r.launch_id, "act") not in watch._jobs)
+    assert fenced(groups, r.cwd) and watch.held()[0]["reason"] == shimrestore.REMOVING, "the fence stays meanwhile"
+    assert step_until(watch, lambda: r.launch_id in watch.released) and len(calls) == 2
+    assert not fenced(groups, r.cwd) and env.ids() == []
+
+
 def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatch):
     """The proof verifies but the record's removal FAILS (its directory's sync): the fence stays and the record with
     it; the next poll asks again, and only that removal's success lifts the fence."""
@@ -194,7 +345,7 @@ def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatc
             raise OSError("the journal directory's sync failed")
         return real(launch_id)
     monkeypatch.setattr(watch.journal, "remove", remove)
-    assert step_until(watch, lambda: len(calls) == 1 and launch.launch_id not in watch._jobs)
+    assert step_until(watch, lambda: len(calls) == 1 and (launch.launch_id, "act") not in watch._jobs)
     assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id] and watch.released == []
     assert step_until(watch, lambda: launch.launch_id in watch.released) and len(calls) == 2
     assert not fenced(groups, env.cwd) and env.ids() == []
@@ -286,7 +437,7 @@ def test_a_stale_completion_acts_on_nothing_and_two_restarts_in_a_row_hold_what_
     proved = env.launch(["/bin/sh", "-c", "exit 0"])
     assert shim_exit(proved.handle) == groupshim.EXIT_EMPTY
     groups, watch = restart(env)
-    watch._done.put(("f" * 32, "removed", ""))
+    watch._done.put(("f" * 32, "act", "removed", None))
     watch.step()
     assert watch.released == [] and fenced(groups, env.cwd), "a stale completion lifts nothing"
     env.journal.remove(proved.launch_id)            # (the removal done; the node "crashes" before its lift)

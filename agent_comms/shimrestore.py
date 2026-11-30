@@ -2,28 +2,36 @@
 its journal. DESIGN_NOTES "Ownership C3-3: restore after restart (test-driven only)" has the state table.
 
 At the node's start `shimjournal.restore` has already made every record a HELD reservation, before any work is
-admitted (unchanged, R1). This module then PROVES each restored launch gone, or hands it to a person:
+admitted (unchanged, R1). This module then PROVES each restored launch gone, or hands it to a person. The node's loop
+(`step`, from `Node.tick`) DECIDES everything; workers only read, check and remove:
 
-- each record's proof (shimlaunch `restart_proof`: the shim's restart attestation against the record's verifier) is
-  read, and on a proof the record removed and its directory synced, on a bounded set of daemon workers: never on the
-  node's loop, never under a lock, and a worker that stalls (a hung sync) holds nothing but its own job;
-- the node's loop (`step`, from `Node.tick`) applies each completion to the EXACT restored token it was made for, if
-  that launch is still pending here, by lifting its fence without waiting (`Groups.try_lift`; busy: asked again on the
-  next step). A removal that failed keeps the fence and is retried;
-- a record with no marker yet, on this boot, is WATCHED: its marker polled on a bounded schedule, up to the
-  supervisor's own bound (its grace, repeated, plus a margin), and released the moment its attestation verifies;
-- anything else stays HELD, handed to a person, with a stated reason (`held`): the watch expired, the machine
-  restarted since, the proof does not verify, the record has no verifier. NO timeout ever releases (R4); only a
-  verified attestation, or a person's explicit release (`release_by_person`), does;
-- the person's view and release are node-local files (node_release.py: `board node-held`, `board node-release`): one
-  more worker (the INBOX, one at a time, on the same cadence) writes the held view and takes the person's requests,
-  which the loop hands to `release_by_person`. A request for a launch not held here acts on nothing (R6).
+- a record of another boot (the machine restarted since its launch) is handed to a person at once, before anything is
+  read: a reboot is no proof in this PR, whatever its marker says (R5);
+- a record of this boot is WATCHED until the watch's deadline (the supervisor's own bound: its grace, repeated, plus a
+  margin): a READ worker checks its proof (shimlaunch `restart_proof`: the shim's restart attestation against the
+  record's verifier) and answers. A proof is applied only if the launch is still watched when the loop takes the
+  answer: it AUTHORIZES the removal. An answer that comes after the deadline is ignored (the watch is over);
+- the DEADLINE is the loop's own: at it every launch still watched is handed to a person (EXPIRED), whether or not any
+  read has come back (a stalled read holds nothing but its own slot, and can no longer authorize anything);
+- an AUTHORIZED removal (by a proof in time, or by a person's request that passed its check) is retried by an ACTION
+  worker until it is durable (unlink, then the directory's sync; a retry after an unlink whose sync failed completes
+  it), after the deadline too. Only then does the loop lift THAT record's token's fence, without waiting
+  (`Groups.try_lift`; busy: asked again on the next step);
+- anything else stays HELD, for a person, with a stated reason (`held`). NO timeout ever releases (R4); only a
+  verified attestation in time, or a person's explicit release (`release_by_person`), does;
+- the person's view and release are node-local files (node_release.py: `board node-held`, `board node-release`): the
+  INBOX worker (one at a time) writes the held view and takes the person's requests, which the loop hands to
+  `release_by_person`. A request for a launch not held here acts on nothing (R6). A person's request is checked by an
+  action worker against the WHOLE restored record (a replaced record, or one gone, is refused); passing, it is an
+  authorized removal like any other.
 
-Nothing here signals, stops or probes any process (a record's pid and start time are diagnostic only, R6), and it
-never logs (the node logs the transitions it reads from `held`).
+Reads and actions have their own bounded worker pools (JOBS_MAX each), so stalled reads never hold up a person's
+release. Nothing here signals, stops or probes any process (a record's pid and start time are diagnostic only, R6),
+and it never logs (the node logs the transitions it reads from `held`).
 """
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from typing import Any, Callable
@@ -34,16 +42,24 @@ from .shimjournal import Journal, Record
 POLL_SECONDS = 1.0          # the watch's cadence on the node's clock
 WATCH_MARGIN = 30.0         # added to the supervisor's own bound (KILL_ROUNDS x its grace)
 KILL_ROUNDS = 3             # the shim's TERM, its KILL a grace later, and one more grace for the KILL to land
-JOBS_MAX = 4                # restore jobs outstanding at once (a stalled one holds only its own slot)
+JOBS_MAX = 4                # outstanding jobs per pool (reads; actions): a stalled one holds only its own slot
 
 # Why a restored launch is held, in a person's words (shimlaunch's RESTART_* for the proof's own answers).
 WAITING = "waiting for its supervisor's proof"
 EXPIRED = "its supervisor left no proof within {seconds:g} s of this node's start"
-REBOOTED = "the machine restarted since this launch, and its supervisor left no proof"
-NOT_REMOVED = "its proof verified, but its record could not be removed yet (asked again)"
+REBOOTED = "the machine restarted since this launch: a restart is not proof, so it waits for a person"
+REMOVING = "its release is authorized; its record's removal is not durable yet (asked again)"
+LIFTING = "its record is removed; its checkout is freed on the next pass"
+ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
+REPLACED = "the journal's record for this launch is not the one this node restored: nothing was released"
+GONE = "this launch's record is no longer in the journal: nothing was released"
 
-_REMOVED, _NO_PROOF, _FINAL, _RETRY, _ASKED = "removed", "no proof", "final", "retry", "asked"
+# Worker answers
+_PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
+_REMOVED, _ALLOWED, _REFUSED = "removed", "allowed", "refused"      # an action
+_RETRY, _ASKED = "retry", "asked"
 _INBOX = "\0inbox"          # the inbox job's key (never a launch id)
+_READ, _ACT = "read", "act"
 
 
 class Restored:
@@ -59,24 +75,30 @@ class Restored:
         self.ignored: list[str] = []            # requests that named a launch not held here (acted on nothing)
         self.pending: dict[str, Record] = {r.launch_id: r for r in records}    # restored, not released
         self.final: dict[str, str] = {}         # launch id -> why it is handed to a person (no automatic release)
-        self.waiting: set[str] = set(self.pending)
+        self.waiting: set[str] = set()          # watched: a proof read in time authorizes its removal
+        self.removing: set[str] = set()         # its removal AUTHORIZED: retried until durable
         self.lift_owed: set[str] = set()        # removed durably; its fence not lifted yet (the registry was busy)
         self.released: list[str] = []           # in the order they were released (for the node's log and tests)
         self.watch_seconds = KILL_ROUNDS * kill_grace + WATCH_MARGIN
         self.deadline = clock() + self.watch_seconds
         self._next_poll = float("-inf")
-        self._jobs: set[str] = set()
+        self._jobs: set[tuple[str, str]] = set()    # (launch id, pool) outstanding: a stalled read never holds an action
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self._asked: dict[str, str] = {}        # launch id -> the checkout a person released it for (`release_by_person`)
+        for lid, r in self.pending.items():
+            if boot is None or r.boot != boot:
+                self.final[lid] = REBOOTED      # (R5: decided here, before any read; never watched)
+            else:
+                self.waiting.add(lid)
 
     # ------------------------------------------------------------ the node's loop
 
     def step(self) -> None:
-        """(The node's loop: never waits, never reads a file.) Completions applied, owed lifts retried, and the jobs
-        that are due handed to workers."""
+        """(The node's loop: never waits, never reads a file.) Completions applied (each only if its launch is still
+        eligible), the deadline applied, owed lifts retried, and the jobs that are due handed to workers."""
         while True:
             try:
-                lid, kind, why = self._done.get_nowait()
+                lid, pool, kind, why = self._done.get_nowait()
             except queue.Empty:
                 break
             if lid == _INBOX:
@@ -88,29 +110,19 @@ class Restored:
                     if not self.release_by_person(launch, checkout):
                         self.ignored.append(launch)
                 continue
-            self._jobs.discard(lid)
+            self._jobs.discard((lid, pool))
             if lid not in self.pending:
                 continue        # (a stale completion: that launch was already settled here)
-            if kind == _REMOVED:
-                self.lift_owed.add(lid)
-            elif kind == _FINAL:
-                self.final[lid] = why
+            self._apply(lid, kind, why)
+        if self.clock() >= self.deadline:
+            for lid in list(self.waiting):      # (the loop's own deadline: no read needs to have come back)
+                self.final[lid] = EXPIRED.format(seconds=self.watch_seconds)
                 self.waiting.discard(lid)
-                self._asked.pop(lid, None)      # (a person's request that failed its check is not asked again)
-            elif kind == _NO_PROOF:
-                r = self.pending[lid]
-                if self.boot is None or r.boot != self.boot:
-                    self.final[lid] = REBOOTED
-                    self.waiting.discard(lid)
-                elif self.clock() >= self.deadline:
-                    self.final[lid] = EXPIRED.format(seconds=self.watch_seconds)
-                    self.waiting.discard(lid)
         for lid in list(self.lift_owed):
             r = self.pending[lid]
             if self.groups.try_lift(r.token) == node_groups.Groups.BUSY:
                 continue        # (asked again on the next step; the record is gone, the fence still holds)
             self.lift_owed.discard(lid)
-            self.waiting.discard(lid)
             self.final.pop(lid, None)
             self._asked.pop(lid, None)
             del self.pending[lid]
@@ -119,70 +131,109 @@ class Restored:
         if now < self._next_poll:
             return
         self._next_poll = now + POLL_SECONDS
-        for lid, r in list(self.pending.items()):
-            if len(self._jobs) >= JOBS_MAX:
-                break
-            if lid in self._jobs or lid in self.lift_owed:
+        for lid, r in list(self.pending.items()):       # actions: authorized removals, then persons' requests
+            if (lid, _ACT) in self._jobs or lid in self.lift_owed:
                 continue
-            if lid in self._asked:
-                self._start(lid, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
-            elif lid in self.waiting:
-                self._start(lid, lambda r=r: self._check(r))
+            if lid in self.removing:
+                self._start(lid, _ACT, lambda r=r: self._remove(r))
+            elif lid in self._asked:
+                self._start(lid, _ACT, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
+        for lid, r in list(self.pending.items()):       # reads, in their own pool
+            if lid in self.waiting and (lid, _READ) not in self._jobs and lid not in self.removing:
+                self._start(lid, _READ, lambda r=r: self._check(r))
         if self.data_dir is not None and not self._inbox_busy:
             view = self.held()
             if self.pending or view != self._published:
                 snapshot = None if view == self._published else view
                 self._published, self._inbox_busy = view, True
-                self._start(_INBOX, lambda: self._inbox(snapshot), track=False)
+                self._start(_INBOX, None, lambda: self._inbox(snapshot))
+
+    def _apply(self, lid: str, kind: str, why: Any) -> None:
+        if kind == _PROVED:
+            # A proof AUTHORIZES the removal only while the launch is watched: not after the deadline (expired, or
+            # about to be in this step), not once it is a person's
+            if lid in self.waiting and self.clock() < self.deadline:
+                self.waiting.discard(lid)
+                self.removing.add(lid)
+        elif kind == _BAD:
+            if lid in self.waiting:
+                self.final[lid] = why
+                self.waiting.discard(lid)
+        elif kind == _ALLOWED:
+            if self._asked.pop(lid, None) is not None:
+                self.waiting.discard(lid)
+                self.removing.add(lid)
+        elif kind == _REFUSED:
+            if self._asked.pop(lid, None) is not None and lid not in self.removing:
+                self.final[lid] = why       # (a person's request that failed its check: not asked again)
+                self.waiting.discard(lid)
+        elif kind == _REMOVED:
+            if lid in self.removing:
+                self.removing.discard(lid)
+                self.lift_owed.add(lid)
+        # (_NO_PROOF: watched on, until the deadline; _RETRY: asked again on the next poll, the fence kept)
 
     def held(self) -> list[dict]:
         """Every restored launch not released yet, with why: for the node's status and the hub (a person's view). The
         shim's pid is diagnostic only (it may have been reused): nothing here acts on it."""
-        return [{"launch": lid, "checkout": r.cwd, "session": r.session,
-                 "reason": self.final.get(lid, NOT_REMOVED if lid in self.lift_owed else WAITING),
-                 "final": lid in self.final, "shim_pid": r.shim_pid}
+        def reason(lid: str) -> str:
+            if lid in self.lift_owed:
+                return LIFTING
+            if lid in self.removing:
+                return REMOVING
+            return self.final.get(lid, WAITING)
+        return [{"launch": lid, "checkout": r.cwd, "session": r.session, "reason": reason(lid),
+                 "final": lid in self.final and lid not in self.removing and lid not in self.lift_owed,
+                 "shim_pid": r.shim_pid}
                 for lid, r in sorted(self.pending.items())]
 
     def release_by_person(self, launch_id: str, checkout: str) -> bool:
         """(R4) A person's explicit release of ONE restored launch, for the checkout they name, after they verified
-        its process group is gone: asked here (False: no such launch is held here), then applied by a worker that
-        rechecks the record's identity (this launch id, that checkout) before removing it, and by `step`, which lifts
-        the fence of this launch's token only."""
-        r = self.pending.get(launch_id)
-        if r is None:
+        its process group is gone: asked here (False: no such launch is held here), then checked by a worker against
+        the whole restored record and the checkout, and, passing, an authorized removal (`step` lifts the fence of
+        this launch's token only, once the removal is durable)."""
+        if launch_id not in self.pending:
             return False
-        self._asked[launch_id] = checkout
-        self._next_poll = float("-inf")
+        if launch_id not in self.removing and launch_id not in self.lift_owed:
+            self._asked[launch_id] = checkout
+            self._next_poll = float("-inf")
         return True
 
     # ------------------------------------------------------------ the workers
 
-    def _start(self, lid: str, job: Callable[[], tuple[str, Any]], track: bool = True) -> None:
-        if track:
-            self._jobs.add(lid)
+    def _start(self, lid: str, pool: str | None, job: Callable[[], tuple[str, Any]]) -> None:
+        if pool is not None:
+            if sum(1 for _, p in self._jobs if p == pool) >= JOBS_MAX:
+                return
+            self._jobs.add((lid, pool))
 
         def run() -> None:
             try:
                 kind, why = job()
             except Exception:
-                kind, why = _RETRY, NOT_REMOVED
-            self._done.put((lid, kind, why))
+                kind, why = _RETRY, None
+            self._done.put((lid, pool, kind, why))
         threading.Thread(target=run, name="supervised-restore", daemon=True).start()
 
-    def _check(self, r: Record) -> tuple[str, str]:
+    def _check(self, r: Record) -> tuple[str, Any]:
         outcome, why = shimlaunch.restart_proof(r)
-        if outcome is None:
-            return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_FINAL, why)
-        self.journal.remove(r.launch_id)        # (unlink, then the directory's sync: a failure keeps the fence)
-        return _REMOVED, ""
+        if outcome is not None:
+            return _PROVED, outcome
+        return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
 
-    def _person(self, r: Record, checkout: str) -> tuple[str, str]:
-        import os
+    def _remove(self, r: Record) -> tuple[str, Any]:
+        self.journal.remove(r.launch_id)        # (unlink, then the directory's sync; already unlinked: synced again)
+        return _REMOVED, None
+
+    def _person(self, r: Record, checkout: str) -> tuple[str, Any]:
         current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
-        if current is None or current.cwd != r.cwd or os.path.realpath(checkout) != os.path.realpath(r.cwd):
-            return _FINAL, "a release was asked for another checkout than this launch's: nothing was released"
-        self.journal.remove(r.launch_id)
-        return _REMOVED, ""
+        if current is None:
+            return _REFUSED, GONE
+        if current != r:
+            return _REFUSED, REPLACED       # (every field: the token, keys, boot, marker, verifiers, session, pids)
+        if os.path.realpath(checkout) != os.path.realpath(r.cwd):
+            return _REFUSED, ANOTHER_CHECKOUT
+        return _ALLOWED, None
 
     def _inbox(self, snapshot: list[dict] | None) -> tuple[str, Any]:
         if snapshot is not None:
