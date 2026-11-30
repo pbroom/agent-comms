@@ -23573,16 +23573,17 @@ ordinary session behaves as on main; tests/test_shim_static.py passes.
     `removed`;
   - the RECEIVER's half, `shimlaunch.lift` (the loop, under the runner lock, in `SessionHost.apply_removed`, once per
     pass before the proof targets are taken): the entry lifted (`Groups.try_lift`) and the launch detached
-    (`_released`) in one critical section, one admission transition. The launch's lock and the registry's are only
+    (`_detach`, memory only) in ONE hold of the registry's lock, one admission transition; the pipe ends, the
+    transcript and the save after it (`_released_io`; review F1, below). The launch's lock and the registry's are only
     TRIED: a busy one leaves it for the next pass.
 - **One job per launch, whoever asks.** `prove` (the loop's proof phase and the shutdown's watch alike) hands an
   authorized release to `ReleaseWorkers`; the sweep hands its parked launches' releases there too (the full
-  `release_if_abandoned`: no session to detach). The slot is reserved atomically (`dict.setdefault`, no lock), at most
-  RELEASE_JOBS_MAX (16) outstanding. A job's effect is recorded ON THE LAUNCH (`removed`, or RELEASED), so whoever
+  `release_if_abandoned`: no session to detach). The cap's check and the slot's reservation are one operation under
+  a small lock that the shutdown's watch only tries (review F3, below), at most RELEASE_JOBS_MAX (16) outstanding. A job's effect is recorded ON THE LAUNCH (`removed`, or RELEASED), so whoever
   collects its completion (the loop, or the watch once stopping), nothing is lost or done twice. The shutdown's watch
   counts a removed launch as proved; `stop_all` lifts it with the same non-blocking `lift`.
 - **The deadline** runs until the release is APPLIED (C3-2b-4b-1, P2). An expiry that finds the record already removed
-  promotes nothing (released in substance; `PROOF_EXPIRED_RELEASED`), and the application then lifts and detaches it,
+  promotes nothing (released in substance; `PROOF_EXPIRED_APPLYING`, review F4), and the application then lifts and detaches it,
   the session staying ended. An expiry before the removal promotes the entry to HELD (`PROOF_EXPIRED_UNREMOVED` when
   the proof was taken); a late, already-authorized success is then applied without reopening anything.
 - **A failed removal** (KEPT, the entry HELD) frees its slot and is asked again on a later pass: the fence is never
@@ -23645,3 +23646,37 @@ a proof taken but not yet applied counts as proved". Q2 made it uncatchable: a p
 the same pass (`prove` returns it, and no synchronous release can hang before its application), so the view's proof
 is set whenever the handle holds it. Its clause is kept as stated defence in depth (an application that raised before
 setting the view's proof), and the row retired with that reason.
+
+### Review (Sol, on bc79c2d)
+
+- **F1 (blocker), the admission gap between the lift and the detach: fixed.** `shimlaunch.lift` dropped the fence and
+  let the registry's lock go before `_released` cleared the attachment, so a dispatched run (it takes only the
+  registry's lock) could be admitted on the checkout while the session still held its launch. `_released` is split:
+  `_detach` (memory only: the held publication, the attachment and the supervised fields cleared, the view and the
+  transcript fd handed back) and `_released_io` (the view's pipe ends, the transcript, the save). `lift(…, during=)`
+  passes the detach to `Groups.try_lift`, which runs it in the same hold of the registry's lock right after dropping
+  the entry; the I/O comes after. `apply_removed` and `stop_all` both use it (`stop_all` with no save of its own, as
+  before). Pin: `test_review_f1_no_start_is_admitted_between_the_lift_and_the_detach` (a pass, and `stop_all`): a start
+  asked the instant the lift lets the registry go finds the launch already detached. Both parametrizations fail under
+  the old ordering (lift, then detach).
+- **F2, parked completions dropped by a watch step that missed the runner lock: fixed.** `_close_parked` no longer
+  takes a list of completions: it scans the parked launches handed to a release worker (`_swept`: the sweep's and now
+  the watch's), and settles each whose job is over (no longer outstanding): its handle closed if RELEASED, else
+  forgotten (a later sweep hands it over again). The sweep records a launch after its submission, so a scan never
+  forgets one whose job has not been reserved yet. Pins:
+  `test_review_f2_a_parked_release_collected_by_a_step_that_missed_the_lock_still_closes_its_handle` and
+  `test_review_f2_a_swept_launch_whose_job_still_runs_is_closed_once_it_completes`.
+- **F3, the release cap's check and its reservation were separate: fixed.** `ReleaseWorkers.submit` takes `_slots` (a
+  plain lock, held only for the length check and the `setdefault`; the job is submitted outside it; registered in
+  test_hostlog's NOT_BOUNDARIES) around both. The loop takes it; the shutdown's watch only tries it (`wait=False`:
+  busy, nothing is submitted, asked again on its next look), for attached and parked launches. A slot is freed without
+  it (a free only lowers the count). Pins: `test_review_f3_two_submissions_racing_for_the_last_slot_take_one`,
+  `test_review_f3_the_watch_only_tries_the_slots_lock` and `…_for_a_parked_launch`.
+- **F4, an expiry after the durable removal reported "was released" while the fence stood: fixed.** Its reason is
+  `PROOF_EXPIRED_APPLYING` ("… released as soon as that release is applied"), and its log line says so.
+  `PROOF_EXPIRED_RELEASED` stays for an expiry that finds no entry at all. The rr1 release-first pin expects the new
+  reason.
+- **Rows.** Added: one GF row for F1, three for F2, three for F3 and one for F4. Re-anchored: L6, "Q2 the application
+  never waits for the registry", 4b-2 r1 F1 and r2 F1 (F1); round 4 (F2); 4b-2 H3 "no synchronous release", "Q2 one
+  release job per launch" and "Q2 release jobs are bounded" (F3); "Q2 an expiry after the removal promotes nothing"
+  (F4).
