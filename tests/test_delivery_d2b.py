@@ -528,6 +528,34 @@ def test_a_disk_failure_at_the_commit_keeps_the_end_in_its_source_the_session_fe
     assert msg(jenv, sid, 1)["state"] == "done" and show(jenv, sid)["turns"] >= 1
 
 
+def test_the_host_never_writes_from_its_own_inbox_in_the_tick_that_published_the_end(jenv, monkeypatch):
+    """(Sol's plan check, item 2: `SessionHost.tick()` can write from its existing inbox, so gating the runner's
+    hand-over alone is not enough) A message is already in the host's own inbox while the turn runs. The tick that
+    reads the turn's end publishes it and would write that message in the same call: the turn gate sees the end in
+    the host's outbox (nothing staged yet) and holds it. The disk fails, so the end stays there and the message is
+    never written; the disk comes back and it is."""
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    [child] = children(jenv)
+    child.emit(init(sid))
+    jtick(jenv)
+    runner = jenv.node.sessions
+    runner.host.send(sid, "already here", message_id="2")       # (the host's own inbox, while the turn runs)
+
+    def failing(fd):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    child.emit(result(sid, text="one"))
+    with runner.lock:
+        runner.host.tick()                  # (the host alone: the end is published, nothing of the runner ran yet)
+    assert child.turns() == ["first"], "held in the very tick that published the end"
+    jtick(jenv, times=2)
+    assert child.turns() == ["first"]
+    monkeypatch.undo()
+    jtick(jenv, times=2)
+    assert child.turns() == ["first", "already here"]
+
+
 # ------------------------------------------------------------ crashes at the commit and transport boundaries
 
 
