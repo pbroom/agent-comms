@@ -598,47 +598,88 @@ class ReleaseWorkers:
 
 FINAL_READERS = 2           # (final reads off the lock) the pool's workers for a process's stderr log read
 FINAL_READ_SECONDS = 5.0    # ... a read not done by then is given up: main's decision for an unreadable log
+FINAL_READS_PENDING = 64    # ... reads waiting for a free worker, at most (one more is given up at once)
 STDERR_READ_BYTES = 65536   # what main reads of the log, from where the process's own part of it starts
 
 
 class FinalReads:
     """(DESIGN_NOTES_FINAL_READS.md) A process's final FILE read, its stderr log for the start-mode correction, made
-    off the runner lock and off the registry lock, by a FIXED pool of workers (`WatchPool`'s, started by the loop).
-    ONE read per key (session id, incarnation, the exact process handle, the log offset). The loop submits, then waits
-    for the outstanding reads with the runner lock let go (`wait`), each up to FINAL_READ_SECONDS from its submission;
-    a read past that is given up (`""`, main's decision when the log cannot be read; a content-free line). A read that
-    never returns keeps its worker: no worker replaces it. With every worker so held, a new read is given up at once.
-    What is applied under the lock comes from `results` only, for the session's CURRENT key: a result for a process
-    since replaced is never found, and goes at the next `prune`. Loop thread only, but for the workers' queue."""
+    off the runner lock and off the registry lock, by a FIXED pool of workers (`WatchPool`'s). The workers are started
+    by the loop's thread with no lock held (`start`: the pass's look, a supervised launch), never by a submission.
+    ONE read per key (session id, incarnation, the exact process handle, the log offset). A submission only ENQUEUES:
+    the read waits (`pending`, at most FINAL_READS_PENDING) until a worker is free, and is handed over then. The loop
+    waits for the outstanding reads with the runner lock let go (`wait`), each up to FINAL_READ_SECONDS from its
+    submission; a read past that, or one whose worker returned it only after that, is given up (`""`, main's decision
+    when the log cannot be read; a content-free line). A read that never returns keeps its worker: no worker replaces
+    it. With every worker held by a read past its deadline (wedged), a new read is given up at once; one more beyond
+    the pending bound too. What is applied under the lock comes from `results` only, for the session's CURRENT key: a
+    result for a process since replaced is never found, and goes at the next `prune`. Loop thread only, but for the
+    workers' queue."""
 
-    def __init__(self, size: int = FINAL_READERS, seconds: float = FINAL_READ_SECONDS):
-        self.size, self.seconds = size, seconds
+    def __init__(self, size: int = FINAL_READERS, seconds: float = FINAL_READ_SECONDS,
+                 pending_cap: int = FINAL_READS_PENDING):
+        self.size, self.seconds, self.pending_cap = size, seconds, pending_cap
         self.pool = WatchPool(size, "hosted-sessions-final-reads")
+        self.closed = False
         self._done: queue.SimpleQueue = queue.SimpleQueue()
-        self.running: set = set()           # keys whose worker has not returned (each holds one worker)
-        self.outstanding: dict = {}         # key -> (session id, its deadline on the monotonic clock)
+        self.pending: dict = {}             # key -> (path, offset): waiting for a free worker, in submission order
+        self.running: dict = {}             # key -> its deadline: on a worker that has not returned (holds that worker)
+        self.outstanding: dict = {}         # key -> (session id, its deadline): pending or running, not yet decided
         self.results: dict = {}             # key -> the text read ("" given up, or unreadable)
 
     def result(self, key: tuple) -> str | None:
         return self.results.get(key)
 
+    def start(self) -> None:
+        """(The loop's thread, NO lock held; idempotent) The fixed workers started, then the reads waiting for one
+        handed over. Never called under the runner lock: a thread's start waits for that thread."""
+        if not self.closed:
+            self.pool.start()
+        self._admit()
+
+    def stop(self) -> None:
+        """(`stop_all`, at its end) Closed: each idle worker let go (a wedged one keeps); a later read is given up at
+        once."""
+        self.closed = True
+        self.pool.stop()
+
     def submit(self, key: tuple, session_id: str, path: Path, offset: int) -> None:
-        """(Under the runner lock: never waits, reads nothing) The read handed to a free worker; with none free, given
-        up now (`""`, said once with no content)."""
+        """(Under the runner lock too: never waits, starts no thread, reads nothing) The read ENQUEUED, and handed to a
+        worker if one is free. Given up now (`""`, said once with no content) only with every worker held by a wedged
+        read (each past its deadline), with the pending bound reached, or once closed."""
         self.collect()
         if key in self.results or key in self.outstanding:
             return
-        self.pool.start()
-        if len(self.running) >= self.size or not self.pool.submit(lambda: self._read(key, path, offset)):
+        now = time.monotonic()
+        wedged = len(self.running) >= self.size and all(d <= now for d in self.running.values())
+        if wedged or len(self.pending) >= self.pending_cap or self.closed:
             self.results[key] = ""
             log.warning("session %s: no reader was free for its process's stderr log; its start mode is decided "
                         "without it", session_id)
             return
-        self.running.add(key)
-        self.outstanding[key] = (session_id, time.monotonic() + self.seconds)
+        self.outstanding[key] = (session_id, now + self.seconds)
+        self.pending[key] = (path, offset)
+        self._admit()
+
+    def _admit(self) -> None:
+        """Reads waiting for a worker handed over, in submission order, while a worker is free (one per read not yet
+        returned). Only enqueues (`WatchPool.submit`): with no worker started yet, each keeps waiting. A read past its
+        deadline is not handed over (`wait` gives it up)."""
+        now = time.monotonic()
+        for key in list(self.pending):
+            if len(self.running) >= self.size:
+                return
+            sid_deadline = self.outstanding.get(key)
+            if sid_deadline is None or sid_deadline[1] <= now:
+                continue
+            path, offset = self.pending[key]
+            if not self.pool.submit(lambda key=key, path=path, offset=offset: self._read(key, path, offset)):
+                return
+            del self.pending[key]
+            self.running[key] = sid_deadline[1]
 
     def _read(self, key: tuple, path: Path, offset: int) -> None:
-        # (on a worker: main's read, exactly; an OSError is main's unreadable log)
+        # (on a worker: main's read, exactly; an OSError is main's unreadable log; when it was done, for its deadline)
         try:
             with open(path, "rb") as f:
                 f.seek(offset)
@@ -647,54 +688,63 @@ class FinalReads:
             got = ("", None)
         except BaseException as e:
             got = ("", type(e).__name__)
-        self._done.put((key, got))
+        self._done.put((key, got, time.monotonic()))
 
     def collect(self) -> None:
-        """Completed reads taken, without waiting. A result for a read already given up is dropped."""
+        """Completed reads taken, without waiting, then waiting reads handed to the workers they freed. A result for a
+        read already given up is dropped; one completed after its deadline is given up (as `wait` would have)."""
         while True:
             try:
-                key, (text, error) = self._done.get_nowait()
+                key, (text, error), done_at = self._done.get_nowait()
             except queue.Empty:
-                return
-            self.running.discard(key)
+                break
+            self.running.pop(key, None)
             sid_deadline = self.outstanding.pop(key, None)
             if sid_deadline is None:
                 continue        # (given up already, or pruned: nothing of it is applied)
+            sid, deadline = sid_deadline
+            if done_at > deadline:
+                self.results[key] = ""
+                log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
+                            "is decided without it", sid, self.seconds)
+                continue
             if error is not None:
                 log.warning("session %s: its process's stderr log could not be read (%s); its start mode is decided "
-                            "without it", sid_deadline[0], error)
+                            "without it", sid, error)
             self.results[key] = text
+        now = time.monotonic()
+        for key, (sid, deadline) in list(self.outstanding.items()):
+            if now >= deadline:
+                # (past its bound, waiting for a worker or on one: given up; a worker keeps a read that never returns)
+                del self.outstanding[key]
+                self.pending.pop(key, None)
+                self.results[key] = ""
+                log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
+                            "is decided without it", sid, self.seconds)
+        self._admit()
 
     def wait(self) -> None:
         """(The loop's thread, the runner lock LET GO) Until every outstanding read has completed or passed its
-        deadline; one past it is given up (said once, with no content). Never longer than FINAL_READ_SECONDS from the
-        latest submission."""
+        deadline (`collect` gives it up then). Never longer than FINAL_READ_SECONDS from the latest submission."""
         while True:
             self.collect()
             if not self.outstanding:
                 return
-            now = time.monotonic()
-            for key, (sid, deadline) in list(self.outstanding.items()):
-                if now >= deadline:
-                    del self.outstanding[key]
-                    self.results[key] = ""
-                    log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
-                                "is decided without it", sid, self.seconds)
-            if not self.outstanding:
-                return
             left = min(deadline for _, deadline in self.outstanding.values()) - time.monotonic()
             try:
-                key, got = self._done.get(timeout=max(0.0, min(left, 1.0)))
+                got = self._done.get(timeout=max(0.0, min(left, 1.0)))
             except queue.Empty:
                 continue
-            self._done.put((key, got))      # (handled by `collect`, in arrival order)
+            self._done.put(got)     # (handled by `collect`, in arrival order)
 
     def prune(self, keys: set) -> None:
-        """Results and outstanding reads for keys no session has any more (a process replaced, a session gone)."""
+        """Results and outstanding reads for keys no session has any more (a process replaced, a session gone). A read
+        on a worker keeps that worker until it returns."""
         for key in [k for k in self.results if k not in keys]:
             del self.results[key]
         for key in [k for k in self.outstanding if k not in keys]:
             del self.outstanding[key]
+            self.pending.pop(key, None)
 
 
 def group_alive(pgid: int) -> bool:
@@ -1977,6 +2027,18 @@ class SessionHost:
         self.final_reads = FinalReads()
         self._provider_ids()
 
+    def _start_final_reads(self) -> None:
+        """(The loop's thread, NO lock held: the pass's look, a supervised launch) The final reads' fixed workers
+        started (once), and reads waiting for one handed over. A start that fails is said by its type only; the reads
+        wait (and are given up at their bound), and the next call tries again."""
+        if self.final_reads is None:
+            return
+        try:
+            self.final_reads.start()
+        except Exception as e:
+            log.warning("the final reads' workers could not all be started (%s); the next pass tries again",
+                        type(e).__name__)
+
     def prefetch_final_reads(self) -> None:
         """(The loop's thread, before its pass's locked section, WITHOUT the runner lock) Each process that has ended
         (an ordinary one's `poll()`; a supervised one's exit or loss applied, its correction not made) and whose stderr
@@ -1990,6 +2052,7 @@ class SessionHost:
         fr = self.final_reads
         if fr is None:
             return
+        self._start_final_reads()
         keys = set()
         for s in list(self.sessions.values()):
             if s.child is None:
@@ -2652,7 +2715,7 @@ class SessionHost:
             if got is None:
                 self.final_reads.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log",
                                         s.stderr_from)
-                got = self.final_reads.result(key)      # (given up at once when no reader is free)
+                got = self.final_reads.result(key)      # (given up at once only with every reader wedged)
                 if got is None:
                     return False
             stderr = got
@@ -3969,6 +4032,7 @@ class SessionHost:
             self.releasers.pool.start()
         except Exception:
             log.exception("the shutdown watch's workers could not all be started; the next start tries again")
+        self._start_final_reads()       # (final reads off the lock: a supervised settlement's reader, started here too)
         try:
             if a.withdrawn() is not None:
                 return
@@ -5305,5 +5369,5 @@ class SessionHost:
         self.readers.workers.stop()     # (review 3, finding 1: each idle watch worker let go; nothing waited for)
         self.releasers.pool.stop()
         if self.final_reads is not None:
-            self.final_reads.pool.stop()    # (final reads off the lock: each idle reader let go; a wedged one keeps)
+            self.final_reads.stop()     # (final reads off the lock: each idle reader let go; a wedged one keeps)
         return self._take_outbox()

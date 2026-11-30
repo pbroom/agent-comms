@@ -136,31 +136,43 @@ def test_the_correction_reads_no_file_under_the_runner_lock(tmp_path, monkeypatc
 
 def test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real_watchdog(tmp_path, monkeypatch):
     """A's real process exits before it was ready (the stand-in's `crash`), so its stderr log is read for its
-    start-mode correction; that read's open is stuck (an injected slow open). Meanwhile B's real process is in a long
-    turn and the hub cannot be reached: B's self-stop falls due while A's read is stuck, after the read's bound (cut to
-    1 s here) has passed and A was settled without it. The REAL watchdog thread sends B's stop on time (within its
-    interval and the lock slack): the read was waited for with the runner lock let go, and nothing read it under the
-    lock afterwards; on main the read held the lock and the watchdog with it. A settles, bounded."""
+    start-mode correction; that read's open is stuck (an injected slow open), and the loop waits for it (its bound is
+    FINAL_READ_SECONDS, 5 s). Meanwhile B's real process is in a long turn and the hub cannot be reached: B's self-stop
+    is set to fall due 2 s into A's read, DURING the loop's wait. The REAL watchdog thread stops B on time (within its
+    interval and the lock slack), before A's read was given up and before A settled: the loop waits with the runner
+    lock let go; on main the read held the lock, and the watchdog with it. Then the read returns and A settles."""
     stuck = Stuck(A)
     monkeypatch.setattr(session_host, "open", stuck, raising=False)
-    runner = real_runner(tmp_path, self_stop=6.0)
-    runner.host.final_reads.seconds = 1.0
-    b = runner.host.sessions[B]
+    runner = real_runner(tmp_path)
+    fr = runner.host.final_reads
+    assert fr.seconds == session_host.FINAL_READ_SECONDS == 5.0
+    b, a = runner.host.sessions[B], runner.host.sessions[A]
+    stops = []
+    real_stop = runner.host.stop_turns
+
+    def spy_stop(*args, **kw):
+        got = real_stop(*args, **kw)
+        if got and B in [x.session_id for x in got]:
+            stops.append((runner.clock(), threading.current_thread().name, a.child is not None, not ends(runner, A),
+                          any(k[0] == A for k in list(fr.outstanding))))
+        return got
+    runner.host.stop_turns = spy_stop
     put(runner, B, "sleep 30 a long turn")
     runner.start()
     try:
-        # (B's real process started and its turn written first: past the self-stop deadline nothing new is written,
-        # so a slow start would leave no turn to stop)
+        # (B's turn written first: past the self-stop deadline nothing new is written)
         assert until(lambda: b.in_flight is not None and b.child is not None, 5), "B's turn is in flight"
         put(runner, A, "crash")
         assert until(lambda: stuck.entered.is_set()), "A's stderr read began, and is stuck"
-        assert until(lambda: b.stopping_since is not None, 10), (
-            "B's self-stop was sent", b.child is not None and b.child.poll(), b.in_flight, b.writing, list(b.inbox),
-            b.busy_since, runner.clock() - runner._self_stop_due(), runner.thread.is_alive(),
-            runner.watch_thread.is_alive())
-        late = b.stopping_since - runner._self_stop_due()
-        assert stuck.entered.is_set() and not stuck.release.is_set(), "A's read was still stuck then"
-        assert 0 <= late <= runner.watch_seconds + 0.5, f"B's self-stop came {late:.2f} s after its deadline"
+        runner.self_stop_seconds = stuck.began + 2.0 - runner.last_contact      # (B's deadline: 2 s into the wait)
+        due = runner._self_stop_due()
+        assert until(lambda: stops, 4.5), "B was stopped"
+        at, thread, a_unsettled, a_no_end, a_waiting = stops[0]
+        assert thread == runner.watch_thread.name, f"stopped by {thread}, not the watchdog"
+        assert 0 <= at - due <= runner.watch_seconds + 0.5, f"B's self-stop came {at - due:.2f} s after its deadline"
+        assert at < stuck.began + fr.seconds, "before A's read reached its bound"
+        assert a_unsettled and a_no_end and a_waiting, "A's read still outstanding, A not settled"
+        assert not stuck.release.is_set()
         assert all(n.startswith("hosted-sessions-final-reads-") for n in stuck.threads), stuck.threads
     finally:
         stuck.release.set()
@@ -244,19 +256,25 @@ def test_a_read_that_never_completes_is_bounded_and_a_late_result_after_a_respaw
 
 
 def test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once(tmp_path, caplog):
-    """The pool is FIXED: two wedged reads hold both workers; a third read is not queued behind them, nor given a new
-    worker: it is given up at once (main's unreadable decision), with one content-free line."""
+    """The pool is FIXED: two wedged reads (each past its bound, its worker never returned) hold both workers; a third
+    read is not queued behind them, nor given a new worker: it is given up at once (main's unreadable decision), with
+    one content-free line. Before they passed their bound, the same third read was QUEUED, not given up."""
     caplog.set_level(logging.WARNING)
     fifo = tmp_path / "nobody-writes"
     import os
     os.mkfifo(fifo)
-    fr = session_host.FinalReads(size=2, seconds=30)
+    fr = session_host.FinalReads(size=2, seconds=0.5)
+    fr.start()
     try:
         fr.submit(("a",), "sa", fifo, 0)
         fr.submit(("b",), "sb", fifo, 0)
         assert len(fr.running) == 2 and fr.result(("a",)) is None
+        fr.submit(("q",), "sq", tmp_path / "missing.log", 0)
+        assert fr.result(("q",)) is None and ("q",) in fr.pending, "both workers busy, not wedged yet: queued"
+        assert until(lambda: (fr.collect(), fr.result(("q",)) == "")[1], 5), "the queued one, given up at its bound"
+        caplog.clear()
         fr.submit(("c",), "sc", tmp_path / "missing.log", 0)
-        assert fr.result(("c",)) == "" and len(fr.pool._workers) == 2
+        assert fr.result(("c",)) == "" and len(fr.pool._workers) == 2 and not fr.pending
         assert [r.getMessage() for r in caplog.records] == [
             "session sc: no reader was free for its process's stderr log; its start mode is decided without it"]
     finally:
@@ -264,7 +282,112 @@ def test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once(t
         assert until(lambda: len(fr.running) == 2 or not fr.running, 5)
         os.close(os.open(fifo, os.O_WRONLY))
         assert until(lambda: (fr.collect(), not fr.running)[1], 5)
-        fr.pool.stop()
+        fr.stop()
+
+
+def test_a_read_waits_for_a_busy_worker_and_is_made_when_one_is_free(tmp_path, monkeypatch):
+    """(Sol's review, finding 1) Two reads are slow (for a moment, well within their bound) and hold both workers; a
+    third, prompt one is QUEUED, handed to the first worker freed, and its text is read: no correction is lost."""
+    slow = threading.Event()
+
+    def slow_open(path, mode="r", *a, **kw):
+        if str(path).endswith("slow.log"):
+            slow.wait(5)
+        return builtins.open(path, mode, *a, **kw)
+    monkeypatch.setattr(session_host, "open", slow_open, raising=False)
+    for name, text in (("slow.log", "s"), ("prompt.log", "the third's own text")):
+        (tmp_path / name).write_text(text)
+    fr = session_host.FinalReads(size=2, seconds=5)
+    fr.start()
+    try:
+        fr.submit(("a",), "sa", tmp_path / "slow.log", 0)
+        fr.submit(("b",), "sb", tmp_path / "slow.log", 0)
+        fr.submit(("c",), "sc", tmp_path / "prompt.log", 0)
+        assert ("c",) in fr.pending and fr.result(("c",)) is None, "queued behind the busy workers"
+        threading.Timer(0.3, slow.set).start()
+        fr.wait()
+        assert [fr.result((k,)) for k in "abc"] == ["s", "s", "the third's own text"]
+        assert len(fr.pool._workers) == 2
+    finally:
+        slow.set()
+        fr.stop()
+
+
+def test_a_submission_enqueues_only_and_starts_no_worker(tmp_path):
+    """(Sol's review, finding 3) A submission (under the runner lock, in a pass's reaps) never starts a thread: with
+    the workers not started yet, the read waits; the loop's start (no lock held) hands it over. Past the pending bound,
+    a read is given up at once."""
+    (tmp_path / "x.log").write_text("text")
+    fr = session_host.FinalReads(size=2, seconds=5, pending_cap=1)
+    try:
+        fr.submit(("a",), "sa", tmp_path / "x.log", 0)
+        assert fr.pool._workers == [] and ("a",) in fr.pending, "enqueued; no thread started"
+        fr.submit(("b",), "sb", tmp_path / "x.log", 0)
+        assert fr.result(("b",)) == "", "past the pending bound: given up at once"
+        fr.start()
+        fr.wait()
+        assert fr.result(("a",)) == "text" and len(fr.pool._workers) == 2
+        fr.stop()
+        fr.submit(("c",), "sc", tmp_path / "x.log", 0)
+        assert fr.result(("c",)) == "" and not fr.pending, "closed (stop_all): given up at once"
+    finally:
+        fr.stop()
+
+
+def test_a_result_completed_after_its_deadline_is_given_up(tmp_path, monkeypatch, caplog):
+    """(Sol's review, finding 5) The worker returns the read's text only after its deadline, and no wait has run in
+    between: the text is NOT applied; the read is given up (main's unreadable decision), with the bound's line."""
+    caplog.set_level(logging.WARNING)
+    go = threading.Event()
+
+    def late_open(path, mode="r", *a, **kw):
+        go.wait(5)
+        return builtins.open(path, mode, *a, **kw)
+    monkeypatch.setattr(session_host, "open", late_open, raising=False)
+    (tmp_path / "x.log").write_text(f"Error: Session ID {A} is already in use.\n")
+    fr = session_host.FinalReads(size=1, seconds=0.3)
+    fr.start()
+    try:
+        fr.submit(("a",), "sa", tmp_path / "x.log", 0)
+        time.sleep(0.5)
+        go.set()
+        assert until(lambda: fr._done.qsize() == 1, 5), "the worker returned, after the deadline"
+        fr.collect()
+        assert fr.result(("a",)) == "" and not fr.outstanding
+        assert [r.getMessage() for r in caplog.records] == [
+            "session sa: its process's stderr log could not be read within 0.3 s; its start mode is decided without it"]
+    finally:
+        go.set()
+        fr.stop()
+
+
+def test_three_processes_that_end_in_one_pass_each_get_their_correction(tmp_path, monkeypatch):
+    """(Sol's review, finding 1) Three sessions' processes end in the same pass, before any was ready, each stderr
+    saying its session already exists. Two workers: the third read waits for one and is made in that same pass's
+    wait. Every correction is applied (`resume`), as main applies them; no thread is ever started under the runner
+    lock."""
+    from test_hosted_sessions import P2, P3, session_env
+    started = []
+    real_start = threading.Thread.start
+
+    def spy_start(self):
+        if self.name.startswith("hosted-sessions-final-reads-"):
+            started.append(runner.lock.locked())
+        return real_start(self)
+    monkeypatch.setattr(threading.Thread, "start", spy_start)
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    sids = [start(env, "first", project=p)["session_id"] for p in (PROJECT, P2, P3)]
+    tick(env)
+    kids = children(env)
+    assert len(kids) == 3
+    for sid in sids:
+        say(env, sid, f"Error: Session ID {sid} is already in use.")
+    for child in kids:
+        child.code = 1
+    tick(env)
+    assert [runner.host.sessions[sid].resume for sid in sids] == [True, True, True], "every correction applied"
+    assert started == [False, False], "two workers, each started with no lock held"
 
 
 # ------------------------------------------------------------ a process that ends after the pass's look: it waits
