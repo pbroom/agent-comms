@@ -250,7 +250,8 @@ class Restored:
         when THIS removal already unlinked it (`unlinked`, from its earlier attempt); otherwise GONE. (What remains is
         the window between this read and the unlink, open to a same-user writer: the same-user limit.) (Sol's third
         review) `unlinked` is recorded only from THIS worker's own unlink (`SyncFailed.unlinked`), and the sync-only
-        retry never unlinks: a record that reappeared is refused."""
+        retry never unlinks: a record that reappeared is refused. (Sol's fourth review) Both paths check again for a
+        reappeared record after their sync (`_durable`) before they report the removal."""
         current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
         if unlinked:
             # (Sol's third review) The sync-only retry: this removal's own unlink succeeded earlier. A record there now
@@ -258,7 +259,7 @@ class Restored:
             if current is not None:
                 return _VOID, REAPPEARED
             self.journal.remove(r.launch_id, unlink=False)      # (the directory's sync only)
-            return _REMOVED, None
+            return self._durable(r)
         if current is None:
             return _VOID, GONE
         if current != r:
@@ -271,6 +272,15 @@ class Restored:
             raise
         if not did:
             return _VOID, GONE      # (gone between the read and the unlink, by someone else: nothing lifted)
+        return self._durable(r)
+
+    def _durable(self, r: Record) -> tuple[str, Any]:
+        """(Sol's fourth review) After the sync, on the worker, before the completion is reported: nothing may be back at
+        the record's path. A record restored while the sync waited (an operator's repair) is REAPPEARED: the fence is
+        kept and the launch is a person's. `exists` answers True on any doubt. (The loop lifts only after this; the window
+        between this check and the lift stays open to a same-user writer: the same-user limit.)"""
+        if self.journal.exists(r.launch_id):
+            return _VOID, REAPPEARED
         return _REMOVED, None
 
     def _person(self, r: Record, checkout: str) -> tuple[str, Any]:

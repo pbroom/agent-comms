@@ -365,7 +365,8 @@ def test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_an
 
 def test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read(env, tmp_path, monkeypatch):
     """(Sol's third review) The record comes back AFTER the sync-only retry has read the journal (its read saw nothing):
-    the retry only syncs, so the record put back is left in place."""
+    the retry only syncs, so the record put back is left in place. (Sol's fourth review) And the post-sync check finds
+    it back: no removal reported, the fence kept (this pin first expected a release here, the window Sol named)."""
     [r] = crafted(env, tmp_path, 1, verifiers=None)
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
@@ -379,8 +380,9 @@ def test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_r
         env.journal.commit(r)           # (put back just after this read)
         return out
     monkeypatch.setattr(watch.journal, "load", load)
-    assert step_until(watch, lambda: r.launch_id in watch.released)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REAPPEARED)
     assert env.ids() == [r.launch_id], "the sync-only retry unlinked nothing"
+    assert fenced(groups, r.cwd) and watch.released == []
 
 
 def test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal(env, tmp_path, monkeypatch):
@@ -398,6 +400,49 @@ def test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal(
     assert watch.release_by_person(r.launch_id, r.cwd)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
     assert fenced(groups, r.cwd) and watch.released == []
+
+
+def _scripted_sync(monkeypatch, script: list):
+    """shimjournal._sync_dir doing, call by call, what `script` says: "fail" (an I/O error), an Event (block until it
+    is set, signalling `reached` first), or "ok"; real afterwards."""
+    from agent_comms import shimjournal
+    real, reached = shimjournal._sync_dir, threading.Event()
+
+    def sync(path):
+        step = script.pop(0) if script else "ok"
+        if step == "fail":
+            raise OSError(5, "Input/output error")
+        if isinstance(step, threading.Event):
+            reached.set()
+            assert step.wait(WAIT * 2)
+        return real(path)
+    monkeypatch.setattr(shimjournal, "_sync_dir", sync)
+    return reached
+
+
+@pytest.mark.parametrize("path", ["unlink-and-sync", "sync-only-retry"])
+def test_sol_r4_a_record_restored_during_a_blocked_sync_keeps_its_entry_and_fence(env, tmp_path, monkeypatch, path):
+    """(Sol's fourth review) The removal's sync BLOCKS (on its first unlink-and-sync, or on the sync-only retry after a
+    failed sync); an operator restores the record meanwhile. Once the sync returns, the worker finds the record back
+    (REAPPEARED) and reports no removal: the entry and the fence both survive, and the launch is a person's."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    gate = threading.Event()
+    reached = _scripted_sync(monkeypatch, [gate] if path == "unlink-and-sync" else ["fail", gate])
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    try:
+        assert step_until(watch, reached.is_set)
+        assert env.ids() == [], "this removal unlinked it"
+        env.journal.commit(r)                   # (the operator's restore, during the blocked sync)
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REAPPEARED)
+    for _ in range(5):
+        watch.step()
+        time.sleep(0.05)
+    assert env.ids() == [r.launch_id] and fenced(groups, r.cwd) and watch.released == []
+    assert watch.held()[0]["final"]
 
 
 def test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink(env, tmp_path, monkeypatch):
