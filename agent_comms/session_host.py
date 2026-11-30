@@ -4272,6 +4272,11 @@ class SessionHost:
     # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
     PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
                               "session is ended, and its checkout was released")
+    # (C3-2b-4c, Sol's review F4) the release job had removed the record (the exit proved), but its release was not yet
+    # applied: the checkout is still fenced, and is released when the application lifts it (no reservation to hold)
+    PROOF_EXPIRED_APPLYING = ("the session reached its proof deadline after the end of its process was proved and its "
+                              "record removed: the session is ended, and its checkout is released as soon as that "
+                              "release is applied")
     # (C3-2b-4b-1, P1) its turn had already ended (the release AUTHORIZED, not yet applied) and no proof came: the turn
     # is not failed, and a genuine proof may still release the checkout later
     PROOF_EXPIRED_SETTLED = ("the supervisor of the session's process ended and its exit could not be proved in time: "
@@ -4298,9 +4303,11 @@ class SessionHost:
         - promoted, no proof, the release authorized (the turn had ended): PROOF_EXPIRED_SETTLED;
         - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED.
         (C3-2b-4c, Q2) A launch whose release job already REMOVED its record (proved; the entry kept fenced only until
-        the release is applied) is released in substance: nothing is promoted (as MISSING), PROOF_EXPIRED_RELEASED; the
-        application then lifts its entry and detaches it, the session staying ended."""
-        if s.launch is not None and s.launch.removed:
+        the release is applied) is released in substance: nothing is promoted (as MISSING); the application then lifts
+        its entry and detaches it, the session staying ended. (Sol's review, F4) Its reason is PROOF_EXPIRED_APPLYING,
+        not PROOF_EXPIRED_RELEASED: the checkout is still fenced until that application, not already released."""
+        removed = s.launch is not None and s.launch.removed
+        if removed:
             promoted = node_groups.Groups.MISSING
         else:
             promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
@@ -4318,10 +4325,15 @@ class SessionHost:
             reason = self.PROOF_EXPIRED_SETTLED
         else:
             reason = self.PROOF_EXPIRED
+        if removed:
+            reason = self.PROOF_EXPIRED_APPLYING        # (review F4: removed durably, its lift not yet applied)
         s.sup_expired = reason
         if not authorized:
             s.sup_seen = "lost"
-        if promoted == node_groups.Groups.MISSING:
+        if removed:
+            log.warning("session %s: ended at its proof deadline; its record is removed and its checkout is released "
+                        "when that release is applied", s.session_id)
+        elif promoted == node_groups.Groups.MISSING:
             log.warning("session %s: ended at its proof deadline; its checkout was already released on proof",
                         s.session_id)
         else:

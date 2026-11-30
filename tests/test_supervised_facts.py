@@ -2176,7 +2176,9 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         w.runner.enforce_deadlines()        # (the watchdog, between the job's completion and its application)
         at_expiry.append((w.a.ended, w.a.sup_expired, w.host.groups.state(w.la.token), w.la.token in
                           w.host.groups.held, w.host.groups.blocked(w.a.cwd), w.a.launch is w.la))
-        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_RELEASED, STOPPING, False, True, True)], \
+        # (Sol's review of C3-2b-4c, F4) the reason says the checkout is released WHEN the removal is applied, not
+        # already: it is still fenced
+        assert at_expiry == [(True, SessionHost.PROOF_EXPIRED_APPLYING, STOPPING, False, True, True)], \
             "expired (ended) with NOTHING promoted, still fenced and attached until the release is applied"
         assert wait_for(lambda: (w.step(), w.a.launch is None)[1]), "the release result applied: detached"
         for _ in range(3):
@@ -2188,9 +2190,11 @@ def test_rr1_r1_release_first_then_expiry_installs_nothing_and_the_apply_detache
         assert _closed(w.la.handle), "its pipes closed"
         assert len(_turn_ends(w)) == 1 and _turn_ends(w)[0]["ok"], "answered once, never resettled"
         ended = [e for sid, e in w.runner.pending if sid == SID and e["kind"] == "ended"]
-        # (Review round 2, R5) the reason says what happened to the checkout: released, not held
-        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_RELEASED[:300], ended
+        # (Review round 2, R5) the reason says what happened to the checkout: released, not held; (F4) on the
+        # application, the record already removed
+        assert len(ended) == 1 and ended[0]["detail"] == SessionHost.PROOF_EXPIRED_APPLYING[:300], ended
         assert "released" in ended[0]["detail"] and "held" not in ended[0]["detail"], ended
+        assert ended[0]["detail"] != SessionHost.PROOF_EXPIRED_RELEASED[:300], "not reported as already released"
     finally:
         reads.gate.set()
         w.hold.write_text("")
