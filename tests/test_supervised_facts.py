@@ -3937,14 +3937,20 @@ def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_pa
 # ---------------------------------------------------------------- C3-2b-4b-2: the node's shutdown
 
 
-def _node_shutdown(runner, grace: float) -> float:
+def _node_shutdown(runner, grace: float, alive: list | None = None) -> float:
     """The sessions' part of the node's own shutdown, in node.py `shut_down`'s order and windows: `signal`; the grace
     wait while anything is `alive`; `kill`; ONE post-KILL watch of `unproved`, POST_KILL_SECONDS from then, looked at
-    every POST_KILL_STEP (`Node.await_kills`); then `shutdown`, sharing that watch's deadline. Returns its duration."""
+    every POST_KILL_STEP (`Node.await_kills`); then `shutdown`, sharing that watch's deadline. Returns its duration;
+    `alive` collects each answer of the grace wait."""
     began = time.monotonic()
     runner.signal()
     deadline = time.monotonic() + grace
-    while runner.alive() and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        going = runner.alive()
+        if alive is not None:
+            alive.append(going)
+        if not going:
+            break
         time.sleep(0.05)
     runner.kill()
     watch = time.monotonic() + node_groups.POST_KILL_SECONDS
@@ -4010,8 +4016,10 @@ def test_sd2_a_cli_ignoring_term_with_its_commands_held_is_retained_and_its_supe
         assert w.until(lambda: w.s.begun), "its turn runs"
         t.start()
         assert held.wait(WAIT)
-        took = _node_shutdown(w.runner, w.host.kill_grace)
+        alive = []
+        took = _node_shutdown(w.runner, w.host.kill_grace, alive)
         assert took < _shutdown_budget(w.host.kill_grace), ("the shutdown never waited for the lock", took)
+        assert alive and all(alive), ("the grace wait saw its supervisor running (off the lock), all the grace", alive)
         assert la.handle.shim_poll() is None, "the CLI runs on: nothing was delivered"
         assert la.launch_id in w.sup.ids() and w.host.groups.state(la.token) == STOPPING, "record and fence retained"
         assert la.lifecycle != shimlaunch.Launch.RELEASED
@@ -4080,3 +4088,93 @@ def test_sd4_a_launch_in_go_parked_after_the_snapshot_outlives_the_join_owned_an
     assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "owned, not released"
     assert la.launch_id in rsup.ids() and runner.host.groups.blocked(la.cwd), "its record retained, fenced"
     assert wait_for(lambda: la.handle.shim_poll() is not None), "its writer closed: its supervisor stopped it"
+
+
+_SECOND_SIGTERM_SCRIPT = r"""
+import os, signal, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, os.path.join(sys.argv[3], "tests"))
+from agent_comms import node, node_groups
+from agent_comms.node_sessions import SessionRunner
+from agent_comms.session_host import SessionHost
+from test_supervised_launch import Sup, host_config, install_stand_in, SID, wait_for
+from conftest import PROJECT
+
+say = lambda *w: print(*w, flush=True)
+tmp = Path(sys.argv[2])
+tmp.mkdir(parents=True, exist_ok=True)
+sup = Sup(tmp, select=lambda s: True)
+config = host_config(tmp, install_stand_in(tmp / "bin"))
+host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
+runner = SessionRunner(None, config, sup.log_dir, host=host)
+hold, noted = tmp / "hold", tmp / "noted"
+host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+host.send(SID, f"hold {hold} ignore-term {noted}", message_id="1")
+s = host.sessions[SID]
+
+def step():
+    with runner.lock:
+        runner._emit(host.tick())
+    runner._launch_phase()
+assert wait_for(lambda: (step(), s.launch is not None and s.begun)[1]), "its turn runs, supervised"
+la = s.launch
+held, release = threading.Event(), threading.Event()
+
+def lock():                     # (every command PENDING: the watch spends its whole window)
+    with la.handle._wlock:
+        held.set()
+        release.wait(60)
+threading.Thread(target=lock, daemon=True).start()
+held.wait(10)
+latch = node.ShutdownLatch()    # (the node's ONE handler, as `_run` installs it)
+signal.signal(signal.SIGTERM, latch.on_signal)
+say("ready")
+try:
+    while True:
+        time.sleep(0.05)
+except KeyboardInterrupt:
+    pass                        # (the FIRST real SIGTERM: the shutdown begins, as in `_run`)
+runner.signal()
+deadline = time.monotonic() + host.kill_grace
+while runner.alive() and time.monotonic() < deadline:
+    time.sleep(0.05)
+runner.kill()
+watch = time.monotonic() + node_groups.POST_KILL_SECONDS
+say("watching")
+for _ in range(int(node_groups.POST_KILL_SECONDS / node_groups.POST_KILL_STEP) + 1):
+    left = watch - time.monotonic()
+    if not runner.unproved(max(left, 0.0)):
+        break
+    left = watch - time.monotonic()
+    if left <= 0:
+        break
+    time.sleep(min(node_groups.POST_KILL_STEP, left))
+runner.shutdown(watched_until=watch)
+say("shutdown done; further", latch.further)
+say("retained" if la.launch_id in sup.ids() else "released")
+release.set()
+time.sleep(0.2)
+la.handle.close_commands()      # (this process's exit closes it: EOF for the supervisor)
+say("supervisor finished" if wait_for(lambda: la.handle.shim_poll() is not None, 15) else "supervisor still running")
+la.handle.close()
+hold.write_text("")
+"""
+
+
+def test_sd5_a_second_real_sigterm_during_the_watch_leaves_the_shutdown_whole(tmp_path):
+    """(C3-2b-4b-2; Sol's #5) The test's OWN child holds a running supervised CLI (it ignores TERM; its commands are
+    held PENDING, so the watch spends its whole window) and installs the node's one SIGTERM handler
+    (`ShutdownLatch.on_signal`, as `_run` does). A first REAL SIGTERM (through the child's handle) starts the sessions'
+    shutdown in the node's order; when the child says it is in the post-KILL watch, a SECOND real SIGTERM is sent. The
+    original shutdown continues to its end: the second signal is only counted; the unproved launch's record is
+    retained; after the child's simulated exit (EOF) its supervisor finishes the job; the child exits 0."""
+    from test_shutdown_latch import _drive
+    root = Path(__file__).resolve().parents[1]
+    status, out, err, reached = _drive(
+        tmp_path, _SECOND_SIGTERM_SCRIPT, str(tmp_path / "w"), str(root), wait=60, sessions=False,
+        steps=[(lambda out, mark: "ready" in out, signal.SIGTERM),
+               (lambda out, mark: "watching" in out, signal.SIGTERM)])
+    assert reached == 2 and status == 0, (reached, status, out, err)
+    assert "shutdown done; further 1" in out, (out, err)
+    assert "retained" in out and "supervisor finished" in out, (out, err)
+    assert "Traceback" not in err, err
