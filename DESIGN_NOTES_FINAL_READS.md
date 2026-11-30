@@ -71,9 +71,20 @@ pipe capture off the lock.
   `start_failed` path included: that path is Codex's, so it needs no read and no deferral, and `_on_event` is not
   touched (Sol's plan check, item 1: "Codex's protocol-only correction").
 - **The reader (A1).** `FinalReads`: a fixed pool (FINAL_READERS workers, the existing `WatchPool` threads, named
-  `hosted-sessions-final-reads-<n>`), started by the loop. One job per (session, incarnation, process handle, stderr
-  offset). A job that never returns keeps its slot: no worker replaces it. With every slot taken, a new read is given
-  up at once (main's unreadable decision, a content-free line). Completions are collected without waiting.
+  `hosted-sessions-final-reads-<n>`). One job per (session, incarnation, process handle, stderr offset).
+  - **Started off the lock only** (Sol's review, finding 3): by the loop's thread with no lock held, at the pass's
+    look (`prefetch_final_reads`) and at a supervised launch (`run_attempt`, beside the shutdown watch's workers). A
+    submission (under the runner lock, in a race) only ENQUEUES: it never starts a thread (`Thread.start` waits for the
+    thread to come up). With no worker started yet, a read waits for the next start.
+  - **A read waits for a busy worker** (finding 1): submitted reads queue (`pending`, at most FINAL_READS_PENDING,
+    64) and are handed over, in order, as workers free (`collect`, and so `wait`). Three exits in one pass on two
+    workers are all read. A read is given up at once (main's unreadable decision, a content-free line) only with
+    EVERY worker held by a read past its deadline (wedged: no worker replaces it), past the pending bound, or once
+    closed (`stop_all`).
+  - **The deadline is enforced at completion** (finding 5): the worker records when it finished; a result that came
+    after its deadline is given up as `wait` would have given it up, whichever runs first. The deadline check is in
+    `collect`, so a read waiting for a worker is given up at its bound on any path, `wait` or not.
+  Completions are collected without waiting.
 - **When it runs: before the pass's locked section, off the lock.** The loop looks, WITHOUT the runner lock (a first
   version took it briefly, which added a lock hold per pass: tests/test_codex_steering.py r5_04 counts them), for the
   sessions whose process has ended (`poll()`; a supervised one: its exit applied, its correction not made) and never
@@ -90,7 +101,14 @@ pipe capture off the lock.
   start the PROVIDER_FILE record.
 - **PROVIDER_FILE (A2).** The host keeps the file's content in memory as it last read or successfully wrote it (only
   this host writes it, through `_write_provider_ids`). The correction's record is made from that copy: the file is
-  written as on main, never read on this path.
+  written as on main, never read on this path. Only what the file HOLDS updates the copy (Sol's review, finding 2):
+  a read, no file, or content that is not a record (main's `{}` for those two, lasting states). A read that FAILS
+  (any other OSError: EACCES, EIO, EMFILE) says nothing of the content and leaves the copy as it was, so a correction
+  made once the file is readable again keeps its siblings' records, as main's reread at the correction keeps them.
+  With no good copy at all (every read so far failed), the fresh start is not written (a content-free line: its
+  siblings' records are unknown, and writing `{id: null}` alone would erase them); the session's `resume` is still
+  corrected in memory, so this run starts the next process fresh; only a restart before the next successful record
+  loses the mark. The pass's look reads the file again, off the lock, while there is no copy.
 - **A process that ended after the list was taken (a race).** No result yet: the read is submitted and the step waits
   for the next pass, doing nothing it cannot repeat, with its checkout fenced as on main:
   - the reap of a leader that went leaving members: the group is registered as stopping (no signal), as the steering
@@ -120,14 +138,17 @@ pipe capture off the lock.
 
 - `SessionRunner.__init__`: `enable_final_reads()` (the pool, not started; the provider ids read once, off any lock).
 - `SessionRunner.pass_once`: `prefetch_final_reads()` before the locked section (no lock taken). With nothing ended,
-  it submits nothing and waits for nothing.
+  it submits nothing and waits for nothing. It starts the two workers on its first call (idle on their queue after),
+  and rereads the provider ids' file only while no good copy is held (never, once one read succeeded).
+- `SessionHost.run_attempt` (supervised launches only): the workers started there too, beside the shutdown watch's.
 - `SessionHost._correct_start_mode`: the text from memory (prompt: the same text main read), then main's body.
 - `SessionHost._reap`: `final_read_wait` cleared; the members-left branch waits only when the text is not in memory
   (never when the look found it); the release path's `last_reads` the same, its proof held back only then.
 - `SessionHost._release`: `hold` (None from every other caller: main's proof).
 - `SessionHost._steps`: skips only a session marked waiting.
 - `_provider_ids` / `_write_provider_ids` / `_record_fresh_start`: the copy in memory equals the file when only this
-  host writes it; a failed write leaves the copy as the file is.
+  host writes it; a failed write leaves the copy as the file is; a failed read leaves it too (`_provider_ids` still
+  returns main's `{}` to its caller). Prompt and readable: the copy is the file, so the record is main's.
 - `CodexSession.start_mode_reads_stderr = False`, `ClaudeSession.start_mode_reads_stderr = True`: Codex's decision
   never used the text.
 Pinned against main's own recording (tests/fixtures/final_reads_main.json, from an untouched 0d7a8df): a Claude
@@ -140,10 +161,22 @@ saved state, the provider ids' file and each process's start mode.
 - `test_the_correction_reads_no_file_under_the_runner_lock[claude|codex]`: the log opened only by a final-reads worker;
   Codex opens none; `_record_fresh_start` never reads the provider ids' file.
 - `test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real_watchdog`: real stand-in processes,
-  the real watchdog thread: B's self-stop within its interval and 0.5 s while A's stderr open is stuck.
+  the real watchdog thread, the real 5 s bound. B's self-stop is set to fall due 2 s into A's stuck read, DURING the
+  loop's wait (Sol's review, finding 4); the stop is recorded at the call: made by the watchdog's thread, within its
+  interval and 0.5 s of the deadline, before A's read reached its bound, with A's read still outstanding and A
+  unsettled. (Its earlier form set the deadline after the wait had ended, and observed `stopping_since`, which a
+  prompt reap clears: it could miss the stop.)
 - `test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main`.
 - `test_a_read_that_never_completes_is_bounded_and_a_late_result_after_a_respawn_changes_nothing`.
-- `test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once` (real FIFOs).
+- `test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once` (real FIFOs): busy but not past its
+  deadline, a third read is queued; past it (wedged), given up at once.
+- `test_a_read_waits_for_a_busy_worker_and_is_made_when_one_is_free` (finding 1, unit).
+- `test_three_processes_that_end_in_one_pass_each_get_their_correction` (finding 1, through the node; also: the
+  workers are started with no lock held).
+- `test_a_submission_enqueues_only_and_starts_no_worker` (finding 3; also the pending bound and a closed reader).
+- `test_a_result_completed_after_its_deadline_is_given_up` (finding 5).
+- `test_a_failed_provider_ids_read_never_costs_a_siblings_record[a good copy|no good copy]` (finding 2): the pass's
+  listing read fails (EACCES) in the refusal's own pass, readable again at the correction.
 - `test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenced[its group gone|members left]`.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
 - `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
@@ -151,9 +184,15 @@ saved state, the provider ids' file and each process's start mode.
 
 ## Mutation rows (scripts/mutation_rows_final_reads.py; keys FRH, FRN, FRP; all against tests/test_final_reads.py)
 
-Sixteen rows, each re-applied by hand and caught. Three survived first and their pins were strengthened: the key
+Twenty-eight rows, each re-applied by hand and caught. Three survived first and their pins were strengthened: the key
 (a respawn in the pass that reaps; otherwise a pass with no process prunes the old result anyway), a late result
-(checked before a pass prunes it), and the waiting session's other steps (its turn's timeout due then).
+(checked before a pass prunes it), and the waiting session's other steps (its turn's timeout due then). After Sol's
+review: eleven rows for the reader (the wait under the lock, the two starts, a submission that starts a reader, the
+bound (retargeted into `collect`), the completion deadline, a busy reader, every reader wedged (it replaces "a full
+pool gives a new read up at once"), the pending bound, closed, a freed reader's next read) and three for the provider ids (a failed read, no good copy, the look's reread; the record-from-memory row
+retargeted). Two survived first: the good-copy case (a later listing reread refreshed the copy; the failure is now in
+the refusal's own pass) and the look's reread (the next listing reread did it; the look is now called alone). The
+bound's row is caught as a hang (the never-completing read is never given up), stopped by a 60 s faulthandler exit.
 
 ## Not proven, or done differently
 
@@ -167,9 +206,14 @@ Sixteen rows, each re-applied by hand and caught. Three survived first and their
   humans`) failed once in two full hosted runs; it passed alone, in its file, and in the other run.
 - `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
   `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
-- The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code: its
-  deadline (2.5 s from the runner's construction) could pass before B's real process had its turn written, and past
-  the self-stop nothing new is written, so B had no turn to stop. B's turn is now in flight before A starts, and the
-  deadline is at 6 s (A's read still given up at 1 s, so only a read under the lock could hold the watchdog then).
+- The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code (a deadline
+  that could pass before B's turn was written); its second form could miss the stop (it watched `stopping_since`,
+  which B's prompt reap clears) and put the deadline after the wait. Now B's turn is in flight before A starts, B's
+  deadline is set from the moment A's read stuck (2 s into a 5 s wait), and the stop is recorded where it is made.
+- The pending bound (64) and a closed reader are pinned at the unit level only; a node never has 64 sessions'
+  processes ending in one pass under the default `max_live` (4).
+- With no good copy of the provider ids' file, a fresh start is not put on record (above): a restart before the next
+  successful record would resume the refused session once (main would have written the mark, erasing siblings'
+  records). Reaching it takes every read of the file since the node started to have failed.
 - A host's spawn still stats the stderr log for its offset (`os.path.getsize`) under the lock: that is a start, not a
   final read (outside this PR).
