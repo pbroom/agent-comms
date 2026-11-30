@@ -684,6 +684,8 @@ class Journal:
                 evs = old.events[:len(claim.events)] if old else []
                 if [e["event"] for e in evs] != list(claim.events):
                     raise ValueError("the claim's events are not the session's oldest")
+                if not _projections(body["events"], [e["event"] for e in evs]):
+                    raise ValueError("the body's events are not the claim's, in order")
                 now = self.clock()
                 attempt = {"id": rid, "data": data, "seq": body["seq"], "keys": [e["key"] for e in evs],
                            "first_at": now, "tries": 0, "next_at": now, "history": [], "dropped": 0,
@@ -774,7 +776,10 @@ class Journal:
             if fallback is not None and not a["doubt"]:
                 ok = (type(fallback) is dict and "report_id" not in fallback and "held" not in fallback
                       and fallback.get("seq") == a["seq"] and type(fallback.get("events")) is list
-                      and len(fallback["events"]) == len(a["keys"]))
+                      and _projections(fallback["events"], [e["event"] for e in s.events[:len(a["keys"])]]))
+                if not ok:
+                    # (Sol's review, finding 4) a caller's error: nothing recorded, its claim still held
+                    raise ValueError("the fallback is not this report's events, in order, as the hub takes them")
                 if ok:
                     rid = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
                     data = _dumps(dict(fallback) | {"report_id": rid})
@@ -873,6 +878,24 @@ class Journal:
                     "event_bytes": self._total_event_bytes(), "bounds": {
                         "sessions": SESSIONS_MAX, "event_bytes": TOTAL_EVENT_BYTES_MAX,
                         "session_events": SESSION_EVENTS_MAX}}
+
+
+# (Sol's review, finding 4) The only fields a sent event may leave out of the journal's: what node_sessions'
+# compatibility projections drop for a hub that does not name them (`_for_hub`: answered, restarted_by, steer) and
+# the ladder's rungs (`_rung_two`, `_rungs`: the steer extension). Nothing is changed or added.
+PROJECTABLE = frozenset({"answered", "restarted_by", "steer"})
+
+
+def _projections(sent: Any, stored: list) -> bool:
+    """`sent` is `stored`, event by event and in order, each with at most PROJECTABLE fields left out and every other
+    field equal: so the events a receipt clears are exactly the ones the report carried."""
+    if type(sent) is not list or len(sent) != len(stored):
+        return False
+    for x, e in zip(sent, stored):
+        if (type(x) is not dict or not set(x) <= set(e) or not set(e) - set(x) <= PROJECTABLE
+                or any(_dumps(x[k]) != _dumps(e[k]) for k in x)):     # (as JSON: true is not 1)
+            return False
+    return True
 
 
 def _expired(a: dict, now: float) -> str | None:

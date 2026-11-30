@@ -534,6 +534,33 @@ def test_begin_refuses_a_checkpoint_an_id_or_other_events(root, clock):
     assert j.begin(c, body(c)).events == 2
 
 
+def test_a_report_carries_exactly_its_events_in_order_with_only_compatibility_fields_left_out(root, clock):
+    """(Sol's review, finding 4) `begin` and a fallback rung take the journal's events only, in their order: a
+    same-length substitution (another event, a changed field, true for 1) or a reordering is refused (ValueError,
+    nothing recorded, the claim still held), so a receipt can never clear an event the report did not carry. Leaving
+    out `answered`, `restarted_by` or `steer` (node_sessions' projections for an older hub) is allowed."""
+    j = opened(root, clock)
+    e1 = ev(1) | {"answered": True, "restarted_by": 3, "steer": {"outcome": "next_turn"}}
+    e2 = ev(2)
+    j.commit(A, [(1, 1, e1), (1, 2, e2)])
+    [c] = j.claim(10)
+    for events in ([e2, e1], [e1, ev(3)], [e1, e2 | {"text": "other"}], [e1, e2 | {"ok": 1}],
+                   [e1, {k: v for k, v in e2.items() if k != "detail"}], [e1, e2 | {"extra": 1}]):
+        with pytest.raises(ValueError):
+            j.begin(c, body(c) | {"events": events})
+    projected = [{k: v for k, v in e1.items() if k not in ("answered", "restarted_by", "steer")}, e2]
+    a = j.begin(c, body(c) | {"events": projected})
+    assert json.loads(a.data)["events"] == projected
+    sent = json.loads(a.data)
+    rung = {k: v for k, v in sent.items() if k != "report_id"}
+    for events in ([e2, projected[0]], [projected[0], ev(3)]):
+        with pytest.raises(ValueError):
+            j.record(a, 422, fallback=rung | {"events": events})
+    assert j.claim(10) == [], "nothing recorded: the claim is still held"
+    assert j.record(a, 422, fallback=rung | {"events": [{"kind": "turn_ended", "message": 1, "ok": True,
+                                                         "text": "r", "detail": "d1"}, e2]}).kind == rj.FALLBACK
+
+
 def test_a_claim_offers_no_more_events_than_one_report_may_carry(root, clock, monkeypatch):
     monkeypatch.setattr(rj, "BATCH_EVENTS_MAX", 3)
     j = opened(root, clock)
