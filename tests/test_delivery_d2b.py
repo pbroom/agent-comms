@@ -182,6 +182,66 @@ def test_a_stalled_terminal_commit_fences_its_queued_next_turn_and_the_real_watc
     assert ca.turns() == ["first", "second"], "durable now: A's next turn is written"
 
 
+# ------------------------------------------------------------ one session's failures hold no other, nor the listing
+
+
+def two_sessions(env):
+    from test_hosted_sessions import P2, value_after_any
+    a = start(env)["session_id"]
+    b = start(env, project=P2)["session_id"]
+    jtick(env)
+    by = {value_after_any(env, c): c for c in children(env)}
+    return a, b, by
+
+
+@pytest.mark.parametrize("fault", [429, 500, 503, "down"])
+def test_a_session_whose_reports_fail_for_a_while_is_retried_alone_and_delivered_once(jenv, fault):
+    """(W4) A's reports are answered 429 (its receipt quota), 500, 503, or never reach the hub, twice. B's report goes
+    in the same passes, B's next message is listed and written (the listing never waits), and once the hub takes
+    A's report again A's turn is delivered exactly once."""
+    a, b, by = two_sessions(jenv)
+    failures = [2]
+
+    def plan(m, path, body):
+        if path.endswith(a) and failures[0] > 0:
+            failures[0] -= 1
+            return fault
+        return None
+    wire(jenv, plan)
+    by[a].emit(init(a), result(a, text="for a"))
+    by[b].emit(init(b), result(b, text="for b"))
+    jtick(jenv)
+    assert msg(jenv, b, 1)["state"] == "done" and msg(jenv, a, 1)["state"] != "done"
+    send(jenv, b, "b again")
+    jtick(jenv)
+    assert by[b].turns() == ["first", "b again"], "the listing went on"
+    for _ in range(3):
+        later(jenv.node, 70)
+        jtick(jenv)
+    view = show(jenv, a)
+    assert (msg(jenv, a, 1)["state"], view["reply"], view["turns"]) == ("done", "for a", 1)
+
+
+def test_a_session_whose_report_is_refused_for_good_is_held_for_a_person_and_never_holds_another(jenv):
+    """(W4; Sol's plan check, item 5) A's report is answered 409 (the hub holds its id for other bytes): quarantined,
+    visible, nothing of it applied at the hub (A's turn not settled by it), and A's later events wait behind it. B's
+    reports and the listing go on."""
+    a, b, by = two_sessions(jenv)
+    wire(jenv, lambda m, path, body: 409 if path.endswith(a) else None)
+    by[a].emit(init(a), result(a, text="for a"))
+    by[b].emit(init(b), result(b, text="for b"))
+    jtick(jenv, times=2)
+    assert msg(jenv, b, 1)["state"] == "done"
+    assert msg(jenv, a, 1)["state"] != "done", "nothing of the refused report applied"
+    [row] = [r for r in jenv.node.sessions.delivery.view()["sessions"] if r["session_id"] == a]
+    assert row["report"]["quarantined"]["reason"] == "409"
+    status = json.loads((jenv.tmp / "laptop-logs" / report_delivery.STATUS_FILE).read_text())
+    assert any(r["session_id"] == a and r["report"]["quarantined"] for r in status["sessions"]), "visible"
+    send(jenv, b, "b again")
+    jtick(jenv)
+    assert by[b].turns() == ["first", "b again"]
+
+
 # ------------------------------------------------------------ crashes at the commit and transport boundaries
 
 
