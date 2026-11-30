@@ -158,6 +158,13 @@ Sixteen rows, each re-applied by hand and caught. Three survived first and their
 ## Not proven, or done differently
 
 - The PIPE reads and probes stay under the lock (the orchestrator's ruling; nonblocking, 4 MiB per read).
+- **One timing difference, the outcome unchanged.** A process that ends INSIDE a pass, after its look (the host
+  stopped it in that pass: a close or a timeout of a Claude process that was never ready; or it exited between the
+  look and its reap), has no text in memory at its reap: its release and settlement come one pass later than on main,
+  its checkout held until then. The same decisions, reports, state and order; one pass later. A slot it frees then
+  frees a pass later too, so a session waiting for that slot starts a pass later. One hosted test that waits for such
+  a start with exactly two passes (`test_a_caller_reaches_only_children_it_started_never_its_parents_siblings_or_the_
+  humans`) failed once in two full hosted runs; it passed alone, in its file, and in the other run.
 - `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
   `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
 - The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code: its
