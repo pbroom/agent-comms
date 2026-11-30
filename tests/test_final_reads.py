@@ -36,14 +36,14 @@ class NoHub:
 
 
 class Stuck:
-    """The stderr log's open, blocked for one session until `release` (an injected slow open: a dead mount, a FIFO
+    """The stderr log's open, blocked for these sessions until `release` (an injected slow open: a dead mount, a FIFO
     nobody writes). Every other open is the real one."""
 
-    def __init__(self, sid):
-        self.sid, self.entered, self.release, self.began, self.threads = sid, threading.Event(), threading.Event(), None, []
+    def __init__(self, *sids):
+        self.sids, self.entered, self.release, self.began, self.threads = sids, threading.Event(), threading.Event(), None, []
 
     def __call__(self, path, mode="r", *a, **kw):
-        if str(path).endswith(f"{self.sid}.stderr.log") and "r" in mode:
+        if any(str(path).endswith(f"{sid}.stderr.log") for sid in self.sids) and "r" in mode:
             self.threads.append(threading.current_thread().name)
             if not self.entered.is_set():
                 self.began = time.monotonic()
@@ -411,15 +411,27 @@ def say(env, sid, line):
         f.write(line + "\n")
 
 
+BUDGET = session_host.FINAL_READ_LOCKED_BUDGET
+MARGIN = 0.15       # (scheduling, on a loaded machine)
+
+
+def looked(env):
+    """The pass's look, alone (no lock held): it grants the pass its one budget; the processes are still running, so
+    it submits nothing."""
+    env.node.sessions.host.prefetch_final_reads()
+
+
 @pytest.mark.parametrize("members", [False, True], ids=["its group gone", "members of its group left"])
-def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenced(tmp_path, members):
+def test_a_process_that_ended_after_the_look_with_a_stalled_read_waits_a_pass_with_its_checkout_fenced(
+        tmp_path, monkeypatch, members):
     """The process ends (before it was ever ready, its stderr saying the session already exists) after the pass's
-    look: its reap finds no text in memory. It submits the read and waits for a later pass, doing nothing it cannot
-    repeat: no turn settled, no correction, no signal; its checkout stays fenced meanwhile (its group gone: the
-    release's fence, HELD; members left: registered as stopping); and it takes no other step in that pass (its turn's
-    timeout, due then, is not acted on: on main the reap comes first, and the exit's failure is the turn's). The next
-    pass has the text: the correction (`resume`) and the turn's failure are main's, the checkout admits again (and,
-    members left, the group is stopped then, as main stops it)."""
+    look, and its stderr read is STALLED: its reap submits the read and waits for its result under the lock for the
+    pass's budget (0.25 s), no longer. Then it waits for a later pass, doing nothing it cannot repeat: no turn settled,
+    no correction, no signal; its checkout stays fenced meanwhile (its group gone: the release's fence, HELD; members
+    left: registered as stopping); and it takes no other step in that pass (its turn's timeout, due then, is not acted
+    on: on main the reap comes first, and the exit's failure is the turn's). Once the read completes, the next pass has
+    the text: the correction (`resume`) and the turn's failure are main's, the checkout admits again (and, members left,
+    the group is stopped then, as main stops it)."""
     from test_hosted_sessions import session_env
     env = session_env(tmp_path)
     runner = env.node.sessions
@@ -428,14 +440,27 @@ def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenc
     [child] = children(env)
     s = runner.host.sessions[sid]
     say(env, sid, f"Error: Session ID {sid} is already in use.")
-    child.code = 1
-    if members:
-        env.groups.add(child.pid)
-    s.busy_since = runner.clock() - runner.host.timeout_minutes * 60 - 1      # (its turn's timeout due now)
-    host_tick(env)
-    assert s.final_read_wait and s.child is child and not ends(runner, sid), "it waits: nothing settled"
-    assert s.resume is False and runner.host.groups.blocked(s.cwd), "no correction yet; its checkout fenced"
-    assert child.terminated == 0 and not [x for x in env.signals if x[0] == child.pid], "no signal"
+    stuck = Stuck(sid)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(3.0, stuck.release.set)
+    safety.start()
+    try:
+        looked(env)
+        child.code = 1
+        if members:
+            env.groups.add(child.pid)
+        s.busy_since = runner.clock() - runner.host.timeout_minutes * 60 - 1      # (its turn's timeout due now)
+        began = time.monotonic()
+        host_tick(env)
+        took = time.monotonic() - began
+        assert stuck.entered.is_set() and not stuck.release.is_set()
+        assert BUDGET - 0.02 <= took <= BUDGET + MARGIN, f"the tick waited {took:.3f} s"
+        assert s.final_read_wait and s.child is child and not ends(runner, sid), "it waits: nothing settled"
+        assert s.resume is False and runner.host.groups.blocked(s.cwd), "no correction yet; its checkout fenced"
+        assert child.terminated == 0 and not [x for x in env.signals if x[0] == child.pid], "no signal"
+    finally:
+        stuck.release.set()
+        safety.cancel()
     assert read_done(env, sid)
     tick(env)
     assert s.resume is True, "the correction, from the text"
@@ -445,6 +470,90 @@ def test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenc
     tick(env, times=2)
     assert msg(env, sid, 1)["state"] == "failed" and "exited (code 1)" in msg(env, sid, 1)["detail"]
     assert s.child is None and not runner.host.groups.blocked(s.cwd)
+
+
+@pytest.mark.parametrize("members", [False, True], ids=["its group gone", "members of its group left"])
+def test_a_process_that_ended_after_the_look_with_a_prompt_read_is_reaped_in_main_s_tick(tmp_path, members):
+    """(The orchestrator's option 1) The same process, its read PROMPT: the reap waits for the worker's result under
+    the lock (within the pass's budget), and acts in that very tick, as main's in-place read does: the correction, and
+    (its group gone) the turn's failure with the process's exit and the checkout admitting again, or (members left)
+    the group's stop. The read ran on a worker."""
+    from test_hosted_sessions import session_env
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    [child] = children(env)
+    s = runner.host.sessions[sid]
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    looked(env)
+    child.code = 1
+    if members:
+        env.groups.add(child.pid)
+    host_tick(env)
+    assert not s.final_read_wait and s.resume is True, "corrected, in this tick"
+    if members:
+        assert child.terminated or [x for x in env.signals if x[0] == child.pid], "its group stopped, in this tick"
+        return
+    assert s.child is None
+    [end] = ends(runner, sid)
+    assert not end["ok"] and "exited (code 1)" in end["detail"], "the turn's failure, in this tick"
+    assert not runner.host.groups.blocked(s.cwd)
+
+
+def test_the_pass_s_budget_is_shared_and_bounds_the_real_watchdog_s_wait(tmp_path, monkeypatch):
+    """(The orchestrator's option 1) Two sessions' processes end in one pass after its look, both reads STALLED. The
+    pass waits under the lock 0.25 s for both TOGETHER (measured; not 0.5 s), then both reaps wait for a later pass.
+    Meanwhile the deadline watchdog's own pass (`enforce_deadlines`, on another thread, again and again) waits for the
+    lock at most the budget plus a margin. Once the reads complete, both settle as main settles them."""
+    from test_hosted_sessions import P2, session_env
+    assert BUDGET == 0.25, "the orchestrator's number"
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    sids = [start(env, "first", project=p)["session_id"] for p in (PROJECT, P2)]
+    tick(env)
+    kids = children(env)
+    assert len(kids) == 2
+    for sid in sids:
+        say(env, sid, f"Error: Session ID {sid} is already in use.")
+    stuck = Stuck(*sids)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(3.0, stuck.release.set)
+    safety.start()
+    waits, stop = [], threading.Event()
+
+    def watchdog():
+        while not stop.is_set():
+            began = time.monotonic()
+            runner.enforce_deadlines()
+            waits.append(time.monotonic() - began)
+            time.sleep(0.005)
+    try:
+        looked(env)
+        for child in kids:
+            child.code = 1
+        watch = threading.Thread(target=watchdog, daemon=True)
+        watch.start()
+        time.sleep(0.05)
+        began = time.monotonic()
+        host_tick(env)
+        took = time.monotonic() - began
+        time.sleep(0.05)
+        stop.set()
+        watch.join(2)
+        assert not stuck.release.is_set()
+        assert BUDGET - 0.02 <= took <= BUDGET + MARGIN, f"the pass waited {took:.3f} s for two stalled reads"
+        assert max(waits) <= BUDGET + MARGIN, f"the watchdog's pass waited {max(waits):.3f} s"
+        hosts = [runner.host.sessions[sid] for sid in sids]
+        assert all(h.final_read_wait and h.child is not None for h in hosts), "both wait for a later pass"
+    finally:
+        stop.set()
+        stuck.release.set()
+        safety.cancel()
+    assert read_done(env, sids[0])
+    tick(env, times=2)
+    assert [runner.host.sessions[sid].resume for sid in sids] == [True, True]
+    assert all(msg(env, sid, 1)["state"] == "failed" for sid in sids)
 
 
 def test_each_process_s_correction_reads_its_own_text(tmp_path):

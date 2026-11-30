@@ -599,6 +599,8 @@ class ReleaseWorkers:
 FINAL_READERS = 2           # (final reads off the lock) the pool's workers for a process's stderr log read
 FINAL_READ_SECONDS = 5.0    # ... a read not done by then is given up: main's decision for an unreadable log
 FINAL_READS_PENDING = 64    # ... reads waiting for a free worker, at most (one more is given up at once)
+FINAL_READ_LOCKED_BUDGET = 0.25     # ... what one pass may wait, under the runner lock, IN TOTAL, for the results of
+                                    # reads its reaps submitted (a process that ended after the pass's look)
 STDERR_READ_BYTES = 65536   # what main reads of the log, from where the process's own part of it starts
 
 
@@ -745,6 +747,22 @@ class FinalReads:
         for key in [k for k in self.outstanding if k not in keys]:
             del self.outstanding[key]
             self.pending.pop(key, None)
+
+    def wait_for(self, key: tuple, seconds: float) -> None:
+        """(Under the runner lock, the orchestrator's option 1) Up to `seconds` for this ONE read's result, from its
+        worker: the read itself never runs here. Returns at once when it is done, given up or gone."""
+        end = time.monotonic() + seconds
+        self.collect()
+        while self.results.get(key) is None and key in self.outstanding:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                got = self._done.get(timeout=left)
+            except queue.Empty:
+                return
+            self._done.put(got)     # (handled by `collect`, in arrival order)
+            self.collect()
 
 
 def group_alive(pgid: int) -> bool:
@@ -1370,6 +1388,9 @@ class SessionHost:
         # its copy in memory (`_ids_mem`, as this host last read or wrote it). None: main's reads, in place.
         self.final_reads: FinalReads | None = None
         self._ids_mem: dict | None = None
+        # (The orchestrator's option 1) what is left of this pass's budget for waiting, under the runner lock, on a
+        # read's result (FINAL_READ_LOCKED_BUDGET, granted by the pass's look; none until a look grants it)
+        self._locked_wait_left = 0.0
         # Every process group this host starts, and every one it stops, is in the node's one registry (node_groups:
         # nothing starts in a directory holding a group being stopped). node.Node shares it with its dispatched runs.
         from .node_groups import Groups
@@ -2068,6 +2089,7 @@ class SessionHost:
         if fr is None:
             return
         self._start_final_reads()
+        self._locked_wait_left = FINAL_READ_LOCKED_BUDGET      # (this pass's one budget, shared by all its reaps)
         if self._ids_mem is None:
             self._provider_ids()        # (no good copy of the provider ids' file yet: read again, off the lock)
         keys = set()
@@ -2703,7 +2725,21 @@ class SessionHost:
         if self.final_reads.result(key) is None:
             self.final_reads.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log",
                                     s.stderr_from)
+            self._wait_locked(key)
         return self.final_reads.result(key) is None
+
+    def _wait_locked(self, key: tuple) -> None:
+        """(The orchestrator's option 1; under the runner lock, the loop's thread) A read a reap just submitted (its
+        process ended after the pass's look): its result waited for, from its worker, out of what is left of the pass's
+        ONE budget (FINAL_READ_LOCKED_BUDGET, 0.25 s, for all its reaps together). A prompt read is in memory then, and
+        the reap is main's, in main's tick; once the budget is spent the reap waits for a later pass, as before. The
+        read never runs on this thread. (Never on the watchdog's thread: its steps reap nothing; a guard only.)"""
+        left = self._locked_wait_left
+        if on_watch():
+            return
+        began = time.monotonic()
+        self.final_reads.wait_for(key, left)
+        self._locked_wait_left = max(0.0, left - (time.monotonic() - began))
 
     def _correct_start_mode(self, s: Session) -> bool:
         """A process that went without ever confirming the session may have said why (stderr): the session it was told
@@ -2732,7 +2768,8 @@ class SessionHost:
             if got is None:
                 self.final_reads.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log",
                                         s.stderr_from)
-                got = self.final_reads.result(key)      # (given up at once only with every reader wedged)
+                self._wait_locked(key)                  # (out of the pass's one budget)
+                got = self.final_reads.result(key)
                 if got is None:
                     return False
             stderr = got
