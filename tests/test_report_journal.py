@@ -35,6 +35,20 @@ def clock():
 
 
 @pytest.fixture
+def gates():
+    """Events that hold a test's own threads in a stalled sync: all set at teardown, so a failing assertion never
+    leaves a thread waiting past its test."""
+    made = []
+
+    def gate() -> threading.Event:
+        made.append(threading.Event())
+        return made[-1]
+    yield gate
+    for g in made:
+        g.set()
+
+
+@pytest.fixture
 def root(tmp_path):
     return tmp_path / "data" / rj.JOURNAL_DIR
 
@@ -218,14 +232,14 @@ def test_a_publication_whose_directory_sync_failed_is_never_stored_twice_once_re
     assert j.claim(10) == [] and j.view()["sessions"] == []
 
 
-def test_a_stalled_repair_never_holds_a_ready_siblings_claim(root, clock, monkeypatch):
+def test_a_stalled_repair_never_holds_a_ready_siblings_claim(root, clock, monkeypatch, gates):
     """(Sol's review, finding 5) `claim` does no I/O: while a repair is stuck in its directory sync on another
     thread, B is claimed at once (A, whose sync is owed, is not)."""
     j = opened(root, clock)
     j.commit(B, [(1, 1, ev(1))])
     real = rj._sync_dir
     mode = ["fail"]
-    stuck, go = threading.Event(), threading.Event()
+    stuck, go = threading.Event(), gates()
 
     def sync(p):
         if mode[0] == "fail":
@@ -383,7 +397,7 @@ def test_a_timeout_whose_outcome_write_failed_still_mints_no_new_id_without_a_re
     assert stored["id"] == a.report_id and stored["doubt"] is True
 
 
-def test_a_release_waits_for_a_decision_being_made_durable(root, clock, monkeypatch):
+def test_a_release_waits_for_a_decision_being_made_durable(root, clock, monkeypatch, gates):
     """(Review round 2, finding 2) A's `record` is stuck in its file sync when its caller (or another thread)
     releases the claim: the release waits behind the write, a sibling's claim meanwhile never offers A's old state,
     and once the decision is durable the release finds the claim ended and changes nothing."""
@@ -391,7 +405,7 @@ def test_a_release_waits_for_a_decision_being_made_durable(root, clock, monkeypa
     j.commit(A, [(1, 1, ev(1))])
     j.commit(B, [(1, 1, ev(1))])
     a = take(j, A)
-    stuck, go = threading.Event(), threading.Event()
+    stuck, go = threading.Event(), gates()
     real = rj._fullsync
 
     def slow(fd):
@@ -1059,7 +1073,7 @@ def test_a_restart_rebuilds_exactly_the_pending_and_quarantined_state(root, cloc
 # ------------------------------------------------------------ Sol's review, finding 3: completion is the claim's
 
 
-def test_a_stalled_decision_keeps_its_session_claimed_until_it_is_durable(root, clock, monkeypatch):
+def test_a_stalled_decision_keeps_its_session_claimed_until_it_is_durable(root, clock, monkeypatch, gates):
     """(Finding 3) A's `record` is stuck in its file sync: another sender's `claim` meanwhile never offers A's old
     state (a second send of it), however long it waits, while B is claimed; once the decision is durable, A is
     offered as decided."""
@@ -1067,7 +1081,7 @@ def test_a_stalled_decision_keeps_its_session_claimed_until_it_is_durable(root, 
     j.commit(A, [(1, 1, ev(1))])
     j.commit(B, [(1, 1, ev(1))])
     a = take(j, A)
-    stuck, go = threading.Event(), threading.Event()
+    stuck, go = threading.Event(), gates()
     real = rj._fullsync
 
     def slow(fd):
@@ -1107,13 +1121,13 @@ def test_a_late_completion_from_an_earlier_claim_changes_nothing(root, clock):
 # ------------------------------------------------------------ locks: a slow sync never holds anything else
 
 
-def test_a_slow_sync_holds_only_its_own_session_and_the_view_and_claims_stay_live(root, clock, monkeypatch):
+def test_a_slow_sync_holds_only_its_own_session_and_the_view_and_claims_stay_live(root, clock, monkeypatch, gates):
     """(Sol's items 2 and 5) A's commit is stuck in its file sync. Meanwhile another thread (a watchdog's stand-in,
     holding a lock of its own) reads the view and the next due time, B's commit completes and B is claimed: the
     module's state lock is never held across a sync, and it takes no lock of its caller's."""
     j = opened(root, clock)
     j.commit(B, [(1, 1, ev(1))])
-    stuck, go = threading.Event(), threading.Event()
+    stuck, go = threading.Event(), gates()
     real = rj._fullsync
 
     def slow(fd):

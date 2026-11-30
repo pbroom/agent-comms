@@ -1115,9 +1115,7 @@ def _receipt(answer: Any, report_id: str, session_id: str, events: list) -> tupl
     if type(answer) is not dict or type(answer.get("report_id")) is not str or answer["report_id"] != report_id:
         return None
     outcome = answer.get("outcome")
-    if type(outcome) is not str:
-        return None
-    if outcome in ("applied", "stale"):
+    if outcome in ("applied", "stale"):     # (tuples compare by ==, never hash: any value is safe here)
         if type(answer.get("session_id")) is not str or answer["session_id"] != session_id:
             return None
         ignored = answer.get("ignored")
