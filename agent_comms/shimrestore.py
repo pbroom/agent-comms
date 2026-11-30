@@ -225,7 +225,15 @@ class Restored:
             except Exception:
                 kind, why = _RETRY, None
             self._done.put((lid, pool, kind, why))
-        threading.Thread(target=run, name="supervised-restore", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="supervised-restore", daemon=True).start()
+        except Exception:
+            # (Sol's second review, finding 2) No thread, so no completion will ever free what was reserved: undone
+            # here, and the job is asked again on the next poll (the fence kept meanwhile)
+            if pool is not None:
+                self._jobs.discard((lid, pool))
+            elif lid == _INBOX:
+                self._inbox_busy, self._published = False, None
 
     def _check(self, r: Record) -> tuple[str, Any]:
         outcome, why = shimlaunch.restart_proof(r)

@@ -399,6 +399,62 @@ def test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_no
     assert fenced(groups, r.cwd) and watch.released == []
 
 
+class _NoThreads:
+    """threading.Thread as shimrestore sees it, whose start() raises while `failing` is set (no thread can be made)."""
+
+    failing = False
+
+    def __init__(self, real):
+        self.real = real
+
+    def __call__(self, *a, **kw):
+        t = self.real(*a, **kw)
+        if self.failing:
+            def start():
+                raise RuntimeError("can't start new thread")
+            t.start = start
+        return t
+
+
+def test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again(env, tmp_path, monkeypatch):
+    """(Sol's second review, finding 2) The person's removal cannot start its thread: the slot it reserved is freed
+    (nothing waits on a completion that cannot come), the fence kept, and the next poll starts it: released."""
+    import types
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    fake = _NoThreads(shimrestore.threading.Thread)
+    monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
+    fake.failing = True
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    for _ in range(3):
+        watch._next_poll = float("-inf")
+        watch.step()
+    assert watch._jobs == set() and not watch._inbox_busy and fenced(groups, r.cwd), "nothing left reserved"
+    fake.failing = False
+    assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
+
+
+def test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_later(env, tmp_path, monkeypatch):
+    """(Sol's second review, finding 2) The inbox cannot start its thread: it is not left busy, so the person's request
+    written meanwhile is read on a later poll and applied: released."""
+    import types
+    from agent_comms import node_release
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"] and not watch._inbox_busy)
+    fake = _NoThreads(shimrestore.threading.Thread)
+    monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
+    fake.failing = True
+    node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd)
+    for _ in range(3):
+        watch._next_poll = float("-inf")
+        watch.step()
+    assert not watch._inbox_busy and watch._published is None and fenced(groups, r.cwd)
+    fake.failing = False
+    assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
+
+
 def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatch):
     """The proof verifies but the record's removal FAILS (its directory's sync): the fence stays and the record with
     it; the next poll asks again, and only that removal's success lifts the fence."""
