@@ -110,8 +110,12 @@ pipe capture off the lock.
   made once the file is readable again keeps its siblings' records, as main's reread at the correction keeps them.
   (Sol's review of f04c435, findings 1 and 2) On a node the file is NEVER read under the runner lock: every record
   (`_record_provider_id`: an ended session's cleanup, a first turn; `keep_provider_ids`; `open`) is made from the
-  copy, which is main's outcome since this host is the file's one writer. It is read at the runner's start and by
-  the pass's look (no lock) while there is no copy. With no copy at all (every read so far failed), a start-mode
+  copy, which is main's outcome since this host is the file's one writer. It is read at the runner's start, and,
+  while there is no copy, by the pass's look ON A WORKER (Sol's review of 6115ce9, finding 1: the bounded reader, the
+  look's own wait, at most FINAL_READ_SECONDS; never on the loop's thread, whose stall would keep every reap and
+  settlement waiting), one read of it at a time (a stalled file holds one worker, never both). A file that is not
+  UTF-8 is main's invalid record, `{}`, on both paths (finding 2: main took the decoding error as its ValueError; the
+  worker decodes strictly). A record that waits for a copy goes only once a write that holds it succeeds (finding 3). With no copy at all (every read so far failed), a start-mode
   correction reads the whole file on a worker within the pass's 0.25 s budget: readable, the fresh-start mark is
   written beside its siblings' records BEFORE the failure is published, as main. Still unknown (unreadable, or past
   the budget): the mark, like any record made meanwhile, waits (`_ids_pending`, a content-free line) and is never
@@ -216,6 +220,13 @@ saved state, the provider ids' file and each process's start mode.
   provider module, and its check against synthetic providers (both: reported with what to build; a missing flag
   counts as reading stderr; the flag False, or no `start_failed`: not reported). The Codex row ("decides from its
   protocol", the flag flipped) is caught by it.
+- Sol's review of 6115ce9: `test_with_no_copy_a_stalled_provider_ids_read_never_keeps_a_pass_from_its_reaps`
+  (finding 1: every read stalled, the pass reaps and corrects within the bound, the loop's thread never reads the
+  file, a second pass holds no second worker); `test_a_provider_ids_file_of_invalid_utf8_is_mains_invalid_record`
+  (finding 2: startup and the worker read); `test_a_failed_provider_ids_read_never_costs_a_siblings_record[no copy,
+  unreadable through it, its first write failing]` (finding 3). Five rows more (forty-five in all: the look's reread
+  on a worker, one read at a time, invalid UTF-8 caught, a strict decoding, a waiting record kept until written),
+  two retargeted (the look's reread, a freed reader's next read); each re-applied by hand and caught.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
 - `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
 - `test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node` (unchanged by this PR).
@@ -276,5 +287,8 @@ C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each r
 - With no good copy of the provider ids' file, a fresh start is not put on record (above): a restart before the next
   successful record would resume the refused session once (main would have written the mark, erasing siblings'
   records). Reaching it takes every read of the file since the node started to have failed.
+- The runner's start still reads the provider ids' file once on its own thread (`enable_final_reads`): no lock is
+  held and the loop has not started, so no deadline waits on it; a stall there delays the node's start, as main's
+  first read of the file would.
 - A host's spawn still stats the stderr log for its offset (`os.path.getsize`) under the lock: that is a start, not a
   final read (outside this PR).
