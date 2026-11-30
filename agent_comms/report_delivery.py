@@ -27,6 +27,7 @@ No exception text and no payload is ever logged here: an exception's type, a sta
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -77,6 +78,10 @@ class Delivery:
         # one fixed temporary path), and one status-file write at a time; never a lock the watchdog takes
         self._stamp_lock = threading.Lock()
         self._status_lock = threading.Lock()
+        # (Review, finding 3) session -> [its completion lock, holders and waiters]: a session's send, from its claim
+        # through the runner's updates after its answer (`_after`), is one at a time; an entry only while in use
+        self._guards: dict[str, list] = {}
+        self._guards_lock = threading.Lock()
         self._last_view: Any = None
         self._restore()
 
@@ -337,7 +342,29 @@ class Delivery:
                 body["modes"] = r._modes_for(status[4], r.hub_features)
         return body, status
 
+    @contextlib.contextmanager
+    def _guard(self, sid: str):
+        with self._guards_lock:
+            entry = self._guards.setdefault(sid, [threading.Lock(), 0])
+            entry[1] += 1
+        entry[0].acquire()
+        try:
+            yield
+        finally:
+            entry[0].release()
+            with self._guards_lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._guards[sid]
+
     def _send(self, claim, final: bool) -> None:
+        """(Review, finding 3) Under the session's completion guard: the journal ends a claim inside `record`, so a
+        newer report of the session can be claimed before this one's answer reaches the runner (`_after`); it then
+        waits here, and the runner's acknowledgement and status are never overwritten by an older answer."""
+        with self._guard(claim.session_id):
+            self._send_guarded(claim, final)
+
+    def _send_guarded(self, claim, final: bool) -> None:
         r, sid = self.r, claim.session_id
         attempt = None
         try:

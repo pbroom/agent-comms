@@ -16,6 +16,51 @@ from test_hosted_sessions import msg, show, start
 pytestmark = pytest.mark.filterwarnings("ignore:You should not use the 'timeout' argument")
 
 
+# ------------------------------------------------------------ finding 3: a session's completions, in order
+
+
+def test_an_older_completion_stalled_after_its_receipt_never_overwrites_a_newer_ones(jenv):
+    """(Finding 3) Report 1 of A is answered (its receipt durable, its claim ended) and its worker stalls before the
+    runner's updates. A newer report of A is claimed by another worker: it waits for the first to finish, so the
+    runner's acknowledgement for A is the NEWER report's, never overwritten by the older one."""
+    import time
+    runner = jenv.node.sessions
+    d = runner.delivery
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    tick_only(jenv)
+    real_after = d._after
+    stalled, go, calls = threading.Event(), threading.Event(), []
+
+    def after(*a):
+        calls.append(a[4])                  # (its send time)
+        if len(calls) == 1:
+            stalled.set()
+            go.wait(10)
+        real_after(*a)
+    d._after = after
+    first = threading.Thread(target=lambda: d.send_once(limit=1))
+    first.start()
+    assert stalled.wait(5), "report 1 answered; its runner updates stalled"
+    jenv.clock.advance(5)
+    runner.reported.pop(sid, None)          # (a newer status to report: report 2)
+    second = threading.Thread(target=lambda: d.send_once(limit=1))
+    second.start()
+    time.sleep(0.3)
+    assert second.is_alive() and len(calls) == 1, "report 2 waits for report 1's completion"
+    go.set()
+    first.join(10)
+    second.join(10)
+    assert len(calls) == 2 and calls[1] > calls[0]
+    assert runner.report_ack[sid][0] == calls[1], "the newer report's acknowledgement stands"
+
+
+def tick_only(env):
+    from test_hosted_sessions import tick
+    tick(env)
+
+
 # ------------------------------------------------------------ finding 4: stamps and the status file, one at a time
 
 
