@@ -1581,6 +1581,8 @@ class SessionRunner:
                 continue
             if sid in self.parent_of and self._awaits_parent(self.parent_of[sid], s):
                 continue        # a full child whose parent's process has not confirmed full access (yet, or again)
+            if self.delivery is not None and self.delivery.fenced(s):
+                continue        # (D2b: not handed, nor recorded as handed, while its last end is not durable)
             if not self._admit(s):
                 continue
             m = queue.pop(0)

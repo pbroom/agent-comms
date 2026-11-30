@@ -16,6 +16,39 @@ from test_hosted_sessions import msg, show, start
 pytestmark = pytest.mark.filterwarnings("ignore:You should not use the 'timeout' argument")
 
 
+# ------------------------------------------------------------ finding 1: the next message is not handed before
+
+
+def test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_only_that_turn(jenv, monkeypatch):
+    """(Finding 1) Turn 1 ends while message 2 is queued at the hub, and the end cannot be made durable (the disk
+    fails); the node process dies. Message 2 was never handed over (nor recorded as handed): the hand-over is fenced
+    like the host's write. The next process reports turn 1 LOST (main's recovery, from what was handed) and hands
+    message 2 over and writes it: it is never reported LOST for bytes that were never written."""
+    from agent_comms import report_journal as rj
+    from agent_comms.node_sessions import HANDED_FILE
+    from test_delivery_d2b import restarted
+    from test_hosted_sessions import children, init, result, send
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    send(jenv, sid, "second")
+    [child] = children(jenv)
+
+    def failing(fd):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(rj, "_fullsync", failing)
+    child.emit(init(sid), result(sid, text="one"))
+    jtick(jenv, times=2)
+    assert child.turns() == ["first"]
+    assert json.loads((jenv.tmp / "laptop-logs" / HANDED_FILE).read_text()) == {sid: 1}, "message 2 not handed"
+    monkeypatch.undo()
+    node = restarted(jenv)
+    jtick(jenv, node, times=2)
+    assert msg(jenv, sid, 1)["state"] == "failed" and msg(jenv, sid, 1)["detail"].startswith("the node restarted")
+    [fresh] = children(jenv, node)
+    assert fresh.turns() == ["second"], "message 2 is written by the next process"
+    assert msg(jenv, sid, 2)["state"] in ("delivered", "running"), msg(jenv, sid, 2)
+
+
 # ------------------------------------------------------------ finding 3: a session's completions, in order
 
 
