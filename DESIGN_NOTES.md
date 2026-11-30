@@ -23693,5 +23693,17 @@ setting the view's proof), and the row retired with that reason.
   - "4a r2 R5 the expiry reports the checkout it actually left": F4 moved the rr1 pin to the removed case, so the
     no-entry, no-removal case lost its pin. New pin:
     `test_review_f4_an_expiry_that_finds_no_entry_and_no_removal_reports_the_checkout_released`.
-  The older rows caught only by sd19 whose anchor and pin this round left alone ("4b-2 H3 a completed release is
-  recorded as proved", "Q2 the application never waits for the launch lock") were not re-checked by hand.
+  The older rows caught only by sd19 ("4b-2 H3 a completed release is recorded as proved", "Q2 the application never
+  waits for the launch lock") were then re-checked by hand too, both CAUGHT by their own pins (the Q2 stop_all pins;
+  `test_q2_the_application_never_waits_for_a_held_lock[the-launch-lock]`).
+- **sd19 fixed (it is on main since #137).** Run alone and serially it failed 5 times in 5 on the clean head (and on
+  bc79c2d): `took >= POST_KILL_SECONDS - 0.1 and len(looks) >= 10` with 7 looks in about 1.45 s. Cause, measured: on
+  this host `time.sleep(0.05)` sleeps 0.16 to 0.20 s (`sleep(0.2)`: 0.34 s), while the supervised step takes under a
+  millisecond; the real one-second window then fits only 6 or 7 looks. The stand-in node's injected `sleep` now waits
+  to its deadline (yielding the GIL), so the window gets its 21 looks; every assertion, the window, its clock and its
+  deadline are unchanged (real time). 5 in 5 serial passes after; it still catches its row ("4b-2 pr the supervised
+  watch advances while an ordinary run is unproved", on its "proved and released" assertion).
+- **Hand re-check after the sd19 fix** (`-n auto`, the row key's files), every row new or changed in this round and
+  every row whose serial catch came from sd19: all CAUGHT, each by a pin of its own (L6; Q2 registry; F1 GF; F1
+  stop_all I/O; r1 F1 lift; r2 F1; round 4; F2 ×3; F3 ×3; 4b-2 H3 no synchronous release; Q2 one job, bounded,
+  expiry; F4; R5; 4b-2 H3 recorded as proved; Q2 launch lock).
