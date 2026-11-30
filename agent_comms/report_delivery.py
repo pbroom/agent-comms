@@ -73,6 +73,10 @@ class Delivery:
         self.status_of: dict[str, tuple] = {}   # report id -> (the status it carries, its seq): for `reported`
         self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
         self._said: set = set()                 # (session, what) said once: a failure, a quarantine, an expiry
+        # (Review, finding 4) one stamp at a time across the workers (the runner's `seq` and its file, written through
+        # one fixed temporary path), and one status-file write at a time; never a lock the watchdog takes
+        self._stamp_lock = threading.Lock()
+        self._status_lock = threading.Lock()
         self._last_view: Any = None
         self._restore()
 
@@ -312,11 +316,17 @@ class Delivery:
         self._write_status()
         return len(claims)
 
+    def stamp(self) -> int:
+        """The runner's `_stamp` (a report's `seq`, saved before it is used), one caller at a time (review, finding 4):
+        each value above every other, the file never written by two at once."""
+        with self._stamp_lock:
+            return self.r._stamp()
+
     def _body(self, claim) -> tuple[dict, tuple | None]:
         """The report's body as main's `_post_pending` builds it (its events as this hub takes them, a new stamp,
         the session's status), the report id added by the journal."""
         r, sid = self.r, claim.session_id
-        body: dict[str, Any] = {"events": [r._for_hub(e) for e in claim.events], "seq": r._stamp()}
+        body: dict[str, Any] = {"events": [r._for_hub(e) for e in claim.events], "seq": self.stamp()}
         status = r.status.get(sid)
         if status is not None:
             body |= {"state": status[0], "pid": status[1], "resume": status[2]}
@@ -430,7 +440,11 @@ class Delivery:
 
     def _write_status(self) -> None:
         """The journal's view into STATUS_FILE (private, written whole), when it changed; said once per session
-        when a report is held for a person or expired, or a file is damaged."""
+        when a report is held for a person or expired, or a file is damaged. One writer at a time (finding 4)."""
+        with self._status_lock:
+            self._write_status_locked()
+
+    def _write_status_locked(self) -> None:
         try:
             v = self.journal.view()
             for row in v["sessions"]:
