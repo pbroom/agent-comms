@@ -927,4 +927,11 @@ ROWS = [
     ('DLF', 'D2b Z4 a repeat leaves the mirror',
      '                    if repeats:\n',
      '                    if False:\n'),
+    # (Sol's review of 0876d81) a retried commit's own False is the journal's copy: it stays in the mirror
+    ('DLF', 'D2b Z5 a retried commits own key keeps its mirror entry',
+     'if new is False and s.key not in own]',
+     'if new is False]'),
+    ('DLF', 'D2b Z5 a commit that raised remembers its keys',
+     '                    self._raised.setdefault(sid, set()).update(s.key for s in items)',
+     '                    pass'),
 ]
