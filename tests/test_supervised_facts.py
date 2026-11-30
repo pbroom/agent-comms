@@ -1375,15 +1375,16 @@ def test_d_a_session_whose_cli_is_over_is_closed_without_a_stop(world, tmp_path)
 @pytest.mark.parametrize("by", ["final-reads", "pass-read"])
 def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_once_and_releases_only_after(
         world, monkeypatch, by):
-    """R4 (a pin; the shared read path is main's and unchanged): the CLI writes its turn's `init` (the `ready` frame)
-    and its native result and exits; that whole batch leaves the pipe in one read. The `ready` frame's state save
-    fails (ENOSPC), so the result, already out of the pipe, is lost with the rest of the batch, as it is for an
-    ordinary session today. The batch is read by the exit's application (main's final reads), or by the pass's own
-    read before the exit is applied (there the host error ENDS the session, as main's `_host_error` does for any
-    session: since C3-2b-4b-1 that end's stop is built, by command, where C3-2b-3b refused it). On the supervised path
-    that is, either way: exactly ONE failed turn with its stated reason (the exit's, or the host error's end's);
-    nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
-    is complete AND the proof is read; only then the release."""
+    """R4: the CLI writes its turn's `init` (the `ready` frame) and its native result and exits; that whole batch
+    leaves the pipe in one read. The `ready` frame's state save fails (ENOSPC). (PS1, the shared read path keeps a
+    batch's unprocessed frames) That save is after the frame's commit point: a RECOVERABLE fault, so the result,
+    already out of the pipe, is no longer lost. Read by the pass's own read before the exit is applied: the result is
+    handled after the fault (retained, then handled once) and the turn ends with its own native outcome, the session
+    NOT ended (on main the host error ended it and failed the turn). Read by the exit's application (main's final
+    reads, the process already stopping): its late turn events are dropped as main drops them, so the turn fails with
+    the exit's reason, as before. Either way: exactly ONE turn end; nothing delivered twice (no consumed frame
+    replayed); the journal record and the fence stay until the settlement is complete AND the proof is read; only
+    then the release."""
     import errno
     w = world
     w.send("one exit-after 0")
@@ -1423,11 +1424,12 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     else:
         assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [], (fault, refusals)
     ends = w.reported("turn_ended")
-    assert len(ends) == 1 and ends[0]["message"] == 1 and not ends[0]["ok"], ends
+    assert len(ends) == 1 and ends[0]["message"] == 1, ends
     if by == "final-reads":
-        assert ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
+        assert not ends[0]["ok"] and ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
     else:
-        assert ends[0]["detail"] == "session ended: host error: OSError" and w.s.ended, ends
+        # (PS1) the result read in the same batch as the faulting `ready` is handled: the turn's own native end
+        assert ends[0]["ok"] and not w.s.ended, ends
     assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
 
