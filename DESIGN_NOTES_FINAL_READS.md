@@ -116,8 +116,7 @@ pipe capture off the lock.
   written beside its siblings' records BEFORE the failure is published, as main. Still unknown (unreadable, or past
   the budget): the mark, like any record made meanwhile, waits (`_ids_pending`, a content-free line) and is never
   written over records it does not know; the pass's look writes it once it can read the file. In that case alone the
-  mark is on record after the failure was published (main would have written `{id: null}` alone, erasing the
-  siblings' records); a restart in between would resume the refused session once.
+  mark is on record after the failure was published: an accepted limit (below, "Not proven").
 - **A process that ended after the list was taken (a race; the orchestrator's option 1).** No result yet: the read is
   submitted, and the reap waits for the WORKER's result under the runner lock, out of ONE budget for the whole pass
   (FINAL_READ_LOCKED_BUDGET, 0.25 s, granted by the pass's look and shared by every reap of the pass that needs it;
@@ -212,6 +211,11 @@ saved state, the provider ids' file and each process's start mode.
 - `test_a_failed_provider_ids_read_never_costs_a_siblings_record[...|no copy, readable at the correction|no copy,
   unreadable through it]` (finding 2): the worker read within the budget, the write before the failure's
   publication; unreadable, the mark waits and the look writes it.
+- `test_no_provider_that_raises_start_failed_reads_stderr_for_its_start_mode` and
+  `test_the_start_failed_pin_fails_for_a_provider_that_has_both` (finding 3, option B): the static pin over every
+  provider module, and its check against synthetic providers (both: reported with what to build; a missing flag
+  counts as reading stderr; the flag False, or no `start_failed`: not reported). The Codex row ("decides from its
+  protocol", the flag flipped) is caught by it.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
 - `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
 - `test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node` (unchanged by this PR).
@@ -247,10 +251,22 @@ C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each r
   so a sibling's delivery came a tick late), at 692331a already; they had not been run. The budget above (option 1)
   removes it for a prompt read: the goldens pass, untouched. What remains: a STALLED read in that case (past the pass's
   0.25 s) still defers its reap to a later pass; that is a stall main would have waited out under the lock.
-- `_on_event` (the live `start_failed`) is untouched (the orchestrator's ruling): Codex reads no stderr. A future
-  provider that emits `start_failed` AND decides from stderr would wait for its text within the pass's budget, then,
-  past it, go on without the correction on that path (no such provider). Sol's review of f04c435, finding 3, asks for
-  that path's deferral; it is open for the orchestrator's decision (it needs `_on_event` changed).
+- **Limit (the orchestrator's decision on Sol's review of f04c435, finding 3: option B): on the live `start_failed`
+  path a stderr-dependent start-mode correction is NOT supported.** `_on_event` (left untouched: the frame-path PR
+  that changes it is in review) applies the correction, saves the state and publishes the failure in one step, with
+  no deferral; a correction still waiting for its stderr text past the pass's 0.25 s budget would be lost there. No
+  provider on main has both: Codex is the only one that raises `start_failed`, and it decides from its protocol alone
+  (`start_mode_reads_stderr = False`: its refused thread/resume, `_gone`); Claude decides from stderr and never raises
+  `start_failed`. A static pin keeps it so (`test_no_provider_that_raises_start_failed_reads_stderr_for_its_start_mode`,
+  checked against a synthetic provider with both, and by the Codex row flipping its flag). A future provider that
+  needs both must first build **Option A**: when `_correct_start_mode` returns False on that path, stop the process
+  but hold the state's save and the failure's publication (with its own detail, not the later reap's "the process
+  exited") until a later pass applies the correction, and let no process start for the session meanwhile.
+- **Accepted limit (finding 2's last case):** with no copy of the provider ids' file and the file unreadable
+  throughout (every read since the node started failed, the worker's within the budget too), a Codex fresh-start mark
+  is put on record only once the pass's look can read the file, AFTER the failure was published: a restart in that
+  window resumes the refused session once. Main in the same case writes the mark alone (`{id: null}`, from its failed
+  read's `{}`), before publishing, and so wipes every other session's record.
 - The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code (a deadline
   that could pass before B's turn was written); its second form could miss the stop (it watched `stopping_since`,
   which B's prompt reap clears) and put the deadline after the wait. Now B's turn is in flight before A starts, B's
