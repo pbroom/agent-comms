@@ -23825,9 +23825,10 @@ classified by WHERE it happened relative to the commit point of its step:
   exception TYPE: never a frame, a message's text or the exception's text. Main's existing `log.exception("session %s
   failed")` at the tick's boundary (a traceback, so the exception's text) is unchanged and outside this PR: it logs
   every host error of every session as on main.
-- **Changed pin.** `test_r4_a_save_that_fails_after_a_frame_batch_…` (supervised) pinned main's loss: its pass-read
-  case now expects the result delivered once and the session not ended; its final-reads case (a stopping process:
-  late turn events dropped, as on main) is unchanged.
+- **Changed pin.** `test_r4_a_save_that_fails_after_a_frame_batch_…` (supervised) pinned main's loss: both its cases
+  now expect the result delivered once and the session not ended. (Corrected by review F2: its final-reads case was
+  first said to be "a stopping process, late turn events dropped as on main"; its process is NOT stopping, and the
+  result was being retained and then lost by the settlement, which F2 fixed.)
 
 ### Pins (tests/test_read_path.py; the supervised ones in tests/test_supervised_facts.py)
 
@@ -23871,3 +23872,27 @@ incarnation; the recovery completes the idempotent steps; a terminal raise keeps
 transcript; a turn end not yet published goes back in flight; the drain handles a retained tail first. All CAUGHT
 through the script, serially (two were missed at first: their pins could not reach the clause; both pins were
 rewritten to reach it).
+
+### Review (Sol, on 799c6dd)
+
+- **F1 (blocker), a quadratic copy where nothing raises: fixed.** `_take_lines` passed `lines[i + 1:]` to
+  `_after_feed` for every frame. It now passes the batch and the next index, and the tail is sliced only in the
+  failure branches. Pin: `test_a_large_batch_of_short_frames_copies_no_tail_when_nothing_raises` (twenty thousand
+  frames, no slice taken; a fault takes one). Row: "PS1 review F1 no tail of the batch is copied per frame when
+  nothing raises"; two rows re-anchored.
+- **F2 (blocker), settlement with a tail retained: fixed.** A recoverable fault first met in a final read left the
+  result retained, and the caller then settled the exit (failing the turn as "exited") and let the child go.
+  `_read_final` reads on while that child has a retained tail, before the caller goes on: the reap's last reads, the
+  reap of a leader that went leaving members, `_final_reads` (the supervised settlement) and `stop_all`'s last read.
+  The deferral the finding names is reached by finishing the tail inside the final read rather than by holding the
+  settlement across passes: bounded (each read handles at least the frame that faulted; an exited child's output is
+  finite; the FRAME_FAULTS_MAX+1st fault is terminal), and when nothing raises it is one `_read`, as on main. Pins:
+  `test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled`, and the supervised R4
+  pin's final-reads case (corrected above). Rows: "PS1 review F2 a final read reads on while its child has a retained
+  tail", "… the reap's last reads are a final read", "… the supervised settlement's final reads are a final read"
+  (HSF). Not pinned separately: the leader-left-members reap and `stop_all` use the same helper.
+- **F3 (blocker), a turn put back in flight after its end was published: fixed.** A cleared `in_flight` did not
+  prove the end unpublished. `_end_published` decides by identity: this message's `turn_ended` among what the handler
+  appended (from a mark taken before it), or its end held. Pin:
+  `test_a_turn_end_whose_publication_commits_then_raises_is_never_failed_again`. Row: "PS1 review F3 a published turn
+  end is never put back in flight"; one row re-anchored.
