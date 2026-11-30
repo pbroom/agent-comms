@@ -349,6 +349,32 @@ def test_a_session_the_hub_answers_404_is_forgotten_with_what_it_held_kept_for_a
                    for path, body, _ in w.posts[n:]), "the forgotten end is never sent again"
 
 
+def test_a_session_the_listing_omits_keeps_its_durable_end_and_the_restart_replays_it(jenv):
+    """(Sol's plan check, item 3) The turn's end is committed at the hub but the answer is lost; the node dies; the
+    human closes the session while the node is away (the hub ends it at once). The next node process's listing omits
+    the session: that is no reason to forget durable work. The journal sends the same bytes; the hub (which keeps the
+    session's record while its receipt lives) answers `replayed`, and the report clears: one turn, its reply."""
+    from agent_comms import nodes
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    wire(jenv, lambda m, path, body: "lose" if body and body.get("events") else None)
+    jtick(jenv)
+    assert msg(jenv, sid, 1)["state"] == "done"
+    jenv.clock.advance(nodes.NODE_STALE_SECONDS + 1)
+    assert jenv.human.post(f"/api/hosted-sessions/{sid}/close").json()["state"] == "ended"
+    node = restarted(jenv)
+    later(node, 120)
+    w = wire(jenv, node=node)
+    jtick(jenv, node, times=2)
+    listing = node.sessions.client.hub.get("/api/nodes/sessions").json()
+    assert sid not in [v.get("session_id") for v in listing["sessions"]], "the listing omits it"
+    assert any(path.endswith(sid) for path, _, _ in w.posts), "its durable end was sent again"
+    rows = node.sessions.delivery.view()["sessions"]
+    assert all(r["events"] == 0 for r in rows if r["session_id"] == sid), "replayed and cleared"
+    assert show(jenv, sid)["turns"] == 1 and show(jenv, sid)["reply"] == "done it"
+
+
 # ------------------------------------------------------------ shutdown
 
 
