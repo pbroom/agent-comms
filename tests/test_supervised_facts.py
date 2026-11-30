@@ -4910,6 +4910,84 @@ def test_q2_a_release_job_blocked_in_its_sync_crosses_the_shutdown_once(world, t
         gate.set()
 
 
+# ---------------------------------------------------------------- C3-2b-4c, Q3: end-to-end pins
+
+
+def test_q3_a_full_command_pipe_during_a_stop_through_the_runner_and_the_hub(rsup, tmp_path):
+    """(C3-2b-4c, Q3; Sol's #4) Through the real runner and hub: a supervised turn runs beside an ordinary sibling's. The
+    supervisor is paused and its command pipe filled; the turn is cancelled: its stop COMMITS (fenced, stdin cut off)
+    and its TERM is PENDING. The loop's passes go on, fast, the TERM still owed, and the sibling's turn reaches the hub
+    meanwhile. Once the supervisor reads again, a pass's retry QUEUES the TERM; the CLI stops through its supervisor,
+    the launch is released on its proof, and the hub shows the turn failed once with the cancel's reason."""
+    from test_hosted_sessions import P2, msg, start
+    from test_session_host import init, result
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "hold"
+    sib = start(senv, "sibling", project=P2)["session_id"]
+    sid = start(senv, f"hold {hold}")["session_id"]
+    rsup.chosen.add(sid)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None
+                                 and host.sessions[sib].in_flight is not None)[1])
+        s = host.sessions[sid]
+        la = s.launch
+        la.handle._kill_shim(signal.SIGSTOP)
+        try:
+            while la.handle.commands.term() == shimchild.QUEUED:     # (the pipe filled: the shim reads them later)
+                pass
+            with runner.lock:
+                runner._emit(host.cancel(sid, "1", "cancelled by the test"))
+            assert s.stopping_since is not None and s.child.cut and s.sup_cmd == "TERM", "committed; TERM pending"
+            [child] = rsup.spawner.children
+            child.emit(init(sib), result(sib, text="SIBLING"))
+            slowest = 0.0
+
+            def timed_pass():
+                nonlocal slowest
+                t0 = time.monotonic()
+                runner.pass_once()
+                slowest = max(slowest, time.monotonic() - t0)
+            assert wait_for(lambda: (timed_pass(), msg(senv, sib, 1)["state"] == "done")[1]), "the sibling reported"
+            assert slowest < 1.0 and s.sup_cmd == "TERM", ("the loop never waited; TERM still owed", slowest)
+        finally:
+            la.handle._kill_shim(signal.SIGCONT)
+        assert wait_for(lambda: (runner.pass_once(), s.sup_cmd is None)[1]), "a pass's retry queued the TERM"
+        assert wait_for(lambda: (runner.pass_once(), s.launch is None)[1]), "stopped, proved and released"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids()
+        m = msg(senv, sid, 1)
+        assert m["state"] == "failed" and m["detail"] == "cancelled by the test", m
+    finally:
+        hold.write_text("")
+
+
+def test_q3_a_closed_command_channel_racing_a_valid_proof_releases_on_the_proof(world):
+    """(C3-2b-4c, Q3; Sol's #4) The CLI crashes mid-turn and its supervisor proves the group empty (a genuine marker),
+    before the proof phase has applied anything. The turn is cancelled then: the stop commits and its TERM answers
+    CLOSED (the channel gone with the shim), which starts the proof deadline and proves nothing. The proof phase then
+    applies the exit and its VALID proof: the launch is RELEASED on it (never HELD), the record removed, and the turn
+    is settled once, with the cancel's reason."""
+    w = world
+    w.send("crash")
+    la = attached(w)
+
+    def tick_only():
+        with w.runner.lock:
+            w.runner._emit(w.host.tick())
+    assert wait_for(lambda: (tick_only(), w.s.in_flight is not None)[1]), "the turn written (no proof phase yet)"
+    assert wait_for(lambda: la.handle._pump() and la.handle._observe() is not None), "its CLI and shim are gone"
+    assert w.s.sup_seen is None, "nothing applied yet"
+    w.s.sup_commands = shimchild.ShimCommands(lambda word: shimchild.CLOSED)
+    with w.runner.lock:
+        w.runner._emit(w.host.cancel(SID, "1", "cancelled by the test"))
+    assert w.s.stopping_since is not None and w.s.sup_cmd is None and w.s.sup_over_since is not None, "CLOSED"
+    assert w.until(lambda: w.s.launch is None), "applied: released on the proof"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
+    assert w.host.groups.state(la.token) is None and not w.host.groups.blocked(w.s.cwd), "never held"
+    ends = w.reported("turn_ended", 1)
+    assert len(ends) == 1 and ends[0]["detail"] == "cancelled by the test", ends
+
+
 # ---------------------------------------------------------------- C3-2b-4c, Q1: a CLI that exits by itself
 
 
