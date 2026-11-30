@@ -104,7 +104,8 @@ def test_c3_2b4b1_rows_exist():
     rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-1 ")]
     names = [r[1] for r in rows]
     assert len(names) == len(set(names)), names
-    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
+    # (C3-2b-4c, Q2: P2's "a proof taken but not yet applied counts as proved" retired, its clause defence in depth)
+    for prefix, n in (("P1 ", 1), ("P2 ", 2), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
                       ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2), ("rv", 12)):
         assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)

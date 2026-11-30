@@ -549,7 +549,10 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-4b-1 P1 an authorized release not yet applied has its own expiry reason', '        elif authorized:\n            reason = self.PROOF_EXPIRED_SETTLED', '        elif False:\n            reason = self.PROOF_EXPIRED_SETTLED'),
     ('HSF', 'C3-2b-4b-1 P2 the proof deadline runs until the release is applied', '                    elif s.sup_over_since is not None and now - s.sup_over_since >= self.proof_deadline:', '                    elif s.sup_over_since is not None and s.child.proof is None and now - s.sup_over_since >= self.proof_deadline:'),
     ('HSF', 'C3-2b-4b-1 P2 a proved exit whose record was not removed says so', '        elif proved:\n            reason = self.PROOF_EXPIRED_UNREMOVED', '        elif False:\n            reason = self.PROOF_EXPIRED_UNREMOVED'),
-    ('HSF', "C3-2b-4b-1 P2 a proof taken but not yet applied counts as proved", '        proved = s.child.proof in ("empty", "refused") or bool(getattr(s.launch.handle, "proved", False))', '        proved = s.child.proof in ("empty", "refused")'),
+    # (C3-2b-4c, Q2: "C3-2b-4b-1 P2 a proof taken but not yet applied counts as proved" retired; its clause is kept as
+    # stated defence in depth. A proof the loop takes is now applied in the same pass (`prove` returns it, and no
+    # synchronous release can hang before its application), so the view's proof is set whenever the handle holds it;
+    # the clause covers only an application that raised before setting it, which no pin reaches)
     ('HSF', 'C3-2b-4b-1 P3(a) each session is bounded on its own', '                except Exception:\n                    log.exception("session %s: its proof deadline could not be enforced', '                except ZeroDivisionError:\n                    log.exception("session %s: its proof deadline could not be enforced'),
     ('HSF', 'C3-2b-4b-1 P3(a) a session held for good and not ended is ended', '                    if s.sup_expired is not None or self.held_for_good(s):', '                    if False:'),
     ('HSF', 'C3-2b-4b-1 P3(b) the expiry never waits for the registry', '        if promoted == node_groups.Groups.BUSY:\n            return', '        if False:\n            return'),

@@ -4287,6 +4287,8 @@ class SessionHost:
         if promoted == node_groups.Groups.BUSY:
             return                  # (nothing changed: the registry is held, maybe across a spawn; asked again)
         authorized = s.sup_settled and s.sup_seen in ("exit", "refused")
+        # (C3-2b-4c, Q2) the handle's taken proof is defence in depth: a proof the loop takes is applied in the same
+        # pass (`prove` returns it), so the view's proof is set whenever the handle holds it, unless that apply raised
         proved = s.child.proof in ("empty", "refused") or bool(getattr(s.launch.handle, "proved", False))
         if promoted == node_groups.Groups.MISSING:
             reason = self.PROOF_EXPIRED_RELEASED
