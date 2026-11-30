@@ -1,0 +1,153 @@
+{
+ "claude": {
+  "events": [
+   {
+    "answered": false,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "delivered",
+    "message_id": "m1",
+    "meta": {},
+    "ok": null,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "",
+    "undelivered": []
+   },
+   {
+    "answered": false,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "turn_started",
+    "message_id": "m1",
+    "meta": {},
+    "ok": null,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "",
+    "undelivered": []
+   },
+   {
+    "answered": true,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "turn_ended",
+    "message_id": "m1",
+    "meta": {
+     "duration_ms": 2537,
+     "is_error": false,
+     "num_turns": 1,
+     "stop_reason": "end_turn",
+     "subtype": "success",
+     "terminal_reason": "completed"
+    },
+    "ok": true,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "ONE",
+    "undelivered": []
+   },
+   {
+    "answered": false,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "delivered",
+    "message_id": "m2",
+    "meta": {},
+    "ok": null,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "",
+    "undelivered": []
+   },
+   {
+    "answered": false,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "turn_started",
+    "message_id": "m2",
+    "meta": {},
+    "ok": null,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "",
+    "undelivered": []
+   },
+   {
+    "answered": true,
+    "delivered": true,
+    "denials": [
+     "Bash"
+    ],
+    "detail": "",
+    "kind": "turn_ended",
+    "message_id": "m2",
+    "meta": {
+     "duration_ms": 2537,
+     "is_error": false,
+     "num_turns": 1,
+     "stop_reason": "end_turn",
+     "subtype": "success",
+     "terminal_reason": "completed"
+    },
+    "ok": true,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "THREE",
+    "undelivered": []
+   }
+  ],
+  "state": {
+   "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c": {
+    "cwd": "<work>",
+    "pid": 1000,
+    "proc_start": "start-1000",
+    "resume": true,
+    "turn": null
+   }
+  },
+  "stdin": "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"first\"}}\n{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"second\"}}\n",
+  "transcript": "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"permissionMode\": \"dontAsk\", \"tools\": [\"Read\"]}\n{\"type\": \"assistant\", \"isSidechain\": false, \"sessionId\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"message\": {\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"registering\"}, {\"type\": \"tool_use\", \"id\": \"toolu_01\", \"name\": \"Read\", \"input\": {\"project\": \"/work/repo\"}}]}}\n{\"type\": \"result\", \"subtype\": \"success\", \"is_error\": false, \"num_turns\": 1, \"result\": \"ONE\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"stop_reason\": \"end_turn\", \"terminal_reason\": \"completed\", \"duration_ms\": 2537, \"permission_denials\": []}\n{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"permissionMode\": \"dontAsk\", \"tools\": [\"Read\"]}\n{\"type\": \"result\", \"subtype\": \"success\", \"is_error\": false, \"num_turns\": 1, \"result\": \"TWO\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"stop_reason\": \"end_turn\", \"terminal_reason\": \"completed\", \"duration_ms\": 2537, \"permission_denials\": []}\n{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"permissionMode\": \"dontAsk\", \"tools\": [\"Read\"]}\n{\"type\": \"assistant\", \"isSidechain\": false, \"sessionId\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"message\": {\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"registering\"}, {\"type\": \"tool_use\", \"id\": \"toolu_02\", \"name\": \"Read\", \"input\": {\"project\": \"/work/repo\"}}]}}\n{\"type\": \"result\", \"subtype\": \"success\", \"is_error\": false, \"num_turns\": 1, \"result\": \"THREE\", \"session_id\": \"5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c\", \"stop_reason\": \"end_turn\", \"terminal_reason\": \"completed\", \"duration_ms\": 2537, \"permission_denials\": [{\"tool_name\": \"Bash\", \"tool_use_id\": \"toolu_01\", \"tool_input\": {\"file_path\": \"/Users/someone/secret/notes.txt\", \"content\": \"TOOL-INPUT-SECRET\"}}]}\n"
+ },
+ "codex": {
+  "events": [
+   {
+    "answered": false,
+    "delivered": true,
+    "denials": [],
+    "detail": "",
+    "kind": "delivered",
+    "message_id": "m1",
+    "meta": {},
+    "ok": null,
+    "restarted_by": null,
+    "session_id": "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c",
+    "steer": null,
+    "text": "",
+    "undelivered": []
+   }
+  ],
+  "state": {
+   "5b0c1f2e-7a6d-4e3b-9c8a-1d2e3f4a5b6c": {
+    "cwd": "<work>",
+    "pid": 1000,
+    "proc_start": "start-1000",
+    "resume": true,
+    "turn": "m1"
+   }
+  },
+  "stdin": "{\"id\": 1, \"method\": \"initialize\", \"params\": {\"clientInfo\": {\"name\": \"agent-comms\", \"version\": \"0.1.0\"}, \"capabilities\": {\"optOutNotificationMethods\": [\"item/agentMessage/delta\", \"item/plan/delta\", \"item/reasoning/summaryTextDelta\", \"item/reasoning/summaryPartAdded\", \"item/reasoning/textDelta\", \"item/commandExecution/outputDelta\", \"item/fileChange/outputDelta\", \"item/fileChange/patchUpdated\", \"item/mcpToolCall/progress\", \"command/exec/outputDelta\", \"process/outputDelta\"]}}}\n{\"method\": \"initialized\"}\n{\"id\": 2, \"method\": \"thread/start\", \"params\": {\"sandbox\": \"workspace-write\", \"approvalPolicy\": \"never\"}}\n{\"id\": 3, \"method\": \"turn/start\", \"params\": {\"threadId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"input\": [{\"type\": \"text\", \"text\": \"the message\"}], \"clientUserMessageId\": \"<uuid4>\"}}\n",
+  "transcript": "{\"id\": 1, \"result\": {\"userAgent\": \"agent-comms/0.171.0 (Mac OS 27.0.1; arm64) unknown (agent-comms; 0.1.0)\", \"codexHome\": \"/Users/someone/.codex\", \"platformFamily\": \"unix\", \"platformOs\": \"macos\"}}\n{\"id\": 2, \"result\": {\"thread\": {\"id\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"sessionId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"preview\": \"\", \"ephemeral\": false, \"status\": {\"type\": \"idle\"}, \"path\": \"/Users/someone/.codex/sessions/2026/11/21/rollout-2026-11-21T08-08-52-01a1fe39-5514-77e3-ba96-db73b26019fe.jsonl\", \"cwd\": \"/Users/someone/work/checkout\", \"cliVersion\": \"0.171.0\", \"originator\": \"agent-comms\", \"source\": \"vscode\", \"turns\": []}, \"model\": \"gpt-6-luna\", \"modelProvider\": \"openai\", \"cwd\": \"/Users/someone/work/checkout\", \"approvalPolicy\": \"never\", \"approvalsReviewer\": \"user\", \"sandbox\": {\"type\": \"readOnly\", \"networkAccess\": false}, \"reasoningEffort\": \"high\"}}\n{\"method\": \"thread/started\", \"params\": {\"thread\": {\"id\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"sessionId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"preview\": \"\", \"ephemeral\": false, \"status\": {\"type\": \"idle\"}, \"path\": \"/Users/someone/.codex/sessions/2026/11/21/rollout-2026-11-21T08-08-52-01a1fe39-5514-77e3-ba96-db73b26019fe.jsonl\", \"cwd\": \"/Users/someone/work/checkout\", \"cliVersion\": \"0.171.0\", \"originator\": \"agent-comms\", \"source\": \"vscode\", \"turns\": []}}}\n{\"id\": 3, \"result\": {\"turn\": {\"id\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"rootTurnId\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"items\": [], \"itemsView\": \"notLoaded\", \"status\": \"inProgress\", \"error\": null, \"startedAt\": null, \"completedAt\": null, \"durationMs\": null}}}\n{\"method\": \"turn/started\", \"params\": {\"threadId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"turn\": {\"id\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"rootTurnId\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"items\": [], \"itemsView\": \"notLoaded\", \"status\": \"inProgress\", \"error\": null, \"startedAt\": null, \"completedAt\": null, \"durationMs\": null}}}\n{\"method\": \"item/completed\", \"params\": {\"threadId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"turnId\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"completedAtMs\": 1795266534914, \"item\": {\"type\": \"agentMessage\", \"id\": \"msg_0541684f\", \"text\": \"a note\", \"phase\": \"commentary\", \"memoryCitation\": null}}}\n{\"method\": \"item/completed\", \"params\": {\"threadId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"turnId\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"completedAtMs\": 1795266534914, \"item\": {\"type\": \"agentMessage\", \"id\": \"msg_0541684f\", \"text\": \"the answer\", \"phase\": \"final_answer\", \"memoryCitation\": null}}}\n{\"method\": \"turn/completed\", \"emittedAtMs\": 1795266534937, \"params\": {\"threadId\": \"01a1fe39-5514-77e3-ba96-db73b26019fe\", \"turn\": {\"id\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"rootTurnId\": \"01a1fe39-5945-7782-b043-ba8a65280ee8\", \"items\": [], \"itemsView\": \"notLoaded\", \"status\": \"completed\", \"error\": null, \"startedAt\": 1795266533, \"completedAt\": 1795266534, \"durationMs\": 1227}}}\n"
+ }
+}

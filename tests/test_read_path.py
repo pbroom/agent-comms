@@ -1,0 +1,410 @@
+"""PS1: the shared read path keeps a batch's unprocessed frames (all sessions). DESIGN_NOTES "The shared read path
+keeps a batch's unprocessed frames (all sessions)": a raise after a frame's commit point is RECOVERABLE (the rest of
+the read retained with its child and handled once, in order, before anything newer); a raise before or inside it is
+TERMINAL at main's boundary, with the read's later frames accounted (teed and counted, never fed). Every frame here is
+parsed by the real provider adapters (Claude's stream-json, Codex's app-server JSON-RPC); the claims about a real
+process are made with the stand-in CLIs through real pipes. The supervised path is pinned in
+tests/test_supervised_facts.py (`test_r4_a_save_that_fails_after_a_frame_batch_…`, pass-read: a real child under its
+supervisor)."""
+
+import dataclasses
+import errno
+import json
+import logging
+import re
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_comms import session_host
+from agent_comms.session_host import STATE_FILE, SessionHost
+
+import test_providers_codex as cx
+from conftest import PROJECT
+from test_claude_transcripts import tool_use
+from test_session_host import (ROOT, SID, FakeSessionChild, codex_host, codex_ready, henv, init, kinds,  # noqa: F401
+                               open_session, real_codex_host, real_host, result, turn_end, written)
+
+GOLDEN = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
+INJECTED = "injected: no space left on the device"
+
+
+def failing_saves(host, times, when=lambda: True):
+    """The host's state save fails (ENOSPC) while it handles a read (`_take_lines`, `_take_unread`) when `when()` holds,
+    `times` times at most; every other save is real. Returns the counters."""
+    seen = {"failed": 0, "reading": 0}
+    real_save, real_take, real_unread = host._save_state, host._take_lines, host._take_unread
+
+    def reading(fn):
+        def wrapped(*a, **k):
+            seen["reading"] += 1
+            try:
+                return fn(*a, **k)
+            finally:
+                seen["reading"] -= 1
+        return wrapped
+
+    def save():
+        if seen["reading"] and seen["failed"] < times and when():
+            seen["failed"] += 1
+            raise OSError(errno.ENOSPC, INJECTED)
+        return real_save()
+    host._save_state, host._take_lines, host._take_unread = save, reading(real_take), reading(real_unread)
+    return seen
+
+
+def no_content_logged(caplog, *secrets):
+    """No log line carries frame content, message text or the exception's text."""
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    for secret in (INJECTED,) + secrets:
+        assert secret not in text, secret
+
+
+def started(henv, *texts):
+    s = open_session(henv)
+    mids = [henv.host.send(SID, t) for t in texts]
+    henv.host.tick()
+    [child] = henv.spawner.children
+    return s, child, mids
+
+
+# ------------------------------------------------------------ recoverable: Claude
+
+
+def test_three_frames_whose_first_raises_after_its_commit_the_second_and_third_are_handled_once_in_order(
+        henv, caplog):
+    """A batch of three frames: the turn's `init` (ONE line, TWO events: `ready` and `turn_started`), a tool use, the
+    result. The `ready` event's state save fails AFTER its commit point. The `turn_started` of the same line, the tool
+    use and the result are still handled, once each, in order (retained, then handled by the pass's own read); the
+    session is not ended; each line is in the transcript once; the log says which kind and the exception type only."""
+    caplog.set_level(logging.WARNING)
+    s, child, [mid] = started(henv, "first")
+    fault = failing_saves(henv.host, 1, lambda: s.ready)
+    child.emit(init(), tool_use("toolu_01", name="Read"), result(text="SECRET-REPLY"))
+    events = henv.host.tick()
+    assert fault["failed"] == 1
+    assert kinds(events) == [("turn_started", mid), ("turn_ended", mid)], kinds(events)
+    assert events[1].ok and events[1].text == "SECRET-REPLY" and not s.ended and s.unread is None
+    assert s.ready and s.provider_id == SID and s.frame_faults == 1
+    assert len(henv.host.transcript_path(SID).read_text().splitlines()) == 3, "each line teed once"
+    assert any("a ready frame was handled but a step after it failed (OSError)" in r.getMessage()
+               for r in caplog.records)
+    no_content_logged(caplog, "SECRET-REPLY", "toolu_01")
+
+
+def test_a_raise_after_the_last_frames_publication_keeps_nothing_and_the_next_turn_is_written(henv):
+    """The raise in the LAST frame: the result's turn end is PUBLISHED, then its save fails. Its idempotent step
+    (`_forget_restart`) is completed; nothing is retained (nothing came after it); the turn ends once, ok; the next
+    message is written on the same pass."""
+    s, child, [first, second] = started(henv, "first", "second")
+    s.restart_by = "someone"      # (a restart's mark: forgotten once the turn settles, even after the fault)
+    fault = failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    child.emit(init(), result())
+    events = henv.host.tick()
+    assert fault["failed"] == 1
+    assert kinds(events) == [("turn_started", first), ("turn_ended", first), ("delivered", second)], kinds(events)
+    assert events[1].ok and s.unread is None and s.restart_by is None and not s.ended
+    assert child.turns() == ["first", "second"]
+
+
+def test_two_raises_in_one_batch_each_frame_is_handled_once(henv):
+    """Two raises in one batch: `ready`'s save (in the tick's first read) and the turn end's save (in the pass's own
+    read, handling the retained tail). Both are recoverable: every frame is handled once, in order, and the fault
+    count is two. The second fault's tail (the last frame) is retained into the next pass, which handles it first."""
+    s, child, [mid] = started(henv, "first")
+    fault = failing_saves(henv.host, 2)
+    child.emit(init(), tool_use("toolu_01", name="Read"), result(), tool_use("toolu_02", name="Read"))
+    events = henv.host.tick()
+    assert fault["failed"] == 2 and s.frame_faults == 2
+    assert kinds(events) == [("turn_started", mid), ("turn_ended", mid)] and events[1].ok
+    assert s.unread is not None and len(s.unread[1]) == 1, "the last frame retained into the next pass"
+    assert henv.host.tick() == [] and s.unread is None and not s.ended
+    assert len(henv.host.transcript_path(SID).read_text().splitlines()) == 4, "each line teed once"
+
+
+def test_a_raise_in_a_turn_ends_handling_then_the_next_turns_frames_correlate_to_their_own_turn(henv):
+    """A raise in a turn end's handling (after its publication), a frame after it in the same read: that frame is
+    handled BEFORE the next turn is staged (no turn written over retained work), and the next turn's first frame and
+    result correlate to the next turn, never to the first."""
+    s, child, [first, second] = started(henv, "first", "second")
+    fault = failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    staged = []
+    real_write = henv.host._write
+
+    def write(s_, now, out):
+        staged.append(s_.unread)
+        return real_write(s_, now, out)
+    henv.host._write = write
+    child.emit(init(), result(text="ONE"), tool_use("toolu_09", name="Read"))
+    events = henv.host.tick()
+    assert fault["failed"] == 1
+    assert kinds(events) == [("turn_started", first), ("turn_ended", first), ("delivered", second)]
+    assert staged and all(u is None for u in staged), "nothing staged while the read's tail was retained"
+    child.emit(init(), result(text="TWO"))
+    events = henv.host.tick()
+    assert kinds(events) == [("turn_started", second), ("turn_ended", second)]
+    assert events[1].text == "TWO" and events[1].ok
+
+
+def test_a_batch_split_across_two_reads_the_retained_tail_comes_first_and_no_newer_batch_while_retained(henv):
+    """The read's tail is retained across a read boundary: the next `_read` handles it BEFORE reading anything newer.
+    While a tail is still retained (a second fault during its handling), no newer batch is read at all (one
+    outstanding batch per child)."""
+    s, child, [mid] = started(henv, "first")
+    host = henv.host
+    reads = []
+    real_read_lines = child.read_lines
+    child.read_lines = lambda: (reads.append(1), real_read_lines())[1]
+    fault = failing_saves(host, 2)
+    child.emit(init(), result(text="ONE"), tool_use("toolu_01", name="Read"))
+    out = []
+    host._read(s, host.clock(), out)          # the `ready` save fails: [turn_started] + [result, tool use] retained
+    assert fault["failed"] == 1 and s.unread is not None and len(reads) == 1
+    child.emit(result(text="LATER"))          # a newer batch waits in the pipe
+    host._read(s, host.clock(), out)          # the turn end's save fails: [tool use] retained; nothing newer read
+    assert fault["failed"] == 2 and s.unread[0] == [] and len(s.unread[1]) == 1 and len(reads) == 1
+    assert [e.kind for e in out] == ["turn_started", "turn_ended"] and out[1].text == "ONE"
+    host._read(s, host.clock(), out)          # the tail first, then the newer batch
+    assert s.unread is None and len(reads) == 2
+    assert [e.kind for e in out] == ["turn_started", "turn_ended"], "the late result belongs to no turn in flight"
+
+
+def test_a_retained_tail_whose_process_was_replaced_is_dropped_and_never_fed_to_the_new_one(henv, caplog):
+    """An exit and a replacement child before the retry: the retained tail is bound to the child it came from. It is
+    dropped (counted in the log), never fed to the new process's adapter or stream, and the new child's own frames
+    are handled. (No path of main detaches a child without its last reads, which handle a retained tail first: this is
+    the defence, built by replacing the child after a real fault.)"""
+    caplog.set_level(logging.WARNING)
+    s, child, [mid] = started(henv, "first")
+    fault = failing_saves(henv.host, 1, lambda: s.ready)
+    out = []
+    child.emit(init(), result(text="OLD-PROCESS"))
+    henv.host._read(s, henv.host.clock(), out)
+    assert fault["failed"] == 1 and s.unread is not None and s.unread_of is child
+    fed = []
+    new = FakeSessionChild(4242)
+    s.child = new
+    real_feed = s.provider.feed
+    s.provider.feed = lambda line: (fed.append(line), real_feed(line))[1]
+    henv.host._read(s, henv.host.clock(), out)
+    assert s.unread is None and fed == [], "nothing of the old process fed"
+    assert [e.kind for e in out] == [], "neither its turn start nor its result handled"
+    assert any("kept from an earlier process were dropped" in r.getMessage() for r in caplog.records)
+    no_content_logged(caplog, "OLD-PROCESS")
+
+
+def test_a_handler_that_raises_every_time_is_bounded_visible_and_the_other_frames_are_handled(henv, caplog):
+    """Every save made while handling a read fails. Each fault is recoverable, logged by type, and the session's other
+    frames go on being handled (three turns end, each once, ok), up to FRAME_FAULTS_MAX faults in the incarnation; the
+    next one is TERMINAL: main's boundary ends the session with "host error: OSError". Bounded, never wedged."""
+    caplog.set_level(logging.WARNING)
+    s, child, mids = started(henv, "one", "two", "three")
+    fault = failing_saves(henv.host, 100)
+    ends = []
+    for n in range(3):
+        child.emit(init(), result(text=f"R{n}"))
+        ends += [e for e in henv.host.tick() if e.kind in ("turn_ended", "ended")]
+    assert [(e.kind, e.message_id, e.ok) for e in ends[:3]] == [("turn_ended", m, True) for m in mids]
+    assert fault["failed"] == session_host.FRAME_FAULTS_MAX + 1
+    assert s.ended and ends[-1].kind == "ended" and ends[-1].detail == "host error: OSError", ends
+    warnings = [r.getMessage() for r in caplog.records if "a step after it failed" in r.getMessage()]
+    assert len(warnings) == session_host.FRAME_FAULTS_MAX
+    no_content_logged(caplog, "R0", "R1", "R2")
+
+
+# ------------------------------------------------------------ terminal: a raise before or inside a commit
+
+
+def test_a_feed_that_raises_after_changing_its_state_ends_the_session_and_accounts_for_the_rest(henv, caplog):
+    """A partial commit inside the adapter: `feed` changes its correlation state on the result line, then raises.
+    Correlation is uncertain: TERMINAL. Main's boundary ends the session ("host error: RuntimeError"), its turn fails
+    ONCE; the frame is never replayed; the frame after it is teed (the transcript keeps it) and counted, never fed;
+    no turn end ok is published; no log line carries the frames or the exception's text."""
+    caplog.set_level(logging.WARNING)
+    s, child, [mid] = started(henv, "first")
+    real_feed = s.provider.feed
+    fed = []
+
+    def feed(line):
+        fed.append(line)
+        got = real_feed(line)
+        if b'"result"' in line:
+            raise RuntimeError("SECRET-EXCEPTION-TEXT")
+        return got
+    s.provider.feed = feed
+    child.emit(init(), result(text="SECRET-REPLY"), tool_use("toolu_01", name="Read"))
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert len(ends) == 1 and not ends[0].ok and ends[0].detail == "session ended: host error: RuntimeError", ends
+    assert s.ended and len(fed) == 2, "the frame after it never fed; the faulting one fed once"
+    assert len(henv.host.transcript_path(SID).read_text().splitlines()) == 3, "every line teed once"
+    assert any("1 later frame(s) of its read" in r.getMessage() and "(RuntimeError)" in r.getMessage()
+               for r in caplog.records)
+    no_content_logged(caplog, "SECRET-EXCEPTION-TEXT", "SECRET-REPLY")
+
+
+def test_a_turn_end_whose_handling_raises_before_its_publication_fails_that_turn_once(henv):
+    """A raise in the turn end's handling BEFORE its publication (the turn is out of flight, nothing published): it is
+    put back in flight, so main's end fails it ONCE, visibly; never lost, never published twice."""
+    s, child, [mid] = started(henv, "first")
+    child.emit(init())
+    henv.host.tick()
+    real_unwritten, raised = henv.host._unwritten, []
+
+    def unwritten(s_):          # (reached only from the turn end's handling, after `in_flight` was taken)
+        if not raised:
+            raised.append(1)
+            raise KeyError("boom")
+        return real_unwritten(s_)
+    henv.host._unwritten = unwritten
+    child.emit(result())
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert [(e.message_id, e.ok, e.detail) for e in ends] == [(mid, False, "session ended: host error: KeyError")]
+    assert s.ended
+
+
+# ------------------------------------------------------------ the steering drain
+
+
+def test_the_drain_handles_a_retained_tail_first_without_a_read_and_keeps_its_shared_deadline(henv):
+    """The steering drain owns a retained tail as `_read` does: handled first (no read made, no lock taken for it),
+    then the drain reads on; at its deadline it handles nothing more (the tail stays for the next consumer); the
+    pass's shared deadline is not moved by a fault in it."""
+    s, child, [mid] = started(henv, "first")
+    host = henv.host
+    fault = failing_saves(host, 1, lambda: s.ready)
+    out = []
+    child.emit(init(), tool_use("toolu_01", name="Read"))
+    host._read(s, host.clock(), out)
+    assert fault["failed"] == 1 and s.unread is not None
+    host._drain_reads(s, mid, host.clock(), out, deadline=host.clock())      # the deadline already passed
+    assert s.unread is not None, "nothing handled past the deadline"
+    reads = []
+    real_read_lines = child.read_lines
+    child.read_lines = lambda: (reads.append(1), real_read_lines())[1]
+    with host.one_drain_budget():
+        shared = host._drain_deadline_now()
+        host._drain_reads(s, mid, host.clock(), out, deadline=shared)
+        assert host._drain_deadline_now() == shared, "the sibling's deadline is the same, not moved"
+    assert s.unread is None and [e.kind for e in out] == ["turn_started"]
+    assert reads, "after the tail, the drain read on"
+
+
+# ------------------------------------------------------------ recoverable: Codex
+
+
+def test_a_codex_session_keeps_the_frames_after_a_raise_and_ends_its_turn_once(henv, caplog):
+    """Codex: the handshake's `ready` save fails with the thread's `thread/started` in the same read; then the turn's
+    end (`turn/completed`) save fails with a frame after it. Every frame is handled once, in order; the turn is written
+    once, ends once with its answer; the session goes on."""
+    caplog.set_level(logging.WARNING)
+    host, s = codex_host(henv)
+    mid = host.send(SID, "the message")
+    host.tick()
+    [child] = henv.spawner.children
+    fault = failing_saves(host, 2)
+    codex_ready(host, child)
+    assert kinds(host.tick()) == [("delivered", mid)]
+    assert [m["method"] for m in written(child)].count("turn/start") == 1
+    child.emit(cx.reply(3, cx.TURN_REPLY), cx.TURN_STARTED, cx.message("SECRET-ANSWER"), cx.completed(),
+               cx.message("after", phase="commentary"))
+    events = host.tick()
+    assert fault["failed"] == 2
+    assert kinds(events) == [("turn_started", mid), ("turn_ended", mid)]
+    assert events[1].ok and events[1].text == "SECRET-ANSWER" and not s.ended and s.unread is None
+    no_content_logged(caplog, "SECRET-ANSWER")
+
+
+# ------------------------------------------------------------ real processes
+
+
+def test_real_claude_process_a_raise_after_ready_still_delivers_its_result(tmp_path, monkeypatch):
+    """A real Claude stand-in through real pipes: its `init`'s state save fails; its result is still delivered, once,
+    ok, and the next turn runs on the same process."""
+    host, s = real_host(tmp_path, monkeypatch, (ROOT / "tests" / "stand_in_claude.py").read_text(),
+                        timeout_seconds=30, grace=2)
+    try:
+        fault = failing_saves(host, 1, lambda: s.ready)
+        first = host.send(SID, "hello")
+        ev = turn_end(host, first, seconds=30)
+        assert fault["failed"] == 1 and ev.ok and not s.ended
+        pid = s.child.pid
+        ev = turn_end(host, host.send(SID, "hello again"), seconds=30)
+        assert ev.ok and s.child.pid == pid
+    finally:
+        host.stop_all()
+
+
+def test_real_codex_process_a_raise_after_ready_still_runs_its_turn(tmp_path):
+    """A real Codex stand-in through real pipes: its thread's `ready` save fails; the turn is still written once and
+    ends once, ok."""
+    host = real_codex_host(tmp_path)
+    s = host.open(SID, agent="codex", runtime="codex-cli", project=PROJECT)
+    try:
+        fault = failing_saves(host, 1, lambda: s.ready)
+        ev = turn_end(host, host.send(SID, "hello"), seconds=30)
+        assert fault["failed"] == 1 and ev.ok and not s.ended
+    finally:
+        host.stop_all()
+
+
+# ------------------------------------------------------------ nothing raises: identical to main
+
+
+UUID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def _canonical(host, work, child, events) -> dict:
+    """What a pass wrote to the process, reported and saved, comparable across runs (a fresh UUID4, Codex's
+    `clientUserMessageId`, is not; nor is the test's own temporary checkout path)."""
+    return {"stdin": UUID.sub(b"<uuid4>", child.stdin).decode(),
+            "events": [{k: v for k, v in dataclasses.asdict(e).items() if k != "ident"} for e in events],
+            "transcript": host.transcript_path(SID).read_text(),
+            "state": json.loads((host.log_dir / STATE_FILE).read_text().replace(work, "<work>"))}
+
+
+def _claude_run(henv, monkeypatch) -> dict:
+    from agent_comms.providers import claude
+    monkeypatch.setattr(claude, "VERIFIED", frozenset())   # (main's bytes: no correlation uuid)
+    s = open_session(henv)
+    first, second = henv.host.send(SID, "first"), henv.host.send(SID, "second")
+    events = henv.host.tick()
+    [child] = henv.spawner.children
+    child.emit(init(), tool_use("toolu_01", name="Read"), result(text="ONE"), init(), result(text="TWO"))
+    events += henv.host.tick()
+    child.emit(init(), tool_use("toolu_02", name="Read"), result(text="THREE", denials=("Bash",)))
+    events += henv.host.tick()
+    return _canonical(henv.host, henv.work, child, events)
+
+
+def _codex_run(henv) -> dict:
+    host, s = codex_host(henv)
+    mid = host.send(SID, "the message")
+    events = host.tick()
+    [child] = henv.spawner.children
+    child.emit(cx.reply(1, cx.INIT_RESULT))
+    events += host.tick()
+    child.emit(cx.reply(2, cx.THREAD_RESULT), cx.THREAD_STARTED, cx.reply(3, cx.TURN_REPLY), cx.TURN_STARTED,
+               cx.message("a note", phase="commentary"), cx.message("the answer"), cx.completed())
+    events += host.tick()
+    host.send(SID, "second")
+    events += host.tick()
+    return _canonical(host, henv.work, child, events)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider):
+    """When nothing raises, a multi-frame batch (two turns' frames in one read; a whole handshake, turn and answer in
+    one read) writes, reports and saves exactly what main did: the recording (tests/fixtures/
+    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952), where the file
+    did not exist yet."""
+    got = _claude_run(henv, monkeypatch) if provider == "claude" else _codex_run(henv)
+    got = json.loads(json.dumps(got, default=list))
+    golden = json.loads(GOLDEN.read_text()) if GOLDEN.exists() else {}
+    if provider not in golden:
+        golden[provider] = got
+        GOLDEN.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
+        pytest.skip(f"recorded the {provider} golden (run against main)")
+    assert got == golden[provider]
