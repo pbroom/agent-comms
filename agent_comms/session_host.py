@@ -648,6 +648,7 @@ class FinalReads:
         self.size, self.seconds, self.pending_cap = size, seconds, pending_cap
         self.pool = WatchPool(size, "hosted-sessions-final-reads")
         self.closed = False
+        self.all_wedged = False             # (N2) every worker held by a read past its deadline, said once
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self.pending: dict = {}             # key -> (path, offset): waiting for a free worker, in submission order
         self.running: dict = {}             # key -> its deadline: on a worker that has not returned (holds that worker)
@@ -679,6 +680,11 @@ class FinalReads:
             return
         now = time.monotonic()
         wedged = len(self.running) >= self.size and all(d <= now for d in self.running.values())
+        if wedged and not self.all_wedged:
+            # (The independent review, N2) said ONCE for the node, until a worker returns (`collect`)
+            self.all_wedged = True
+            log.warning("every final-reads worker is held by a read that never returned: stderr reads are given up "
+                        "at once until one returns")
         if wedged or len(self.pending) >= self.pending_cap or self.closed:
             self.results[key] = ""
             self._say(key, session_id, "busy")
@@ -738,6 +744,9 @@ class FinalReads:
             except queue.Empty:
                 break
             self.running.pop(key, None)
+            if self.all_wedged:
+                self.all_wedged = False     # (N2: said once, as the wedging was)
+                log.warning("a final-reads worker is free again: stderr reads are made again")
             sid_deadline = self.outstanding.pop(key, None)
             if sid_deadline is None:
                 continue        # (given up already, or pruned: nothing of it is applied)
@@ -2294,15 +2303,16 @@ class SessionHost:
                         type(e).__name__)
 
     def prefetch_final_reads(self) -> None:
-        """(The loop's thread, before its pass's locked section, WITHOUT the runner lock) Each process that has ended
-        (an ordinary one's `poll()`; a supervised one's exit or loss applied, its correction not made) and whose stderr
-        text its start-mode correction would read has that read submitted; results for processes no session has any
-        more go. Then the outstanding reads are waited for, each up to its deadline: the pass's reaps then find the
-        text in memory. The watchdog takes the lock whenever it needs it meanwhile.
-        A look without the lock: the loop's thread is the one that adds and removes sessions and replaces a process
-        handle, so what it sees here can be stale only in fields another thread sets (a watchdog's read can make a
-        process `ready`): that costs a read nobody uses (dropped with its key) or a reap that waits a pass, never a
-        result applied to another process (`_stderr_key`)."""
+        """(The loop's thread, before its pass's locked section, WITHOUT the runner lock) The reads still outstanding
+        (each submitted by a reap or a settlement under the lock: a process whose exit that locked step saw, and whose
+        text its 0.25 s budget did not bring) are waited for, each up to its deadline: the pass's reaps then find the
+        text in memory. Results for processes no session has any more go. The watchdog takes the lock whenever it needs
+        it meanwhile.
+        (The independent review, B1) The look never probes a process: no `poll()` here, which would REAP an exited
+        leader (freeing its pid) outside the runner lock while its group is still signallable by number; only the
+        locked reap reaps, and it fences the group (HELD) in the same hold when its release must wait. A prompt read is
+        made and applied in the reap's own tick (its budget); only a stalled one is waited for here, a pass later.
+        It reads only the session's key fields (identity, no call on the process)."""
         fr = self.final_reads
         if fr is None:
             return
@@ -2314,18 +2324,8 @@ class SessionHost:
             self._ids_submit(None)
         keys = {self._ids_key} if self._ids_key is not None else set()
         for s in list(self.sessions.values()):
-            if s.child is None:
-                continue
-            key = self._stderr_key(s)
-            keys.add(key)
-            if not self._stderr_due(s):
-                continue
-            if self._supervised(s):
-                ended = s.sup_seen in ("exit", "lost") and (not s.sup_read or s.start_mode_due == key)
-            else:
-                ended = s.child.poll() is not None
-            if ended:
-                fr.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
+            if s.child is not None:
+                keys.add(self._stderr_key(s))   # (identity only: nothing is asked of the process)
         fr.prune(keys)
         fr.wait()
         self._ids_take()                # (the provider ids' file, if it was read: the copy)
@@ -2881,7 +2881,12 @@ class SessionHost:
             # If the provider says its session cannot be resumed, that is put on record FIRST (the flag, the state
             # file, the provider id's record): a host that restarts right after the failure was reported must not
             # try the same resume again.
-            self._correct_start_mode(s)
+            if not self._correct_start_mode(s):
+                # (Final reads off the lock; the independent review, S1) a correction that needs a stderr text not in
+                # memory is not supported on this path (no provider has both: tests/test_final_reads.py's static pin):
+                # it is skipped, and said once, content-free
+                log.warning("session %s: its start-mode correction was skipped: its stderr text was not in memory",
+                            s.session_id)
             self._save_state()
             refused = ev.detail or "the agent process refused to start the session"
             if not self._sup_fence_first(s, now, reason=refused):

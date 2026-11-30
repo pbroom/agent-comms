@@ -82,9 +82,21 @@ ROWS = [
     ('FRN', 'PS2 the loop waits for the reads with the runner lock let go',
      '            prefetch()\n',
      '            with self.lock:\n                prefetch()\n'),
-    ('FRH', 'PS2 the look submits the read of an ended process',
-     '            if ended:\n                fr.submit(',
-     '            if False:\n                fr.submit('),
+    # (Retired with its code, the independent review B1: "PS2 the look submits the read of an ended process". The look
+    # no longer probes a process: its `poll()` reaped an exited leader outside the runner lock. Reads are submitted by
+    # the locked reap or settlement, and the look waits for the outstanding ones.)
+    ('FRH', 'PS2 the look never reaps a process',
+     '                keys.add(self._stderr_key(s))   # (identity only: nothing is asked of the process)',
+     '                keys.add(self._stderr_key(s))\n                s.child.poll()'),
+    ('FRH', 'PS2 a live start_failed correction not done is said',
+     '            if not self._correct_start_mode(s):\n                # (Final reads off the lock; the independent',
+     '            if False:\n                # (Final reads off the lock; the independent'),
+    ('FRH', 'PS2 every reader wedged is said once for the node',
+     '        if wedged and not self.all_wedged:',
+     '        if False:'),
+    ('FRH', 'PS2 a reader free again is said once',
+     '            if self.all_wedged:\n                self.all_wedged = False     # (N2',
+     '            if False:\n                self.all_wedged = False     # (N2'),
     # the fixed pool: started off the lock, a submission only enqueues
     ('FRH', 'PS2 the look starts the readers off the lock',
      '        self._start_final_reads()\n        self._locked_wait_left',

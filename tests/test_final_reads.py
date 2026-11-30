@@ -183,13 +183,131 @@ def test_a_stalled_stderr_read_never_delays_a_siblings_deadline_through_the_real
         runner.shutdown()
 
 
+class OwnedLock:
+    """The runner lock, the same lock, its holder known (a plain Lock has no owner): `held()` is whether THIS thread
+    holds it."""
+
+    def __init__(self, inner):
+        self.inner, self.owner = inner, None
+
+    def acquire(self, *a, **kw):
+        got = self.inner.acquire(*a, **kw)
+        if got:
+            self.owner = threading.get_ident()
+        return got
+
+    def release(self):
+        self.owner = None
+        self.inner.release()
+
+    def locked(self):
+        return self.inner.locked()
+
+    def held(self):
+        return self.owner == threading.get_ident()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_a_never_ready_process_timed_out_with_its_stderr_a_fifo_is_never_signalled_once_reaped(tmp_path, monkeypatch):
+    """(The independent review, B1: the ownership invariant) A real stand-in process whose turn never becomes ready
+    (`wait-init`) times out (its turn's timeout cut to 1 s, the kill grace to 1 s), so the host stops it (SIGTERM)
+    and it exits. Its stderr log is then a FIFO nobody writes: its final read stalls (given up at its 5 s bound).
+    Through the REAL loop and the REAL watchdog: every reap of the process (`poll()`, which collects its status and
+    frees its pid) is made by the thread that holds the runner lock; and NO signal is sent to its group by number once
+    its leader is reaped (every signal recorded, with whether its leader had been reaped then): the empty list main
+    gives. (On the reviewed head, the pass's look reaped it off the lock while its group was still signallable, and the
+    watchdog's SIGKILL came 0.8 s later.)"""
+    import os
+    import signal as signal_mod
+    from agent_comms import dispatch
+    runner = real_runner(tmp_path, grace=1)
+    runner.lock = OwnedLock(runner.lock)
+    host = runner.host
+    host.timeout_minutes = 1 / 60
+    a = host.sessions[A]
+    polls, signals, procs = [], [], []
+    real_poll = dispatch.PipedChild.poll
+
+    def spy_poll(self, *args, **kw):
+        if self in procs:
+            polls.append((threading.current_thread().name, runner.lock.held()))
+        return real_poll(self, *args, **kw)
+    monkeypatch.setattr(dispatch.PipedChild, "poll", spy_poll)
+    real_killpg = os.killpg
+
+    def spy_killpg(pid, sig):
+        child = procs[0] if procs else None
+        if sig != 0 and child is not None and pid == child.pid:
+            signals.append((signal_mod.Signals(sig).name, child.proc.returncode, threading.current_thread().name))
+        return real_killpg(pid, sig)
+    monkeypatch.setattr(os, "killpg", spy_killpg)
+    gate = tmp_path / "never"
+    put(runner, A, f"wait-init {gate} hello")
+    fifo = None
+    runner.start()
+    try:
+        assert until(lambda: a.child is not None and a.in_flight is not None, 10), "A's turn written"
+        procs.append(a.child)
+        log_path = host.sessions_dir / f"{A}.stderr.log"
+        log_path.unlink()
+        os.mkfifo(log_path)
+        fifo = log_path
+        assert until(lambda: procs[0].proc.returncode is not None, 15), "stopped at its timeout, and reaped"
+        time.sleep(3.0)     # (past the kill grace, the stalled read still within its 5 s bound)
+        assert signals == [s for s in signals if s[1] is None], f"a signal to a reaped leader's group: {signals}"
+        assert polls and all(held for _, held in polls), f"a reap without the runner lock: {polls}"
+    finally:
+        if fifo is not None:
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))     # (the stalled reader, let go)
+            except OSError:
+                pass
+        runner.shutdown()
+
+
+OFF_LOCK = ["prefetch_final_reads", "_start_final_reads", "_ids_submit", "_ids_take", "_ids_known", "_ids_copy",
+            "_provider_ids", "_parse_ids", "_write_provider_ids", "_stderr_key", "enable_final_reads"]
+REAPING = {"poll", "wait", "communicate", "waitpid", "wait3", "wait4", "waitid"}
+
+
+def test_no_code_this_pr_runs_off_the_runner_lock_reaps_a_process():
+    """(The independent review, B1; static) What this PR runs WITHOUT the runner lock (the pass's look and every
+    SessionHost method it calls, the provider ids' helpers it uses, and the reader's whole class, its workers
+    included) makes no call that can REAP a process (`poll`, `wait`, `communicate`, `os.wait*`): only the locked reap
+    reaps. The one `wait` allowed is the reader's own (`FinalReads.wait`, on its result queue), called on `fr`. And the
+    look calls no SessionHost method outside that list, so a new callee is reviewed here first."""
+    import ast
+    import textwrap
+
+    def calls(fn):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        return [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+    bad = []
+    fns = [getattr(session_host.SessionHost, name) for name in OFF_LOCK]
+    fns += [m for _, m in inspect.getmembers(session_host.FinalReads, inspect.isfunction)]
+    for fn in fns:
+        for c in calls(fn):
+            receiver = ast.unparse(c.func.value)
+            if c.func.attr in REAPING and not (c.func.attr == "wait" and receiver in ("fr", "self.final_reads")):
+                bad.append(f"{fn.__qualname__}: {ast.unparse(c)}")
+    assert bad == [], bad
+    look_calls = {c.func.attr for c in calls(session_host.SessionHost.prefetch_final_reads)
+                  if ast.unparse(c.func.value) == "self"}
+    assert look_calls <= set(OFF_LOCK), look_calls - set(OFF_LOCK)
+
+
 def test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main(tmp_path, monkeypatch):
-    """A's process has exited before a pass (not yet reaped); its stderr read is stuck for a second, then completes
-    (well within its bound, and well past the reap's 0.25 s budget under the lock): the pass's LOOK submitted it and
-    waited for it with the lock let go, and A's reap applies it in that SAME pass. A's turn fails once as main fails it
-    ("the process exited (code 3) before the turn ended"), its process is let go and its checkout admits again.
-    (Sol's request after approval: the row "the look submits the read of an ended process" was missed: the reap's own
-    budgeted wait settled it a pass later; this pass-exact form needs the look.)"""
+    """A's process has exited (not yet reaped by the host); its stderr read is stuck for a second, then completes (well
+    within its bound, and well past the reap's 0.25 s budget under the lock). The pass that reaps A (under the runner
+    lock) submits the read, waits out its budget and no longer, and defers: A unsettled, its group HELD (fenced: never
+    signalled by number again). The NEXT pass's look waits for the rest of the read with the lock let go, and that
+    pass's reap applies it. A's turn fails once as main fails it ("the process exited (code 3) before the turn
+    ended"), its process is let go and its checkout admits again. (The independent review, B1: the look no longer
+    probes a process; a reap made under the lock is what submits the read.)"""
     stuck = Stuck(A)
     monkeypatch.setattr(session_host, "open", stuck, raising=False)
     runner = real_runner(tmp_path)
@@ -199,14 +317,21 @@ def test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_mai
         runner.pass_once()          # (A's process started, its message written)
         s = runner.host.sessions[A]
         child = s.child
+        # (the test's own wait for the exit; the runner is not started: no watchdog runs beside it)
         assert child is not None and until(lambda: child.poll() is not None, 10), "A's process exited"
-        assert not ends(runner, A) and s.child is child, "not reaped yet"
+        assert not ends(runner, A) and s.child is child, "not reaped by the host yet"
         timer.start()
         began = time.monotonic()
         runner.pass_once()
         took = time.monotonic() - began
-        assert ends(runner, A), "settled in that one pass"
-        assert took >= 0.8, f"the pass waited {took:.2f} s for the read: the look's wait, off the lock"
+        assert not ends(runner, A) and s.final_read_wait and s.child is child, "the reap waits for the text"
+        assert not runner.host.groups.may_signal(s.group_token), "its group HELD: no signal by number"
+        assert took < BUDGET + MARGIN + 0.3, f"the locked reap waited {took:.2f} s: its budget, no longer"
+        began = time.monotonic()
+        runner.pass_once()
+        took = time.monotonic() - began
+        assert ends(runner, A), "settled in the next pass"
+        assert took >= 0.4, f"the pass waited {took:.2f} s for the read: the look's wait, off the lock"
         assert stuck.entered.is_set(), "the read was stuck, then completed"
         [end] = ends(runner, A)
         assert (end["ok"], end["detail"]) == (False, "the process exited (code 3) before the turn ended")
@@ -286,15 +411,23 @@ def test_with_every_reader_held_by_a_wedged_read_a_new_one_is_given_up_at_once(t
         assert until(lambda: (fr.collect(), fr.result(("q",)) == "")[1], 5), "the queued one, given up at its bound"
         caplog.clear()
         fr.submit(("c",), "sc", tmp_path / "missing.log", 0)
-        assert fr.result(("c",)) == "" and len(fr.pool._workers) == 2 and not fr.pending
+        fr.submit(("d",), "sd", tmp_path / "missing.log", 0)
+        assert fr.result(("c",)) == "" and fr.result(("d",)) == "" and len(fr.pool._workers) == 2 and not fr.pending
         assert [r.getMessage() for r in caplog.records] == [
-            "session sc: no reader was free for its process's stderr log; its start mode is decided without it"]
+            "every final-reads worker is held by a read that never returned: stderr reads are given up at once until "
+            "one returns",
+            "session sc: no reader was free for its process's stderr log; its start mode is decided without it",
+            "session sd: no reader was free for its process's stderr log; its start mode is decided without it"], \
+            "(the independent review, N2) the node-level line once; each read's own line"
     finally:
         # (the test's cleanup: one writer opens and closes the FIFO, so both wedged reads open, read EOF and return)
         assert until(lambda: len(fr.running) == 2 or not fr.running, 5)
+        caplog.clear()
         os.close(os.open(fifo, os.O_WRONLY))
         assert until(lambda: (fr.collect(), not fr.running)[1], 5)
         fr.stop()
+    assert [r.getMessage() for r in caplog.records] == [
+        "a final-reads worker is free again: stderr reads are made again"], "said once, when one returns"
 
 
 def test_a_read_waits_for_a_busy_worker_and_is_made_when_one_is_free(tmp_path, monkeypatch):
@@ -976,6 +1109,42 @@ def start_failed_violations(modules) -> list[str]:
                 out.append(f"{module.__name__}.{name} can raise start_failed and reads stderr for its start mode: "
                            + OPTION_A)
     return out
+
+
+def test_a_live_start_failed_whose_correction_is_not_done_says_it_once(tmp_path, monkeypatch, caplog):
+    """(The independent review, S1) Runtime guard beside the static pin: a session whose provider decides from its
+    stderr (here Claude, which raises no `start_failed` itself: the event is injected) meets the live `start_failed`
+    path with its stderr text not in memory (its read stuck, the pass's budget spent): the correction is skipped and
+    said once, content-free (the session id only); the failure goes on as main's. Codex's real `start_failed` (its
+    refused thread/resume, which needs no text) says nothing of the kind."""
+    from agent_comms.providers import Event
+    from test_hosted_sessions import session_env
+    caplog.set_level(logging.WARNING)
+    env = session_env(tmp_path)
+    runner = env.node.sessions
+    host = runner.host
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    s = host.sessions[sid]
+    assert s.child is not None and not s.ready
+    stuck = Stuck(sid)
+    monkeypatch.setattr(session_host, "open", stuck, raising=False)
+    safety = threading.Timer(5.0, stuck.release.set)
+    safety.start()
+    try:
+        host._locked_wait_left = 0.0        # (the pass's budget spent)
+        out = []
+        with runner.lock:
+            host._on_event(s, Event("start_failed", detail="refused"), runner.clock(), out)
+        lines = [r.getMessage() for r in caplog.records if "start-mode correction was skipped" in r.getMessage()]
+        assert lines == [f"session {sid}: its start-mode correction was skipped: its stderr text was not in memory"]
+        assert any(e.kind == "turn_ended" and not e.ok for e in out), "the failure, as main's"
+    finally:
+        stuck.release.set()
+        safety.cancel()
+    caplog.clear()
+    golden.run_codex(tmp_path / "codex")
+    assert not [r for r in caplog.records if "start-mode correction was skipped" in r.getMessage()]
 
 
 def provider_modules():
