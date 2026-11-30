@@ -21,7 +21,7 @@ from agent_comms import session_host
 from agent_comms.session_host import STATE_FILE, SessionHost
 
 import test_providers_codex as cx
-from conftest import PROJECT
+from conftest import PROJECT, golden_compare
 from test_claude_transcripts import tool_use
 from test_session_host import (ROOT, SID, FakeSessionChild, codex_host, codex_ready, henv, init, kinds,  # noqa: F401
                                make_host, open_session, real_codex_host, real_host, result, turn_end, written)
@@ -783,17 +783,36 @@ def _codex_run(henv) -> dict:
     return _canonical(host, henv.work, child, events)
 
 
+def test_a_missing_golden_fails_unless_recording_is_asked_for_explicitly(tmp_path):
+    """(PS1b, A2) Without `--record-goldens` a missing fixture, or a missing key in one, FAILS and the file is not
+    touched (a golden never turns into a skip by recording the code under test). With the opt-in, it is written and
+    the test is skipped as a recording run. A present recording is compared."""
+    from types import SimpleNamespace
+    asked = {"on": False}
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name: asked["on"]))
+    path = tmp_path / "golden.json"
+    with pytest.raises(pytest.fail.Exception, match="no golden recording 'claude'"):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert not path.exists(), "no file written"
+    path.write_text(json.dumps({"codex": {"y": 2}}))
+    before = path.read_text()
+    with pytest.raises(pytest.fail.Exception):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert path.read_text() == before, "the file untouched"
+    golden_compare(request, path, "codex", {"y": 2})
+    with pytest.raises(AssertionError):
+        golden_compare(request, path, "codex", {"y": 3})
+    asked["on"] = True
+    with pytest.raises(pytest.skip.Exception, match="recorded the claude golden"):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert json.loads(path.read_text()) == {"codex": {"y": 2}, "claude": {"x": 1}}
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider):
+def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider, request):
     """When nothing raises, a multi-frame batch (two turns' frames in one read; a whole handshake, turn and answer in
     one read) writes, reports and saves exactly what main did: the recording (tests/fixtures/
-    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952), where the file
-    did not exist yet."""
+    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952). (PS1b, A2) A
+    missing recording FAILS; one is written only with the explicit opt-in `--record-goldens` (conftest)."""
     got = _claude_run(henv, monkeypatch) if provider == "claude" else _codex_run(henv)
-    got = json.loads(json.dumps(got, default=list))
-    golden = json.loads(GOLDEN.read_text()) if GOLDEN.exists() else {}
-    if provider not in golden:
-        golden[provider] = got
-        GOLDEN.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
-        pytest.skip(f"recorded the {provider} golden (run against main)")
-    assert got == golden[provider]
+    golden_compare(request, GOLDEN, provider, json.loads(json.dumps(got, default=list)))

@@ -10,6 +10,27 @@ from agent_comms.core import Board, Principal
 
 PROJECT = "/work/repo"
 
+
+def pytest_addoption(parser):
+    # (PS1b, A2) A golden recording is written ONLY with this explicit opt-in (`uv run pytest --record-goldens ...`),
+    # run against main's own code; without it a missing fixture or key FAILS and no fixture is touched.
+    parser.addoption("--record-goldens", action="store_true", default=False,
+                     help="write a missing golden recording (run only against main's code) instead of failing")
+
+
+def golden_compare(request, path, key: str, got) -> None:
+    """(PS1b, A2) Compare `got` with the recording `key` in the JSON file `path`. A missing file or key FAILS, unless
+    the run opted in (`--record-goldens`): then it is written and the test is skipped as a recording run."""
+    import json
+    golden = json.loads(path.read_text()) if path.exists() else {}
+    if key not in golden:
+        if not request.config.getoption("--record-goldens"):
+            pytest.fail(f"no golden recording {key!r} in {path.name}: record it against main with --record-goldens")
+        golden[key] = got
+        path.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
+        pytest.skip(f"recorded the {key} golden (--record-goldens; run against main)")
+    assert got == golden[key]
+
 # Every agent post that asks the human (needs_response=true, to nobody or to the human) must carry a decision_question
 # (core.Board._check_asks_human_format). Tests that only need such a post use ASK: two options that only answer (no
 # approval, no mechanical action).
