@@ -80,6 +80,13 @@ ROWS = [
     ('HD', 'D3 P1 the D1 rule never matches a field D1 did not know',
      'set(e) - {"kind", *D1_EVENT_DEFAULTS} for e in events',
      'False for e in events'),
+    # (Pre-merge review, the review bot) D1 took "held": null beside an id and left it out of the digest
+    ('HD', 'D3 P1 the D1 rule takes an explicit null held',
+     'if (set(sent) - {"events", "report_id", "held", *D1_TOP_FIELDS}',
+     'if (set(sent) - {"events", "report_id", *D1_TOP_FIELDS}'),
+    ('HD', 'D3 P1 the D1 rule never matches a non-null held',
+     '    if "held" in sent and sent["held"] is not None:\n        return None\n',
+     ''),
     # R4: the outcome, and a replay carries nothing of the session
     ('HD', 'D1 R4 a replay carries no session state',
      '    return {"report_id": report_id, "outcome": "replayed",',
@@ -149,9 +156,9 @@ ROWS = [
     # (Delivery D3) each parent's delivery isolated, its failures backed off for it alone, bounded, visible
     ('RD', 'D3 a failed parent undoes its own writes',
      '            c.execute("ROLLBACK TO hosted_results_parent")\n            c.execute("RELEASE hosted_results_parent")\n'
-     '            _complain("hosted sessions: could not deliver a child session\'s results", pid)',
+     '            if isinstance(e, sqlite3.Error):',
      '            c.execute("RELEASE hosted_results_parent")\n'
-     '            _complain("hosted sessions: could not deliver a child session\'s results", pid)'),
+     '            if isinstance(e, sqlite3.Error):'),
     ('RD', 'D3 a failed parent never ends the pass for the parents after it',
      '            _failed(c, pid, type(e).__name__, now)\n',
      '            _failed(c, pid, type(e).__name__, now)\n            return\n'),
@@ -189,6 +196,28 @@ ROWS = [
     ('RD', 'D3 deliver never checks a parent with only stopped results',
      '            if not _cooling(c, pid, now) and _deliverable(c, pid):',
      '            if not _cooling(c, pid, now):'),
+    # (Pre-merge review) S1: a shared failure costs no parent an attempt; S2: a new result starts a fresh cycle; N3
+    ('RD', 'D3 an unreadable dispatcher record holds the parent as busy',
+     '            return True\n    return hosted._checkout_busy(board, r)',
+     '            raise\n    return hosted._checkout_busy(board, r)'),
+    ('RD', 'D3 show uses delivery\'s busy rule',
+     '            return _held_by_a_run(board, p)',
+     '            return (p.get("isolation") != "worktree" and __import__("agent_comms.hosted_wake", '
+     'fromlist=["_occupied"])._occupied(board, p)) or hosted._checkout_busy(board, p)'),
+    ('RD', 'D3 a store error counts against no parent',
+     '            if isinstance(e, sqlite3.Error):',
+     '            if False:'),
+    ('RD', 'D3 a new result starts a fresh cycle when nothing else waits',
+     '        box.pop("failures", None)\n    _put(c, _key(pid, k), res, HUB, now)',
+     '        pass\n    _put(c, _key(pid, k), res, HUB, now)'),
+    ('RD', 'D3 a backoff whose results still wait is kept',
+     '    if res["state"] == "pending" and not any(x.get("state") == "pending" and x["n"] not in _stopped(box) for x in held):',
+     '    if res["state"] == "pending":'),
+    ('RD', 'D3 the carries line only for a turn that stands',
+     '                if made is not None and _failures(c, pid) is not None:\n',
+     '                if made is not None:\n                    log.info("session %s: message %s carries %d result(s) of '
+     'its child sessions", pid, made["n"], len(made["results"]))\n'
+     '                if made is not None and _failures(c, pid) is not None:\n'),
     ('RD', 'D3 the next cycle starts afresh',
      '            box.pop("failures", None)',
      '            box["failures"] = {"count": FAILURES_MAX - 1, "kind": kind, "at": now, "next_at": None}'),
