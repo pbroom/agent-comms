@@ -355,7 +355,7 @@ ROWS = [
      '            try:\n                pass\n            except BaseException:\n'
      '                self._end_claim(name, claim.token)  # (not sent'),
     ('RJ', 'D2a J2 a resend is the stored report',
-     'claim = Claim(s.sid, self._attempt_of(s, token), (), token)',
+     'claim = Claim(s.sid, self._attempt_of(s, 0), (), token)',
      'claim = Claim(s.sid, None, tuple(self._batch(s.events)), token)'),
     ('RJ', 'D2a J2 a fallback goes under a new id',
      'a |= {"id": rid, "data": data, "next_at": now}',
@@ -412,7 +412,7 @@ ROWS = [
      '            return a["next_at"]\n        if (s is not None and s.events)',
      '            return now\n        if (s is not None and s.events)'),
     ('RJ', 'D2a J4 a claim ends at its record',
-     '            finally:\n                with self._lock:\n                    if self._held(name, attempt.token):\n'
+     '            finally:\n                with self._lock:\n                    if self._sent(name, attempt.token):\n'
      '                        del self._claims[name]\n            return decision',
      '            finally:\n                pass\n            return decision'),
     ('RJ', 'D2a J4 a report carries a bounded batch',
@@ -493,7 +493,7 @@ ROWS = [
      '        if _expired(a, now) is not None:\n            return self._quarantine(s, a, "expired", now)\n'
      '        receipt = (_receipt('),
     ('RJ', 'D2a R3 completion is bound to its claim',
-     '                        or not self._held(name, attempt.token)):\n                    return Decision(NOT_CURRENT)',
+     '                        or not self._sent(name, attempt.token)):\n                    return Decision(NOT_CURRENT)',
      '                        or name not in self._claims):\n                    return Decision(NOT_CURRENT)'),
     ('RJ', 'D2a R3 the claim is held until the decision is durable',
      '                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)\n'
@@ -574,8 +574,8 @@ ROWS = [
      '        a["next_at"] = now + self._backoff(a["tries"], self.rng)\n\n    def release',
      '        a["next_at"] = now\n\n    def release'),
     ('RJ', 'D2a S2 release waits for a decision being made durable',
-     '        with self._session_lock(name):\n            with self._lock:\n                if not self._held(name, handle.token):',
-     '        with contextlib.nullcontext():\n            with self._lock:\n                if not self._held(name, handle.token):'),
+     '        with self._session_lock(name):\n            with self._lock:\n                c = self._claims.get(name)',
+     '        with contextlib.nullcontext():\n            with self._lock:\n                c = self._claims.get(name)'),
     ('RJ', 'D2a S2 an unsent release gives the reservation back',
      'a |= {"pending": False, "tries": a["tries"] - 1, "next_at": self.clock()}',
      'a |= {}'),
@@ -596,4 +596,25 @@ ROWS = [
      '                t = (None if name in self._sessions and not self._sessions[name].events\n'
      '                     and self._sessions[name].attempt is None    # (the old rule: a stored session, never)\n'
      '                     else self._due_at(name, self._sessions.get(name), now, status_due))'),
+    # Sol's review of 24f89af (round 3)
+    ('RJ', 'D2a T1 one send per claim',
+     '        if self._claims[name][1] is not None:\n            raise ValueError("this claim has reserved its send',
+     '        if False:\n            raise ValueError("this claim has reserved its send'),
+    ('RJ', 'D2a T1 resend marks its send',
+     '                send = self._mark_send(name, claim)\n                now = self.clock()',
+     '                send = self._next_token()\n                now = self.clock()'),
+    ('RJ', 'D2a T1 begin marks its send',
+     'send = self._mark_send(name, claim)     # (after the caller\'s checks',
+     'send = self._next_token()     # (after the caller\'s checks'),
+    ('RJ', 'D2a T1 only its send handle gives a reservation back',
+     '                if (maybe_sent or not isinstance(handle, Attempt) or s is None or s.attempt is None\n'
+     '                        or s.attempt["id"] != handle.report_id or not s.attempt["pending"]):',
+     '                if (maybe_sent or s is None or s.attempt is None\n'
+     '                        or not s.attempt["pending"]):'),
+    ('RJ', 'D2a T2 a send handle carries its deadline',
+     '                       a["first_at"] + RETRY_FOR_SECONDS)',
+     '                       float("inf"))'),
+    ('RJ', 'D2a T2 a reservation written past its deadline hands out nothing',
+     '        if self.clock() >= attempt.send_by:\n            self._end_claim(name, claim.token)\n            return None',
+     '        if False:\n            self._end_claim(name, claim.token)\n            return None'),
 ]
