@@ -619,29 +619,40 @@ class Journal:
             for name in order:
                 if len(out) >= limit:
                     break
-                if name in self._claims:
-                    continue        # (one report in flight per session: its claim ends only by record or release)
-                if name in self._damaged:
-                    continue
                 s = self._sessions.get(name)
-                if s is not None and s.unsynced:
+                at = self._due_at(name, s, now, status_due)
+                if at is None or at > now:
                     continue
                 token = self._next_token()
                 if s is not None and s.attempt is not None:
-                    a = s.attempt
-                    if a["quarantine"] is not None or _expired(a, now) is not None or a["next_at"] > now:
-                        continue
                     claim = Claim(s.sid, self._attempt_of(s, token), (), token)
                 elif s is not None and s.events:
                     claim = Claim(s.sid, None, tuple(self._batch(s.events)), token)
-                elif name in status_due:
-                    claim = Claim(status_due[name], None, (), token)
                 else:
-                    continue
+                    claim = Claim(status_due[name], None, (), token)
                 self._claims[name] = token
                 self._cursor = name
                 out.append(claim)
         return out
+
+    def _due_at(self, name: str, s: "_Session | None", now: float, status_due: dict) -> float | None:
+        """(Under the state lock; review round 2, finding 5) THE readiness rule, for `claim` and `next_due` alike:
+        when this session is next due (`now` or earlier: ready now), or None (nothing to send, or held: claimed,
+        damaged, its sync owed, its report quarantined or past its limits). Its report out, at its `next_at`;
+        else its oldest events, or a status-only report the caller asked for (whether or not the session is stored,
+        a session holding diagnostics only included)."""
+        if name in self._claims:
+            return None         # (one report in flight per session: its claim ends only by record or release)
+        if name in self._damaged or (s is not None and s.unsynced):
+            return None
+        if s is not None and s.attempt is not None:
+            a = s.attempt
+            if a["quarantine"] is not None or _expired(a, now) is not None:
+                return None
+            return a["next_at"]
+        if (s is not None and s.events) or name in status_due:
+            return now
+        return None
 
     def repair(self) -> bool:
         """Sessions whose file was renamed into place but whose directory sync failed: one directory sync, outside
@@ -881,21 +892,16 @@ class Journal:
 
     def next_due(self, status_due: Iterable[str] = ()) -> float | None:
         """When `claim` would next offer something (now, if something is ready), or None: nothing waits. A claimed
-        session counts once its claim ends (`record`, `release`) or is abandoned."""
+        session counts once its claim ends (`record`, `release`). The same rule as `claim` (`_due_at`)."""
+        status_due = {_name(s): s for s in status_due if type(s) is str and s}
         now = self.clock()
         with self._lock:
-            if any(_name(s) not in self._sessions and _name(s) not in self._claims for s in status_due if s):
-                return now
             best = None
-            for name, s in self._sessions.items():
-                if name in self._claims or name in self._damaged or s.unsynced:
-                    continue
-                if s.attempt is not None:
-                    if s.attempt["quarantine"] is None and _expired(s.attempt, now) is None:
-                        t = max(now, s.attempt["next_at"])
-                        best = t if best is None else min(best, t)
-                elif s.events:
-                    return now
+            for name in set(self._sessions) | set(status_due):
+                t = self._due_at(name, self._sessions.get(name), now, status_due)
+                if t is not None:
+                    t = max(now, t)
+                    best = t if best is None else min(best, t)
             return best
 
     # -------------------------------------------------------- a person's view (J5)

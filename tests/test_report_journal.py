@@ -620,6 +620,19 @@ def test_next_due_says_when_and_a_report_in_backoff_never_holds_another(root, cl
     assert j.next_due(status_due=[C]) == clock.t
 
 
+def test_next_due_and_claim_agree_for_a_status_only_report_of_a_session_holding_diagnostics(root, clock):
+    """(Review round 2, finding 5) A session whose file holds diagnostics only (its last report cleared with an
+    ignored item): asked for a status-only report, `next_due` says now, exactly when `claim` offers it."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.record(a, 200, applied(a, [{"index": 0, "kind": "turn_ended", "message": 1, "why": "settled"}]))
+    assert j.view()["sessions"][0]["events"] == 0 and j.next_due() is None and j.claim(10) == []
+    assert j.next_due(status_due=[A]) == clock.t
+    [c] = j.claim(10, status_due=[A])
+    assert c.session_id == A and c.events == () and j.next_due(status_due=[A]) is None
+
+
 def test_a_status_only_report_is_claimed_only_when_asked_and_goes_like_any_other(root, clock):
     j = opened(root, clock)
     assert j.claim(10) == []
