@@ -4055,8 +4055,8 @@ def test_sd3_a_cli_ended_with_a_live_member_and_a_stuck_journal_sync_is_retained
     try:
         assert w.until(lambda: w.reported("turn_ended", 1)), "its turn answered"
         quit_.write_text("")
-        assert wait_for(lambda: (la.handle._pump(), la.handle.leader_code is not None)[1]), "the CLI exited"
-        assert la.handle.shim_poll() is None, "the shim runs on: the member lives"
+        assert w.until(lambda: w.s.child.over), "the CLI's exit applied: its view is over"
+        assert w.s.stopping_since is None and la.handle.shim_poll() is None, "the shim runs on: the member lives"
         monkeypatch.setattr(w.sup.journal, "remove", remove)
         took = _node_shutdown(w.runner, w.host.kill_grace)
         assert took < _shutdown_budget(w.host.kill_grace), took
@@ -4143,6 +4143,27 @@ def test_sd7_once_stopping_the_loop_leaves_the_sweep_and_the_proof_phase_to_the_
     monkeypatch.setattr(host, "prove", prove)
     runner._launch_phase()
     assert swept == [1] and proved == [["t1"]], (swept, proved)
+
+
+def test_sd8_a_launch_parked_during_the_watch_is_unproved_until_the_watch_releases_it(rsup):
+    """(C3-2b-4b-2, H2, H3, H4) A supervised launch is blocked in GO when the node shuts down; GO completes DURING the
+    shutdown, before the join. The loop sees the withdrawal and gives it up OWNED (parked, its writer closed) on its own
+    thread. The watch's next look takes it (parked launches are looked at, not only attached ones): unproved while it
+    is not released; its supervisor stops its CLI, a reader proves the group gone, a worker releases it on that proof,
+    and the watch then counts it proved. Its record is gone: the next start finds nothing of it."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "given up owned"
+    assert runner.unproved(0.1) is True, "parked, not released: unproved"
+    assert wait_for(lambda: not runner.unproved(0.1)), "proved and released by the watch"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids(), "released on its proof"
+    assert runner.host.sessions[sid].launch is None, "never attached"
+    runner.shutdown()
 
 
 _SECOND_SIGTERM_SCRIPT = r"""

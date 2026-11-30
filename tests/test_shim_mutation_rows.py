@@ -110,6 +110,16 @@ def test_c3_2b4b1_rows_exist():
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
 
+def test_c3_2b4b2_rows_exist():
+    """(C3-2b-4b-2) The node's shutdown with supervised sessions: 7 on the runner's steps (NSF), 10 on the host's (HSF);
+    each runs the supervised facts tests. (`_going`'s supervised `return False` has no row: an equivalent mutant.)"""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-2 ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)) == 17, names
+    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF")] == [7, 10], names
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+
+
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])
 def test_each_anchor_occurs_once_and_its_mutant_parses(row):
     key, name, old, new = row
