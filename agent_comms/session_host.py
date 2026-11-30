@@ -453,8 +453,12 @@ class ReleaseWorkers:
     never removes a journal record, syncs a directory or waits on a launch's `state_lock` on its own thread. A release
     the shutdown's watch may make (on genuine evidence: a proof reader's result, or a refusal) is handed to a worker
     thread here, ONE per launch at a time; the watch collects COMPLETED releases without waiting (`collect`). A
-    release still running at the watch's cutoff is simply not collected: its launch is unproved, its reservation and
-    record are retained, and recovery is the next start's (the record, at worst, is removed after a valid proof)."""
+    release still running at the watch's cutoff is simply not collected: its launch counts as unproved, and its
+    in-memory reservation stays until the process exits. What the journal keeps depends on where the release stopped
+    (review finding 4): blocked before the unlink (the launch's `state_lock`, or the removal itself), the record is
+    retained for the next start. Blocked AFTER the unlink, in the directory's sync, the record is already gone from
+    the directory: the next start finds no record, and reserves nothing. That happens only after a genuine proof (a
+    release is made on one only), so no unproved group is given away."""
 
     def __init__(self):
         self._done: queue.SimpleQueue = queue.SimpleQueue()

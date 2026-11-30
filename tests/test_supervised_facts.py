@@ -4311,6 +4311,36 @@ def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_ru
         hold.write_text("")
 
 
+def test_sd13_a_directory_sync_stalled_after_the_unlink_leaves_no_record_for_the_next_start(world, tmp_path,
+                                                                                            monkeypatch):
+    """(C3-2b-4b-2, review finding 4) A running CLI is stopped by the shutdown and proved gone; its release, on a
+    worker, unlinks the journal record and then STALLS in the directory's sync. The shutdown ends within its budget,
+    and the release is not completed: the launch counts as unproved, and its in-memory reservation stays (STOPPING).
+    But the record is already gone: the next start's journal load finds none for it, and reserves nothing. That
+    follows a genuine proof only."""
+    w = world
+    hold = tmp_path / "hold"
+    gate, inside, real = threading.Event(), threading.Event(), shimjournal._sync_dir
+    w.send(f"hold {hold}")
+    la = attached(w)
+
+    def stalled(path):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real(path)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        monkeypatch.setattr(shimjournal, "_sync_dir", stalled)
+        took = _node_shutdown(w.runner, w.host.kill_grace)
+        assert took < _shutdown_budget(w.host.kill_grace), took
+        assert inside.is_set() and la.lifecycle != shimlaunch.Launch.RELEASED, "proved; its release stalled in the sync"
+        assert w.s.launch is la and w.host.groups.state(la.token) == STOPPING, "unproved here: reserved in memory"
+        assert la.launch_id not in w.sup.ids(), "the next start finds no record: the unlink came before the sync"
+    finally:
+        gate.set()
+        hold.write_text("")
+
+
 _SECOND_SIGTERM_SCRIPT = r"""
 import os, signal, sys, threading, time
 from pathlib import Path

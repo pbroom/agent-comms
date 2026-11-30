@@ -23254,6 +23254,8 @@ the binding restart, and the no-progress budget's first and second expiry.
 3. The grace wait (main's 0.2 s steps, to the deadline): `runs_alive()` or `sessions.alive()`.
    - Under the lock: the ordinary check, and the owed stops asked again.
    - Off the lock: each shim's `shim_poll`.
+   - On every step, also while a surviving ordinary run means `alive` is never asked: `sessions.retry_stops()`. It
+     only tries the runner lock (review finding 3).
 4. `node.kill_runs()`; then `sessions.kill()`: main's KILL for each ordinary session, then each supervised KILL owed
    and queued if the pipe takes it.
 5. `node.await_kills()`: ONE post-KILL window, looked at every POST_KILL_STEP, sharing the runs' deadline. Each look
@@ -23289,6 +23291,8 @@ record, and the child exits 0.
 | mid-GO, parked after the watch, the join given up (sd4) | owned (parked, ABANDONED), writer closed, fenced | its record, fenced |
 | mid-GO, parked during the watch (sd8) | released by the watch on its proof | nothing |
 | a direct `shutdown()`, or the fallback after `kill` raised (sd6) | TERM and KILL queued, turn failed, unproved: no watch ran | its record (STOPPING at exit) |
+| the registry held through the watch (sd9) | the exit observed but not applied (its fence BUSY): unproved | its record |
+| proved; its release stalled in the directory sync, after the unlink (sd13) | not completed: unproved here, reserved in memory until the exit | no record: the unlink came first (after a genuine proof) |
 | an ordinary sibling (sd1, sd6) | main's shutdown | as on main |
 
 ### Pins (tests/test_supervised_facts.py)
@@ -23331,6 +23335,59 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
 
 - Nothing here proves a supervised group gone after the node has exited. That is the supervisor's job, and the next
   start's (C3-3).
-- At worst, a release still running on a worker at exit removes the record after a valid proof, and the reservation
-  dies with the process.
+- A release still running on a worker at exit has always followed a genuine proof. If it stopped after the unlink
+  (in the directory's sync), the next start finds no record; the in-memory reservation dies with the process (sd13).
 - The CLI's unread output tail at shutdown is not read for an unproved launch.
+
+### Review (Sol on 2c7e2ac: three blockers and one should, all confirmed and fixed)
+
+- **Finding 1: work after the timed lock was unbounded.**
+  - The watch's locked step applied observations through the loop's path: a blocking registry fence
+    (`groups.stopping`, `restore_held`), then a settlement with its final reads (the pipe, the transcript, the
+    startup stderr log) and a state save. Any of them could hold the shutdown past the watch's deadline.
+  - Now the step uses cached evidence and non-blocking transitions only (`_sup_watch_observe`):
+    - the fence comes FIRST, by `try_hold` (a loss) or `try_stopping`; BUSY applies nothing of the observation, and
+      the next look observes again;
+    - then the facts (`apply_observation`, `fenced`: no registry call);
+    - then the settlement once, memory only (`_settle`, `io` False: no final read, no save). An ordinary session's
+      turn is failed at shutdown before anything is read, so the outcome is the same;
+    - a completed release is RECORDED (`sup_released`), and the launch counts as proved.
+  - `stop_all` applies the recorded release after the join, as main ends an ordinary process there: `_read`, then
+    `_released`.
+  - Pins: `test_sd9_a_registry_held_through_the_watch_never_holds_the_shutdown` and
+    `test_sd10_a_stalled_final_read_never_holds_the_watch`. Each failed on 2c7e2ac's apply (40 s against a 4 s
+    budget).
+  - Rows (new): "r1 F1 the watch's fence never waits: BUSY applies nothing", "r1 F1 the watch's settlement makes no
+    final read and no save", "r1 F1 stop_all applies a completed release after the join".
+  - Re-anchored: "H3 a completed release is recorded as proved" and "C3-2b-3b R1 the final reads are made once". Also
+    re-applied, their blocks touched: "C3-2b-3b R2 decision 1 a shim's end is fenced before its proof is read" and
+    "C3-2b-3b R3 a loss after an exit makes the checkout HELD". Every one was killed.
+- **Finding 2: the readers had two owners.**
+  - A loop pass already past its `stopping` check can be in its sweep while the watch sweeps the same parked launch.
+    Both could pass `take`'s outstanding check before either recorded its request.
+  - The bookkeeping (`collect`, `take`, `retain`) now holds `ProofReaders._book`, only for dictionary updates and a
+    reader's start. It is on test_hostlog's reviewed list of locks under which nothing is logged.
+  - Pin: `test_sd11_the_loops_sweep_and_the_watch_on_one_parked_launch_start_one_reader`. The first reader's
+    construction is held open until the other caller arrives; without the lock, two readers start.
+  - Row: "r1 F2 the proof readers' requests are serialized". "C3-2b-4a r1 R2 one outstanding read per launch" was
+    re-applied (its method moved under the lock): killed.
+  - A release of one parked launch by both the loop's sweep and the watch's worker is serialized by the launch's
+    `state_lock`; the second answers ALREADY_RELEASED.
+- **Finding 3: a PENDING TERM went unretried while an ordinary run lived.**
+  - `shut_down`'s grace loop asks `runs_alive()` first and short-circuits, so `sessions.alive()` and its retries were
+    skipped.
+  - Each grace step now also asks `sessions.retry_stops()`: the runner lock only tried, the owed stops asked again.
+    The probes and their order are main's.
+  - Pin: `test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives`, through node.py's own
+    `shut_down`.
+  - Rows: "r1 F3 every grace step asks the owed supervised stops again" (node.py, new key NF, run against the
+    supervised tests) and "r1 F3 the retry asks every owed stop".
+- **Finding 4 (should): the cutoff's comment overstated what is retained.**
+  - `remove` unlinks, then syncs the directory. A release stalled in that sync has already removed the record, so the
+    next start finds none, while the checkout stays reserved in memory until the exit.
+  - It is safe because it follows a genuine proof only. The comment (`ReleaseWorkers`), the table above and the limits
+    now say so.
+  - Pin: `test_sd13_a_directory_sync_stalled_after_the_unlink_leaves_no_record_for_the_next_start`.
+- **Seen during the runs:** `test_s5_a_handshake_limit_stop_fails_only_its_starting_message` (4b-1) failed once under
+  a full parallel run and passed alone. Nothing in this review changes a path it takes (every new parameter defaults
+  to the old behaviour), so it looks like a timing flake of its 0.5 s handshake limit under load.
