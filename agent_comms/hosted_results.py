@@ -63,6 +63,8 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
+import sys
 import time
 from typing import Any
 
@@ -142,7 +144,12 @@ def _box(conn, parent_id: str) -> dict:
     box = box if isinstance(box, dict) else {}
     nxt = box.get("next") if type(box.get("next")) is int and box["next"] > 0 else 1
     dropped = box.get("dropped") if isinstance(box.get("dropped"), dict) else {"count": 0, "last_at": None}
-    return {"parent": parent_id, "next": nxt, "dropped": dropped}
+    out = {"parent": parent_id, "next": nxt, "dropped": dropped}
+    if isinstance(box.get("failures"), dict):
+        out["failures"] = box["failures"]       # (D3, review round 1, finding 1) the backoff is kept by every writer
+    if isinstance(box.get("stopped"), dict):
+        out["stopped"] = box["stopped"]         # (D3, review round 2, finding 1) and so is the exhausted boundary
+    return out
 
 
 def target(conn, child: dict) -> dict | None:
@@ -193,9 +200,15 @@ def _add(c, child: dict, fields: dict, now: float, kept: bool = False) -> dict |
         res |= _undelivered("its parent session had ended (or was being closed) when the result was made", now)
     elif kept:
         res |= {"state": "kept", "why": "the parent restarted this turn itself: not sent as a turn"}
-    elif sum(1 for x in held if _holds_a_place(x)) >= MAX_WAITING:
+    elif sum(1 for x in held if _holds_a_place(x) and x.get("n") not in _stopped(box)) >= MAX_WAITING:
+        # (D3, round 3) a result whose delivery stopped holds no place: it never goes again
         res |= _undelivered(f"{MAX_WAITING} results were already waiting for the parent session", now)
     box["next"] = k + 1
+    if res["state"] == "pending" and not any(x.get("state") == "pending" and x["n"] not in _stopped(box) for x in held):
+        # (D3, pre-merge review S2) nothing else waits to be delivered (what failed was claimed, delivered or stopped
+        # since): this result starts a fresh cycle, and nobody is shown a count from another result's wait. A backoff
+        # whose own results still wait is kept (review round 1, finding 1).
+        box.pop("failures", None)
     _put(c, _key(pid, k), res, HUB, now)
     _trim(c, box, held, now)
     _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
@@ -213,9 +226,12 @@ def _holds_a_place(x: dict) -> bool:
 def _trim(c, box: dict, kept: list[dict], now: float) -> None:
     """Delivered and claimed results go after a day (as a settled message does). Beyond MAX_KEPT records the oldest
     settled ones go, delivered and claimed before undelivered; an undelivered one that goes is counted on the outbox
-    (`dropped`), which `show` reports. A result that is still waiting is never dropped."""
+    (`dropped`), which `show` reports. A result that is still waiting is never dropped. (D3, review round 4,
+    finding 2) A pending result whose delivery stopped is not waiting: it is retained and dropped as an undelivered
+    one is (counted on `dropped`), and its id leaves the stopped boundary with its row."""
+    ids = _stopped(box)
     done = [x for x in kept if x.get("state") in ("delivered", "claimed", "kept")]
-    lost = [x for x in kept if x.get("state") == "undelivered"]
+    lost = [x for x in kept if x.get("state") == "undelivered" or (x.get("state") == "pending" and x["n"] in ids)]
     drop = {x["n"] for x in done if float(x.get("updated_at") or 0) < now - hosted.KEEP_SETTLED_SECONDS}
     over = len(kept) + 1 - len(drop) - MAX_KEPT
     for x in [x for x in done if x["n"] not in drop] + lost:
@@ -223,10 +239,12 @@ def _trim(c, box: dict, kept: list[dict], now: float) -> None:
             break
         drop.add(x["n"])
         over -= 1
-        if x.get("state") == "undelivered":
+        if x.get("state") == "undelivered" or x["n"] in ids:
             box["dropped"] = {"count": int(box["dropped"].get("count") or 0) + 1, "last_at": now}
     for k in drop:
         c.execute("DELETE FROM board_state WHERE key = ?", (_key(box["parent"], k),))
+    if ids & drop:
+        box["stopped"] = box["stopped"] | {"results": sorted(ids - drop)}
 
 
 def outcome(ok: bool, delivered: bool, detail: str) -> str:
@@ -431,10 +449,28 @@ def _free(r: Any, node: str | None, board: Board | None = None) -> bool:
             and (node is None or r.get("node") == node)
             and r.get("in_flight") is None and not int(r.get("queued") or 0)):
         return False
-    from . import hosted_wake
-    # (A parent with a worktree of its own runs elsewhere: only the identity check holds it, as for an agent's task.)
-    return board is None or not ((r.get("isolation") != "worktree" and hosted_wake._occupied(board, r))
-                                 or hosted._checkout_busy(board, r))
+    return board is None or not _held_by_a_run(board, r)
+
+
+def _held_by_a_run(board: Board, r: dict) -> bool:
+    """A dispatched run may be using the parent's checkout (`_free`, `waiting_because`). (A parent with a worktree of
+    its own runs elsewhere: only the identity check holds it, as for an agent's task.) (D3, pre-merge review S1) Both
+    reads are SHARED, every parent reads the same dispatcher records: a failure of either holds the parent as busy
+    (`hosted._checkout_busy` already does so for its own), which costs no attempt and stops nothing; the results wait
+    and go once the records can be read again. (Round 2, finding 2) Only the shared read is held so: resolving THIS
+    parent's own run directory (its project's path, `hosted_wake._occupied`) is the parent's, and a failure there is
+    its failure, counted and bounded."""
+    from . import dispatch, hosted_wake
+    if r.get("isolation") != "worktree":
+        try:
+            dirs = dispatch.occupied_run_dirs(board)        # (shared: every parent reads the same records)
+        except Exception:
+            _complain("hosted sessions: could not read the dispatcher's runs; child sessions' results wait as for a "
+                      "checkout in use")
+            return True
+        if hosted_wake._occupied(board, r, dirs=dirs):     # (this parent's own path: its failure is its own)
+            return True
+    return hosted._checkout_busy(board, r)
 
 
 def _pending_parents(conn) -> list[str]:
@@ -447,33 +483,110 @@ def _pending_parents(conn) -> list[str]:
 def outstanding(conn, session_id: str) -> bool:
     """A result for this session is not settled yet: pending, or queued (in a turn of the session's that its
     provider has not confirmed it started: such a turn can still settle without that word, and the result then goes
-    back to pending, `carried`). Settled: delivered (that turn started), claimed or undelivered."""
-    return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
-                           AND json_extract(value, '$.state') IN ('pending', 'queued') LIMIT 1""",
-                        hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is not None
+    back to pending, `carried`). Settled: delivered (that turn started), claimed or undelivered. (D3, round 3) A
+    pending one whose delivery stopped is not outstanding: it never goes again (`waits`)."""
+    if conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                       AND json_extract(value, '$.state') IN ('pending', 'queued') LIMIT 1""",
+                    hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is None:
+        return False
+    ids = stopped(conn, session_id)
+    return not ids or any(waits(x, ids) for x in _results(conn, session_id))
 
 
 def waiting(board: Board, conn, session_id: str) -> bool:
-    """Results wait for this session (to be its next turn): a wake must not go before them."""
+    """Results wait for this session (to be its next turn): a wake must not go before them. (D3, round 3) Not one
+    whose delivery stopped: it never goes, so it keeps no wake back."""
     if not enabled(board):
         return False
-    return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
-                           AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
-                        hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is not None
+    if conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                       AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
+                    hosted._range(f"{RESULT_PREFIX}{session_id}.")).fetchone() is None:
+        return False
+    return not stopped(conn, session_id) or _deliverable(conn, session_id)
+
+
+# (Delivery D3) A parent whose delivery FAILS (an exception while its eligibility is checked or its turn is made) is
+# backed off on its own: its failures are counted on its outbox (`failures`: count, last exception TYPE, when, next
+# try), every other parent goes on. A parent that is merely busy (`_free` says no) is never counted.
+RETRY_BASE_SECONDS = 5.0            # the wait after a parent's first failure, doubled after each next one ...
+RETRY_MAX_SECONDS = 600.0           # ... up to this
+FAILURES_MAX = 10                   # failures in a row, then its waiting results are kept, undelivered, for the human
+EXHAUSTED = ("the hub failed to make the turn that would carry it {count} times in a row (last: {kind}); it is not "
+             "tried again and is kept here for you")
+
+
+def _retry(box: Any) -> dict | None:
+    """(D3) The retry state an outbox value holds, or None: read from a value already read (review round 2, finding 2:
+    the bookkeeping and the cooldown never read it a second time)."""
+    f = box.get("failures") if isinstance(box, dict) else None
+    return f if isinstance(f, dict) and type(f.get("count")) is int and f["count"] > 0 else None
+
+
+def _failures(conn, pid: str) -> dict | None:
+    return _retry(_get(conn, OUTBOX_PREFIX + pid))      # (finding 2 of round 1) any stored value, an object or not
+
+
+def _stopped(box: Any) -> set[int]:
+    """(D3, review rounds 2 and 3) The ids of the results that were PENDING when delivery to the parent stopped after
+    FAILURES_MAX failures (an explicit set: a result then queued in an unconfirmed carrier keeps its one marked
+    repeat). Such a result, while still pending, is never delivered again, holds no place under MAX_WAITING, keeps no
+    wake back and no subtree open (`waits`); it stays visible with its payload, `waiting_because` saying why. A result
+    made after it starts a fresh retry cycle."""
+    s = box.get("stopped") if isinstance(box, dict) else None
+    ids = s.get("results") if isinstance(s, dict) else None
+    return {k for k in ids if type(k) is int} if isinstance(ids, list) else set()
+
+
+def stopped(conn, pid: str) -> set[int]:
+    return _stopped(_get(conn, OUTBOX_PREFIX + pid))
+
+
+def waits(x: dict, stopped_ids: set[int]) -> bool:
+    """(D3, round 3) The result still waits to reach its parent: pending or queued, and not a pending one whose
+    delivery stopped. Every check of "waiting" goes through this."""
+    return x.get("state") in WAITING and not (x.get("state") == "pending" and x.get("n") in stopped_ids)
+
+
+def _deliverable(conn, pid: str) -> bool:
+    """(D3) A pending result for this parent whose delivery has not stopped. (Pre-merge review N5) With nothing
+    stopped, the healthy case, one indexed row answers it, as before D3; the results are read only when some are."""
+    ids = stopped(conn, pid)
+    if not ids:
+        return conn.execute("""SELECT 1 FROM board_state WHERE key >= ? AND key < ? AND json_valid(value)
+                               AND json_extract(value, '$.state') = 'pending' LIMIT 1""",
+                            hosted._range(f"{RESULT_PREFIX}{pid}.")).fetchone() is not None
+    return any(x.get("state") == "pending" and x["n"] not in ids for x in _results(conn, pid))
+
+
+def _cooling(conn, pid: str, now: float) -> bool:
+    """(D3) The parent's last delivery failed and its next try is not due yet: it is passed over, never polled hot.
+    (Review round 4, finding 1) Exhaustion suppresses no parent: it stops the results then pending, one by one
+    (`_stopped`), and any other result (a new one, or one an unconfirmed carrier gives back) goes on its own."""
+    f = _retry(_get(conn, OUTBOX_PREFIX + pid))
+    return f is not None and isinstance(f.get("next_at"), (int, float)) and now < f["next_at"]
 
 
 def due(board: Board, conn, node: str) -> bool:
     """Read only: a parent on this node has results to take as a turn now. (One whose next message is a wake it was
     never shown takes the listing's write transaction anyway, for the wake's re-check, and `deliver` runs there.)
-    Never raises."""
+    Never raises. (D3) Each parent is looked at on its own: one whose check raises counts as due (so `deliver` runs
+    and records its failure, with its backoff), and never stops another parent from being found; one backing off is
+    passed over."""
     if not enabled(board):
         return False
     try:
-        for pid in _pending_parents(conn):
-            if _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board):     # (a busy checkout: not now)
-                return True
+        pids = _pending_parents(conn)       # (shared: the one read of what waits)
     except Exception:
         _complain("hosted sessions: could not look for a child session's results")
+        return False
+    for pid in pids:
+        try:
+            if (not _cooling(conn, pid, board.now()) and _deliverable(conn, pid)
+                    and _free(_get(conn, hosted.SESSION_PREFIX + pid), node, board)):
+                return True     # (a busy checkout: not now)
+        except Exception:
+            _complain("hosted sessions: could not look for a child session's results", pid)
+            return True         # `deliver` records it, for this parent only
     return False
 
 
@@ -481,28 +594,131 @@ def deliver(board: Board, c, node: str, now: float) -> None:
     """Inside the write transaction that is about to show this node its sessions (hosted_wake.listing, after its
     wakes were checked again): every free parent there with waiting results gets them as its next message, so the
     message is shown in the transaction that made it. Decided on what is stored now: child sessions on, nothing of
-    the human's queued, no wake ahead, no dispatched run in the parent's checkout. A failure here undoes only its
-    own writes and never fails the node's fetch."""
+    the human's queued, no wake ahead, no dispatched run in the parent's checkout. (D3) Each parent in a savepoint of
+    its own: a failure while ITS eligibility is checked or ITS turn is made undoes only its writes (no partial
+    reservation) and is recorded for it alone (`_failed`); every other parent's turn stands. A failure of a SHARED read
+    or of the store itself (an sqlite3 error) undoes that parent's writes too but counts against no parent (pre-merge
+    review S1). The isolation covers parent-local failures only: the enumeration, the wake re-check, task
+    reservation, the listing's construction and its commit are shared (DESIGN_NOTES_DELIVERY.md, "Delivery D3").
+    (N2) A parent-local failure never escapes; an exception does when the database refuses the savepoint's own
+    rollback (it has already aborted the whole transaction: a full disk, an I/O error), and `hosted_wake.listing`,
+    which catches it, rolls back and gives the node its fallback listing."""
     if not enabled(board):
         return
-    c.execute("SAVEPOINT hosted_results")
     try:
-        for pid in _pending_parents(c):
-            r = _get(c, hosted.SESSION_PREFIX + pid)
-            if _free(r, node, board):
-                _deliver(c, r, now)
-        c.execute("RELEASE hosted_results")
+        pids = _pending_parents(c)          # (shared: a failure here makes no turn for anyone, and writes nothing)
     except Exception:
-        c.execute("ROLLBACK TO hosted_results")
-        c.execute("RELEASE hosted_results")
         _complain("hosted sessions: could not deliver a child session's results")
+        return
+    for pid in pids:
+        # (Review round 1, finding 2) everything about this parent, its backoff's lookups included, inside its own
+        # savepoint and handler: no parent-local exception reaches the listing's transaction
+        made = None
+        c.execute("SAVEPOINT hosted_results_parent")
+        try:
+            # (Review round 5) as `due`: a parent with nothing deliverable (only stopped results) is not looked at, so
+            # its eligibility check never runs and can never start another retry cycle for it
+            if not _cooling(c, pid, now) and _deliverable(c, pid):
+                r = _get(c, hosted.SESSION_PREFIX + pid)
+                made = _deliver(c, r, now) if _free(r, node, board) else None
+                if made is not None and _failures(c, pid) is not None:
+                    _recovered(c, pid, now)
+            c.execute("RELEASE hosted_results_parent")
+        except Exception as e:
+            c.execute("ROLLBACK TO hosted_results_parent")
+            c.execute("RELEASE hosted_results_parent")
+            if _store_failed(e):
+                # (Pre-merge review S1) the store itself failed: shared, so no parent is counted for it (the results
+                # stay pending, as main left them, and go once the store works again)
+                _complain("hosted sessions: the database failed while child sessions' results were delivered; no "
+                          "parent is counted for it")
+                continue
+            _complain("hosted sessions: could not deliver a child session's results", pid)
+            _failed(c, pid, type(e).__name__, now)
+            continue
+        if made is not None:
+            # (N3) said only once the turn stands: never for one its savepoint undid
+            log.info("session %s: message %s carries %d result(s) of its child sessions", pid, made["n"],
+                     len(made["results"]))
+
+
+# (Pre-merge review round 2, finding 1) The SQLite primary result codes that mean the STORE failed, whatever row was
+# being written: busy, locked, out of memory, read-only, I/O error, corrupt, full, cannot open, protocol, not a
+# database. Any other error (a constraint, a type or range error, a misuse) may concern one parent's rows only, and is
+# that parent's failure: counted, backed off, bounded.
+SHARED_SQLITE_CODES = frozenset({5, 6, 7, 8, 10, 11, 13, 14, 15, 26})
+
+
+def _store_failed(e: BaseException) -> bool:
+    """The exception is a failure of the store itself (shared), by its SQLite result code; an error without one is
+    never taken for it."""
+    code = getattr(e, "sqlite_errorcode", None)
+    return isinstance(e, sqlite3.Error) and type(code) is int and (code & 0xFF) in SHARED_SQLITE_CODES
+
+
+def _failed(c, pid: str, kind: str, now: float) -> None:
+    """(D3) One more failure of this parent's delivery, on its outbox, in a savepoint of its own (never raises): the
+    next try waits RETRY_BASE_SECONDS doubled per failure, at most RETRY_MAX_SECONDS. After FAILURES_MAX in a row its
+    waiting results are kept `undelivered` with the reason (shown to the human with the child's reply), and the
+    count starts again for any later result. `kind` is the exception's type only: never its text."""
+    # (Review round 1, finding 3) the retry state first, alone in its savepoint: at FAILURES_MAX the TERMINAL state is
+    # the boundary (`stopped`), and it stands even if the rows below cannot be written
+    c.execute("SAVEPOINT hosted_results_failed")
+    try:
+        box = _box(c, pid)
+        count = int((_retry(box) or {}).get("count") or 0) + 1     # (round 2, finding 2) the box already read
+        if count >= FAILURES_MAX:
+            # (rounds 2 to 4) the results pending now are past their attempts, for good, each on its own (one in an
+            # unconfirmed carrier is not among them); the parent is not suppressed, and its next cycle starts afresh
+            ids = sorted(x["n"] for x in _results(c, pid) if x.get("state") == "pending")
+            box["stopped"] = {"results": ids, "count": FAILURES_MAX, "kind": kind, "at": now}
+            box.pop("failures", None)
+        else:
+            wait = min(RETRY_BASE_SECONDS * 2 ** (count - 1), RETRY_MAX_SECONDS)
+            box["failures"] = {"count": count, "kind": kind, "at": now, "next_at": now + wait}
+        _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
+        c.execute("RELEASE hosted_results_failed")
+    except Exception:
+        c.execute("ROLLBACK TO hosted_results_failed")
+        c.execute("RELEASE hosted_results_failed")
+        _complain("hosted sessions: could not record a failed delivery of a child session's results", pid)
+        return
+    if count >= FAILURES_MAX:
+        _keep_undelivered(c, pid, EXHAUSTED.format(count=count, kind=kind), now)
+
+
+def _keep_undelivered(c, pid: str, why: str, now: float) -> None:
+    """(D3) The parent's waiting results, kept `undelivered` with the reason, in a savepoint of their own: if their
+    rows cannot be written, they stay `pending` with their text, visible, and the parent stays passed over (its
+    terminal state was recorded first) until a new result for it arrives."""
+    c.execute("SAVEPOINT hosted_results_kept")
+    try:
+        for x in _results(c, pid):
+            if x.get("state") == "pending":
+                x |= _undelivered(why, now)
+                _put(c, _key(pid, x["n"]), x, HUB, now)
+        c.execute("RELEASE hosted_results_kept")
+    except Exception:
+        c.execute("ROLLBACK TO hosted_results_kept")
+        c.execute("RELEASE hosted_results_kept")
+        _complain("hosted sessions: could not keep a parent's results undelivered", pid)
+
+
+def _recovered(c, pid: str, now: float) -> None:
+    """(D3) The parent's turn was made after earlier failures: its count starts again. Inside the parent's own
+    savepoint (finding 2): if this raises, the parent's turn is undone with it and counted as a failure, never
+    another parent's."""
+    box = _box(c, pid)
+    box.pop("failures", None)
+    _put(c, OUTBOX_PREFIX + pid, box, HUB, now)
 
 
 def _deliver(c, r: dict, now: float) -> dict | None:
     """The parent's waiting results, oldest first, as one message of kind `child`."""
     pid = r["session_id"]
+    ids = stopped(c, pid)       # (D3, round 2, finding 1) never the exhausted ones
     batch: list[dict] = []
-    for x in (x for x in _results(c, pid) if x.get("state") == "pending"):
+    for x in (x for x in _results(c, pid) if x.get("state") == "pending" and x["n"] not in ids):
         if len(batch) >= BATCH_MAX or (batch and len(render(batch + [x], "0" * 16).encode()) > BATCH_BYTES):
             break
         batch.append(x)
@@ -521,18 +737,21 @@ def _deliver(c, r: dict, now: float) -> dict | None:
     for x in batch:
         x |= {"state": "queued", "carrier": m["n"], "updated_at": now}
         _put(c, _key(pid, x["n"]), x, HUB, now)
-    log.info("session %s: message %s carries %d result(s) of its child sessions", pid, m["n"], len(batch))
     return m
 
 
 _complained: dict[str, float] = {}
 
 
-def _complain(what: str) -> None:
+def _complain(what: str, parent: str | None = None) -> None:
+    """Said at most once a minute (D3: per parent, so a failing parent never silences another's complaint), with the
+    exception's TYPE only: never its text, which may carry what an agent wrote."""
     now = time.monotonic()
-    if now - _complained.get(what, float("-inf")) >= 60:
-        _complained[what] = now
-        log.exception(what)
+    key = what if parent is None else f"{what} [{parent}]"
+    if now - _complained.get(key, float("-inf")) >= 60:
+        _complained[key] = now
+        kind = type(sys.exc_info()[1]).__name__ if sys.exc_info()[1] is not None else "no exception"
+        log.warning("%s%s: %s", what, "" if parent is None else f" (parent session {parent})", kind)
 
 
 # ---------------------------------------------------------------- a caller waits for a result instead
@@ -659,15 +878,33 @@ def waiting_because(board: Board, conn, x: dict, busy=None) -> str | None:
             "its parent session is not on record"
     if parent.get("state") == "ended" or parent.get("stop"):
         return "its parent session has ended or is being closed"
+    box = _get(conn, OUTBOX_PREFIX + x["parent"])
+    f = _retry(box)
+    if x["state"] == "pending" and x.get("n") in _stopped(box):
+        # (D3, round 1 finding 3, round 2 finding 1) its delivery stopped and this result could not even be marked
+        # undelivered: kept, visible, and never delivered again (a later result is tried on its own)
+        s = box["stopped"]
+        return (f"delivery of this result stopped after the hub failed to make its turn {s.get('count')} times in a "
+                f"row (last: {s.get('kind')}); it is kept here and not sent again")
+    if f is not None:
+        # (D3) what a person sees while this parent's delivery keeps failing (every other parent goes on)
+        left = (f.get("next_at") - board.now()) if board is not None and isinstance(f.get("next_at"), (int, float)) \
+            else None
+        return (f"the hub failed to make the turn that carries it ({f['count']} time(s) in a row, last: "
+                f"{f.get('kind')}); it tries again" + (f" in about {max(0, round(left))} s" if left is not None else "")
+                + f", and after {FAILURES_MAX} failures in a row keeps it here, undelivered")
     if parent.get("in_flight") is not None or int(parent.get("queued") or 0):
         return "the parent has a turn running, or a message queued before it (a message of the human's goes first)"
     if busy is None:
-        from . import hosted_wake
-
         def busy(p: dict) -> bool:
-            return (p.get("isolation") != "worktree" and hosted_wake._occupied(board, p)) or hosted._checkout_busy(
-                board, p)
-    if busy(parent):
+            return _held_by_a_run(board, p)     # (S1) the same rule as delivery's, an unreadable record included
+    try:
+        held = busy(parent)
+    except Exception:
+        # (Round 2, finding 2) the parent's own checkout cannot be checked (its delivery counts it as a failure):
+        # said, never raised into `show`
+        return "the hub could not check this parent's checkout (its own run directory); it tries again at its next turn"
+    if held:
         return "a dispatched run is using the parent's checkout: it goes once the run is over"
     return "it goes as the parent's next turn when the parent's node next asks for its sessions"
 
@@ -680,11 +917,15 @@ def is_interactive_parent(conn, x: dict) -> bool:
 def view(conn, parent_id: str, board: Board | None = None) -> tuple[list[dict], dict | None]:
     """The results for this session as `show` lists them: the most recent SHOW_RESULTS, and every undelivered one
     besides, with the child's reply; and how many undelivered ones the retention limit dropped (None: none). With
-    `board`, each one that waits says why (`waiting_because`)."""
+    `board`, each one that waits says why (`waiting_because`). (D3, review round 4) A result whose delivery stopped is
+    listed as an undelivered one is: always, with the child's reply."""
     rows = _results(conn, parent_id)
     recent = {x["n"] for x in rows[-SHOW_RESULTS:]}
-    listed = [view_one(x, text=x.get("state") == "undelivered") for x in rows
-              if x["n"] in recent or x.get("state") == "undelivered"]
+    ids = stopped(conn, parent_id)
+
+    def lost(x: dict) -> bool:
+        return x.get("state") == "undelivered" or (x.get("state") == "pending" and x["n"] in ids)
+    listed = [view_one(x, text=lost(x)) for x in rows if x["n"] in recent or lost(x)]
     if board is not None:
         for v in listed:
             why = waiting_because(board, conn, v | {"parent": parent_id})

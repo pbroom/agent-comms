@@ -1255,7 +1255,10 @@ def _child_view(conn, r: dict, caller_id: str | None, board: Board | None = None
             last = None         # a turn the human started (or one no longer on record): not the caller's to see
     outstanding = [x for x in hosted_results._results(conn, caller_id) if x.get("child") == r["session_id"]
                    and x.get("state") in hosted_results.WAITING] if caller_id else []
-    waiting = [x["n"] for x in outstanding if x.get("state") == "pending"]
+    # (Delivery D3, round 3) not one whose delivery stopped: it never comes (it stays in `results_waiting_because`,
+    # which says so)
+    stopped = hosted_results.stopped(conn, caller_id) if outstanding else set()
+    waiting = [x["n"] for x in outstanding if x.get("state") == "pending" and x["n"] not in stopped]
     return {"id": r["session_id"], "parent": r.get("parent"), "name": r.get("name"), "title": r.get("title"),
             "role": r.get("role"),
             "agent": r.get("agent"), "model": r.get("model"), "effort": r.get("effort"), "access": r.get("access"),

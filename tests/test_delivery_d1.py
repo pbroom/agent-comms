@@ -75,8 +75,9 @@ def rows(env, prefix="host.") -> dict:
 
 
 def state_rows(env) -> dict:
-    """Every hosted row, the node loop's contact time included (review round 1, finding 1)."""
-    return rows(env)
+    """Every hosted row but the node loop's contact time, which every successful call records, a replay included
+    (D3, P2; `only_contact_moved` pins what a replay may change there)."""
+    return {k: v for k, v in rows(env).items() if not k.startswith(hosted.LOOP_PREFIX)}
 
 
 def receipts(env) -> dict:
@@ -199,10 +200,8 @@ def test_the_receipt_holds_the_digest_and_the_answer_given_and_nothing_of_the_me
     v = row["value"]
     assert (v["node"], v["session_id"], v["report_id"], v["outcome"], v["answer"]) == ("laptop", sid, RID, "applied",
                                                                                          answer)
-    from agent_comms.api import HostedEventIn
-    assert v["digest"] == hosted._report_digest(
-        {k: None for k in ("provider_id", "access", "worktree", "ceiling", "checkout", "modes", "resume")}
-        | {"state": "idle", "pid": 100, "seq": 13, "events": [HostedEventIn(**e).model_dump() for e in END_1["events"]]})
+    # (D3, P1) the digest is of the request as sent, without its id: no default the hub's model fills in
+    assert v["digest"] == "v2:" + hosted._report_digest(json.loads(json.dumps(END_1 | {"seq": 13})))
     assert "r1" not in json.dumps(v), "no reply text in a receipt"
     assert row["updated_at"] == v["at"] == denv.clock.t
 
@@ -599,7 +598,7 @@ def test_a_committed_report_whose_answer_is_lost_is_replayed_after_a_hub_restart
         assert changed.status_code == 409 and changed.json()["error"] == "report_conflict"
     finally:
         server.stop()
-    assert _read_rows(denv.settings.db_path) == committed
+    only_contact_moved(committed, _read_rows(denv.settings.db_path), denv.clock.t)
 
 
 def test_a_lost_answer_then_the_same_report_on_the_running_hub(denv):
@@ -613,29 +612,36 @@ def test_a_lost_answer_then_the_same_report_on_the_running_hub(denv):
         _raw_post(port, path, token, body)
         _until(lambda: _read_rows(denv.settings.db_path, hosted.REPORT_PREFIX))
         before = _read_rows(denv.settings.db_path)
-        denv.clock.advance(60.0)            # past the contact interval: a replay still writes nothing
+        denv.clock.advance(60.0)            # past the contact interval: a replay records the contact only (D3, P2)
         again = httpx.post(f"http://127.0.0.1:{port}{path}", json=body, headers={"Authorization": "Bearer " + token})
         assert again.json()["outcome"] == "replayed", again.text
     finally:
         server.stop()
-    assert _read_rows(denv.settings.db_path) == before
+    only_contact_moved(before, _read_rows(denv.settings.db_path), denv.clock.t)
 
 
-def test_a_replay_writes_no_row_at_all_not_even_the_node_loops_contact(denv):
-    """(Review round 1, finding 1; R3) Past the contact interval (LOOP_CONTACT_EVERY), a replayed call leaves every
-    stored row as it was: the node loop's contact time too (api.py calls `note_contact` for every other successful
-    report, as on main)."""
+def only_contact_moved(before: dict, after: dict, at: float) -> None:
+    """(D3, P2) Every row as it was but the node loop's, whose only change is its contact time, now `at`."""
+    loop = hosted.LOOP_PREFIX + "laptop"
+    assert {k for k in set(before) | set(after) if before.get(k) != after.get(k)} == {loop}
+    b, a = before[loop], after[loop]
+    b, a = (b["value"], a["value"]) if "value" in b else (b[0], a[0])
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"contact"} and a["contact"] == at
+
+
+def test_a_replay_moves_only_the_node_loops_contact(denv):
+    """(D3, P2, superseding D1's round 1) Past the contact interval, a replayed call records the session loop's
+    contact as any successful call does (throttled); every other row stays as it was."""
     sid = opened(denv)
     ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
     before = rows(denv)
-    assert hosted.LOOP_PREFIX + "laptop" in before
     denv.clock.advance(hosted.LOOP_CONTACT_EVERY + 1)
     assert ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))["outcome"] == "replayed"
-    assert rows(denv) == before
+    only_contact_moved(before, rows(denv), denv.clock.t)
 
 
 def test_a_newly_applied_report_with_an_id_still_records_the_contact(denv):
-    """Only a replay is left out: an accepted report with an id records the session loop's contact as main's does."""
+    """An accepted report with an id records the session loop's contact as main's does."""
     sid = opened(denv)
     ok(post(denv, sid, **APPROVAL, seq=12, report_id=RID))
     denv.clock.advance(hosted.LOOP_CONTACT_EVERY + 1)
