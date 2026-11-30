@@ -23814,8 +23814,12 @@ classified by WHERE it happened relative to the commit point of its step:
     the session's current child.
   - `_drain_reads`: one `if` before the drain's locked read, true only while a tail is retained; it handles the tail
     with no read and no lock, as one of the drain's STEER_DRAIN_READS, under the same deadline.
-  - New: `_after_feed`, `_committed`, `_recover`, `_abandon`, `_take_unread`; `FRAME_FAULTS_MAX` (3); four session
-    fields (`unread`, `unread_of`, `frame_faults`, `frame_faults_of`), all memory.
+  - New: `_after_feed`, `_committed`, `_recover`, `_abandon`, `_take_unread`; `FRAME_FAULTS_MAX` (3); five session
+    fields (`unread`, `unread_of`, `unread_after` (the third review's), `frame_faults`, `frame_faults_of`), all
+    memory. (Updated by PS1b, A5.)
+  - A TERMINAL raise inside the steering drain does not end the session: main's drain `except` catches it (logged by
+    type) and ends the drain, after the same accounting; the drain's caller then stops the process and fails N with
+    its own reason (the stop it was draining for), not "host error". (PS1b, A5.)
 - **No lock held longer than on main; nothing new under a lock.** The drain's lock still holds only `read_lines`; a
   retained tail is handled outside it. The watchdog's deadlines are untouched (its paths take no new step; a save on
   its thread is still left to the loop, `on_watch`).
@@ -23863,7 +23867,10 @@ classified by WHERE it happened relative to the commit point of its step:
 
 ### Mutation rows (key HRP: session_host.py, run against tests/test_read_path.py)
 
-Fifteen, each named "PS1 …": a raise after an event commit point is recoverable; ready's save after its commit point
+(Updated by PS1b, A5: after the four reviews and the approval round, PS1 has 27 rows: 25 on HRP and 2 on HSF, the
+supervised settlement's wait and the Q1 cleanup's guard; the list below is the first fifteen, as built before the
+reviews; the review subsections name the rest. PS1b adds 8 HRP rows.) Fifteen, each named "PS1 …": a raise after an
+event commit point is recoverable; ready's save after its commit point
 is recoverable; a stopping process's ready save after resume is set is recoverable; the turn end's steps after its
 publication are recoverable; the rest of a read is retained after a recoverable fault; the next read handles the
 retained tail first; no newer batch is read while a tail is retained; a retained tail is bound to the child it came
@@ -24005,3 +24012,42 @@ rewritten to reach it).
   `error`), node_sessions.py:1229 and :1586 (an end reason; a refused message's `detail`), session_host.py:3845 and
   :4004 (`could not start: TYPE: text`); and session_host.py:2010/2018 keep a `SupervisedRouteUnfinished`'s own
   fixed text for its re-raise. Listed, not changed.
+
+## PS1b: read path follow-ups (a failed state save is retried; goldens never re-record themselves)
+
+From the independent review of #140; each item verified first. Built on main e1edde3.
+
+- **A1, an owed save.** On main after #140, a recoverable fault's failed state save was left to "the next save",
+  which an idle session never makes: the state file kept its old `turn` and `resume`, and a restart in that window
+  reported the turn lost or started afresh. Now `_recover` (every recoverable fault, the stopping child's `ready`
+  included) owes a save (`_owe_save`: one host-wide debt, apart from the watchdog's `_save_due`; the first failure is
+  said once, by type). `tick`'s guarded step `_retry_owed_save` (before the pass, never `tick`'s unguarded save) writes
+  the CURRENT state once its wait is over; a failure never leaves the pass and doubles the wait from
+  SAVE_RETRY_FIRST (1 s) to SAVE_RETRY_MAX (60 s): one cheap attempt a minute while a disk stays full. Any successful
+  replacement of the state file pays the debt (an ordinary save included: a new turn's mandatory save is unchanged)
+  and says so once. Nothing differs when no save fails (the goldens). Pins: the idle retry then a restart that resumes
+  and reports nothing lost; an ordinary save paying the debt; a disk full for ten minutes (bounded attempts, no pass
+  raises, frames handled). Rows: seven ("PS1b A1 …").
+- **A2, goldens.** A missing recording or key FAILS; one is written only with the pytest option `--record-goldens`
+  (tests/conftest.py, `golden_compare`; an option, since an environment variable would need a command form this
+  environment does not allow). The read-path and supervised goldens use it. Checked the other goldens in tests/:
+  golden_schema_free, golden_report_legacy, golden_d2b_switch_off and golden_results_healthy are recorded by their
+  script run against main and compared to committed fixtures (a missing fixture fails); test_structured_results'
+  main-reader test skips only when main's commit is absent from the clone (no recording). None changed.
+- **A3, the verified Claude path.** Four keys added (the existing recordings kept): `claude_verified` (turn
+  correlation on) and the three steer shapes (`n_with_s`: in_turn; `n_without_s`: held, then S's own turn,
+  next_turn; `s_only`: unconfirmed), each in multi-frame batches, each asserting its path before comparing; every uuid
+  named consistently across stdin, events, transcript and state. Recorded with `--record-goldens` against a worktree
+  at e1edde3; `golden_compare(..., base=)` checks, in a recording run, that the imported `agent_comms` comes from
+  ANOTHER checkout whose HEAD is the base (it passed there, and refused a recording from this branch's own package).
+- **A4, the HELD detour's diagnosis.** A release kept back only by a retained tail still refuses (HELD: fenced, the
+  child attached), but no longer starts the one-shot "could not be proved gone" clock: `_release` keeps the absence
+  check's own answer apart (its proof closure) and asks `unproved_line` only when that check failed. Local to
+  `_release` (the proof closure, the release call, the line's condition). Pins: proved gone with a tail (no refusal
+  record; nothing said past the kill grace; admission blocked until the next pass releases); the absence check failed
+  with a tail (armed, said once). Row: "PS1b A4 …"; two rows re-anchored (C1R5 S2, the third review's release row).
+- **A6, a timing assumption in a test.** `test_a_full_command_pipe_is_pending_and_a_later_retry_is_queued` opened
+  exactly gates 2 and 3, assuming how many test gates the shim reaches before sending TERM; one left closed holds it
+  for GATE_WAIT (60 s), past the test's 20 s wait. Each gate is now opened as the shim reaches it, and each stage has
+  its own bounded wait and message. Not reproduced here (62 serially; 210 three times under `-n 8`).
+- **A5** is the two updates above, in "As built" and the rows paragraph.

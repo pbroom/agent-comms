@@ -83,6 +83,7 @@ messages and drives `tick()`; everything the host learned in a pass comes back a
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -164,6 +165,11 @@ STEER_S_CUT = "its own turn was cut: {why}"     # S's result when its proved own
 # save) per process incarnation; the next one is TERMINAL (main's host error). DESIGN_NOTES "The shared read path keeps
 # a batch's unprocessed frames (all sessions)".
 FRAME_FAULTS_MAX = 3
+# (PS1b, A1) A state save that failed after a frame's commit point is OWED: retried by `tick`'s guarded step, first
+# after SAVE_RETRY_FIRST seconds on the host's clock, the wait doubling up to SAVE_RETRY_MAX (one cheap attempt a
+# minute while a disk stays full). Any successful state-file replacement pays it.
+SAVE_RETRY_FIRST = 1.0
+SAVE_RETRY_MAX = 60.0
 
 
 class _AfterCommit(Exception):
@@ -1308,6 +1314,11 @@ class SessionHost:
         self._gens = itertools.count(1)     # (ruling M) each opened session's incarnation, for the outbox's entries
         self._defer_save = False    # (ruling H) a stop of every turn: held publications persist after every SIGTERM
         self._save_due = False      # (round 4, ruling T) a save the watchdog's path left to the loop's next tick
+        # (PS1b, A1) a save owed after a recoverable fault (never `_save_due`: its unguarded save in `tick` would raise
+        # on every pass while a disk stays full): when the guarded retry may next try, and its current wait
+        self._save_owed = False
+        self._save_retry_at = 0.0
+        self._save_wait = SAVE_RETRY_FIRST
 
     # ------------------------------------------------------------ local state (survives a host restart)
 
@@ -1351,10 +1362,42 @@ class SessionHost:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, json.dumps(data).encode())
+            # (PS1b, review) the whole payload, or no replacement: a filesystem out of space can take part of it; the
+            # rest is written, and a write that takes nothing (or raises) fails the save before `os.replace`, so the
+            # previous state file stays and an owed save stays owed. One write when it takes everything, as on main.
+            payload = memoryview(json.dumps(data).encode())
+            while payload:
+                n = os.write(fd, payload)
+                if n <= 0:
+                    raise OSError(errno.ENOSPC, "the state file took no bytes")
+                payload = payload[n:]
         finally:
             os.close(fd)
         os.replace(tmp, self._state_path())
+        if self._save_owed:
+            # (PS1b, A1) the state file was replaced: an owed save is paid, whoever made this save
+            self._save_owed, self._save_wait = False, SAVE_RETRY_FIRST
+            log.info("the sessions' state is saved again")
+
+    def _owe_save(self, e: BaseException) -> None:
+        """(PS1b, A1) A state save after a frame's commit point failed: a save is owed. The first failure is said once
+        (the exception's TYPE only); the guarded retry (`_retry_owed_save`) writes the CURRENT state later."""
+        if not self._save_owed:
+            self._save_owed, self._save_wait = True, SAVE_RETRY_FIRST
+            self._save_retry_at = self.clock() + SAVE_RETRY_FIRST
+            log.warning("the sessions' state could not be saved (%s); it is retried", type(e).__name__)
+
+    def _retry_owed_save(self) -> None:
+        """(PS1b, A1; on the loop, in `tick`, before the pass) The owed save, when its wait is over: the current state
+        written (`_save_state`); a failure is never raised out of the pass, it doubles the wait (up to SAVE_RETRY_MAX)
+        and says nothing more. Nothing when nothing is owed."""
+        if not self._save_owed or self.clock() < self._save_retry_at:
+            return
+        try:
+            self._save_state()
+        except Exception:
+            self._save_wait = min(self._save_wait * 2, SAVE_RETRY_MAX)
+            self._save_retry_at = self.clock() + self._save_wait
 
     def _provider_ids(self) -> dict[str, str]:
         """session id -> the provider's own id, as recorded when a process confirmed the session."""
@@ -1958,6 +2001,7 @@ class SessionHost:
             if self._save_due:      # (ruling T) what the watchdog's path published is persisted here, by the loop
                 self._save_due = False
                 self._save_state()
+            self._retry_owed_save()     # (PS1b, A1: guarded; nothing when no save is owed)
             self._tick(self.clock(), self._outbox)
         finally:
             self._in_tick = False
@@ -2269,6 +2313,7 @@ class SessionHost:
         (its idempotent steps redone; its save left to the next save); its later events and the read's later lines are
         RETAINED with this child and handled next, before any newer read. Past FRAME_FAULTS_MAX in this incarnation, or
         a redo that raises: TERMINAL (the cause on to main's boundary, the tail accounted)."""
+        self._owe_save(e.cause)     # (PS1b, A1: the state save did not complete; it is retried)
         if s.frame_faults_of is not s.child:
             s.frame_faults_of, s.frame_faults = s.child, 0
         s.frame_faults += 1
@@ -2594,15 +2639,22 @@ class SessionHost:
         # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
         # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
         # the tail, in its own bounded step, before this release is asked again
+        absent = {"proved": False}
+
+        def proof() -> bool:
+            # (PS1b, A4) the absence check's own answer is kept apart from the retained tail's deferral
+            absent["proved"] = self._proved_gone(child)
+            return absent["proved"] and not self._tail_of(s, child)
         released = False
         try:
-            released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),
-                                           forget, fence, prepare)
+            released = self.groups.release(token, proof, forget, fence, prepare)
         finally:
             # (C1, review round 3, S2) the one retention line, also when the final reads raised after the fence (the
             # token is HELD), so no hold is ever silent; (review round 4, R11 and A4) written once the group has
-            # stayed unproved for the kill grace, or when the shutdown keeps it (`final`), and only once
-            if not released and self.groups.unproved_line(token, self.clock(), self.kill_grace, final):
+            # stayed unproved for the kill grace, or when the shutdown keeps it (`final`), and only once. (PS1b, A4)
+            # Not asked when the group WAS proved gone and only a retained tail kept it (its line would be untrue)
+            if (not released and not (absent["proved"] and self._tail_of(s, child))
+                    and self.groups.unproved_line(token, self.clock(), self.kill_grace, final)):
                 log.warning("session %s: its process group could not be proved gone: its checkout stays held (no "
                             "signal is sent to it again)", s.session_id)
         return released

@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -21,10 +22,10 @@ from agent_comms import session_host
 from agent_comms.session_host import STATE_FILE, SessionHost
 
 import test_providers_codex as cx
-from conftest import PROJECT
+from conftest import PROJECT, golden_compare
 from test_claude_transcripts import tool_use
 from test_session_host import (ROOT, SID, FakeSessionChild, codex_host, codex_ready, henv, init, kinds,  # noqa: F401
-                               open_session, real_codex_host, real_host, result, turn_end, written)
+                               make_host, open_session, real_codex_host, real_host, result, turn_end, written)
 
 GOLDEN = Path(__file__).resolve().parent / "fixtures" / "read_path_multiframe_main.json"
 INJECTED = "injected: no space left on the device"
@@ -304,6 +305,54 @@ class SliceCountingBatch(list):
         if isinstance(key, slice):
             self.slices += 1
         return super().__getitem__(key)
+
+
+def _final_read_tail(henv):
+    """A process whose final read (the reap's last reads) retains its native result: the session, its child."""
+    s, child, [mid] = started(henv, "first")
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script = [[], batch]
+    child.read_lines = lambda: script.pop(0) if script else []
+    failing_saves(henv.host, 1, lambda: s.ready)
+    child.code = 0
+    return s, child
+
+
+UNPROVED = "could not be proved gone"
+
+
+def test_a_release_kept_back_only_by_a_retained_tail_never_says_the_group_was_unproved(henv, caplog):
+    """(PS1b, A4) The group IS proved gone; only the retained tail keeps its release back. The checkout stays fenced
+    (admission blocked) and the child attached, but the one-shot retention line is not armed: asked again past the
+    kill grace with the tail still there, nothing says "could not be proved gone". The next pass handles the tail and
+    the release succeeds; admission opens."""
+    caplog.set_level(logging.WARNING)
+    s, child = _final_read_tail(henv)
+    token = s.group_token
+    henv.host.tick()
+    assert s.child is child and s.unread is not None and henv.host.groups.blocked(henv.work)
+    assert token not in henv.host.groups.refused, "the retention line's clock was not started"
+    henv.clock.advance(henv.host.kill_grace + 1)
+    assert henv.host._release(s, child) is False and henv.host.groups.blocked(henv.work)
+    assert not any(UNPROVED in r.getMessage() for r in caplog.records)
+    henv.host.tick()
+    assert s.child is None and not henv.host.groups.blocked(henv.work), "released once the tail was handled"
+    assert not any(UNPROVED in r.getMessage() for r in caplog.records)
+
+
+def test_a_release_whose_absence_check_fails_still_arms_the_retention_line(henv, caplog):
+    """(PS1b, A4) The other outcome: the group is NOT proved gone (its absence check fails), a tail retained too. The
+    token is HELD and fenced as before, and the retention line is armed: past the kill grace it says the group could
+    not be proved gone, once."""
+    caplog.set_level(logging.WARNING)
+    s, child = _final_read_tail(henv)
+    token = s.group_token
+    henv.host._proved_gone = lambda c: False
+    henv.host.tick()
+    assert s.child is child and henv.host.groups.blocked(henv.work) and token in henv.host.groups.refused
+    henv.clock.advance(henv.host.kill_grace + 1)
+    assert henv.host._release(s, child) is False
+    assert sum(UNPROVED in r.getMessage() for r in caplog.records) == 1
 
 
 def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled(henv):
@@ -594,6 +643,128 @@ def test_the_drain_handles_a_retained_tail_first_without_a_read_and_keeps_its_sh
     assert reads, "after the tail, the drain read on"
 
 
+# ------------------------------------------------------------ PS1b, A1: an owed save is retried
+
+
+def _state(henv):
+    return json.loads((henv.log_dir / STATE_FILE).read_text())[SID]
+
+
+def test_an_owed_save_is_retried_while_idle_and_a_restart_then_resumes_and_loses_nothing(henv, caplog):
+    """(PS1b, A1) `ready`'s save and the turn end's save both fail (recoverable): the file still says what it held at
+    the delivery (not resumable, the turn in flight). The session goes idle: nothing else would save. The guarded
+    retry writes the CURRENT state on a later pass (resumable, no turn), and says so once; a node restart then
+    recovers a resumable session with nothing lost. Each line logged carries the exception type only."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    fault = failing_saves(henv.host, 2)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert fault["failed"] == 2 and s.state == "idle" and henv.host._save_owed
+    assert _state(henv) == {**_state(henv), "resume": False, "turn": mid}, "stale: what it held at the delivery"
+    henv.host.tick()
+    assert _state(henv)["turn"] == mid, "not before its wait is over"
+    henv.clock.advance(session_host.SAVE_RETRY_FIRST)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["resume"] is True and _state(henv)["turn"] is None
+    left = make_host(henv).recover()
+    assert left[SID]["resume"] is True and left[SID]["turn"] is None, left
+    said = [r.getMessage() for r in caplog.records if "state" in r.getMessage() and "sessions'" in r.getMessage()]
+    assert said == ["the sessions' state could not be saved (OSError); it is retried",
+                    "the sessions' state is saved again"], said
+    no_content_logged(caplog)
+
+
+def test_an_ordinary_save_pays_an_owed_save(henv):
+    """(PS1b, A1) A save is owed after the turn end's failed save; the next message's delivery makes its own
+    (mandatory) save, which replaces the file with the current state: the debt is paid there and the guarded retry
+    makes no attempt of its own."""
+    s, child, [first, second] = started(henv, "first", "second")
+    fault = failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    retries, real_retry = [], henv.host._retry_owed_save
+    henv.host._retry_owed_save = lambda: (retries.append(henv.host._save_owed), real_retry())[1]
+    child.emit(init(), result())
+    events = henv.host.tick()
+    assert fault["failed"] == 1 and ("delivered", second) in kinds(events)
+    assert not henv.host._save_owed and _state(henv)["turn"] == second, "paid by the delivery's own save"
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert True not in retries[1:], "nothing owed: no retry attempt"
+
+
+def test_a_short_write_never_replaces_the_state_file_nor_pays_the_owed_save(henv, monkeypatch, caplog):
+    """(PS1b, review) The owed save's retry meets a filesystem that takes only half of the state's JSON, then refuses
+    the rest (ENOSPC). The save fails: the previous state file stays whole (still valid JSON, byte for byte), the
+    save stays owed and nothing says it was saved. The next retry, the disk free again, writes the current state."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert henv.host._save_owed
+    before = (henv.log_dir / STATE_FILE).read_bytes()
+    real_write, short = os.write, {"fd": None, "taken": 0}
+
+    def write(fd, data):
+        if short["fd"] == fd:
+            short["fd"] = None          # (once: a closed descriptor's number is reused)
+            raise OSError(errno.ENOSPC, "no space left")
+        if bytes(data[:2 + len(SID)]) == b'{"' + SID.encode():     # (the state's JSON: its keys are session ids)
+            short["fd"], short["taken"] = fd, len(data) // 2
+            return real_write(fd, bytes(data[:len(data) // 2]))
+        return real_write(fd, data)
+    monkeypatch.setattr(os, "write", write)
+    henv.clock.advance(session_host.SAVE_RETRY_FIRST)
+    henv.host.tick()
+    monkeypatch.setattr(os, "write", real_write)
+    assert short["taken"] > 0, "the retry met the short write"
+    assert (henv.log_dir / STATE_FILE).read_bytes() == before and json.loads(before)[SID]["turn"] == mid
+    assert henv.host._save_owed
+    assert not any("saved again" in r.getMessage() for r in caplog.records)
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["turn"] is None
+
+
+def test_a_disk_that_stays_full_costs_a_bounded_number_of_attempts_and_never_breaks_the_pass(henv, caplog):
+    """(PS1b, A1) After the owed save, every save fails for ten minutes (a disk that stays full). The retry backs off
+    to SAVE_RETRY_MAX: at most a few attempts a minute; no pass raises; the session goes on handling its frames; the
+    failure is said once. When the disk recovers, one attempt writes the current state and that is said once."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert henv.host._save_owed
+    attempts, real_save = [], henv.host._save_state
+    full = {"on": True}
+
+    def save():
+        attempts.append(henv.clock())
+        if full["on"]:
+            raise OSError(errno.ENOSPC, INJECTED)
+        return real_save()
+    henv.host._save_state = save
+    start = henv.clock()
+    for second in range(600):
+        henv.clock.advance(1)
+        if second == 300:
+            child.emit(tool_use("toolu_05", name="Read"))       # (its frames are still handled)
+        henv.host.tick()                                        # (never raises)
+    assert not s.ended and henv.host._save_owed
+    assert "toolu_05" in henv.host.transcript_path(SID).read_text(), "(review) the frame was handled meanwhile"
+    last_minutes = [t for t in attempts if t - start > 300]
+    assert len(attempts) <= 16 and len(last_minutes) <= 6, (len(attempts), len(last_minutes))
+    full["on"] = False
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["turn"] is None
+    said = [r.getMessage() for r in caplog.records if "sessions' state" in r.getMessage()]
+    assert said == ["the sessions' state could not be saved (OSError); it is retried",
+                    "the sessions' state is saved again"], said
+    no_content_logged(caplog)
+
+
 # ------------------------------------------------------------ recoverable: Codex
 
 
@@ -696,17 +867,115 @@ def _codex_run(henv) -> dict:
     return _canonical(host, henv.work, child, events)
 
 
+MAIN_E1 = "e1edde39fb805406d438e49477e5a6cb049ec270"    # (PS1b, A3) main, with PS1: the verified cases' baseline
+ANY_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _canonical_ids(host, work, child, events) -> dict:
+    """(PS1b, A3) As `_canonical`, but every uuid (the session's own excepted) is replaced by ONE consistent name per
+    distinct uuid, across stdin, the events, the transcript and the saved state together: a reference that points at
+    another id than main's still differs."""
+    names: dict = {SID: SID}
+    blob = json.dumps({"stdin": child.stdin.decode(),
+                       "events": [{k: v for k, v in dataclasses.asdict(e).items() if k != "ident"} for e in events],
+                       "transcript": host.transcript_path(SID).read_text(),
+                       "state": json.loads((host.log_dir / STATE_FILE).read_text().replace(work, "<work>"))},
+                      sort_keys=True, default=list)
+    return json.loads(ANY_UUID.sub(lambda m: names.setdefault(m.group(0), f"<id{len(names)}>"), blob))
+
+
+def _verified_run(henv, monkeypatch, case) -> dict:
+    """(PS1b, A3) The verified path (turn correlation on: claude.VERIFIED holds the stand-in's version) with
+    multi-frame batches; for the three steer shapes, a verified, steering session with N in flight and S written
+    whole (test_claude_steering's `steered`). Each case asserts its path is the one taken before anything is
+    compared."""
+    from agent_comms.providers import claude
+    from agent_comms.providers.claude import ClaudeSession
+    from test_claude_correlation import V, idle_host, owned, uuid_of, vinit
+    monkeypatch.setattr(SessionHost, "claude_steer", lambda self: True, raising=False)
+    monkeypatch.setattr(ClaudeSession, "steering_on", True, raising=False)
+    events = []
+    if case == "claude_verified":
+        monkeypatch.setattr(claude, "VERIFIED", frozenset({V}))
+        henv.host = make_host(henv)
+        s, child = idle_host(henv)
+        henv.host.send(SID, "first", message_id="1")
+        henv.host.send(SID, "second", message_id="2")
+        events += henv.host.tick()
+        n1 = uuid_of(child)
+        assert n1 and s.provider.verified, "turn correlation engaged: the turn line carries its uuid"
+        child.emit(vinit(n1), tool_use("toolu_01", name="Read"), owned(n1, text="ONE"))
+        events += henv.host.tick()
+        n2 = uuid_of(child)
+        child.emit(vinit(n2), owned(n2, text="TWO"))
+        events += henv.host.tick()
+        assert [(e.kind, e.message_id) for e in events if e.kind == "turn_ended"] == [("turn_ended", "1"),
+                                                                                      ("turn_ended", "2")]
+        assert s.provider.verified, "still verified: every result correlated to its own turn"
+        return _canonical_ids(henv.host, henv.work, child, events)
+    from test_claude_steering import S, steered
+    s, child, n = steered(henv, monkeypatch)
+    if case == "claude_steer_n_with_s":
+        child.emit(tool_use("toolu_01", name="Read"), owned(n, S, text="DONE PINEAPPLE"))
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer == {"outcome": "in_turn", "why": "answered"}, "n_with_s reached"
+    elif case == "claude_steer_n_without_s":
+        child.emit(owned(n, text="the story. DONE"), vinit(S), owned(S, text="PINEAPPLE"))
+        events += henv.host.tick()
+        assert [e.kind for e in events][:1] == ["held"], "n_without_s reached: N's end held"
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer["outcome"] == "next_turn" and end.steer["result"]["text"] == "PINEAPPLE"
+    else:
+        child.emit(owned(S, text="S only"), tool_use("toolu_02", name="Read"))
+        events += henv.host.tick()
+        [end] = [e for e in events if e.kind == "turn_ended"]
+        assert end.steer == {"outcome": "unconfirmed", "why": "s_only"}, "s_only reached"
+    return _canonical_ids(henv.host, henv.work, child, events)
+
+
+@pytest.mark.parametrize("case", ["claude_verified", "claude_steer_n_with_s", "claude_steer_n_without_s",
+                                  "claude_steer_s_only"])
+def test_golden_the_verified_claude_path_and_the_three_steer_shapes_are_mains(henv, monkeypatch, case, request):
+    """(PS1b, A3) When nothing raises, the verified Claude path (turn correlation on) and the three steer shapes
+    (N's result with S, N's result without S then S's own turn, the S-only result), each in multi-frame batches,
+    write, report and save exactly what main (e1edde3) did. Recorded with `--record-goldens` by this test against
+    main's package, the recording run checked to import it from main's own checkout at that commit."""
+    got = _verified_run(henv, monkeypatch, case)
+    golden_compare(request, GOLDEN, case, got, base=MAIN_E1)
+
+
+def test_a_missing_golden_fails_unless_recording_is_asked_for_explicitly(tmp_path):
+    """(PS1b, A2) Without `--record-goldens` a missing fixture, or a missing key in one, FAILS and the file is not
+    touched (a golden never turns into a skip by recording the code under test). With the opt-in, it is written and
+    the test is skipped as a recording run. A present recording is compared."""
+    from types import SimpleNamespace
+    asked = {"on": False}
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name: asked["on"]))
+    path = tmp_path / "golden.json"
+    with pytest.raises(pytest.fail.Exception, match="no golden recording 'claude'"):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert not path.exists(), "no file written"
+    path.write_text(json.dumps({"codex": {"y": 2}}))
+    before = path.read_text()
+    with pytest.raises(pytest.fail.Exception):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert path.read_text() == before, "the file untouched"
+    golden_compare(request, path, "codex", {"y": 2})
+    with pytest.raises(AssertionError):
+        golden_compare(request, path, "codex", {"y": 3})
+    asked["on"] = True
+    with pytest.raises(pytest.skip.Exception, match="recorded the claude golden"):
+        golden_compare(request, path, "claude", {"x": 1})
+    assert json.loads(path.read_text()) == {"codex": {"y": 2}, "claude": {"x": 1}}
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider):
+def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider, request):
     """When nothing raises, a multi-frame batch (two turns' frames in one read; a whole handshake, turn and answer in
     one read) writes, reports and saves exactly what main did: the recording (tests/fixtures/
-    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952), where the file
-    did not exist yet."""
+    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952). (PS1b, A2) A
+    missing recording FAILS; one is written only with the explicit opt-in `--record-goldens` (conftest)."""
     got = _claude_run(henv, monkeypatch) if provider == "claude" else _codex_run(henv)
-    got = json.loads(json.dumps(got, default=list))
-    golden = json.loads(GOLDEN.read_text()) if GOLDEN.exists() else {}
-    if provider not in golden:
-        golden[provider] = got
-        GOLDEN.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
-        pytest.skip(f"recorded the {provider} golden (run against main)")
-    assert got == golden[provider]
+    golden_compare(request, GOLDEN, provider, json.loads(json.dumps(got, default=list)))
