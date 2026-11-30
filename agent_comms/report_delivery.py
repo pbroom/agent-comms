@@ -53,6 +53,7 @@ SYNTH_GEN = 2 ** 53         # the incarnation part of a key for an event the run
 # (Review, finding 6) the hub's code for a keyed report of a session it does not host (hosted.ReportSessionUnknown),
 # named here so the node never imports the hub's module
 UNKNOWN_SESSION_CODE = "report_session_unknown"
+SAID_MAX = 1024              # (independent review nit 4) the said-once memory's bound
 
 
 def _end_key(e: dict) -> tuple | None:
@@ -95,10 +96,14 @@ class Delivery:
         self.pub_wake = threading.Event()
         self._committing: set[str] = set()      # sessions a commit is under way for (under the runner lock)
         self._retry_at: dict[str, float] = {}   # session -> when its failed commit is tried again (publishers)
-        self.status_of: dict[str, tuple] = {}   # report id -> (the status it carries, its seq): for `reported`
+        # session -> (the status its report out carries, its seq): for `reported`. (The Codex review bot; independent
+        # review nit 4) By SESSION, not report id: a fallback rung is the same report under a new id, and a session
+        # has one report out at a time; the entry goes when that report is cleared or quarantined
+        self.status_of: dict[str, tuple] = {}
         self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
         self.waiting: dict[str, int] = {}       # session -> the generation a newer listing must pass (finding 5)
-        self._said: set = set()                 # (session, what) said once: a failure, a quarantine, an expiry
+        self._said: dict = {}                   # (session, what) said once: a failure, a quarantine, an expiry
+        self._said_lock = threading.Lock()
         # (Review, finding 4) one stamp at a time across the workers (the runner's `seq` and its file, written through
         # one fixed temporary path), and one status-file write at a time; never a lock the watchdog takes
         self._stamp_lock = threading.Lock()
@@ -532,7 +537,7 @@ class Delivery:
                 body, status = self._body(claim, features)
                 attempt = self.journal.begin(claim, body)
                 if attempt is not None:
-                    self.status_of[attempt.report_id] = (status, body["seq"])
+                    self.status_of[sid] = (status, body["seq"])
             else:
                 attempt = self.journal.resend(claim)
             if attempt is None:
@@ -596,11 +601,12 @@ class Delivery:
 
     def _after(self, sid: str, rid: str, n: int, d, sent: float) -> None:
         r = self.r
-        if d.kind in (rj.CLEARED, rj.QUARANTINED):
-            self.asked.pop(rid, None)
+        if d.kind in (rj.CLEARED, rj.QUARANTINED, rj.FALLBACK):
+            self.asked.pop(rid, None)   # (a fallback's rung goes under a new id: the old one's entry is done)
         if d.kind == rj.CLEARED:
             r._renew_contact(sent)      # (from the request's SEND time, a replay's too: hosted.report noted it)
-            carried = self.status_of.pop(rid, None)
+            carried = self.status_of.pop(sid, None)
+            self._unsay(sid)            # (nit 4: a cleared report ends what was said of its session)
             if d.answer is not None:    # applied or stale: an acknowledgement of the session now, as on main
                 r._ack_report(sid, sent, d.answer)
                 if carried is not None and carried[0] is not None:
@@ -610,7 +616,7 @@ class Delivery:
             self._cleared(sid, n, took=True)    # (applied, stale or replayed: the hub has these events)
             return
         if d.kind == rj.QUARANTINED:
-            self.status_of.pop(rid, None)
+            self.status_of.pop(sid, None)
             self._say(sid, ("quarantined", d.reason or ""), logging.WARNING,
                       "session %s: a report is held for a person (%s)", sid, d.reason)
             if d.reason == "404" and (gone := self.journal.forget(sid, rj.UNKNOWN_SESSION)) is not None:
@@ -704,7 +710,17 @@ class Delivery:
                       "the report journal's status could not be written (%s)", type(e).__name__)
 
     def _say(self, who: str, what: tuple, level: int, msg: str, *args) -> None:
-        if (who, what) in self._said:
-            return
-        self._said.add((who, what))
+        """Said once per (who, what). (Nit 4) Bounded: a session's entries go when its report is cleared
+        (`_unsay`), and past SAID_MAX the oldest go (said again at worst)."""
+        with self._said_lock:
+            if (who, what) in self._said:
+                return
+            self._said[(who, what)] = None
+            while len(self._said) > SAID_MAX:
+                del self._said[next(iter(self._said))]
         log.log(level, msg, *args)
+
+    def _unsay(self, who: str) -> None:
+        with self._said_lock:
+            for k in [k for k in self._said if k[0] == who]:
+                del self._said[k]

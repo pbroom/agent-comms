@@ -139,6 +139,79 @@ def test_a_reports_body_is_built_from_the_snapshot_its_checks_were_made_on(tmp_p
     assert body["events"][0] == end and body["modes"] == ["restart"]
 
 
+def test_an_idle_session_whose_report_goes_as_a_rung_sends_one_status_report_and_no_cycle(tmp_path):
+    """(The Codex review bot; independent review nit 4) The hub refuses the session's report as built (400) and
+    takes its next compatibility rung under the new id the journal mints. The status that report carried counts as
+    reported: an idle session then sends nothing more (no refusal and rung again, and again). Nothing is left behind
+    for the old id."""
+    from test_delivery_d2b import later, wire
+    env = tree_env(tmp_path, True)
+    runner = env.node.sessions
+    d = runner.delivery
+    sid = root(env)
+    answer(env, sid)
+    real_modes = runner.host.modes
+    runner.host.modes = lambda s: ("restart", "steer", "held") if s == sid else real_modes(s)   # (the Claude pair)
+    tick(env, times=2)
+    runner.reported.pop(sid, None)          # (its status is due: a status-only report)
+
+    def plan(m, path, body):
+        if path.endswith(sid) and body and "held" in (body.get("modes") or []):
+            return 400
+        return None
+    w = wire(env, plan)
+    for _ in range(6):
+        later(env.node, 70)
+        tick(env)
+    mine = [b for p, b, _ in w.posts if p.endswith(sid) and b]
+    assert any("held" in (b.get("modes") or []) for b in mine), (
+        "the report as built carried the Claude pair", [b.get("modes") for b in mine], sorted(runner.hub_features),
+        runner.status.get(sid))
+    refused = [b for b in mine if "held" in (b.get("modes") or [])]
+    taken = [b for b in mine if "held" not in (b.get("modes") or [])]
+    assert (len(refused), len(taken)) == (1, 1), [b.get("modes") for b in mine]
+    assert runner.reported.get(sid) == runner.status.get(sid)
+    assert not d.status_of and not d.asked, "nothing kept for either id"
+
+
+def test_the_said_once_memory_is_bounded(tmp_path, monkeypatch):
+    """(Nit 4) Past SAID_MAX the oldest entries go (a line may be said again, never kept without bound)."""
+    import logging
+    from agent_comms import report_delivery
+    d = tree_env(tmp_path, True).node.sessions.delivery
+    monkeypatch.setattr(report_delivery, "SAID_MAX", 3)
+    for i in range(5):
+        d._say(f"s{i}", ("x",), logging.DEBUG, "said")
+    assert list(d._said) == [(f"s{i}", ("x",)) for i in (2, 3, 4)]
+
+
+def test_a_cleared_report_ends_what_was_said_of_its_session(tmp_path, monkeypatch):
+    """(Nit 4) A session's commit fails once (said once, with its type); then its report is committed, sent and
+    cleared: nothing said of that session is kept, so a later failure is said again."""
+    from agent_comms import report_journal as rj
+    from test_delivery_d2b import turn_ends
+    from test_hosted_sessions import start
+    env = tree_env(tmp_path, True)
+    d = env.node.sessions.delivery
+    sid = start(env)["session_id"]
+    tick(env)
+    real = rj._fullsync
+    failing = [True]
+
+    def disk(fd):
+        if failing[0]:
+            raise OSError(5, "I/O error")
+        return real(fd)
+    monkeypatch.setattr(rj, "_fullsync", disk)
+    turn_ends(env, sid)
+    tick(env)
+    assert any(k[0] == sid for k in d._said), "the failed commit was said"
+    failing[0] = False
+    tick(env, times=3)
+    assert msg(env, sid, 1)["state"] == "done"
+    assert not any(k[0] == sid for k in d._said), "its entries went with its cleared report"
+
+
 def test_a_staged_end_the_runner_made_never_refuses_a_steer_into_the_turn_in_flight(tmp_path):
     """(The reviewer's case not reproduced) A Codex child: the human's turn N (message 2) is in flight, proved; the
     human's steer into it is accepted at the hub; in the same pass the parent's cancel of its queued task behind N
