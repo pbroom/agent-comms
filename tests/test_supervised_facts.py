@@ -4711,6 +4711,205 @@ def test_q2_no_start_is_admitted_on_the_checkout_between_the_workers_removal_and
     assert la.lifecycle == shimlaunch.Launch.RELEASED and not w.host.groups.blocked(w.s.cwd), "lifted with the detach"
 
 
+@pytest.mark.parametrize("held", ["the-launch-lock", "the-registry"])
+def test_q2_the_application_never_waits_for_a_held_lock(world, held):
+    """(C3-2b-4c, Q2; Sol's #3) A release job done (the record removed). When the loop comes to apply it, the launch's
+    own lock (as a release worker inside its I/O holds it) or the registry's (as an ordinary spawn holds it) is held by
+    another thread. The pass never waits: it returns at once, the launch still attached and fenced. Once the lock is let
+    go, a later pass lifts and detaches it."""
+    w = world
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    assert w.until(lambda: la.launch_id in w.host.releasers.outstanding or la.removed), "its release job handed over"
+    assert wait_for(lambda: la.removed), "the worker done"
+    lock = la.state_lock if held == "the-launch-lock" else w.host.groups.lock
+    taken, let_go = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            taken.set()
+            let_go.wait(WAIT)
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    try:
+        assert taken.wait(WAIT)
+        step = threading.Thread(target=w.step, daemon=True)
+        step.start()
+        step.join(1.0)
+        assert not step.is_alive(), "the pass never waited for the lock"
+        assert w.s.launch is la and la.lifecycle != shimlaunch.Launch.RELEASED, "not applied: asked again"
+    finally:
+        let_go.set()
+    t.join(WAIT)
+    assert w.until(lambda: w.s.launch is None), "applied once the lock was let go"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and not w.host.groups.blocked(w.s.cwd)
+
+
+def test_q2_release_jobs_are_bounded():
+    """(C3-2b-4c, Q2; Sol's #3) At most RELEASE_JOBS_MAX release jobs are outstanding at once; one more is not taken (its
+    launch asks again on a later pass), and a job for a launch already outstanding is never taken twice."""
+    taken = []
+
+    class Pool:
+        def submit(self, job):
+            taken.append(job)
+            return True
+    workers = session_host.ReleaseWorkers(Pool())
+    for i in range(session_host.RELEASE_JOBS_MAX + 1):
+        workers.submit(f"launch-{i}", lambda: shimlaunch.RELEASED)
+    workers.submit("launch-0", lambda: shimlaunch.RELEASED)
+    assert len(taken) == session_host.RELEASE_JOBS_MAX == len(workers.outstanding), len(taken)
+
+
+def test_q2_a_sweeps_hung_journal_sync_never_stalls_the_loop(rsup, monkeypatch):
+    """(C3-2b-4c, Q2) A supervised start given up while GO was in flight (its session closed): parked, ABANDONED, its
+    writer closed, its shim ends. Its release, the sweep's, BLOCKS in the journal removal: on a worker. The loop's launch
+    phase returns at once meanwhile; once the removal completes the launch is released (unparked)."""
+    runner, host = rsup.runner, rsup.runner.host
+    sid, la, t, errors = blocked_in_go(rsup)
+    with runner.lock:
+        host.close(sid)
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [] and la in rsup.owners.parked(), errors
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "its supervisor stopped it"
+    gate, inside, real = threading.Event(), threading.Event(), rsup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real(launch_id)
+    monkeypatch.setattr(rsup.journal, "remove", remove)
+    try:
+        assert wait_for(lambda: (runner._launch_phase(), inside.is_set())[1]), "the sweep's removal hangs, on a worker"
+        phase = threading.Thread(target=runner._launch_phase, daemon=True)
+        phase.start()
+        phase.join(1.0)
+        assert not phase.is_alive(), "the launch phase never waited for the sync"
+        assert la.lifecycle == shimlaunch.Launch.ABANDONED, "not released while its removal hangs"
+        gate.set()
+        assert wait_for(lambda: (runner._launch_phase(), la.lifecycle == shimlaunch.Launch.RELEASED)[1])
+        assert la not in rsup.owners.parked() and la.launch_id not in rsup.ids()
+    finally:
+        gate.set()
+
+
+def test_q2_the_watch_counts_a_completed_release_job_as_proved_before_stop_all_lifts_it(world, tmp_path):
+    """(C3-2b-4c, Q2) A running supervised CLI, stopped by the node's shutdown (`signal`). Its release job, handed over by
+    the watch, completes on a worker (its record removed; its entry still fenced). From then on the post-KILL look counts
+    it PROVED (`unproved` False), with the launch still attached and not lifted; `stop_all` lifts and detaches it."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        w.runner.signal()
+        assert wait_for(lambda: not w.runner.unproved(0.1)), "proved once its release job completed"
+        assert la.removed and la.lifecycle != shimlaunch.Launch.RELEASED and w.s.launch is la, "not lifted yet"
+        assert w.host.groups.blocked(w.s.cwd), "still fenced"
+        w.runner.kill()
+        w.runner.shutdown()
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and w.s.launch is None, "lifted and detached by stop_all"
+    finally:
+        hold.write_text("")
+
+
+def test_q2_a_hung_journal_sync_never_keeps_the_hub_waiting(rsup, tmp_path, monkeypatch):
+    """(C3-2b-4c, Q2) Through a real hub. A supervised CLI crashes mid-turn (its turn failed with its own exit) and m2
+    waits behind it; its release job's journal removal HANGS on a worker. Meanwhile an ordinary sibling completes a turn
+    and the hub shows it done; the supervised launch stays attached and fenced, and m2 is never started. At the deadline
+    the session is ended HELD (`PROOF_EXPIRED_UNREMOVED`), and the hub receives the end and m2's outcome while the sync
+    still hangs. When it completes, the release is applied, the session staying ended: nothing reopens or respawns."""
+    from agent_comms import hosted
+    from test_hosted_sessions import P2, msg, start
+    from test_session_host import init, result
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    host.proof_deadline = 1.5
+    gate, inside, real = threading.Event(), threading.Event(), rsup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real(launch_id)
+    monkeypatch.setattr(rsup.journal, "remove", remove)
+    sib = start(senv, "sibling", project=P2)["session_id"]
+    sid = start(senv, "crash")["session_id"]
+    rsup.chosen.add(sid)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].launch is not None
+                                 and host.sessions[sib].in_flight is not None)[1])
+        s = host.sessions[sid]
+        la = s.launch
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "two"})
+        assert r.status_code == 200, r.text
+        assert wait_for(lambda: (runner.pass_once(), inside.is_set())[1]), "its release's removal hangs on a worker"
+        [child] = rsup.spawner.children
+        child.emit(init(sib), result(sib, text="SIBLING"))
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, sib, 1)["state"] == "done")[1]), \
+            "the sibling's turn reached the hub meanwhile"
+        assert s.launch is la and host.groups.blocked(s.cwd) and s.attempt is None, "fenced, attached, m2 not started"
+        first = s.sup_over_since
+        assert wait_for(lambda: (runner.pass_once(), runner.clock() - first >= host.proof_deadline)[1], WAIT, 0.02)
+        runner.enforce_deadlines()
+
+        def answered():
+            m = {x["n"]: x for x in hosted._messages(senv.board.conn, sid)}
+            return m[1]["state"] == "failed" and m.get(2, {}).get("state") == "failed"
+        assert wait_for(lambda: (runner.pass_once(), answered())[1]), "the hub has every outcome"
+        m = {x["n"]: x for x in hosted._messages(senv.board.conn, sid)}
+        assert "code 3" in m[1]["detail"], m[1]
+        assert m[2]["detail"] == f"session ended: {SessionHost.PROOF_EXPIRED_UNREMOVED}"[:300], m[2]
+        assert hosted._session(senv.board.conn, sid)["state"] == "ended" and not gate.is_set()
+        gate.set()
+        assert wait_for(lambda: (runner.pass_once(), s.launch is None)[1]), "the late release applied"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in rsup.ids()
+        assert s.ended and s.attempt is None, "still ended; nothing respawned"
+    finally:
+        gate.set()
+
+
+@pytest.mark.parametrize("sync", ["completes-in-the-watch", "completes-after-the-exit"])
+def test_q2_a_release_job_blocked_in_its_sync_crosses_the_shutdown_once(world, tmp_path, monkeypatch, sync):
+    """(C3-2b-4c, Q2; Sol's #3) The CLI exits by itself (its group empty) and the loop hands its release job to a worker,
+    which BLOCKS in the journal removal. The node shuts down: its watch asks the same launch's release and the job is
+    NOT duplicated (one job per launch, whoever asks). The shutdown stays within its budget. Completed during the
+    watch: the launch counts as proved and `stop_all` lifts and detaches it. Completed only after the shutdown: it was
+    unproved at exit (record and fence retained); the late completion removes the record after its genuine proof."""
+    w = world
+    gate, inside, real = threading.Event(), threading.Event(), w.sup.journal.remove
+    jobs, real_remove = [], shimlaunch.remove_record
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real(launch_id)
+
+    def remove_record(*a, **k):
+        jobs.append(1)
+        return real_remove(*a, **k)
+    monkeypatch.setattr(w.sup.journal, "remove", remove)
+    monkeypatch.setattr(shimlaunch, "remove_record", remove_record)
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    try:
+        assert w.until(lambda: inside.is_set()), "the loop's release job blocks in its removal, on a worker"
+        hook = (lambda: threading.Timer(0.5, gate.set).start()) if sync == "completes-in-the-watch" else None
+        took = _node_shutdown(w.runner, w.host.kill_grace, after_signal=hook)
+        assert took < _shutdown_budget(w.host.kill_grace), took
+        assert len(jobs) == 1, ("one job for the launch, across the loop and the watch", len(jobs))
+        if sync == "completes-in-the-watch":
+            assert la.lifecycle == shimlaunch.Launch.RELEASED and w.s.launch is None, "proved; lifted and detached"
+            assert la.launch_id not in w.sup.ids()
+        else:
+            assert w.s.launch is la and la.launch_id in w.sup.ids() and w.host.groups.blocked(w.s.cwd), "retained"
+            gate.set()
+            assert wait_for(lambda: la.removed), "the late completion, on its genuine proof"
+            assert la.launch_id not in w.sup.ids() and len(jobs) == 1
+    finally:
+        gate.set()
+
+
 # ---------------------------------------------------------------- C3-2b-4c, Q1: a CLI that exits by itself
 
 
