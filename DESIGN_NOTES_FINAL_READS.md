@@ -53,7 +53,56 @@ most READ_BUDGET, 4 MiB, :1623 and :1642; the supervised view the same, shimchil
    `group_absent` (:2368, a listing of the group's members). These decide the release (C1); recorded here as evidence
    probes, not changed by this PR unless the review asks.
 
-## Design (proposed; part B waits on the decision below)
+## Scope (the orchestrator's ruling, option B)
+
+This PR moves the FILE reads (A1, A2) off the runner lock and off the registry lock. The PIPE reads (B3 to B8) and the
+probes (C9) stay under the lock, as on main: they are nonblocking and take at most READ_BUDGET (4 MiB) per
+`read_lines`, so they cannot hold the watchdog without bound, and their capture/apply seam belongs to the frame-path
+builder's PR (`_read`, `_take_lines`, `_on_event` are not touched here). A possible follow-up once that PR lands:
+pipe capture off the lock.
+
+## Design, as built
+
+- **What decides whether a read is needed.** A provider's `session_exists` decides the correction. Claude's answers
+  from the stderr text; Codex's answers from its protocol alone (`_gone`, set when Codex refused thread/resume) and
+  never reads its argument. A provider says which it is (`start_mode_reads_stderr`: Claude True, Codex False; an
+  unknown provider is taken as True). For one that does not read stderr, nothing is read and the decision is made at
+  once from its protocol (main's own decision when the log is unavailable, `""`), on every path, the live
+  `start_failed` path included: that path is Codex's, so it needs no read and no deferral, and `_on_event` is not
+  touched (Sol's plan check, item 1: "Codex's protocol-only correction").
+- **The reader (A1).** `FinalReads`: a fixed pool (FINAL_READERS workers, the existing `WatchPool` threads, named
+  `hosted-sessions-final-reads-<n>`), started by the loop. One job per (session, incarnation, process handle, stderr
+  offset). A job that never returns keeps its slot: no worker replaces it. With every slot taken, a new read is given
+  up at once (main's unreadable decision, a content-free line). Completions are collected without waiting.
+- **When it runs: before the pass's locked section, off the lock.** The loop takes the runner lock briefly to list
+  the sessions whose process has ended (`poll()`; a supervised one: its exit applied, its final reads not made) and
+  never confirmed the session, and whose provider reads stderr; it submits their reads and lets the lock go; it waits
+  for the outstanding reads WITHOUT the lock, each up to its deadline (FINAL_READ_SECONDS, 5 s from its submission);
+  then the pass goes on as on main. So main's reap, in the same pass, finds the text in memory: the same decisions,
+  reports, saved state and order. A read past its deadline is given up (a content-free line; main's unreadable
+  decision), so the wait is once per read, never per pass.
+- **Application, under the lock, from memory only.** `_correct_start_mode` looks up the result for the session's
+  CURRENT key (incarnation, the exact process handle, the offset): a result for a process since replaced is never
+  found, so it is dropped (pruned when its key goes). Then main's body: `said(stderr)`, `resume`, and for a Codex fresh
+  start the PROVIDER_FILE record.
+- **PROVIDER_FILE (A2).** The host keeps the file's content in memory as it last read or successfully wrote it (only
+  this host writes it, through `_write_provider_ids`). The correction's record is made from that copy: the file is
+  written as on main, never read on this path.
+- **A process that ended after the list was taken (a race).** No result yet: the read is submitted and the step waits
+  for the next pass, doing nothing it cannot repeat, with its checkout fenced as on main:
+  - the reap of a leader that went leaving members: the group is registered as stopping (no signal), as the steering
+    latch's path does; nothing else (main's stop and failure come next pass, with the text);
+  - the reap's release: the fence is installed by `Groups.release` as on main, and the proof is not taken this pass,
+    so the token is HELD (main's own retry state for final reads that did not finish); next pass's release proves and
+    lets it go;
+  - supervised settlement: its final reads stay unfinished (`sup_read` False) and the settlement ends there; the next
+    pass finishes it. The session takes no further step meanwhile (no write, no timer).
+- **The bound, and what a session shows meanwhile.** At most FINAL_READ_SECONDS (5 s) after its submission a read is
+  given up. Until then the session's turn is unsettled as it is on main between a process's exit and its reap: the
+  hub shows the turn still running; nothing new is written or started for the session; its checkout stays fenced. A
+  sibling's deadline is never delayed by it: the wait is made with the runner lock let go, so the watchdog takes the
+  lock at once; only this node's loop waits (as it would on main, there without bound).
+
 
 - **Filesystem reads (A1, A2): a bounded reader facility.** A fixed pool of lifecycle threads, in the pattern of
   `WatchPool`/`ReleaseWorkers`: one job per (session, incarnation, process handle), a cap on outstanding jobs, a job
