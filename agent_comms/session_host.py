@@ -347,6 +347,7 @@ def observe_quickly(la: Any) -> Observation:
 # progress, only threads stuck in the kernel; a few let reads that are merely slow overlap. A launch that finds no
 # capacity is asked again on the next pass, and its proof-pending deadline (`sup_over_since`) runs meanwhile
 PROOF_READERS_MAX = 4
+RELEASE_JOBS_MAX = 16       # (C3-2b-4c, Q2) release jobs outstanding at once (`ReleaseWorkers`)
 
 
 class ProofReaders:
@@ -539,21 +540,41 @@ class ReleaseWorkers:
     (review finding 4): blocked before the unlink (the launch's `state_lock`, or the removal itself), the record is
     retained for the next start. Blocked AFTER the unlink, in the directory's sync, the record is already gone from
     the directory: the next start finds no record, and reserves nothing. That happens only after a genuine proof (a
-    release is made on one only), so no unproved group is given away."""
+    release is made on one only), so no unproved group is given away.
+
+    (Ownership C3-2b-4c, Q2; Sol's plan check #3) ONE mechanism, in normal operation too: the loop's proof phase and
+    its sweep hand their releases here as the shutdown's watch does; no journal removal or directory sync is ever made
+    on the loop or the watchdog. ONE job per launch (incarnation: a launch id is never reused) across both paths, at
+    most RELEASE_JOBS_MAX outstanding (more: asked again on a later pass). (Sol's review, F3) The cap's check and the
+    slot's reservation are ONE operation under `_slots` (held only for those dict operations, never across a
+    submission or any I/O): the loop takes it; the shutdown's watch only tries it (`wait=False`: busy, nothing is
+    submitted and it is asked again on its next look). A slot is freed (`collect`, a refused submission) without it:
+    a free only lowers the count. A job's effect is recorded ON THE LAUNCH (an
+    attached one's `removed`, a parked one's RELEASED), so whoever collects its completion (the loop, or the watch once
+    stopping), nothing is lost and nothing is done twice."""
 
     def __init__(self, pool: WatchPool):
         self._done: queue.SimpleQueue = queue.SimpleQueue()
-        self.outstanding: set[str] = set()
+        self.outstanding: dict[str, object] = {}
+        self._slots = threading.Lock()      # (review F3: the cap's check and the reservation, one operation)
         self.pool = pool        # (review 3, finding 1: workers started before the shutdown; none started here)
 
-    def submit(self, launch_id: str, release: Callable[[], str]) -> None:
-        """`release()` handed to a worker of the pool, unless one is outstanding for this launch. Never waits, and
-        starts no thread. With no worker, nothing is released: the launch stays unproved (asked again next look)."""
-        if launch_id in self.outstanding:
+    def submit(self, launch_id: str, release: Callable[[], str], wait: bool = True) -> None:
+        """`release()` handed to a worker of the pool, unless one is outstanding for this launch (or the cap is
+        reached). Waits on no I/O and starts no thread. With no worker, nothing is released: asked again later.
+        `wait` False: the slots' lock only tried (busy: nothing submitted, asked again)."""
+        if not self._slots.acquire(blocking=wait):
             return
-        self.outstanding.add(launch_id)
+        try:
+            if len(self.outstanding) >= RELEASE_JOBS_MAX:
+                return
+            mine = object()
+            if self.outstanding.setdefault(launch_id, mine) is not mine:
+                return      # (one job per launch: another path reserved it first)
+        finally:
+            self._slots.release()
         if not self.pool.submit(lambda: self._run_release(launch_id, release)):
-            self.outstanding.discard(launch_id)
+            self.outstanding.pop(launch_id, None)
 
     def _run_release(self, launch_id: str, release: Callable[[], str]) -> None:
         with hostlog.enqueue_only():        # (a lifecycle thread: it only enqueues)
@@ -571,7 +592,7 @@ class ReleaseWorkers:
                 launch_id, answer = self._done.get_nowait()
             except queue.Empty:
                 return done
-            self.outstanding.discard(launch_id)
+            self.outstanding.pop(launch_id, None)
             done.append((launch_id, answer))
 
 
@@ -913,6 +934,9 @@ class Session:
     # (Review 2, finding 1) a session END a route asked (a close, a fatal frame, a host error) whose stop met a BUSY
     # registry: nothing was settled; the end is made (`_end`) once the kept stop commits, or at the exit's settlement
     sup_end_wanted: str | None = None
+    # (C3-2b-4c, Q1) the cleanup stop of a CLI that exited by itself while its supervisor runs (a member of its group
+    # lives): asked once per launch, after its natural exit is settled (`_sup_cleanup`)
+    sup_cleanup: bool = False
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -1156,9 +1180,9 @@ class SessionHost:
         # run on workers the loop starts before any shutdown (`run_attempt`)
         self.readers.workers = WatchPool(PROOF_READERS_MAX, "supervised-watch-reader")
         self.releasers = ReleaseWorkers(WatchPool(2, "supervised-watch-release"))
-        # (review finding 1) launch id -> the answer of its release COMPLETED during the shutdown's watch, applied by
-        # `stop_all` after the join
-        self.sup_released: dict[str, str] = {}
+        # (C3-2b-4c, Q2) the parked launches handed to a release worker (the sweep's, the watch's): launch id -> its
+        # launch, its handle closed once its job is over and it was released (`_close_parked`; review F2)
+        self._swept: dict[str, Any] = {}
         self._attempts: list[_Attempt] = []
         self._attempt_seq = itertools.count(1)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
@@ -3802,7 +3826,7 @@ class SessionHost:
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
         s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
-        s.sup_stop_for = None
+        s.sup_stop_for, s.sup_cleanup = None, False                 # (C3-2b-4c, Q1: per launch)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -3831,11 +3855,15 @@ class SessionHost:
     def sweep(self) -> dict:
         """(C3-2b-3) OFF the runner lock, on the loop thread: first every parked ABANDONED launch has its writer closed
         (`shimlaunch.let_go`, idempotent: review round 1, R3, a give-up whose close never ran or raised is completed
-        here), then `shimlaunch.sweep_abandoned` (proof reads, journal removals): every ABANDONED launch released on its
-        proof, nothing else."""
+        here), then each one's release (`shimlaunch.release_if_abandoned`): every ABANDONED launch released on its
+        proof, nothing else. (C3-2b-4c, Q2) Each release is HANDED to a release worker (one job per launch; its journal
+        removal and directory sync, and any lstat, off this thread); a completed one's handle is closed here, or by
+        `apply_removed`, whichever collects it first. Returns the launch ids handed to a worker by this sweep."""
         if self.supervision is None:
             return {}
         sup = self.supervision
+        self.releasers.collect()
+        self._close_parked()
         parked = sup.owners.parked()
         for la in parked:
             if la.lifecycle == shimlaunch.Launch.ABANDONED:
@@ -3843,28 +3871,39 @@ class SessionHost:
         swept: dict = {}
         self.readers.retain({(None, None, la.launch_id) for la in parked}, sweep=True)
         for la in parked:
-            # (C3-2b-4a, L6(a)) one launch at a time (`shimlaunch.sweep_abandoned`'s own rule), so a release that
-            # raises partway never skips the close of one already released
             try:
                 # (C3-2b-4a, review round 1, R2) no marker read on this thread: the release is given the evidence (a
                 # refusal's status, or a proof reader's completed result); a read still outstanding: asked next pass
                 waiting, evidence = self._sweep_evidence(la)
                 if waiting:
                     continue
-                swept[la.launch_id] = shimlaunch.release_if_abandoned(self.groups, sup.journal, sup.owners, la,
-                                                                      evidence=evidence)
+                self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
+                    self.groups, sup.journal, sup.owners, la, evidence=ev))
+                self._swept[la.launch_id] = la      # (review F2: after the submission, so never settled before it)
+                swept[la.launch_id] = "submitted"
             except Exception:
                 log.exception("an abandoned supervised start could not be released yet; the next sweep retries")
-                continue
-            if swept[la.launch_id] in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and la.handle is not None:
-                # (C3-2b-3b, review round 4) a launch the sweep released has its handle's pipes closed now (its shim
-                # is over: that is its proof), as the proof phase closes a released launch's; never left to the
-                # garbage collector, nor open while anything still holds the launch
+        return swept
+
+    def _close_parked(self) -> list:
+        """(C3-2b-4c, Q2; the loop's thread, or the watch's under the runner lock) Of the parked launches handed to a
+        release worker, each whose job is over: its handle's pipes closed now if its launch was released (C3-2b-3b,
+        review round 4: its shim is over, that is its proof; never left to the garbage collector), else forgotten (a
+        later sweep hands it over again). (Sol's review, F2) Found from the launches' own state, not from a list of
+        completions: a collection whose list was dropped (the watch's step that missed the runner lock) loses
+        nothing. A job is over once collected (no longer outstanding: one job per launch, whoever submitted it).
+        Returns the launches closed."""
+        closed = []
+        for launch_id, la in list(self._swept.items()):
+            if launch_id in self.releasers.outstanding or self._swept.pop(launch_id, None) is None:
+                continue        # (its job still running; or another thread settled it)
+            if la.lifecycle == shimlaunch.Launch.RELEASED and la.handle is not None:
                 try:
                     la.handle.close()
                 except Exception:
                     log.exception("a released supervised start's pipes could not be closed")
-        return swept
+                closed.append(la)
+        return closed
 
     def _sweep_evidence(self, la: Any, wait: bool = True) -> tuple[bool, Any]:
         """(C3-2b-4a, review round 1, R2; the loop thread, nothing that blocks) (waiting, evidence) for the sweep's
@@ -3936,7 +3975,7 @@ class SessionHost:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
         return results
 
-    def prove(self, targets: list[tuple], release_with: Callable[[Any, Any], None] | None = None) -> list[tuple]:
+    def prove(self, targets: list[tuple], watch: bool = False) -> list[tuple]:
         """(C3-2b-3b, B.2; review round 1, R2 and decision 1) The proof phase's SECOND sub-phase, OFF the runner lock,
         once every terminal observation of the first is applied and fenced. The runner calls it for ONE target at a
         time and applies that target's result under the lock before it proves the next (`_launch_phase`). For each:
@@ -3953,11 +3992,11 @@ class SessionHost:
           or, while it is still outstanding, the target is returned with no proof and no release, and asked again on
           a later pass. A result is taken by its own handle only (`ShimChild.take_proof`: its marker, secret, boot and
           observed status), and the release is given that result as its evidence, so it reads no marker either.
-        (C3-2b-4b-2, H3) `release_with(launch, evidence)`: the node's shutdown, which makes no synchronous release, hands
-        the release to it (a worker: `ReleaseWorkers`) and gets no answer here (it collects completed releases); its
-        reader requests only TRY the readers' bookkeeping lock (review 2, finding 2: `ProofReaders.take`, `wait`).
+        (C3-2b-4b-2, H3; C3-2b-4c, Q2) No release is made here, on the loop or at shutdown: a supported release is
+        HANDED to a release worker (`_submit_release`: the journal record's removal and its directory sync off this
+        thread), its result applied by the receiver on a later pass (`apply_removed`). `watch` (the node's shutdown):
+        its reader requests only TRY the readers' bookkeeping lock (review 2, finding 2: `ProofReaders.take`, `wait`).
         Reads and writes nothing of a session."""
-        sup = self.supervision
         results = []
         for sid, gen, la, authorized, known in targets:
             try:
@@ -3967,7 +4006,7 @@ class SessionHost:
                     if obs.proof == "refused":
                         evidence = shimlaunch.REFUSED_EVIDENCE
                     elif obs.proof is None:
-                        evidence = self._proof_read(sid, gen, la, wait=release_with is None)
+                        evidence = self._proof_read(sid, gen, la, wait=not watch)
                         if evidence is not None:
                             took = la.handle.take_proof(evidence)
                             obs = dataclasses.replace(obs, leader_code=la.handle.leader_code,
@@ -3977,15 +4016,51 @@ class SessionHost:
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
                         # (C3-2b-4b-1, P2: a journal removal that raises is no proof to `Groups.release`, which then
                         # answers KEPT with the token HELD; the observation, its proof included, is applied as usual)
-                        if release_with is not None:
-                            release_with(la, evidence)      # (C3-2b-4b-2: the shutdown's, on a worker, never here)
-                        else:
-                            rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
+                        self._submit_release(la, evidence, wait=not watch)      # (C3-2b-4c, Q2: on a worker)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
             results.append((sid, gen, la, obs, rel))
         return results
+
+    def _submit_release(self, la: Any, evidence: Any, wait: bool = True) -> None:
+        """(C3-2b-4c, Q2) An attached launch's supported release, handed to a release worker (`ReleaseWorkers`, one job
+        per launch): `shimlaunch.remove_record` there (the proof taken, the record removed and its directory synced, the
+        entry left fenced). Never waits on I/O; its result is applied by `apply_removed`, or at shutdown by `stop_all`.
+        `wait` False (the shutdown's watch): the slot's lock only tried (review F3)."""
+        sup = self.supervision
+        self.releasers.submit(la.launch_id, lambda: shimlaunch.remove_record(self.groups, sup.journal, sup.owners, la,
+                                                                           evidence=evidence), wait=wait)
+
+    def apply_removed(self) -> list:
+        """(C3-2b-4c, Q2; under the runner lock, the loop's) Completed release jobs are collected (their slots freed),
+        and each attached supervised launch whose record a worker removed (`removed`; or one it found nothing durable
+        for: RELEASED) is LIFTED (`shimlaunch.lift`: its fenced entry removed) and DETACHED (`_released`) in this one
+        critical section: one admission transition, so no start is admitted on its checkout before the session lets the
+        launch go. Never waits: a launch lock a worker holds, or a busy registry, leaves it for the next pass. A session
+        held for good (LOST, or its proof deadline expired) is detached the same way and stays ended: nothing reopens.
+        Returns the launches let go (attached ones, and parked ones a sweep job released), whose handles the caller
+        closes off the lock."""
+        sup = self.supervision
+        if sup is None:
+            return []
+        self.releasers.collect()
+        self._close_parked()     # (a sweep's jobs: those launches have no session)
+        closed = []
+        for s in list(self.sessions.values()):
+            la = s.launch
+            if la is None or not self._supervised(s) or not (la.removed or la.lifecycle == shimlaunch.Launch.RELEASED):
+                continue
+            try:
+                io: list = []
+                answer = shimlaunch.lift(self.groups, sup.owners, la, during=lambda s=s: io.append(self._detach(s)))
+                if answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
+                    closed.append(la)       # (C3-2b-4a, L6(a): its handle closed whatever applying it does)
+                    if io:      # (review, finding 1: detached inside the lift's registry transition; I/O after it)
+                        self._released_io(s, *io[0])
+            except Exception:
+                log.exception("session %s: its release could not be applied yet; the next pass retries", s.session_id)
+        return closed
 
     def _proof_read(self, sid: str | None, gen: int | None, la: Any,
                     wait: bool = True) -> shimchild.ProofRead | None:
@@ -4116,7 +4191,25 @@ class SessionHost:
             self._settle(s, now)
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
+        self._sup_cleanup(s, now)
         return False
+
+    def _sup_cleanup(self, s: Session, now: float) -> None:
+        """(Ownership C3-2b-4c, Q1; under the runner lock) A supervised CLI that EXITED BY ITSELF while its supervisor
+        still runs (a member of its group lives): main's reap stops such a group. Asked only once its natural exit is
+        SETTLED (`sup_settled`: the turn's outcome is the natural one, made by `_went_by_itself` while no stop clock is
+        set), and ONCE per launch (`sup_cleanup`). It is the 4b-1 stop by command (`_sup_stop`: TERM, then KILL a full
+        grace later by the supervisor's own clock, through `_kill_if_due`; a busy registry keeps it and retries). A stop
+        already committed or kept is reused; no reason is kept, so nothing in the inbox is failed by it, and a settled
+        turn is not touched. The proof phase does the rest: the shim's end, its proof, the release. No numeric path.
+        Called by `finish_observation` only AFTER `_settle` has completed (a settlement that raises never reaches it), so
+        the stop clock can never suppress the natural outcome (`_settle` skips `_went_by_itself` once it is set)."""
+        if (not self._supervised(s) or s.child is None or s.sup_cleanup or s.sup_seen != "exit"
+                or s.child.shim_status is not None):
+            return
+        s.sup_cleanup = True
+        if s.stopping_since is None and not s.sup_stop_wanted:
+            self._sup_stop(s, now)
 
     def _end_held(self, s: Session, detail: str, now: float, out: list | None = None) -> None:
         """(C3-2b-4a, L3; under the runner lock) A supervised session whose launch can never be released here (LOST, or
@@ -4184,6 +4277,11 @@ class SessionHost:
     # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
     PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
                               "session is ended, and its checkout was released")
+    # (C3-2b-4c, Sol's review F4) the release job had removed the record (the exit proved), but its release was not yet
+    # applied: the checkout is still fenced, and is released when the application lifts it (no reservation to hold)
+    PROOF_EXPIRED_APPLYING = ("the session reached its proof deadline after the end of its process was proved and its "
+                              "record removed: the session is ended, and its checkout is released as soon as that "
+                              "release is applied")
     # (C3-2b-4b-1, P1) its turn had already ended (the release AUTHORIZED, not yet applied) and no proof came: the turn
     # is not failed, and a genuine proof may still release the checkout later
     PROOF_EXPIRED_SETTLED = ("the supervisor of the session's process ended and its exit could not be proved in time: "
@@ -4208,11 +4306,21 @@ class SessionHost:
         - promoted, the exit proved (the view's proof, or the handle's release pair taken on the loop, which a hung
           journal sync keeps from being applied) but its record not removed: PROOF_EXPIRED_UNREMOVED;
         - promoted, no proof, the release authorized (the turn had ended): PROOF_EXPIRED_SETTLED;
-        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED."""
-        promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
+        - promoted, no proof, the turn unsettled (failed here): PROOF_EXPIRED.
+        (C3-2b-4c, Q2) A launch whose release job already REMOVED its record (proved; the entry kept fenced only until
+        the release is applied) is released in substance: nothing is promoted (as MISSING); the application then lifts
+        its entry and detaches it, the session staying ended. (Sol's review, F4) Its reason is PROOF_EXPIRED_APPLYING,
+        not PROOF_EXPIRED_RELEASED: the checkout is still fenced until that application, not already released."""
+        removed = s.launch is not None and s.launch.removed
+        if removed:
+            promoted = node_groups.Groups.MISSING
+        else:
+            promoted = self.groups.try_hold(s.group_token)      # (fenced, proof-only; promote only, never install)
         if promoted == node_groups.Groups.BUSY:
             return                  # (nothing changed: the registry is held, maybe across a spawn; asked again)
         authorized = s.sup_settled and s.sup_seen in ("exit", "refused")
+        # (C3-2b-4c, Q2) the handle's taken proof is defence in depth: a proof the loop takes is applied in the same
+        # pass (`prove` returns it), so the view's proof is set whenever the handle holds it, unless that apply raised
         proved = s.child.proof in ("empty", "refused") or bool(getattr(s.launch.handle, "proved", False))
         if promoted == node_groups.Groups.MISSING:
             reason = self.PROOF_EXPIRED_RELEASED
@@ -4222,10 +4330,15 @@ class SessionHost:
             reason = self.PROOF_EXPIRED_SETTLED
         else:
             reason = self.PROOF_EXPIRED
+        if removed:
+            reason = self.PROOF_EXPIRED_APPLYING        # (review F4: removed durably, its lift not yet applied)
         s.sup_expired = reason
         if not authorized:
             s.sup_seen = "lost"
-        if promoted == node_groups.Groups.MISSING:
+        if removed:
+            log.warning("session %s: ended at its proof deadline; its record is removed and its checkout is released "
+                        "when that release is applied", s.session_id)
+        elif promoted == node_groups.Groups.MISSING:
             log.warning("session %s: ended at its proof deadline; its checkout was already released on proof",
                         s.session_id)
         else:
@@ -4363,33 +4476,53 @@ class SessionHost:
         journal record removed and its registry entry lifted (`shimlaunch.release`). Main's end of the process (the
         reap's, once its group is gone): the attachment cleared, the view's pipe ends closed, the transcript closed;
         the turn was settled at the exit's application. The session stays, and may respawn for its next message.
-        (C3-2b-4b-2, review 2, finding 1) `save` False: `stop_all`, whose own final save records it."""
+        (C3-2b-4b-2, review 2, finding 1) `save` False: `stop_all`, whose own final save records it.
+        (C3-2b-4c, review, finding 1) In two parts: the DETACH, memory only (`_detach`), which an attached launch's
+        release runs inside the registry transition that lifts its entry (`shimlaunch.lift`), then the I/O
+        (`_released_io`: the pipe ends and the transcript closed, the state saved), after it."""
+        self._released_io(s, *self._detach(s), save=save)
+
+    def _detach(self, s: Session) -> tuple:
+        """(C3-2b-4c, review, finding 1; memory only, and never raises) The attachment cleared and the process's
+        bookkeeping reset, as `_released` makes them; returns (the view, the transcript's descriptor) for
+        `_released_io`. Run under the registry's lock by `shimlaunch.lift`, so no start is admitted on the checkout
+        while the session still holds its launch: one admission transition."""
         if s.held is not None and (s.held.fenced_at is not None or s.stopping_since is not None):
-            if s.held.decided is None:
-                self._finalize_hold(s, "the process was stopped", self._outbox)
-            else:
-                self._publish_hold(s, self._outbox, s.held.decided)
-        view = s.child
+            try:
+                if s.held.decided is None:
+                    self._finalize_hold(s, "the process was stopped", self._outbox)
+                else:
+                    self._publish_hold(s, self._outbox, s.held.decided)
+            except Exception:
+                log.exception("session %s: its held end could not be published at its release", s.session_id)
+        view, fd = s.child, s.transcript_fd
         s.sealed_by = s.confirmed_by = None
         s.stopping_since, s.killed, s.interrupted_at, s.parked = None, False, None, False
         s.outbuf.clear()
         if s.steer is not None and s.steer.outcome is not None:
             s.steer = None
+        s.child, s.launch, s.proc_start, s.ready = None, None, None, False
+        s.group_token = s.group_key = None
+        s.sup_seen, s.sup_read, s.sup_settled = None, False, False
+        s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
+        s.sup_cleanup = False
+        s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
+        s.sup_end_wanted, s.sup_stop_for = None, None
+        s.transcript_fd = None
+        self._release_steer(s)
+        self._forget_restart(s)
+        s.held_since = None
+        return view, fd
+
+    def _released_io(self, s: Session, view: Any, fd: int | None, save: bool = True) -> None:
+        """(C3-2b-4c, review, finding 1) A release's I/O, after its detach: the view's pipe ends and the transcript
+        closed, then (`save`) the state saved."""
         try:
-            view.close()
+            if view is not None:
+                view.close()
         finally:
-            s.child, s.launch, s.proc_start, s.ready = None, None, None, False
-            s.group_token = s.group_key = None
-            s.sup_seen, s.sup_read, s.sup_settled = None, False, False
-            s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
-            s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
-            s.sup_end_wanted, s.sup_stop_for = None, None
-            if s.transcript_fd is not None:
-                os.close(s.transcript_fd)
-                s.transcript_fd = None
-            self._release_steer(s)
-            self._forget_restart(s)
-            s.held_since = None
+            if fd is not None:
+                os.close(fd)
             if save:
                 self._save_state()
 
@@ -4752,18 +4885,15 @@ class SessionHost:
         sup = self.supervision
         if sup is None:
             return [], []
-
-        def submit(la, evidence):
-            self.releasers.submit(la.launch_id, lambda: shimlaunch.release(self.groups, sup.journal, sup.owners, la,
-                                                                           evidence=evidence))
-        results = self.prove(targets, release_with=submit)
+        results = self.prove(targets, watch=True)     # (C3-2b-4c, Q2: the same release jobs as the loop's)
         for la in parked:
             try:
                 waiting, evidence = self._sweep_evidence(la, wait=False)    # (bookkeeping held: asked next look)
                 if not waiting and (isinstance(evidence, shimchild.ProofRead)
                                     or evidence == shimlaunch.REFUSED_EVIDENCE):
                     self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
-                        self.groups, sup.journal, sup.owners, la, evidence=ev))
+                        self.groups, sup.journal, sup.owners, la, evidence=ev), wait=False)
+                    self._swept[la.launch_id] = la      # (review F2: its handle closed by whoever settles it)
             except Exception:
                 log.exception("a parked supervised start could not be looked at during the shutdown")
         return results, self.releasers.collect()
@@ -4771,10 +4901,11 @@ class SessionHost:
     def sup_shutdown_apply(self, results: list, done: list) -> None:
         """(C3-2b-4b-2; under the runner lock, taken with the watch's own timeout) A step applied, from cached
         evidence with non-blocking transitions only (review finding 1): nothing here waits for the registry, reads a
-        pipe or a file, or saves state. Each observation for its own incarnation (`_sup_watch_observe`). Each
-        COMPLETED release is recorded (`sup_released`): its launch counts as proved, and `stop_all` applies it after
-        the join (main's final read, then `_released`). A release not completed stays unrecorded: its launch is
-        unproved, and its reservation and record are retained."""
+        pipe or a file, or saves state. Each observation for its own incarnation (`_sup_watch_observe`). (C3-2b-4c, Q2)
+        A completed release job records its effect on its launch (`removed`; a parked one's RELEASED), whichever thread
+        collected it (`done` is not needed: review F2, a step that missed the lock drops it and loses nothing; a parked
+        launch's handle is closed from its state, `_close_parked`): such a launch counts as proved (`sup_shutdown_unproved`), and `stop_all` lifts and
+        detaches it after the join. One not completed: unproved, its reservation and record retained."""
         now = self.clock()
         for sid, gen, la, obs, _rel in results:
             s = self.sessions.get(sid)
@@ -4784,9 +4915,7 @@ class SessionHost:
                 self._sup_watch_observe(s, obs, now)
             except Exception:
                 log.exception("session %s: what its supervised process did could not be applied at shutdown", sid)
-        for launch_id, answer in done:
-            if answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
-                self.sup_released[launch_id] = answer
+        self._close_parked()        # (a parked launch's job over: its handle, as the loop's; review F2, not from `done`)
 
     def _sup_watch_observe(self, s: Session, obs: Observation, now: float) -> None:
         """(C3-2b-4b-2, review finding 1; under the runner lock) One observation applied in the shutdown's watch. The
@@ -4813,10 +4942,12 @@ class SessionHost:
 
     def sup_shutdown_unproved(self) -> bool:
         """(C3-2b-4b-2; under the runner lock, memory only) Whether any supervised launch is still unreleased: one still
-        attached to its session whose release has not completed (`sup_released`), or a parked one not RELEASED."""
+        attached to its session whose release job has not completed (C3-2b-4c, Q2: its record not `removed`, nor the
+        launch RELEASED), or a parked one not RELEASED."""
         if self.supervision is None:
             return False
-        return (any(s.launch is not None and self._supervised(s) and s.launch.launch_id not in self.sup_released
+        return (any(s.launch is not None and self._supervised(s)
+                    and not (s.launch.removed or s.launch.lifecycle == shimlaunch.Launch.RELEASED)
                     for s in self.sessions.values())
                 or any(la.lifecycle != shimlaunch.Launch.RELEASED for la in self.supervision.owners.parked()))
 
@@ -4850,12 +4981,18 @@ class SessionHost:
                 try:
                     self._sup_shutdown_stop(s, now, kill=True)
                     self._fail(s, self.SHUT_DOWN, out)
-                    answer = self.sup_released.get(s.launch.launch_id) if s.launch is not None else None
-                    if answer is not None:
-                        # (review finding 1; review 2, finding 1) a release the watch saw complete, applied here,
-                        # after the join: main's end of the process, memory only. No read (its output could reach a
-                        # transcript write that blocks, `_tee`) and no save of its own: the final save below records it
-                        self._released(s, save=False)
+                    la = s.launch
+                    if la is not None and (la.removed or la.lifecycle == shimlaunch.Launch.RELEASED):
+                        # (review finding 1; review 2, finding 1; C3-2b-4c, Q2 and its review, finding 1) a release
+                        # whose job completed (its record removed), lifted with its detach in one registry transition
+                        # (never waiting: a busy lock leaves it retained) and applied here, after the join. No read (its
+                        # output could reach a transcript write that blocks, `_tee`) and no save of its own: the final
+                        # save below records it
+                        io: list = []
+                        if shimlaunch.lift(self.groups, self.supervision.owners, la,
+                                           during=lambda s=s: io.append(self._detach(s))) in (
+                                shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and io:
+                            self._released_io(s, *io[0], save=False)
                 except Exception:
                     log.exception("session %s: could not stop it at shutdown", s.session_id)
         finally:

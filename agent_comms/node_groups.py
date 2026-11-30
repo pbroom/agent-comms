@@ -391,6 +391,55 @@ class Groups:
                         self._held_if_fenced(token)     # (cut at the installation: only a FENCED entry changes)
         return proved
 
+    def prove_gone(self, token: Hashable, proof: Callable[[], bool], fence: tuple[Hashable, Any] | None = None) -> bool:
+        """(Ownership C3-2b-4c, Q2) The WORKER's half of `release`, for a supervised launch whose receiver applies the
+        release later: the same admission fence first (under the registry's lock), the same proof outside it (the
+        durable record's removal inside it), the same HELD on anything but a True proof. But a True proof leaves the
+        entry IN PLACE, fenced (a temporary FENCED one becomes STOPPING): its checkout keeps refusing admission until
+        the receiver lifts it (`try_lift`) in the same critical section in which it detaches the launch, one admission
+        transition. Never removes an entry."""
+        begun = proved = False
+        try:
+            with hostlog.BOUNDARY, self.lock:
+                self._admit_fence(token, fence)     # (as `release`: admission fenced first)
+            begun = True
+            try:
+                proved = (proof() is True)
+            except Exception:
+                proved = False
+        finally:
+            with hostlog.BOUNDARY, self.lock:
+                if proved:
+                    for groups in self.entries.values():
+                        if token in groups and groups[token][0] == self.FENCED:
+                            groups[token][0] = self.STOPPING     # (still fenced: the receiver lifts it)
+                elif begun:
+                    self._fence(token, fence)
+                else:
+                    self._held_if_fenced(token)
+        return proved
+
+    def try_lift(self, token: Hashable, during: Callable[[], None] | None = None) -> str:
+        """(C3-2b-4c, Q2) The receiver's half: the entry of a group proved gone (`prove_gone`) is removed, only if the
+        registry's lock is free AT ONCE (the receiver holds its runner lock, and the registry's lock can be held across
+        an ordinary spawn): RESERVED (removed now, or nothing was left), BUSY (nothing changed; asked again).
+        (Review, finding 1) `during()`, the receiver's detach (memory only), runs in the SAME hold of the registry's
+        lock: no start (a session's or a dispatched run's, which takes only this lock) is admitted on the checkout
+        between the entry's removal and the receiver letting its launch go."""
+        with hostlog.BOUNDARY:      # (as `try_stopping`: the native acquire and release, inside a boundary)
+            if not self.lock.acquire(blocking=False):
+                return self.BUSY
+            try:
+                for k in list(self.entries):
+                    self._drop(k, token)
+                self.held.discard(token)
+                self.refused.pop(token, None)
+                if during is not None:
+                    during()
+                return self.RESERVED
+            finally:
+                self.lock.release()
+
     def _held_if_fenced(self, token: Hashable) -> None:
         """(The registry's lock held; review round 5, R15) An installation that an exception or an interrupt cut
         short: a FENCED entry for the token (only `release` makes one) becomes HELD, with the HELD index; any other
