@@ -770,6 +770,8 @@ already gives it. node_sessions.py, each a guard that takes main's path when the
 - `__init__`: the switch, read once; the Delivery made (and the journal opened and restored) there.
 - `_add`, `_deliver`, `_flush`: to report_delivery when on (one line each).
 - `_turn_allowed`: the fence (one line).
+- `_hand_over`: a fenced session's next message is neither handed over nor recorded as handed (two lines; Sol's
+  review, finding 1).
 - `_after_tick`: an ended session with staged events is not forgotten yet (two lines).
 - `_reconcile_listing`: the purge of `pending` for dropped sessions only when off (one line).
 - `active`: what is staged, not the journal's mirror; and a session the journal holds for a person keeps no short
@@ -791,8 +793,11 @@ the send (no LOST, one turn) and by an end that never became durable (main's LOS
 watchdog's `watched_steer`, and `watched` once the listing is reconciled, with the A1 promotion of an earlier
 same-incarnation watched event before an `ended`. Each event is put (`_put`, by its identity), staged with its key
 (the host's incarnation and publication sequence, or a runner sequence for an event the runner made), and LEFT in its
-source. `publish`, outside the runner lock, commits each session's staged events (file and directory synced), then
-under the lock acknowledges each committed event's source by its identity. The fence: the host's turn gate refuses a
+source. Publisher threads (PUBLISHERS = 4; inline `publish` only for a node driven pass by pass and for shutdown's
+last pass), outside the runner lock, commit each session's staged events (file and directory synced) as a unit of
+its own, one commit per session at a time, then under the lock acknowledge each committed event's source by its
+identity; they also pay the journal's owed syncs (`repair`). The loop's flush only wakes them (Sol's review, finding
+2). The fence: the host's turn gate refuses a
 session's next turn while an end of its current incarnation is still in a source or staged, so the host never writes
 it, also from its own inbox in the very `tick` that published the end (pinned). A commit that fails (disk, damage,
 JournalFull) leaves the event in its source and the session fenced, is said once with its type, and holds no other
@@ -813,12 +818,14 @@ publishes and wakes the workers. Each POST is preceded, immediately, by its dead
   renewed from the request's send time; the mirror loses the events taken;
 - replayed: contact renewed from the request's send time and nothing else (no acknowledgement, no status, no steer
   authority);
-- 422: first the hub is asked again what it takes (a fresh listing; the report waits, no try spent); a hub rolled back
+- 422: first the hub is asked again what it takes (a fresh listing; the report waits, no try spent, its session held
+  back from every claim until a NEWER listing is applied, its siblings not); a hub rolled back
   to one without ids says so there, and then nothing keyed is sent (never resent without its id); refused again under
   a newer listing that still names ids: the next compatibility rung under a new id (only if no send may have
   committed: the journal's doubt), else quarantined;
-- 400: the next rung, else quarantined; 409: quarantined; 404: quarantined and the session forgotten on that evidence
-  (Part 0, F1), its status then counted as reported, as main does on a 404;
+- 400: the next rung, else quarantined; 409: quarantined; the hub's own 404 (`report_session_unknown`, below):
+  quarantined and the session forgotten on that evidence (Part 0, F1), its status then counted as reported, as main
+  does on a 404; any other 404 (a proxy's, a route's, a generic `not_found`) is no evidence: retried with backoff;
 - 429, 5xx, no answer: the journal's per-session backoff. One session's failures never delay another's report or the
   listing (pinned for 429, 500, 503, unreachable, 409, a refusal at commit).
 A session held for a person (refused, expired, damaged) keeps no short cadence.
@@ -832,13 +839,48 @@ stays in the journal, in order, for the next start (pinned); what was not made d
 journal's `view()` is written, when it changes, to `report-journal-status.json` in the node's log directory (private,
 written whole); a quarantine, an expiry and a damaged file are each said once, with no payload.
 
+### Sol's review of 3b47f47: six blockers, each verified and fixed
+
+1. The hand-over could record the next message as handed while the last end was not durable (a crash then reported
+   it LOST, never written). `_hand_over` now skips a fenced session, as the host's write gate does. The host clearing
+   `in_flight` and saving its state before the commit needs no change: LOST is decided from `handed` (saved before a
+   write, never lowered) and the durable journal, not from the host's state file; pinned by a crash during a failing
+   commit with message 2 queued (turn 1 LOST, message 2 written by the next process, never LOST).
+2. `pass_once` committed inline, session after session, before the listing: a stalled sync for A held B and the
+   listing. Now the publisher threads (W2 above); pinned with A's write stuck: every pass under a second, B delivered,
+   B's next message written, A fenced, then A delivered once its write returns.
+3. A report's completion (the runner's acknowledgement, `reported`, `sent`) ran after its claim was released: an
+   older completion could land after a newer one. Each session's sends now complete in order (`_guard`, held from
+   claim to the runner's updates); pinned with the first completion stalled after its durable receipt.
+4. Concurrent workers took stamps and wrote the stamp and status files through fixed temporary paths at once. Stamps
+   (`stamp`) and status writes are each serialized by a lock of their own, never a watchdog lock; pinned with eight
+   threads (distinct stamps, the highest saved; no failed status write).
+5. A first 422 left its report at once claimable (its try refunded): it could be POSTed again and again while the
+   listing stalled. Its session is held back (`waiting`, the journal's `claim`/`next_due` `skip`) until a newer
+   listing is applied; pinned with five worker passes and no listing (one POST, B delivered).
+6. Any 404 forgot the session's durable work. The hub now says `report_session_unknown` (hosted.py,
+   `ReportSessionUnknown`, a NotFound) for a KEYED report of a session it does not host for this node (an unkeyed one
+   keeps main's `not_found`); only that code is evidence. Any other 404 is recorded as a transient failure
+   (`record(..., transient=True)`: backoff, never a quarantine); pinned for a bare proxy page, a generic `not_found`
+   and a framework's route 404, then the hub back (delivered once).
+
 ### Pins (real hub, real node, fresh temp directories)
 
+tests/test_delivery_d2b_review.py (the review):
+`test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_only_that_turn`;
+`test_a_stalled_commit_holds_neither_the_listing_nor_another_sessions_report`;
+`test_an_older_completion_stalled_after_its_receipt_never_overwrites_a_newer_ones`;
+`test_a_report_refused_422_waits_for_a_newer_listing_while_its_siblings_go_on`;
+`test_a_404_that_is_not_the_hubs_word_forgets_nothing_and_the_report_goes_once_the_hub_is_back` (3 cases);
+`test_the_hub_says_its_own_code_for_a_keyed_report_of_a_session_it_does_not_host`;
+`test_concurrent_workers_take_distinct_stamps_and_the_saved_stamp_is_the_highest`;
+`test_concurrent_status_writes_never_collide`. tests/test_report_journal_d2b.py adds
+`test_a_refusal_the_caller_says_is_not_the_hubs_is_retried_never_quarantined`.
 tests/test_delivery_d2b.py: `test_a_turn_goes_through_the_journal_and_its_report_carries_an_id`;
 `test_a_stalled_terminal_commit_fences_its_queued_next_turn_and_the_real_watchdog_meets_its_deadline`;
 `test_a_session_whose_reports_fail_for_a_while_is_retried_alone_and_delivered_once` (429, 500, 503, down);
 `test_a_session_whose_report_is_refused_for_good_is_held_for_a_person_and_never_holds_another` (409, visible, idle);
-`test_a_session_refused_at_its_commit_holds_no_other_session`;
+`test_a_session_refused_at_its_commit_holds_no_other_session` (the poisoned session staged first, and second);
 `test_an_ended_session_is_not_forgotten_before_its_end_is_durable`;
 `test_a_session_the_hub_stops_listing_keeps_its_durable_work_in_the_queue`;
 `test_a_hub_rolled_back_to_one_without_report_ids_pauses_keyed_reports_and_nothing_goes_without_its_id`;
@@ -871,6 +913,14 @@ key's files with `-x` in-process (for report_journal.py that is the script's run
 names up at call time; for node_sessions.py it would not be, as node.py holds its own reference to SessionRunner,
 hence those by hand). Two F4 rows survived first (older checks caught their pins' damages): their pins now use shapes
 only F4's checks see.
+
+Sol's review of 3b47f47 adds ten V rows (ND 1, DL 6, RJD 1, RJB 1, and HDB 1: hosted.py's own code, against the
+review file) and retargets four whose anchors the fixes moved (D1 R1, D2a R3, the two D2b W2 commit rows); RJD, ND
+and DL now also run tests/test_delivery_d2b_review.py. Re-applied: HDB and D1 R1 by hand on disk; every ND, DL, RJ,
+RJB and RJD row (131) by a scratch harness (each mutant on disk and in the loaded module, the key's files with `-x`
+in-process; for node_sessions.py the mutated SessionRunner's functions are grafted onto the class node.py holds),
+after a control run of each key's files unmutated. One survived first, 'D2b W2 one sessions commit failure holds no
+other': its pin passed whenever the healthy session happened to be staged first; it now runs both orders.
 
 ### Not proven here, or done differently
 
