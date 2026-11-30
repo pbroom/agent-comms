@@ -24167,6 +24167,17 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
     is a person's (REPLACED). A missing record is a sync-only retry only when this removal already unlinked it (an
     unlink whose sync failed is remembered on the loop); otherwise GONE, and nothing is lifted. The window between that
     read and the unlink remains open to a same-user writer: the same-user limit.
+  - (Sol's third review) The unlink is split from the directory's sync. `Journal.remove` returns whether THIS call
+    unlinked the record. With `unlink=False` it only syncs. A failed sync raises `SyncFailed` (an OSError), saying
+    whether that call had unlinked first. `os.unlink` is still only in `Journal.remove`.
+    - The restore's removal records "unlinked" only from that: never from the file's absence, which someone else may
+      have caused.
+    - Its retry then only syncs, and refuses a record that has reappeared (REAPPEARED, a person's) without unlinking
+      it.
+    - A record gone just before this call's unlink is not this removal (GONE).
+    - Checked and left unchanged: the live release paths (shimlaunch `release` and `remove_record`). Each attempt
+      there re-proves from the launch's own handle, under its lock, and carries no authorization over from an earlier
+      attempt.
   - (Sol's second review, finding 2) If a worker's thread cannot be started, what it reserved is undone at once: the
     action's slot, or the inbox's busy flag and its published view. The job is asked again on the next poll, and the
     fence is kept meanwhile.
@@ -24291,6 +24302,26 @@ Pins: `test_sol_r2_1_a_record_replaced_after_a_persons_authorization_is_not_remo
 `test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_nothing`,
 `test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again`,
 `test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_later`.
+
+After Sol's third review: one row re-anchored (a missing record is no removal) and five added:
+
+- the sync-only retry refuses a reappeared record;
+- the sync-only retry never unlinks;
+- "unlinked" only from this call's own unlink;
+- a record gone before this call's unlink is not this removal;
+- the journal's sync-only call never unlinks.
+
+Checked in parallel by hand, in the same way: all 6 (the re-anchored one and the five new) caught. The rows now
+number 41.
+
+Pins:
+
+- `test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_and_never_unlinked`;
+- `test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read`;
+- `test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal`;
+- `test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink`;
+- `test_c3_3_remove_says_whether_it_unlinked_and_a_sync_only_call_never_unlinks`;
+- the sync-failure pin now drives the REAL removal, whose directory sync fails once.
 
 ### Runs
 
