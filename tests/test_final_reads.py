@@ -318,17 +318,19 @@ def test_each_process_s_correction_reads_its_own_text(tmp_path):
     """Two processes of one session end before they were ever ready, each with its own stderr text: the first says the
     session already exists (the next process resumes it), the second that it does not (the next one creates it). Each
     correction applies ITS process's text (the key: incarnation, process handle, offset), never the other's: the third
-    process starts with `--session-id`, as on main."""
+    process starts with `--session-id`, as on main. The second message is queued behind the first, so the second
+    process starts in the very pass that reaps the first (no pass with no process in between)."""
     from test_hosted_sessions import session_env
     env = session_env(tmp_path)
     sid = start(env, "first")["session_id"]
     tick(env)
     one = children(env)[-1]
-    say(env, sid, f"Error: Session ID {sid} is already in use.")
-    one.code = 1
-    tick(env, times=2)
     send(env, sid, "second")
     tick(env)
+    say(env, sid, f"Error: Session ID {sid} is already in use.")
+    one.code = 1
+    tick(env)
+    assert len(children(env)) == 2, "the second process started in the pass that reaped the first"
     two = children(env)[-1]
     say(env, sid, f"No conversation found with session ID: {sid}")
     two.code = 1
