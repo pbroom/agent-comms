@@ -1117,7 +1117,17 @@ class SessionRunner:
         # fact that a target's own observation is the first to see (`prove` returns it without any blocking call) is
         # applied and fenced before any later target's marker read or release can stall the loop.
         with hostlog.BOUNDARY, self.lock:
+            # (C3-2b-4c, Q2) the release jobs a worker completed since: each launch lifted and detached in this one
+            # critical section (`apply_removed`: never waiting), what that published handed off in this pass
+            applied = host.apply_removed()
+            if applied and not self.stopping.is_set():
+                self._emit([])
             targets = host.proof_targets()
+        for la in applied:
+            try:
+                la.handle.close()
+            except Exception:
+                log.exception("hosted sessions: a released supervised process's pipes could not be closed")
         for target in targets:
             if self.stopping.is_set():
                 break       # (C3-2b-4b-2: the shutdown's watch takes over the proof phase)

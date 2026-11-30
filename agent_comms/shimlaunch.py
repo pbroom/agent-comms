@@ -42,6 +42,8 @@ RELEASED = "released"                       # THIS call removed the record and l
 ALREADY_RELEASED = "already_released"       # an earlier (or a concurrent, waited-for) call released it
 KEPT = "kept"                               # no evidence yet, or the record's removal failed: nothing lifted, HELD
 SKIPPED = "skipped"                         # (R8, the sweep) not ABANDONED at that moment: nothing done, nothing changed
+REMOVED = "removed"                         # (C3-2b-4c, Q2) proved and the record removed; the entry still fenced
+BUSY = "busy"                               # (C3-2b-4c, Q2) `lift`: a lock was held; nothing changed, asked again
 # command results
 QUEUED, PENDING, CLOSED = "queued", "pending", "closed"
 # `classify`
@@ -76,6 +78,9 @@ class Launch:
     # or when a commit that raised left something at the record's path (`_settle`'s (b)). `release` decides "has a
     # record" from this, never from `record` (which is built before the commit is entered).
     committed: bool = False
+    # (C3-2b-4c, Q2) Set only by `remove_record` (under `state_lock`): proved gone and its durable record removed (the
+    # directory synced), its registry entry still fenced; the receiver's `lift` then makes it RELEASED
+    removed: bool = False
     # (C3-2b-2, Part 0.1) The table this launch is parked in (`launch` sets it): `accept` unparks it there, whatever it
     # answers, so a STARTED launch stays findable from `launch`'s return until its receiver has taken it.
     owners: Any = field(default=None, repr=False, compare=False)
@@ -400,6 +405,67 @@ def release(groups: node_groups.Groups, journal: Journal, owners: Owners, launch
         launch.lifecycle = Launch.RELEASED     # (R6: only here, by the call that retired the record and the entry)
         owners.unpark(launch)
         return RELEASED
+
+
+def remove_record(groups: node_groups.Groups, journal: Journal, owners: Owners, launch: Launch,
+                  evidence: Any = None) -> str:
+    """(Ownership C3-2b-4c, Q2) The release of an ATTACHED launch, in two halves: this is the WORKER's (a release
+    worker's thread, never the loop's or the watchdog's), and `lift` is the receiver's. Under the launch's own lock, as
+    `release`: a HANDED_OFF launch only (ABANDONED ones are the sweep's, `release_if_abandoned`); the same evidence; the
+    same proof, with the durable record's removal (unlink, then the directory's sync) inside it, through
+    `Groups.prove_gone`, which leaves the registry entry FENCED. REMOVED: the record is gone (`removed`), the
+    reservation still fences the checkout. A launch that never committed has nothing to remove or lift: RELEASED, as
+    `release` answers it. KEPT, as `release` (HELD on anything but a True proof): the receiver asks again."""
+    with hostlog.BOUNDARY, launch.state_lock:
+        if launch.removed:
+            return REMOVED
+        released = launch.lifecycle == Launch.RELEASED
+        if released:
+            return ALREADY_RELEASED
+        if launch.lifecycle != Launch.HANDED_OFF:
+            return KEPT
+        handle = launch.handle
+        if not (launch.committed or journal.exists(launch.launch_id)):
+            return release(groups, journal, owners, launch, evidence=evidence)     # (nothing durable: as `release`)
+        if handle is not None and handle.shim_poll() is None:
+            if handle.leader_code is not None:
+                groups.stopping(launch.token)
+            return KEPT
+
+        def proof() -> bool:
+            proved = (handle.refused() if evidence == REFUSED_EVIDENCE
+                      else isinstance(evidence, ProofRead) and handle.take_proof(evidence))
+            if not proved:
+                return False
+            journal.remove(launch.launch_id)
+            return True
+        if not groups.prove_gone(launch.token, proof, fence=(launch.key, launch.cwd)):
+            return KEPT
+        launch.removed = True
+        return REMOVED
+
+
+def lift(groups: node_groups.Groups, owners: Owners, launch: Launch) -> str:
+    """(Ownership C3-2b-4c, Q2) The receiver's half of an attached launch's release, under its own (runner) lock, in the
+    same critical section in which it detaches the launch: one admission transition. Never waits: the launch's lock
+    (a release worker may hold it, inside its I/O) and the registry's lock are only TRIED (BUSY: nothing changed).
+    RELEASED: the fenced entry of a launch whose record was removed (`removed`) is lifted, the launch RELEASED and
+    unparked. KEPT: nothing removed yet. ALREADY_RELEASED: as `release`."""
+    with hostlog.BOUNDARY:      # (the native acquire and release of a host lock, inside a boundary)
+        if not launch.state_lock.acquire(blocking=False):
+            return BUSY
+        try:
+            if launch.lifecycle == Launch.RELEASED:
+                return ALREADY_RELEASED
+            if not launch.removed:
+                return KEPT
+            if groups.try_lift(launch.token) == node_groups.Groups.BUSY:
+                return BUSY
+            launch.lifecycle = Launch.RELEASED
+            owners.unpark(launch)
+            return RELEASED
+        finally:
+            launch.state_lock.release()
 
 
 def release_if_abandoned(groups: node_groups.Groups, journal: Journal, owners: Owners, launch: Launch,
