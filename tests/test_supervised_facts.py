@@ -1139,9 +1139,9 @@ def test_r2_an_exit_first_seen_by_the_second_sub_phase_is_fenced_before_the_next
         return got
     host.prove = prove
 
-    def take(key, snapshot):
+    def take(key, snapshot, wait=True):
         full.append("A" if key[2] == la_a.launch_id else "B" if key[2] == la_b.launch_id else "?")
-        return real_take(key, snapshot)
+        return real_take(key, snapshot, wait=wait)
     host.readers.take = take
     gate, inside = threading.Event(), threading.Event()
     real = shimchild.read_marker
@@ -2395,7 +2395,7 @@ def test_rr1_r2_the_release_takes_only_its_own_handles_genuine_result(world):
     w.send("one exit-after 0.2")
     la = attached(w)
     real_take = w.host.readers.take
-    w.host.readers.take = lambda key, snap: None        # (no result is ever collected: the test feeds them)
+    w.host.readers.take = lambda key, snap, wait=True: None     # (no result is ever collected: the test feeds them)
     assert w.until(lambda: w.s.sup_settled and w.s.child.shim_status is not None), "exit applied and settled"
     snap = la.handle.proof_snapshot()
     assert snap is not None and snap.status == groupshim.EXIT_EMPTY
@@ -2447,7 +2447,7 @@ def test_rr1_r3_a_released_handle_is_closed_before_the_next_targets_step(sup, tm
         runner._launch_phase()
     try:
         armed, real_take = [], host.readers.take
-        host.readers.take = lambda key, snap: real_take(key, snap) if armed else None
+        host.readers.take = lambda key, snap, wait=True: real_take(key, snap, wait=wait) if armed else None
         assert wait_for(lambda: (step(), a.launch is not None and b.launch is not None)[1])
         la_a, la_b = a.launch, b.launch
         assert wait_for(lambda: (step(), a.sup_settled and a.child.shim_status is not None)[1]), "A authorized"
@@ -4269,6 +4269,59 @@ def test_sd11_the_loops_sweep_and_the_watch_on_one_parked_launch_start_one_reade
     monkeypatch.undo()
     assert host.readers.started == 1 and len(host.readers.outstanding) <= host.readers.cap, \
         (host.readers.started, arrived)
+    runner.shutdown()
+
+
+def test_sd14_a_delayed_reader_start_never_holds_the_watch(rsup, monkeypatch):
+    """(C3-2b-4b-2, review 2, finding 2) A launch parked during the shutdown, its shim over. The loop's sweep reserves
+    its reader, whose START is then delayed (`Thread.start` waits for the new thread). Meanwhile the watch steps on the
+    same launch: it never waits for that start (the slot is reserved under the readers' lock, the reader started
+    outside it), sees the read outstanding, and starts no second reader. Then, with the bookkeeping lock itself held,
+    the watch's step defers (asks next look) instead of waiting for it."""
+    runner = rsup.runner
+    host = runner.host
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    runner.signal()
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [] and la in rsup.owners.parked(), errors
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "its supervisor stopped it: a proof can be read"
+    real, entered, go = threading.Thread, threading.Event(), threading.Event()
+
+    class Delayed(real):
+        def start(self):
+            if self.name.startswith("proof-reader-"):
+                entered.set()
+                go.wait(WAIT)
+            super().start()
+    with runner.lock:
+        runner._sup_watch = host.sup_shutdown_watch()    # (the watch's look takes the parked launch: memory only)
+    assert runner._sup_watch[1] == [la] and host.readers.started == 0
+    monkeypatch.setattr(session_host.threading, "Thread", Delayed)
+    loop = real(target=host.sweep, daemon=True)
+    loop.start()
+    try:
+        assert entered.wait(WAIT), "the loop's reader start is under way"
+        # (the node's post-KILL look: its step on the launch, then its locked look, whose collect takes the readers'
+        # bookkeeping lock)
+        watch = real(target=lambda: runner.unproved(0.5), daemon=True)
+        t0 = time.monotonic()
+        watch.start()
+        watch.join(1.5)
+        assert not watch.is_alive() and time.monotonic() - t0 < 1.5, "the watch never waited for a reader's start"
+        assert host.readers.started == 1, "one reader for the launch"
+    finally:
+        go.set()
+        loop.join(WAIT)
+        monkeypatch.undo()
+    with host.readers._book:        # (the bookkeeping held, as by a loop pass in it)
+        watch = real(target=lambda: host.sup_shutdown_step([], [la]), daemon=True)
+        watch.start()
+        watch.join(1.0)
+        deferred = not watch.is_alive()
+    watch.join(WAIT)
+    assert deferred, "the watch's step deferred on the held bookkeeping, never waited for it"
     runner.shutdown()
 
 

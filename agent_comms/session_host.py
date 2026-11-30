@@ -361,8 +361,9 @@ class ProofReaders:
     (None, None, launch id)) and kept until its key is no longer wanted (`retain`), so taking it again is idempotent.
     (C3-2b-4b-2, review finding 2) The loop and the node's shutdown watch can both reach here at once (a loop pass
     already past its `stopping` check, in its sweep, while the watch sweeps the same parked launch), so the bookkeeping
-    (`collect`, `take`, `retain`) is serialized by `_book`. It is held only for dictionary updates and a thread's start:
-    never across a marker read (the readers' own) or any other I/O, and never with another lock taken under it."""
+    (`collect`, `take`, `retain`) is serialized by `_book`. It is held only for dictionary updates (review 2, finding
+    2: a reader is started outside it): never across a thread's start, a marker read (the readers' own) or any other
+    I/O, and never with another lock taken under it. The shutdown's watch only tries it (`take`, `wait` False)."""
 
     FAILED = object()
 
@@ -382,10 +383,31 @@ class ProofReaders:
         with self._book:
             self._collect()
 
-    def take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
-        """This key's completed result, or None (`_take`); never waits but for the bookkeeping's own lock."""
-        with self._book:
-            return self._take(key, snapshot)
+    def take(self, key: tuple, snapshot: shimchild.ProofSnapshot, wait: bool = True) -> shimchild.ProofRead | None:
+        """This key's completed result, or None (`_take`). (C3-2b-4b-2, review 2, finding 2) A new reader's slot is
+        RESERVED under `_book` and the reader is started OUTSIDE it: `Thread.start` waits for the new thread, so
+        `_book` is held only for dictionary updates. `wait` False (the shutdown's watch): `_book` is only TRIED; if it
+        is held, nothing is asked this step (None), and the next look asks again."""
+        if wait:
+            self._book.acquire()
+        elif not self._book.acquire(blocking=False):
+            return None
+        try:
+            result, reader = self._take(key, snapshot)
+        finally:
+            self._book.release()
+        if reader is not None:
+            try:
+                reader.start()
+            except BaseException:
+                # (C3-2b-4a, review round 2, R4) no reader exists to complete it: its slot is rolled back, so a later
+                # pass retries (the caller says it); the launch keeps aging toward its deadline meanwhile
+                with self._book:
+                    if self.outstanding.get(key[2]) == key:
+                        del self.outstanding[key[2]]
+                        self.started -= 1
+                raise
+        return result
 
     def retain(self, keys: set, sweep: bool) -> None:
         """Drop the kept results of the session targets (or, `sweep`, of the sweep's launches) not in `keys`."""
@@ -408,28 +430,22 @@ class ProofReaders:
                 wait = REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1]
                 self.failed[key] = (n, self.clock() + wait)
 
-    def _take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> shimchild.ProofRead | None:
-        """This key's completed result, or None: then a read is started for it, unless one is outstanding for its
-        launch, every reader is busy, or its last read failed less than its backoff ago (the next pass asks again).
-        Never waits."""
+    def _take(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> tuple[Any, threading.Thread | None]:
+        """(Under `_book`) (this key's completed result or None, a reader to start or None): a read is reserved for it,
+        unless one is outstanding for its launch, every reader is busy, or its last read failed less than its backoff
+        ago (the next pass asks again). Never waits; starts nothing (`take` starts the reader, outside `_book`)."""
         self._collect()
         if key in self.results:
-            return self.results[key]
+            return self.results[key], None
         if key in self.failed and self.clock() < self.failed[key][1]:
-            return None
+            return None, None
         if key[2] not in self.outstanding and len(self.outstanding) < self.cap:
             reader = threading.Thread(target=self._proof_reader, args=(key, snapshot), daemon=True,
                                       name=f"proof-reader-{key[2]}")
-            self.outstanding[key[2]] = key
-            try:
-                reader.start()
-            except BaseException:
-                # (C3-2b-4a, review round 2, R4) no reader exists to complete it: its slot is rolled back, so a later
-                # pass retries (the caller says it); the launch keeps aging toward its deadline meanwhile
-                del self.outstanding[key[2]]
-                raise
+            self.outstanding[key[2]] = key      # (the slot, reserved here: one reader per launch, the cap held)
             self.started += 1
-        return None
+            return None, reader
+        return None, None
 
     def _proof_reader(self, key: tuple, snapshot: shimchild.ProofSnapshot) -> None:
         # (a lifecycle thread, as every thread the host starts: it only enqueues, never waits for the log writer;
@@ -3774,7 +3790,7 @@ class SessionHost:
                     log.exception("a released supervised start's pipes could not be closed")
         return swept
 
-    def _sweep_evidence(self, la: Any) -> tuple[bool, Any]:
+    def _sweep_evidence(self, la: Any, wait: bool = True) -> tuple[bool, Any]:
         """(C3-2b-4a, review round 1, R2; the loop thread, nothing that blocks) (waiting, evidence) for the sweep's
         release of `la`: waiting True while its proof reader's result has not come (no release is asked this pass).
         A launch not ABANDONED now, one with no handle, a shim still running (the release answers KEPT before any
@@ -3787,7 +3803,7 @@ class SessionHost:
         snap = h.proof_snapshot()
         if snap is None:
             return False, shimlaunch.NO_EVIDENCE
-        read = self.readers.take((None, None, la.launch_id), snap)
+        read = self.readers.take((None, None, la.launch_id), snap, wait=wait)
         return read is None, read
 
     @staticmethod
@@ -3856,7 +3872,8 @@ class SessionHost:
           a later pass. A result is taken by its own handle only (`ShimChild.take_proof`: its marker, secret, boot and
           observed status), and the release is given that result as its evidence, so it reads no marker either.
         (C3-2b-4b-2, H3) `release_with(launch, evidence)`: the node's shutdown, which makes no synchronous release, hands
-        the release to it (a worker: `ReleaseWorkers`) and gets no answer here (it collects completed releases).
+        the release to it (a worker: `ReleaseWorkers`) and gets no answer here (it collects completed releases); its
+        reader requests only TRY the readers' bookkeeping lock (review 2, finding 2: `ProofReaders.take`, `wait`).
         Reads and writes nothing of a session."""
         sup = self.supervision
         results = []
@@ -3868,7 +3885,7 @@ class SessionHost:
                     if obs.proof == "refused":
                         evidence = shimlaunch.REFUSED_EVIDENCE
                     elif obs.proof is None:
-                        evidence = self._proof_read(sid, gen, la)
+                        evidence = self._proof_read(sid, gen, la, wait=release_with is None)
                         if evidence is not None:
                             took = la.handle.take_proof(evidence)
                             obs = dataclasses.replace(obs, leader_code=la.handle.leader_code,
@@ -3888,14 +3905,15 @@ class SessionHost:
             results.append((sid, gen, la, obs, rel))
         return results
 
-    def _proof_read(self, sid: str | None, gen: int | None, la: Any) -> shimchild.ProofRead | None:
+    def _proof_read(self, sid: str | None, gen: int | None, la: Any,
+                    wait: bool = True) -> shimchild.ProofRead | None:
         """(C3-2b-4a, review round 1, R2; the loop thread) This launch's proof reader's completed result, else None (a
         read requested, outstanding, or waiting for a free reader). The snapshot is taken from the handle here (a
         status already observed: no I/O) and handed to the reader; nothing else of the handle is."""
         snap = la.handle.proof_snapshot()
         if snap is None:
             return None
-        return self.readers.take((sid, gen, la.launch_id), snap)
+        return self.readers.take((sid, gen, la.launch_id), snap, wait=wait)
 
     @staticmethod
     def _new(obs: Observation, known: tuple) -> bool:
@@ -4656,7 +4674,7 @@ class SessionHost:
         results = self.prove(targets, release_with=submit)
         for la in parked:
             try:
-                waiting, evidence = self._sweep_evidence(la)
+                waiting, evidence = self._sweep_evidence(la, wait=False)    # (bookkeeping held: asked next look)
                 if not waiting and (isinstance(evidence, shimchild.ProofRead)
                                     or evidence == shimlaunch.REFUSED_EVIDENCE):
                     self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
