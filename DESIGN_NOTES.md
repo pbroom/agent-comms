@@ -24056,3 +24056,71 @@ From the independent review of #140; each item verified first. Built on main e1e
   for GATE_WAIT (60 s), past the test's 20 s wait. Each gate is now opened as the shim reaches it, and each stage has
   its own bounded wait and message. Not reproduced here (62 serially; 210 three times under `-n 8`).
 - **A5** is the two updates above, in "As built" and the rows paragraph.
+
+## Ownership C3-3: restore after restart (test-driven only)
+
+A node that restarts finds its supervised launches in the journal and must PROVE each one gone, or hand it to a
+person. Still test-driven only: no config key selects supervision, and a node with no supervised launch in its
+journal behaves as on main. Sol's plan check is binding; the map and the decisions below were written before any code.
+
+### The map, as on main (58e8081)
+
+- **The record** (agent_comms/shimjournal.py:95, `Record`, version 1): the launch id, its registry token
+  (`(SUPERVISED, id)`), the checkout's key and directory, the boot identity (`kern.bootsessionuuid`), the marker path,
+  and the shim's pid and start time (diagnostic only). NOT the launch secret K (node memory only, shimchild.py:445),
+  NOT any verifier, NOT the owning session. Committed by `shimlaunch.launch` (shimlaunch.py:247-250) after the shim
+  holds K and before GO.
+- **The restore** (shimjournal.py:337, called first in `Node.__init__`, node.py:109): every record becomes a HELD
+  reservation under its recorded checkout key and its key now; an unreadable journal closes admission for the whole
+  node. Nothing is ever released afterwards: a restored record is held for ever.
+- **What the supervisor leaves** (agent_comms/groupshim.py, its module text, steps 8, 9 and 11): when the node dies
+  the shim gets EOF on its command pipe, stops the group itself (TERM, KILL after the grace, repeated), and once the
+  group is proved absent it publishes the marker at the record's path: `{v: 2, outcome: "empty" | "never_started",
+  cli_pid, leader_exit, boot, mac}`, every field authenticated by HMAC-SHA256 under K (`marker_mac`). A shim killed
+  publishes nothing; a shim that cannot write leaves no marker or a partial file.
+- **Why a restarted node cannot use it today.** The MAC needs K, which died with the old node; and the live release
+  pair (`shimlaunch.remove_record`) also needs the exit status the old node's handle observed. So the evidence exists
+  on disk and cannot be checked.
+
+### States at node start, and what the node does (each per record)
+
+| State at node start | What the node does | What a person sees |
+|---|---|---|
+| R-a: a v2 record whose marker carries a restart attestation that VERIFIES (`empty` or `never_started`, its boot the record's) | the record removed and synced on a bounded worker; then, on the loop, the fence of THAT restored token lifted | nothing held; the checkout's queued work starts |
+| R-b: a v2 record, no marker yet, this boot | WATCHED: the marker polled off the loop on a bounded schedule, up to the supervisor's own bound (its grace, repeated, plus a margin); released as R-a the moment its attestation verifies | held "waiting for its supervisor's proof" until then |
+| R-c: R-b's watch expired with no proof | stays HELD, handed to a person | held, with the reason and the release action |
+| R-d: a v2 record, no marker, another boot (the machine restarted) | stays HELD (no reboot-based release in this PR: Sol's #3) | held, with the reason and the action |
+| R-e: a marker that does not verify (a v1/v2 marker with no attestation, a forged or swapped one, unparseable, a partial file, another boot's) | stays HELD | held, with the reason and the action |
+| R-f: a version-1 record (written before this PR: no verifier) | stays HELD | held, with the reason and the action |
+| R-g: the journal unreadable | admission closed for the whole node (unchanged); offline repair | the node says so (unchanged) |
+
+Nothing is ever released by a timeout (R4): expiry only changes the reason a person sees. A persisted pid or start
+time is never probed or signalled (diagnostic only): nothing a restored record carries can signal, stop or release
+anything but its own launch incarnation (R6).
+
+### The evidence protocol (Sol's #1)
+
+- **The marker, version 3**, adds `restart`: HMAC-SHA256(K, a restart domain tag + the outcome), published only
+  where the marker is (after the group is proved absent, or when the CLI was never forked), covered by the MAC like
+  every field. Revealing it later proves only that outcome of that launch.
+- **The record, version 2**, adds `verifiers` (per releasing outcome: SHA-256 over a domain tag, the launch id, the
+  record's boot, the outcome and that outcome's `restart` value, all computed by the node from K before the commit)
+  and `session` (the owning session's id). K is in no record, file, argv or environment; a verifier is a one-way
+  commitment, so neither the journal nor the CLI can forge an attestation from it.
+- **After a restart**: a marker attests release only if it is version 3, its outcome has a verifier in the record,
+  its boot is the record's, and SHA-256 over (the tag, the record's launch id, the record's boot, the outcome, the
+  marker's `restart`) is that verifier. A marker moved to another launch's path fails (the launch id is the record's).
+- **The same-user limit (stated).** A process of the same user that can read the shim's memory (a debugger attaching
+  to it) could learn K; the CLI is that user's child. This is the trust boundary C3-2a already states for the live MAC;
+  the restart attestation adds nothing weaker.
+- **The live path is unchanged**: a live node still releases on its own handle's proof pair (`remove_record`); a
+  version-3 marker is read by the live reader exactly as version 2 plus one authenticated field.
+
+### The operator action, and the session side (Sol's #4; R4, R7)
+
+To be built after the protocol and the restore workers: a node-local administrative release keyed to the exact
+launch id and checkout, with the operator's explicit confirmation that the group is gone, applied by the running node
+(the record's identity rechecked at application, then the same durable removal and fence lift); the held checkouts
+and their reasons in the node's status and a compatible hub field (empty-journal payloads unchanged); a restored
+launch's session keeps its queued messages waiting (nothing launched, no interrupted turn replayed) until the release,
+then ordinary admission.
