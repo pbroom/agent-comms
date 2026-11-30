@@ -53,8 +53,10 @@ def root(tmp_path):
     return tmp_path / "data" / rj.JOURNAL_DIR
 
 
-def opened(root, clock, seed=1) -> rj.Journal:
-    return rj.Journal(root, clock, random.Random(seed))
+def opened(root, clock, seed=1, retry=rj.RETRY_STOP) -> rj.Journal:
+    """(D2b, the owner's decision of 2026-11-30) These pins were written for the 24-hour cutoff: they open the journal
+    under RETRY_STOP; the default, RETRY_KEEP, is pinned in tests/test_report_retry.py."""
+    return rj.Journal(root, clock, random.Random(seed), retry=retry)
 
 
 def ev(n: int, text: str = "r") -> dict:

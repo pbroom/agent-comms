@@ -79,7 +79,11 @@ class Delivery:
         self.wall = time.time       # the journal's clock (wall seconds: retry ages are persisted); a test may set it
         # (Sol's plan check, item 5) an unusable journal stops the node's sessions loudly at start, never a silent
         # switch to main's sending: JournalUnreadable (its reason: no payload) goes to the caller
-        self.journal = rj.journal_for(runner.log_dir, clock=lambda: self.wall())
+        # (The owner's decision of 2026-11-30) `[dispatch.sessions] report_retry`, read once here at the node's start
+        # and held by the journal alone: the journal decides what is due and each send's deadline (`send_by`); the
+        # sender only checks that deadline and what the journal offers
+        self.journal = rj.journal_for(runner.log_dir, clock=lambda: self.wall(),
+                                      retry=getattr(runner.config.sessions, "report_retry", rj.RETRY_KEEP))
         self.staged: list[_Staged] = []         # under the runner lock
         self.synth = 0
         self._source = None                     # the source of the event `_put` is taking now (deliver)

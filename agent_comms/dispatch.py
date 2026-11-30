@@ -1177,6 +1177,14 @@ class SessionsConfig:
     # one session's bad report holds back no other. Read on the node when it starts. Off by default: then no journal
     # is opened or created, no report id is sent, and the report path is main's.
     report_journal: bool = False
+    # (Delivery D2b; the owner's decision of 2026-11-30) With the journal on, how long a report the hub has not taken
+    # is sent automatically. "keep" (the default): for as long as the node runs and across its restarts, under the
+    # same id and bytes at the capped backoff, never set aside for its age or its number of tries (as main resends
+    # today; past the hub's 48-hour receipt window a late retry is taken as new: a result is still stored only once,
+    # an approval's denials may be written twice). "stop_after_24h": automatic sending stops 24 hours after a report's
+    # first send (or after its tries cap); the report stays whole and visible for a person. Refusals and damage are
+    # the same under both. Read on the node when it starts; a journal restored under either value follows it.
+    report_retry: str = "keep"
     # Waking a session for board posts addressed to its agent (hosted_wake.py). These four apply on the hub.
     wake_min_interval_seconds: float = 30.0   # at most one wake per session in this many seconds
     max_wakes_per_hour: int = 12              # per session
@@ -1194,6 +1202,10 @@ class SessionsConfig:
                 if not isinstance(v, bool):
                     raise ValueError(f"{where} {k} must be true or false")
                 setattr(c, k, v)
+            elif k == "report_retry":
+                if v not in ("keep", "stop_after_24h"):
+                    raise ValueError(f'{where} report_retry must be "keep" or "stop_after_24h"')
+                c.report_retry = v
             elif k == "spawn":
                 c.spawn = SpawnConfig.from_dict(v)
             elif k == "interactive":
