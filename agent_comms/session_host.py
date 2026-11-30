@@ -2630,15 +2630,22 @@ class SessionHost:
         # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
         # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
         # the tail, in its own bounded step, before this release is asked again
+        absent = {"proved": False}
+
+        def proof() -> bool:
+            # (PS1b, A4) the absence check's own answer is kept apart from the retained tail's deferral
+            absent["proved"] = self._proved_gone(child)
+            return absent["proved"] and not self._tail_of(s, child)
         released = False
         try:
-            released = self.groups.release(token, lambda: self._proved_gone(child) and not self._tail_of(s, child),
-                                           forget, fence, prepare)
+            released = self.groups.release(token, proof, forget, fence, prepare)
         finally:
             # (C1, review round 3, S2) the one retention line, also when the final reads raised after the fence (the
             # token is HELD), so no hold is ever silent; (review round 4, R11 and A4) written once the group has
-            # stayed unproved for the kill grace, or when the shutdown keeps it (`final`), and only once
-            if not released and self.groups.unproved_line(token, self.clock(), self.kill_grace, final):
+            # stayed unproved for the kill grace, or when the shutdown keeps it (`final`), and only once. (PS1b, A4)
+            # Not asked when the group WAS proved gone and only a retained tail kept it (its line would be untrue)
+            if (not released and not (absent["proved"] and self._tail_of(s, child))
+                    and self.groups.unproved_line(token, self.clock(), self.kill_grace, final)):
                 log.warning("session %s: its process group could not be proved gone: its checkout stays held (no "
                             "signal is sent to it again)", s.session_id)
         return released

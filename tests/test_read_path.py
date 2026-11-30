@@ -306,6 +306,54 @@ class SliceCountingBatch(list):
         return super().__getitem__(key)
 
 
+def _final_read_tail(henv):
+    """A process whose final read (the reap's last reads) retains its native result: the session, its child."""
+    s, child, [mid] = started(henv, "first")
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script = [[], batch]
+    child.read_lines = lambda: script.pop(0) if script else []
+    failing_saves(henv.host, 1, lambda: s.ready)
+    child.code = 0
+    return s, child
+
+
+UNPROVED = "could not be proved gone"
+
+
+def test_a_release_kept_back_only_by_a_retained_tail_never_says_the_group_was_unproved(henv, caplog):
+    """(PS1b, A4) The group IS proved gone; only the retained tail keeps its release back. The checkout stays fenced
+    (admission blocked) and the child attached, but the one-shot retention line is not armed: asked again past the
+    kill grace with the tail still there, nothing says "could not be proved gone". The next pass handles the tail and
+    the release succeeds; admission opens."""
+    caplog.set_level(logging.WARNING)
+    s, child = _final_read_tail(henv)
+    token = s.group_token
+    henv.host.tick()
+    assert s.child is child and s.unread is not None and henv.host.groups.blocked(henv.work)
+    assert token not in henv.host.groups.refused, "the retention line's clock was not started"
+    henv.clock.advance(henv.host.kill_grace + 1)
+    assert henv.host._release(s, child) is False and henv.host.groups.blocked(henv.work)
+    assert not any(UNPROVED in r.getMessage() for r in caplog.records)
+    henv.host.tick()
+    assert s.child is None and not henv.host.groups.blocked(henv.work), "released once the tail was handled"
+    assert not any(UNPROVED in r.getMessage() for r in caplog.records)
+
+
+def test_a_release_whose_absence_check_fails_still_arms_the_retention_line(henv, caplog):
+    """(PS1b, A4) The other outcome: the group is NOT proved gone (its absence check fails), a tail retained too. The
+    token is HELD and fenced as before, and the retention line is armed: past the kill grace it says the group could
+    not be proved gone, once."""
+    caplog.set_level(logging.WARNING)
+    s, child = _final_read_tail(henv)
+    token = s.group_token
+    henv.host._proved_gone = lambda c: False
+    henv.host.tick()
+    assert s.child is child and henv.host.groups.blocked(henv.work) and token in henv.host.groups.refused
+    henv.clock.advance(henv.host.kill_grace + 1)
+    assert henv.host._release(s, child) is False
+    assert sum(UNPROVED in r.getMessage() for r in caplog.records) == 1
+
+
 def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled(henv):
     """(Review F2; second review F2; third review) The process writes its turn's `init` and its native result and
     exits; the pass's first read finds nothing, so the batch is first read by the reap's LAST reads. The `ready` save
