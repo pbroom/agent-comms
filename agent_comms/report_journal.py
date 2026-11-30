@@ -26,6 +26,7 @@ lock is never held across a write or a sync; a session's write lock is held acro
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -292,7 +293,8 @@ class Journal:
         self.clock = clock
         self.rng = rng if rng is not None else random.SystemRandom()
         self._lock = threading.Lock()                 # the in-memory state: never held across a write or a sync
-        self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks: dict[str, list] = {}      # file name -> [its write lock, holders and waiters]
+        self._admitting: set[str] = set()               # new sessions whose first write is under way (a slot each)
         self._sessions: dict[str, _Session] = {}       # by file name (the session id's hash)
         self._damaged: dict[str, str] = {}             # file name -> why its committed state cannot be read
         self._claims: dict[str, int] = {}               # file name -> its claim's token
@@ -424,9 +426,36 @@ class Journal:
         s.unsynced = False
         return len(data)
 
-    def _session_lock(self, name: str) -> threading.Lock:
+    @contextlib.contextmanager
+    def _session_lock(self, name: str, blocking: bool = True):
+        """The session's write lock, entered (yields whether it was taken: always, when `blocking`). (Sol's review,
+        finding 6) The registry holds an entry only while someone holds or waits for it: counted under the state
+        lock, removed at zero, so it never grows with the ids it has seen (refused ones included)."""
         with self._lock:
-            return self._session_locks.setdefault(name, threading.Lock())
+            entry = self._session_locks.get(name)
+            if entry is None:
+                entry = self._session_locks[name] = [threading.Lock(), 0]
+            entry[1] += 1
+        got = False
+        try:
+            got = entry[0].acquire(blocking)
+            yield got
+        finally:
+            if got:
+                entry[0].release()
+            with self._lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._session_locks[name]
+
+    def _admit(self, name: str, old: _Session | None) -> None:
+        """(Under the state lock; Sol's review, finding 6) A NEW session takes one of SESSIONS_MAX slots now,
+        reserved across its write (`_write` gives the reservation up once its state is installed or the write
+        failed): two concurrent first writes can never both take the last slot."""
+        if old is None and name not in self._sessions:
+            if self._count() >= SESSIONS_MAX:
+                raise JournalFull(f"the journal holds {SESSIONS_MAX} sessions")
+            self._admitting.add(name)
 
     def _write(self, name: str, old: _Session | None, new: _Session, reserve: int = 0) -> None:
         """Under the session's write lock: store `new`, then install it. A failure before the rename leaves the old
@@ -438,10 +467,12 @@ class Journal:
                 self._reserved -= reserve
                 if new.unsynced:
                     self._install(name, new)
+                self._admitting.discard(name)
             raise
         with self._lock:
             self._reserved -= reserve
             self._install(name, new)
+            self._admitting.discard(name)
 
     def _install(self, name: str, s: _Session) -> None:
         if s.empty() and not s.unsynced:
@@ -499,8 +530,7 @@ class Journal:
                         raise JournalFull("the session's events not yet taken by the hub are at their byte bound")
                     if self._total_event_bytes() + self._reserved + add > TOTAL_EVENT_BYTES_MAX:
                         raise JournalFull("the node's events not yet taken by the hub are at their byte bound")
-                    if old is None and self._count() >= SESSIONS_MAX:
-                        raise JournalFull(f"the journal holds {SESSIONS_MAX} sessions")
+                    self._admit(name, old)
                     self._reserved += add
             if not fresh:
                 if owed:
@@ -525,7 +555,7 @@ class Journal:
             return out
 
     def _count(self) -> int:
-        return len(self._sessions) + len(self._damaged)
+        return len(self._sessions) + len(self._damaged) + len(self._admitting)
 
     def _room(self, name: str) -> None:
         """(Holding `name`'s write lock, not the state lock) Before a NEW session is admitted at SESSIONS_MAX: the
@@ -539,18 +569,15 @@ class Journal:
                 victims = sorted((s.diag[-1]["at"] if s.diag else 0, n) for n, s in self._sessions.items()
                                  if not s.events and s.attempt is None and n not in self._claims and n != name)
             for _, v in victims:
-                lock = self._session_lock(v)
-                if not lock.acquire(blocking=False):
-                    continue
-                try:
+                with self._session_lock(v, blocking=False) as got:
+                    if not got:
+                        continue
                     with self._lock:
                         s = self._sessions.get(v)
                     if s is None or s.events or s.attempt is not None:
                         continue
                     self._write(v, s, _Session(s.sid))      # (empty: its file is removed, the directory synced)
                     break
-                finally:
-                    lock.release()
             else:
                 return
 
@@ -686,14 +713,16 @@ class Journal:
                     raise ValueError("the session already has a report out")
                 if old is None and claim.events:
                     raise ValueError("the claim's events are gone")
-                if old is None and self._count() >= SESSIONS_MAX:
-                    del self._claims[name]
-                    raise JournalFull(f"the journal holds {SESSIONS_MAX} sessions")
                 evs = old.events[:len(claim.events)] if old else []
                 if [e["event"] for e in evs] != list(claim.events):
                     raise ValueError("the claim's events are not the session's oldest")
                 if not _projections(body["events"], [e["event"] for e in evs]):
                     raise ValueError("the body's events are not the claim's, in order")
+                try:
+                    self._admit(name, old)      # (last: nothing after it can raise before the write)
+                except JournalFull:
+                    del self._claims[name]
+                    raise
                 now = self.clock()
                 attempt = {"id": rid, "data": data, "seq": body["seq"], "keys": [e["key"] for e in evs],
                            "first_at": now, "tries": 0, "next_at": now, "history": [], "dropped": 0,

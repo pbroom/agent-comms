@@ -682,6 +682,49 @@ def test_the_session_bound_evicts_only_diagnostics_never_work(root, clock, monke
     assert sorted(r["session_id"] for r in opened(root, clock).view()["sessions"]) == [B, C]
 
 
+def test_concurrent_first_writes_at_the_cap_take_one_slot_and_the_lock_registry_stays_bounded(root, clock,
+                                                                                               monkeypatch):
+    """(Sol's review, finding 6) One slot left: a first commit of A and a status-only `begin` of C race, both held
+    in their file sync until both arrive (or a second passes). Exactly one takes the slot, the other is refused
+    (JournalFull), and the journal never holds more than SESSIONS_MAX. Refused ids leave nothing in the lock
+    registry, and neither does a finished write."""
+    monkeypatch.setattr(rj, "SESSIONS_MAX", 2)
+    j = opened(root, clock)
+    j.commit(B, [(1, 1, ev(1))])
+    barrier = threading.Barrier(2, timeout=1.0)
+    real = rj._fullsync
+
+    def meeting(fd):
+        if threading.current_thread().name.startswith("first-"):
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        real(fd)
+    monkeypatch.setattr(rj, "_fullsync", meeting)
+    [c] = [x for x in j.claim(10, status_due=[C]) if x.session_id == C]
+    got = {}
+
+    def run(key, fn):
+        try:
+            got[key] = fn()
+        except rj.JournalFull:
+            got[key] = "full"
+    ta = threading.Thread(target=run, args=("A", lambda: j.commit(A, [(1, 1, ev(1))])), name="first-a")
+    tc = threading.Thread(target=run, args=("C", lambda: j.begin(c, body(c))), name="first-c")
+    ta.start()
+    tc.start()
+    ta.join(5)
+    tc.join(5)
+    assert sorted(v == "full" for v in got.values()) == [False, True], got
+    assert len(j.view()["sessions"]) == 2 and len(opened(root, clock).view()["sessions"]) == 2
+    monkeypatch.setattr(rj, "_fullsync", real)
+    for n in range(50):
+        with pytest.raises(rj.JournalFull):
+            j.commit(f"refused-{n}", [(1, 1, ev(1))])
+    assert j._session_locks == {} and j._admitting == set()
+
+
 def test_damage_to_committed_state_blocks_only_that_session_and_a_healthy_sibling_goes_on(root, clock):
     """(J6; Sol's item 5) A committed file that cannot be read is damage, not a torn write: its session is blocked
     (refused, shown with its file and the kind of failure, its file left in place), and the sibling is restored and
