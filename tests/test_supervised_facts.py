@@ -4436,6 +4436,28 @@ def test_sd17_a_pool_closed_during_its_start_stays_closed_and_its_workers_exit(m
     assert wait_for(lambda: all(not w.is_alive() for w in pool._workers)), "the worker that was starting exited"
 
 
+def test_sd18_a_turn_the_shutdown_interrupts_keeps_the_shutdowns_reason_when_its_supervisor_is_lost(world, tmp_path):
+    """(C3-2b-4b-2; the mutation script's miss on 8d51dd1) A supervised CLI is in a turn when the node shuts down: the
+    shutdown's stop commits at `signal`, keeping the shutdown's reason for that turn (`_sup_keep_reason`). Right after,
+    the supervisor is LOST (its shim killed through its handle). The watch applies the loss and settles it: the turn
+    the shutdown's stop interrupted fails ONCE with the shutdown's reason, as an ordinary session's turn does at
+    shutdown, not with the loss's; the session is then ended held (LOST), its record retained."""
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        took = _node_shutdown(w.runner, w.host.kill_grace, after_signal=lambda: la.handle._kill_shim())
+        assert took < _shutdown_budget(w.host.kill_grace), took
+        assert w.s.sup_seen == "lost" and w.s.ended, "the loss applied and settled by the watch"
+        ends = w.reported("turn_ended", 1)
+        assert [e["detail"] for e in ends] == [SessionHost.SHUT_DOWN], ends
+        assert w.host.groups.state(la.token) == HELD and la.launch_id in w.sup.ids(), "held: its record retained"
+    finally:
+        hold.write_text("")
+
+
 def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives(world, tmp_path):
     """(C3-2b-4b-2, review finding 3) node.py's own `shut_down`, with a stand-in node whose ordinary dispatched run
     survives the whole grace (`runs_alive` True, so the sessions' `alive` is never asked). The supervised TERM meets
