@@ -884,15 +884,19 @@ def test_r6_a_sweep_racing_a_launch_never_takes_an_active_one(env, ends):
 
 def test_a_full_command_pipe_is_pending_and_a_later_retry_is_queued(env):
     """The shim held at its register gate does not read commands; NOPs fill its pipe: TERM is PENDING (nothing
-    raised). Once the shim reads again a retry is QUEUED, and the TERM reaches the group."""
+    raised). Once the shim reads again a retry is QUEUED, and the TERM reaches the group. (PS1b, A6) Each stage waits
+    on the event that establishes it, bounded, and says which stage did not come: the reader gated until both
+    commands met the genuinely full pipe; the retry QUEUED; the shim's TERM attempt reported, every gate the shim
+    reaches meanwhile opened as it reaches it (no assumption about how many gates lie on its way to the TERM)."""
     launch = env.launch(env.kit.argv(wait_abort=True), numbered=True)
     h = launch.handle
     gate_reach(h, 1)
     with pytest.raises(BlockingIOError):
         for _ in range(100000):
             os.write(h._cmd, b"NOP\n")
-    assert shimlaunch.request_term(h) == shimlaunch.PENDING
-    assert shimlaunch.request_kill(h) == shimlaunch.PENDING
+    assert shimlaunch.request_term(h) == shimlaunch.PENDING, "stage 1: TERM against the full pipe"
+    assert shimlaunch.request_kill(h) == shimlaunch.PENDING, "stage 1: KILL against the full pipe"
+    assert not (h.gate_dir / "go.1").exists(), "stage 1: the reader was still gated for both"
     gate_open(h, 1)
     results = []
 
@@ -900,11 +904,16 @@ def test_a_full_command_pipe_is_pending_and_a_later_retry_is_queued(env):
         h.poll()
         results.append(shimlaunch.request_term(h))
         return results[-1] == shimlaunch.QUEUED
-    assert wait_for(queued, WAIT, 0.02), results[-5:]
-    assert set(results) <= {shimlaunch.PENDING, shimlaunch.QUEUED}
-    for n in range(2, 4):
-        gate_open(h, n)                         # (the shim's TERM gate(s): open whatever it reaches)
-    assert wait_for(lambda: (h.poll(), any(e[:2] == ("SENT", "TERM") for e in h.events))[1]), h.events
+    assert wait_for(queued, WAIT, 0.02), ("stage 2: no retry was QUEUED once the shim read again", results[-5:])
+    assert set(results) <= {shimlaunch.PENDING, shimlaunch.QUEUED}, results
+
+    def term_sent():
+        for at in h.gate_dir.glob("at.*"):      # (open each gate the shim has reached, as it reaches it)
+            (h.gate_dir / f"go.{at.name.split('.', 1)[1]}").touch()
+        h.poll()
+        return any(e[:2] == ("SENT", "TERM") for e in h.events)
+    assert wait_for(term_sent, WAIT, 0.02), ("stage 3: the shim never reported its TERM attempt",
+                                            sorted(p.name for p in h.gate_dir.iterdir()), h.events[-5:])
 
 
 def test_a_closed_command_pipe_is_closed_and_classification_finds_the_proof(env):
