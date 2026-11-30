@@ -1197,7 +1197,8 @@ class SessionRunner:
                     self.reported.pop(sid, None)
             s = self.host.sessions.get(sid)
             if sid in self.ending:
-                if not any(x == sid and e["kind"] == "ended" for x, e in self.pending):
+                if not any(x == sid and e["kind"] == "ended" for x, e in self.pending) and not (
+                        self.delivery is not None and self.delivery.took(sid, ("ended",), fetch_sent)):
                     self._add(sid, {"kind": "ended", "detail": "the session ended on its node"})
                 continue
             if view.get("stop"):
@@ -1269,14 +1270,17 @@ class SessionRunner:
                     if n in held or cancelled:
                         self._emit(cancelled)
                     if n not in held and (n > self.handed.get(sid, 0) and m.get("state") == "queued"
-                                          and not any(x == sid and e.get("message") == n for x, e in self.pending)):
+                                          and not any(x == sid and e.get("message") == n for x, e in self.pending)
+                                          and not (self.delivery is not None       # (D2b: taken since the fetch)
+                                                   and self.delivery.took(sid, ("turn_ended", n), fetch_sent))):
                         self._add(sid, {"kind": "turn_ended", "message": n, "ok": False, "delivered": False,
                                         "detail": CANCELLED})
                     if n in held or n > self.handed.get(sid, 0):
                         continue
                 if n > self.handed.get(sid, 0) and m.get("state") == "queued":
                     queue.append(m)
-                elif n not in held and not any(x == sid and e.get("message") == n for x, e in self.pending):
+                elif n not in held and not any(x == sid and e.get("message") == n for x, e in self.pending) and not (
+                        self.delivery is not None and self.delivery.took(sid, ("turn_ended", n), fetch_sent)):
                     # Handed to a host that no longer has it, and no result on its way: the turn was lost.
                     self.handed[sid] = max(self.handed.get(sid, 0), n)
                     self._save_handed()

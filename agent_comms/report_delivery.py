@@ -54,6 +54,16 @@ SYNTH_GEN = 2 ** 53         # the incarnation part of a key for an event the run
 UNKNOWN_SESSION_CODE = "report_session_unknown"
 
 
+def _end_key(e: dict) -> tuple | None:
+    """(Third review, finding 2) What the reconciliation would make again if it missed it: a turn's end (by its
+    message), or the session's `ended`."""
+    if e.get("kind") == "turn_ended" and type(e.get("message")) is int:
+        return ("turn_ended", e["message"])
+    if e.get("kind") == "ended":
+        return ("ended",)
+    return None
+
+
 @dataclass
 class _Staged:
     sid: str
@@ -100,6 +110,9 @@ class Delivery:
         # published that is not yet durable (`unsettled`); session -> that message, until its end is committed
         self._unsettled: dict[str, int] = {}
         runner.host.unsettled = self.unsettled
+        # (Third review, finding 2) completion evidence: session -> {an end the hub took: when its answer came here},
+        # until a listing fetched after that is in: one fetched before may have been built before the hub took it
+        self.taken: dict[str, dict[tuple, float]] = {}
         self._last_view: Any = None
         self._restore()
 
@@ -139,6 +152,7 @@ class Delivery:
         identity: one already taken is not taken again) and stays in its source until `publish` has made it
         durable. An event that is not staged (a checkpoint, a dropped session's) is let go of at once, as on main."""
         r = self.r
+        self._prune_taken()     # (finding 2: each pass, before its listing is reconciled; the memory stays bounded)
         outbox = list(r.host._outbox.current())
         ws, w = list(r.watched_steer), list(r.watched)
         while True:
@@ -558,7 +572,7 @@ class Delivery:
                     r.reported[sid], r.sent[sid] = carried      # (the status it carried is the hub's now)
                 r.refused.discard(sid)
             # (a replay: contact only; no acknowledgement, no status, no steer authority)
-            self._cleared(sid, n)
+            self._cleared(sid, n, took=True)    # (applied, stale or replayed: the hub has these events)
             return
         if d.kind == rj.QUARANTINED:
             self.status_of.pop(rid, None)
@@ -575,13 +589,43 @@ class Delivery:
                         # hub does not know; a later event of it is, and is forgotten again on the same answer)
                         r.reported[sid] = r.status[sid]
 
-    def _cleared(self, sid: str, n: int) -> None:
+    def _cleared(self, sid: str, n: int, took: bool = False) -> None:
         """The `n` events the hub took leave the mirror: the journal's oldest of the session, so the mirror's oldest
-        of it (a session's committed events come before its staged ones there, in the same order)."""
+        of it (a session's committed events come before its staged ones there, in the same order). `took` (the hub
+        answered for them): each end among them is remembered as taken, in the same hold of the lock (finding 2)."""
         r = self.r
         with hostlog.BOUNDARY, r.lock:
             gone = set([i for i, (x, _) in enumerate(r.pending) if x == sid][:n])
+            if took:
+                at = r.clock()
+                for i in gone:
+                    if (k := _end_key(r.pending[i][1])) is not None:
+                        self.taken.setdefault(sid, {})[k] = at
+                self._prune_taken()
             r.pending = [p for i, p in enumerate(r.pending) if i not in gone]
+
+    def took(self, sid: str, key: tuple, fetch_sent: float | None = None) -> bool:
+        """(Third review, finding 2; under the runner lock, the reconciliation) The hub took this end of the session
+        (`_end_key`: ("turn_ended", n), ("ended",)) after the listing being reconciled may have been built: that
+        listing still shows the turn unsettled (or the session open), but nothing is missing. The reconciliation then
+        makes no LOST, no second cancel's end, no second `ended`."""
+        self._prune_taken(fetch_sent)
+        return key in self.taken.get(sid, {})
+
+    def _prune_taken(self, fetch_sent: float | None = None) -> None:
+        """What a listing fetched after the hub took it reflects is forgotten (the newest listing received, or the
+        one being reconciled: the loop fetches one at a time)."""
+        r = self.r
+        marks = [t for t in (fetch_sent, r.last_fetch[0] if r.last_fetch is not None else None) if t is not None]
+        if not marks:
+            return
+        newest = max(marks)
+        for sid in list(self.taken):
+            kept = {k: at for k, at in self.taken[sid].items() if at >= newest}
+            if kept:
+                self.taken[sid] = kept
+            else:
+                del self.taken[sid]
 
     # -------------------------------------------------------- W6: for a person
 

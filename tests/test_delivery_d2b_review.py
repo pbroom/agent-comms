@@ -135,6 +135,67 @@ def test_once_the_end_is_durable_the_hosts_state_lets_the_turn_go(jenv):
     assert json.loads((jenv.tmp / "laptop-logs" / STATE_FILE).read_text())[sid]["turn"] is None
 
 
+def stale_listing(env):
+    """A listing fetched now (its fetch time, its data), to be applied later, as a loop whose fetch was out while a
+    report worker's POST was answered."""
+    runner = env.node.sessions
+    fetch_sent = runner.clock()
+    return fetch_sent, runner._sync(0)
+
+
+def apply_listing(env, fetch_sent, data):
+    runner = env.node.sessions
+    with runner.lock, runner.host.one_drain_budget():
+        runner._reconcile(data, fetch_sent)
+
+
+def test_a_listing_fetched_before_the_end_was_taken_makes_no_lost(jenv):
+    """(Third review of 53fd292, finding 2) A listing is fetched while turn 1's end is committed but not yet sent
+    (it shows message 1 unsettled); a report worker then sends the end, the hub takes it and the runner's queue
+    loses it; only then is that listing reconciled. Neither a live turn nor a pending end is left here, but the hub
+    took the end after that listing was fetched: no synthetic LOST is made. A listing fetched afterwards lets that
+    evidence go."""
+    runner = jenv.node.sessions
+    d = runner.delivery
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    turn_ends(jenv, sid)
+    tick_only(jenv)                         # (the end committed, not yet sent)
+    fetch_sent, stale = stale_listing(jenv)
+    [view] = [v for v in stale["sessions"] if v["session_id"] == sid]
+    assert [m["state"] for m in view["messages"] if m["n"] == 1] in (["delivered"], ["running"]), view["messages"]
+    jenv.clock.advance(1)
+    sends(jenv)
+    assert msg(jenv, sid, 1)["state"] == "done" and not any(x == sid for x, _ in runner.pending)
+    apply_listing(jenv, fetch_sent, stale)
+    assert not any(x == sid for x, _ in runner.pending), "no synthetic LOST of message 1"
+    assert not any(x.sid == sid for x in d.staged)
+    jenv.clock.advance(1)
+    jtick(jenv, times=2)
+    v = show(jenv, sid)
+    assert (msg(jenv, sid, 1)["state"], v["reply"], v["turns"]) == ("done", "done it", 1)
+    assert sid not in d.taken, "a listing fetched after the hub took it lets the evidence go"
+
+
+def test_a_listing_fetched_before_the_sessions_ended_was_taken_makes_no_second_ended(jenv):
+    """(Third review, finding 2: the same fault at the session's end) The human closes the session; its `ended` is
+    committed; a listing is fetched (the session still listed), the `ended` is sent and taken, and only then is that
+    listing reconciled: no second `ended` is made for it."""
+    runner = jenv.node.sessions
+    sid = start(jenv)["session_id"]
+    jtick(jenv)
+    assert jenv.human.post(f"/api/hosted-sessions/{sid}/close").status_code == 200
+    tick_only(jenv)                         # (the close applied here: `ended` committed, not yet sent)
+    assert any(x == sid and e.get("kind") == "ended" for x, e in runner.pending)
+    fetch_sent, stale = stale_listing(jenv)
+    assert any(v["session_id"] == sid for v in stale["sessions"]), "still listed"
+    jenv.clock.advance(1)
+    sends(jenv)
+    assert not any(x == sid for x, _ in runner.pending), "the hub took it"
+    apply_listing(jenv, fetch_sent, stale)
+    assert not any(x == sid and e.get("kind") == "ended" for x, e in runner.pending), "no second ended"
+
+
 # ------------------------------------------------------------ finding 2: a stalled commit holds no listing, no sibling
 
 
