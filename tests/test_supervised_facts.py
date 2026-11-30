@@ -4628,9 +4628,18 @@ def test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_wat
     def proved_gone(local):
         looks.append(time.monotonic())
         return False                # (the ordinary run's group is never proved gone)
+
+    def sleep(seconds):
+        # (C3-2b-4c) the stand-in node's sleep keeps to the time it is asked for: `time.sleep` can overshoot by a
+        # tenth of a second or more (a busy or throttled host coalesces timers: 0.05 s measured at 0.16 to 0.20 s),
+        # which would leave the real one-second window too few looks to count. The window, its clock and its
+        # deadline are unchanged: real time. The wait yields the GIL throughout, so the node's threads run.
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            time.sleep(0)
     fake = SimpleNamespace(
         sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
-        sleep=time.sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
+        sleep=sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
         running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None)
     fake.await_kills = lambda others=None, supervised=None: node_mod.Node.await_kills(fake, others, supervised)
     try:
