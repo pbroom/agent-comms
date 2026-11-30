@@ -596,6 +596,107 @@ class ReleaseWorkers:
             done.append((launch_id, answer))
 
 
+FINAL_READERS = 2           # (final reads off the lock) the pool's workers for a process's stderr log read
+FINAL_READ_SECONDS = 5.0    # ... a read not done by then is given up: main's decision for an unreadable log
+STDERR_READ_BYTES = 65536   # what main reads of the log, from where the process's own part of it starts
+
+
+class FinalReads:
+    """(DESIGN_NOTES_FINAL_READS.md) A process's final FILE read, its stderr log for the start-mode correction, made
+    off the runner lock and off the registry lock, by a FIXED pool of workers (`WatchPool`'s, started by the loop).
+    ONE read per key (session id, incarnation, the exact process handle, the log offset). The loop submits, then waits
+    for the outstanding reads with the runner lock let go (`wait`), each up to FINAL_READ_SECONDS from its submission;
+    a read past that is given up (`""`, main's decision when the log cannot be read; a content-free line). A read that
+    never returns keeps its worker: no worker replaces it. With every worker so held, a new read is given up at once.
+    What is applied under the lock comes from `results` only, for the session's CURRENT key: a result for a process
+    since replaced is never found, and goes at the next `prune`. Loop thread only, but for the workers' queue."""
+
+    def __init__(self, size: int = FINAL_READERS, seconds: float = FINAL_READ_SECONDS):
+        self.size, self.seconds = size, seconds
+        self.pool = WatchPool(size, "hosted-sessions-final-reads")
+        self._done: queue.SimpleQueue = queue.SimpleQueue()
+        self.running: set = set()           # keys whose worker has not returned (each holds one worker)
+        self.outstanding: dict = {}         # key -> (session id, its deadline on the monotonic clock)
+        self.results: dict = {}             # key -> the text read ("" given up, or unreadable)
+
+    def result(self, key: tuple) -> str | None:
+        return self.results.get(key)
+
+    def submit(self, key: tuple, session_id: str, path: Path, offset: int) -> None:
+        """(Under the runner lock: never waits, reads nothing) The read handed to a free worker; with none free, given
+        up now (`""`, said once with no content)."""
+        self.collect()
+        if key in self.results or key in self.outstanding:
+            return
+        self.pool.start()
+        if len(self.running) >= self.size or not self.pool.submit(lambda: self._read(key, path, offset)):
+            self.results[key] = ""
+            log.warning("session %s: no reader was free for its process's stderr log; its start mode is decided "
+                        "without it", session_id)
+            return
+        self.running.add(key)
+        self.outstanding[key] = (session_id, time.monotonic() + self.seconds)
+
+    def _read(self, key: tuple, path: Path, offset: int) -> None:
+        # (on a worker: main's read, exactly; an OSError is main's unreadable log)
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset)
+                got = (f.read(STDERR_READ_BYTES).decode("utf-8", "replace"), None)
+        except OSError:
+            got = ("", None)
+        except BaseException as e:
+            got = ("", type(e).__name__)
+        self._done.put((key, got))
+
+    def collect(self) -> None:
+        """Completed reads taken, without waiting. A result for a read already given up is dropped."""
+        while True:
+            try:
+                key, (text, error) = self._done.get_nowait()
+            except queue.Empty:
+                return
+            self.running.discard(key)
+            sid_deadline = self.outstanding.pop(key, None)
+            if sid_deadline is None:
+                continue        # (given up already, or pruned: nothing of it is applied)
+            if error is not None:
+                log.warning("session %s: its process's stderr log could not be read (%s); its start mode is decided "
+                            "without it", sid_deadline[0], error)
+            self.results[key] = text
+
+    def wait(self) -> None:
+        """(The loop's thread, the runner lock LET GO) Until every outstanding read has completed or passed its
+        deadline; one past it is given up (said once, with no content). Never longer than FINAL_READ_SECONDS from the
+        latest submission."""
+        while True:
+            self.collect()
+            if not self.outstanding:
+                return
+            now = time.monotonic()
+            for key, (sid, deadline) in list(self.outstanding.items()):
+                if now >= deadline:
+                    del self.outstanding[key]
+                    self.results[key] = ""
+                    log.warning("session %s: its process's stderr log could not be read within %g s; its start mode "
+                                "is decided without it", sid, self.seconds)
+            if not self.outstanding:
+                return
+            left = min(deadline for _, deadline in self.outstanding.values()) - time.monotonic()
+            try:
+                key, got = self._done.get(timeout=max(0.0, min(left, 1.0)))
+            except queue.Empty:
+                continue
+            self._done.put((key, got))      # (handled by `collect`, in arrival order)
+
+    def prune(self, keys: set) -> None:
+        """Results and outstanding reads for keys no session has any more (a process replaced, a session gone)."""
+        for key in [k for k in self.results if k not in keys]:
+            del self.results[key]
+        for key in [k for k in self.outstanding if k not in keys]:
+            del self.outstanding[key]
+
+
 def group_alive(pgid: int) -> bool:
     """Whether any process is left in this process group (signal 0: nothing is sent). A group this user may not
     signal is not one of ours; macOS also answers EPERM for the instant in which a killed group holds only
@@ -848,6 +949,9 @@ class Session:
     transcript_fd: int | None = None
     tee_failed: bool = False
     stderr_from: int = 0            # size of the stderr log when this process started: what it wrote comes after
+    # (final reads off the lock) its process ended and its stderr text is not in memory yet: its reap waits for the
+    # next pass, and it takes no other step in this one (set by `_reap` only, cleared by its next call)
+    final_read_wait: bool = False
     # Access (session_access): `asked`, the word it was opened with (None: a session of its own, which runs its
     # runner as configured); `access`, what it HAS, computed from its command line when it was opened and never
     # changed by anything its process says afterwards (that can only end it).
@@ -1208,6 +1312,11 @@ class SessionHost:
         # inbox; False once it is on its way withdraws it (TURN_WITHDRAWN). Its caller's rule: a child session's
         # parent must still be what the child needs.
         self.turn_gate: Callable[[Session], bool] | None = None
+        # (DESIGN_NOTES_FINAL_READS.md) A node's host makes a process's final file reads off its runner's lock
+        # (`enable_final_reads`, by the runner): the stderr log through `final_reads`, and the provider ids' file from
+        # its copy in memory (`_ids_mem`, as this host last read or wrote it). None: main's reads, in place.
+        self.final_reads: FinalReads | None = None
+        self._ids_mem: dict | None = None
         # Every process group this host starts, and every one it stops, is in the node's one registry (node_groups:
         # nothing starts in a directory holding a group being stopped). node.Node shares it with its dispatched runs.
         from .node_groups import Groups
@@ -1330,13 +1439,16 @@ class SessionHost:
         os.replace(tmp, self._state_path())
 
     def _provider_ids(self) -> dict[str, str]:
-        """session id -> the provider's own id, as recorded when a process confirmed the session."""
+        """session id -> the provider's own id, as recorded when a process confirmed the session. (Final reads off
+        the lock) What it read is also kept in memory (`_ids_mem`), the copy `_record_fresh_start` takes."""
         try:
             data = json.loads((self.log_dir / PROVIDER_FILE).read_text())
         except (OSError, ValueError):
-            return {}
-        return {k: v for k, v in data.items() if isinstance(k, str) and providers.SESSION_ID_RE.fullmatch(k)
-                and (v is None or providers.valid_provider_id(v))} if isinstance(data, dict) else {}
+            data = None
+        ids = {k: v for k, v in data.items() if isinstance(k, str) and providers.SESSION_ID_RE.fullmatch(k)
+               and (v is None or providers.valid_provider_id(v))} if isinstance(data, dict) else {}
+        self._ids_mem = dict(ids)
+        return ids
 
     def _record_provider_id(self, session_id: str, provider_id: str | None) -> None:
         """Keep (or, with None, drop) the provider's id for a session. Only an id that is not the session id itself
@@ -1360,7 +1472,10 @@ class SessionHost:
         takes its place. `open` reads it after a restart and lets it overrule the caller's `resume`: the hub may
         never have heard of the refusal (the node died before its report), and would send the session back into the
         same refused resume."""
-        ids = self._provider_ids()
+        # (final reads off the lock) a node's host takes the file as it last read or wrote it, from memory: on this path
+        # (the start-mode correction, at a process's end, under the runner lock) the file is written, never read
+        ids = (dict(self._ids_mem) if self.final_reads is not None and self._ids_mem is not None
+               else self._provider_ids())
         if session_id in ids and ids[session_id] is None:
             return
         ids[session_id] = None
@@ -1378,6 +1493,7 @@ class SessionHost:
             finally:
                 os.close(fd)
             os.replace(tmp, path)
+            self._ids_mem = dict(ids)       # (what the file holds now: written whole)
         except OSError as e:
             log.warning("could not record the providers' session ids in %s (%s)", PROVIDER_FILE, hostlog.facts(e))
 
@@ -1851,6 +1967,40 @@ class SessionHost:
             if outer:
                 self._drain_pass, self._drain_deadline = False, None
 
+    def enable_final_reads(self) -> None:
+        """(DESIGN_NOTES_FINAL_READS.md; the node's runner, at its start: no lock held, nothing running yet) A process's
+        final file reads are made off the runner lock from now on: its stderr log by `FinalReads`, the provider ids'
+        file from this copy in memory, read here once."""
+        self.final_reads = FinalReads()
+        self._provider_ids()
+
+    def prefetch_final_reads(self, lock: Any) -> None:
+        """(The loop's thread, before its pass's locked section) Under `lock` (the runner's) only to look: each process
+        that has ended (an ordinary one's `poll()`; a supervised one's exit or loss applied, its final reads not made)
+        and whose stderr text its start-mode correction would read has that read submitted; results for processes no
+        session has any more go. Then, with the lock LET GO, the outstanding reads are waited for, each up to its
+        deadline: the pass's reaps then find the text in memory. The watchdog takes the lock meanwhile."""
+        fr = self.final_reads
+        if fr is None:
+            return
+        with hostlog.BOUNDARY, lock:
+            keys = set()
+            for s in list(self.sessions.values()):
+                if s.child is None:
+                    continue
+                key = self._stderr_key(s)
+                keys.add(key)
+                if not self._stderr_due(s):
+                    continue
+                if self._supervised(s):
+                    ended = s.sup_seen in ("exit", "lost") and not s.sup_read
+                else:
+                    ended = s.child.poll() is not None
+                if ended:
+                    fr.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
+            fr.prune(keys)
+        fr.wait()
+
     def holds(self, session_id: str) -> bool:
         """The session's adapter is one whose steers are held (Claude's, `steer_named`): its steering is offered and
         written only to a hub that names `held` (review round 2, ruling J). Whether its process steers now is
@@ -2032,6 +2182,10 @@ class SessionHost:
         self._mark(s, now, gates)
 
     def _steps(self, s: Session, now: float, out: list[HostEvent]) -> tuple[bool, bool] | None:
+        if s.final_read_wait and s.child is not None and s.stopping_since is None:
+            # (DESIGN_NOTES_FINAL_READS.md) its process ended and its reap waits for its stderr text (read off the
+            # lock): no further step in this pass (no write, timer or stop), as for a process reaped in it
+            return None
         if self._over(s):
             # (C3-2b-3b, C) its CLI is over and its facts applied (fenced, drained, settled): no further step (no read,
             # write, timer or stop) until its release result is applied; the launch stays attached: no respawn.
@@ -2282,6 +2436,7 @@ class SessionHost:
         fails as below), and its group is then stopped the way the stop path stops one (SIGTERM, SIGKILL after the
         grace): the handle is kept until the group is gone, and so is its entry in the node's registry (node_groups):
         nothing this node starts goes into that directory meanwhile, a session's process or a dispatched run."""
+        s.final_read_wait = False
         if self._supervised(s):
             # (C3-2b-3b, C) a supervised process's facts (its exit, LOST or UNKNOWN, REFUSED) are applied by the proof
             # phase's apply step (`apply_observation`), from an observation made off the runner lock; nothing of C1's
@@ -2301,6 +2456,13 @@ class SessionHost:
                 self.groups.stopping(s.group_token)
                 return
             if s.stopping_since is None:
+                if self._stderr_wait(s):
+                    # (DESIGN_NOTES_FINAL_READS.md) its stderr text is not in memory yet (it ended after this pass's
+                    # reads were taken): nothing is decided or read here until a later pass has it; its group is only
+                    # registered as stopping meanwhile (no signal), so nothing starts beside it
+                    self.groups.stopping(s.group_token)
+                    s.final_read_wait = True
+                    return
                 # It went by itself, leaving members of its group behind (a tool it started, say).
                 self._read(s, now, out)
                 live = self.live_attempt(s)
@@ -2327,11 +2489,15 @@ class SessionHost:
             # (C1, review round 2, A3: after the release rule fenced the checkout) main's last reads of it
             self._read(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
             self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote, across reads (R3-05)
-            if not s.ready:
-                self._correct_start_mode(s)
+            if not s.ready and not self._correct_start_mode(s):
+                seen["wait"] = True     # (its stderr text not in memory yet: the proof is not taken this pass)
             seen["ready"], seen["checking"] = s.ready, s.checking
-        if not self._release(s, child, last_reads):
-            return      # (C1) its leader exited; its group is not proved gone: kept, the next pass asks again
+        if not self._release(s, child, last_reads, hold=lambda: seen.get("wait", False)):
+            # (C1) its leader exited; its group is not proved gone: kept, the next pass asks again. (Final reads off
+            # the lock) Or its stderr text is not in memory yet: the fence stays (HELD, main's retry state for final
+            # reads that did not finish), and the next pass, which has the text, releases it
+            s.final_read_wait = seen.get("wait", False)
+            return
         was_ready, was_checking = seen["ready"], seen["checking"]
         if s.held is not None and (s.held.fenced_at is not None or s.stopping_since is not None):
             # Its group is gone: published before any cleanup (B). (After #119, ruling A3) Also a held end whose stop
@@ -2370,7 +2536,7 @@ class SessionHost:
             return False
 
     def _release(self, s: Session, child: Any, prepare: Callable[[], None] | None = None,
-                 final: bool = False) -> bool:
+                 final: bool = False, hold: Callable[[], bool] | None = None) -> bool:
         """(Ownership until verified exit, C1) The session's side of THE release rule (`Groups.release`), for the
         reap and the shutdown: the proof is the leader's exit OBSERVED by its own handle (`poll()`) AND a complete,
         successful membership observation of its group showing no member (`group_absent`). Proved: the tracking
@@ -2387,7 +2553,10 @@ class SessionHost:
         fence = (s.group_key if s.group_key is not None else node_groups.key(s.cwd), s.cwd)
         released = False
         try:
-            released = self.groups.release(token, lambda: self._proved_gone(child), forget, fence, prepare)
+            # (Final reads off the lock) `hold` True after `prepare`: its final reads are not finished (the stderr text
+            # not in memory yet), so no proof is taken: the token is HELD, as when final reads raise, and asked again
+            released = self.groups.release(
+                token, lambda: not (hold is not None and hold()) and self._proved_gone(child), forget, fence, prepare)
         finally:
             # (C1, review round 3, S2) the one retention line, also when the final reads raised after the fence (the
             # token is HELD), so no hold is ever silent; (review round 4, R11 and A4) written once the group has
@@ -2427,20 +2596,60 @@ class SessionHost:
             self._fail_start(s, f"the process exited (code {code}) before it was ready", out)
         s.busy_since = None
 
-    def _correct_start_mode(self, s: Session) -> None:
+    def _stderr_key(self, s: Session) -> tuple:
+        """(Final reads off the lock) What a stderr read is taken for: the session, its incarnation, its exact process
+        handle and where that process's part of the log starts."""
+        return (s.session_id, s.gen, s.child, s.stderr_from)
+
+    def _stderr_due(self, s: Session) -> bool:
+        """(Final reads off the lock) A node's host would read this process's stderr log for its start-mode correction:
+        its provider decides from that text, and the process never confirmed the session."""
+        return (self.final_reads is not None and s.child is not None and not s.ready
+                and getattr(s.provider, "session_exists", None) is not None
+                and getattr(s.provider, "start_mode_reads_stderr", True) is not False)
+
+    def _stderr_wait(self, s: Session) -> bool:
+        """(Final reads off the lock) This process's stderr text is due and not in memory: its read is submitted (if
+        it was not), and True while it is not done (a later pass, after the loop's wait off the lock, has it)."""
+        if not self._stderr_due(s):
+            return False
+        key = self._stderr_key(s)
+        if self.final_reads.result(key) is None:
+            self.final_reads.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log",
+                                    s.stderr_from)
+        return self.final_reads.result(key) is None
+
+    def _correct_start_mode(self, s: Session) -> bool:
         """A process that went without ever confirming the session may have said why (stderr): the session it was told
         to create exists, or the one it was told to resume does not. The next process then starts the other way, so
         a wrong guess (a crash between the provider creating the session and anyone recording it) costs one failed
-        message instead of every later one. Nothing is retried here."""
+        message instead of every later one. Nothing is retried here.
+        (DESIGN_NOTES_FINAL_READS.md) On a node's host the log is never read here: its text comes from memory, read
+        off the lock (`FinalReads`, for this exact process). Not there yet (its process ended after the pass's reads
+        were taken): the read is submitted, nothing is applied, and False (the caller waits for a later pass). A
+        provider that decides from its protocol alone (Codex) reads nothing, as main's unreadable log. True: done."""
         said = getattr(s.provider, "session_exists", None)
         if said is None:
-            return
-        try:
-            with open(self.sessions_dir / f"{s.session_id}.stderr.log", "rb") as f:
-                f.seek(s.stderr_from)
-                stderr = f.read(65536).decode("utf-8", "replace")
-        except OSError:
-            stderr = ""     # a provider may know from its own protocol instead (Codex's refused thread/resume)
+            return True
+        if self.final_reads is None:
+            try:
+                with open(self.sessions_dir / f"{s.session_id}.stderr.log", "rb") as f:
+                    f.seek(s.stderr_from)
+                    stderr = f.read(STDERR_READ_BYTES).decode("utf-8", "replace")
+            except OSError:
+                stderr = ""     # a provider may know from its own protocol instead (Codex's refused thread/resume)
+        elif getattr(s.provider, "start_mode_reads_stderr", True) is False:
+            stderr = ""         # (its own protocol decides: the log is not read)
+        else:
+            key = self._stderr_key(s)
+            got = self.final_reads.result(key)
+            if got is None:
+                self.final_reads.submit(key, s.session_id, self.sessions_dir / f"{s.session_id}.stderr.log",
+                                        s.stderr_from)
+                got = self.final_reads.result(key)      # (given up at once when no reader is free)
+                if got is None:
+                    return False
+            stderr = got
         exists = said(stderr)
         if exists is not None and exists != s.resume:
             log.warning("session %s: its process said the session %s; the next one %s", s.session_id,
@@ -2451,6 +2660,7 @@ class SessionHost:
                 # the fresh start is put on record in its place, where a restarted host finds it.
                 s.provider_id, s.fresh_start = None, True
                 self._record_fresh_start(s.session_id)
+        return True
 
     def _timeout_detail(self) -> str:
         return f"timed out after {self.timeout_minutes:g} minutes"
@@ -4189,6 +4399,10 @@ class SessionHost:
             return False
         if not s.sup_settled:
             self._settle(s, now)
+            if not s.sup_settled:
+                # (Final reads off the lock) its settlement waits for its stderr text (a later pass): nothing after it
+                # runs before it, as for a settlement that raised (`_sup_cleanup` is asked only once it is settled)
+                return False
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
         self._sup_cleanup(s, now)
@@ -4396,7 +4610,8 @@ class SessionHost:
             self._refused_start(s, now, out)
         else:
             if not s.sup_read and io:
-                self._final_reads(s, now, out)          # (THEN: what arrived with the exit)
+                if not self._final_reads(s, now, out):      # (THEN: what arrived with the exit)
+                    return      # (final reads off the lock: its stderr text not in memory yet; a later pass settles)
                 s.sup_read = True
             if s.sup_end_wanted is not None and not s.ended:
                 # (review 2, finding 1) a session end asked while its stop met a busy registry, the exit come first:
@@ -4463,13 +4678,15 @@ class SessionHost:
             return
         s.refused_starts = (head, n, now + REFUSED_BACKOFF_SECONDS[min(n, len(REFUSED_BACKOFF_SECONDS)) - 1])
 
-    def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
+    def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> bool:
         """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
-        live steer attempt's drain, the start-mode correction."""
+        live steer attempt's drain, the start-mode correction. (Final reads off the lock) False: the stderr text is
+        not in memory yet (submitted): the final reads are not finished, and a later pass makes them again."""
         self._read(s, now, out)
         self._drain_before_stop(s, now, out)
         if not s.ready:
-            self._correct_start_mode(s)
+            return self._correct_start_mode(s)
+        return True
 
     def _released(self, s: Session, save: bool = True) -> None:
         """(C3-2b-3b, C; under the runner lock) The matching release result is applied: the group is proved gone, its
@@ -5075,4 +5292,6 @@ class SessionHost:
             self._save_state()
         self.readers.workers.stop()     # (review 3, finding 1: each idle watch worker let go; nothing waited for)
         self.releasers.pool.stop()
+        if self.final_reads is not None:
+            self.final_reads.pool.stop()    # (final reads off the lock: each idle reader let go; a wedged one keeps)
         return self._take_outbox()

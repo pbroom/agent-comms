@@ -221,6 +221,9 @@ class SessionRunner:
         self.host.keep_outbox = True
         self.receipts: set = set()
         self.host.turn_gate = self._turn_allowed      # a child's turn is held to its parent when it is WRITTEN, too
+        enable = getattr(self.host, "enable_final_reads", None)
+        if enable is not None:
+            enable()        # (DESIGN_NOTES_FINAL_READS.md: a process's final file reads, off this runner's lock)
         self.host.admit = lambda s: self._admit(s, starting=True)    # every process start takes a slot here
         self.host.may_start = self._may_start       # ... and none, nor any new turn, past the self-stop deadline
         self.host.may_start_query = self._may_start_query   # the same, with no side effect (turn correlation's)
@@ -989,6 +992,11 @@ class SessionRunner:
             # turns already running go on, nothing new is handed over until a fetch has succeeded again.
             self.fresh = False
         self._refused = []      # (C3-2b-3, R2: this pass's refusals for supervised sessions, raised at its end)
+        prefetch = getattr(self.host, "prefetch_final_reads", None)
+        if prefetch is not None and not self.stopping.is_set():
+            # (DESIGN_NOTES_FINAL_READS.md) an ended process's stderr log is read off the lock, waited for with the
+            # lock let go (bounded), so this pass's reaps find its text in memory
+            prefetch(self.lock)
         with hostlog.BOUNDARY, self.lock, self.host.one_drain_budget():   # (R5-04) one drain deadline for this whole hold of the lock
             if self.stopping.is_set():
                 return ok
