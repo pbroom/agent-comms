@@ -158,12 +158,16 @@ def test_2_a_cli_that_exits_while_a_member_survives_is_fenced_at_once_settled_on
     nothing spawned. The handle and the record are kept, and the release is KEPT while the member lives; once the
     member is gone the shim proves the group empty and the release is applied. (Addendum to review round 2, M5) A
     message sent in that window is neither written nor answered by a respawn: the launch stays attached and the
-    session takes no step until the release is applied; then it respawns, through a new launch, for that message."""
+    session takes no step until the release is applied; then it respawns, through a new launch, for that message.
+    (C3-2b-4c, Q1) The member IGNORES TERM, and the grace is long: the cleanup stop's TERM is asked once the exit is
+    settled, and the member lives on through the window."""
     w = world
     go = tmp_path / "member-go"
-    w.send(f"one leave-member {go} exit-after 0.2")
+    w.host.kill_grace = 30.0        # (no cleanup KILL within this test: the member ends when the test says)
+    w.send(f"one stubborn-member {go} exit-after 0.2")
     la = attached(w)
     assert w.until(lambda: w.s.sup_seen == "exit")
+    assert w.until(lambda: w.s.sup_cleanup and w.s.stopping_since is not None), "the cleanup stop, its TERM asked"
     spawned = []
     assert w.host.groups.start(w.s.cwd, ("run", "sibling"), lambda: spawned.append(1)) == (False, None)
     assert spawned == [] and w.host.groups.blocked(w.s.cwd)
@@ -1243,7 +1247,8 @@ def test_r3_an_exit_then_lost_holds_the_checkout_and_leaves_the_settled_turn_alo
     w.host._final_reads = lambda s, now, out: (reads.append(s.launch), real_reads(s, now, out))[1]
     w.host._settle = lambda s, now: (settles.append(s.launch), real_settle(s, now))[1]
     calls, mark = releases_spy(monkeypatch, w)
-    w.send(f"one leave-member {go} exit-after 0.2")
+    w.host.kill_grace = 30.0        # (C3-2b-4c, Q1: the member ignores the cleanup TERM and no KILL comes meanwhile)
+    w.send(f"one stubborn-member {go} exit-after 0.2")
     la = attached(w)
     assert w.until(lambda: w.s.child is not None and w.s.child.over and w.reported("turn_ended", 1))
     assert w.host.groups.state(la.token) == STOPPING
@@ -1278,7 +1283,8 @@ def test_r3_a_loss_first_seen_by_the_proof_read_is_never_released_on_its_old_aut
     w = world
     go = tmp_path / "member-go"
     calls, mark = releases_spy(monkeypatch, w)
-    w.send(f"one leave-member {go} exit-after 0.2")
+    w.host.kill_grace = 30.0        # (C3-2b-4c, Q1: the member ignores the cleanup TERM and no KILL comes meanwhile)
+    w.send(f"one stubborn-member {go} exit-after 0.2")
     la = attached(w)
     assert w.until(lambda: w.s.child is not None and w.s.child.over and w.s.sup_settled)
     assert w.host.groups.state(la.token) == STOPPING
@@ -3364,9 +3370,12 @@ def test_s5_a_stop_during_proof_pending_settles_nothing_twice_and_sends_nothing(
         assert w.until(lambda: w.s.sup_settled and reads.inside.is_set()), "settled; its proof read hangs"
         sent = []
         w.s.sup_commands = shimchild.ShimCommands(lambda word: (sent.append(word), shimchild.QUEUED)[1])
+        # (C3-2b-4c, Q1) the CLI's exit may have been applied a moment before its shim's own end was observed: then the
+        # cleanup stop was asked already (a TERM to a shim on its way out); the CLOSE adds nothing either way
+        before = w.s.stopping_since
         with w.runner.lock:
             w.runner._emit(w.host.close(SID))
-        assert w.s.ended and w.s.stopping_since is None and sent == [], "nothing to stop: no command, no clock"
+        assert w.s.ended and w.s.stopping_since == before and sent == [], "the close: no command, no clock"
         ends = w.reported("turn_ended", 1)
         assert len(ends) == 1 and "code 3" in ends[0]["detail"], ends
         reads.gate.set()
@@ -4059,7 +4068,10 @@ def test_sd3_a_cli_ended_with_a_live_member_and_a_stuck_journal_sync_is_retained
         assert w.until(lambda: w.reported("turn_ended", 1)), "its turn answered"
         quit_.write_text("")
         assert w.until(lambda: w.s.child.over), "the CLI's exit applied: its view is over"
-        assert w.s.stopping_since is None and la.handle.shim_poll() is None, "the shim runs on: the member lives"
+        # (C3-2b-4c, Q1) normal operation has asked the cleanup stop (TERM, which the member ignores); its KILL is not
+        # due before the grace, and from here only the shutdown can owe it
+        assert w.s.sup_cleanup and w.s.stopping_since is not None and not w.s.killed, "the cleanup stop, TERM only"
+        assert la.handle.shim_poll() is None, "the shim runs on: the member lives"
         monkeypatch.setattr(w.sup.journal, "remove", remove)
         took = _node_shutdown(w.runner, w.host.kill_grace)
         assert took < _shutdown_budget(w.host.kill_grace), took
@@ -4675,3 +4687,111 @@ def test_sd5_a_second_real_sigterm_during_the_watch_leaves_the_shutdown_whole(tm
     assert "shutdown done; further 1" in out, (out, err)
     assert "retained" in out and "supervisor finished" in out, (out, err)
     assert "Traceback" not in err, err
+
+
+# ---------------------------------------------------------------- C3-2b-4c, Q1: a CLI that exits by itself
+
+
+def _count_commands(s):
+    """Each command the node asks of this launch's supervisor, with when it was asked (`ShimCommands`)."""
+    asked, real = [], s.sup_commands
+
+    class Counting:
+        def term(self):
+            answer = real.term()
+            asked.append(("TERM", time.monotonic(), answer))
+            return answer
+
+        def kill(self):
+            answer = real.kill()
+            asked.append(("KILL", time.monotonic(), answer))
+            return answer
+    s.sup_commands = Counting()
+    return asked
+
+
+def test_q1_a_cli_that_exits_leaving_a_member_that_ignores_term_is_cleaned_up_by_command_once(world, tmp_path):
+    """(C3-2b-4c, Q1) A supervised CLI answers its turn natively and then EXITS BY ITSELF, leaving a member of its group
+    that IGNORES SIGTERM: its supervisor runs on. Once the exit is settled (the turn's natural outcome stands), the node
+    asks ONE stop by command: TERM, then KILL a full grace later. The member is gone no sooner than a grace after the
+    TERM; the shim's end is proved and the launch released; a message queued meanwhile (never failed) runs in the next
+    process."""
+    w = world
+    gone, quit_ = tmp_path / "member-go", tmp_path / "quit"
+    w.send(f"one stubborn-member {gone} exit-on {quit_}")
+    la = attached(w)
+    asked = _count_commands(w.s)
+    try:
+        assert w.until(lambda: w.reported("turn_ended", 1)), "its turn answered natively"
+        quit_.write_text("")
+        assert w.until(lambda: w.s.child.over and w.s.sup_settled), "the exit applied and settled"
+        w.send("two")       # (queued behind the attached launch: nothing is written to an over CLI)
+        assert w.until(lambda: la.handle.shim_poll() is not None), "the member gone: the supervisor ended"
+        ended = time.monotonic()
+        terms = [a for a in asked if a[0] == "TERM"]
+        kills = [a for a in asked if a[0] == "KILL"]
+        assert len(terms) == 1 and len(kills) == 1, ("one stop: one TERM, one KILL", asked)
+        assert ended - terms[0][1] >= w.host.kill_grace - 0.1, ("a full grace after the TERM", ended - terms[0][1])
+        assert w.until(lambda: w.reported("turn_ended", 2)), "the queued message ran after the release"
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids(), "proved, released"
+        ones, twos = w.reported("turn_ended", 1), w.reported("turn_ended", 2)
+        assert len(ones) == 1 and ones[0]["ok"] and len(twos) == 1 and twos[0]["ok"], (ones, twos)
+        assert w.s.launch is not la, "the queued message ran in a new process"
+    finally:
+        gone.write_text("")
+
+
+def test_q1_a_cli_exiting_mid_turn_keeps_its_natural_outcome_before_the_cleanup(world, tmp_path):
+    """(C3-2b-4c, Q1; Sol's #1) The CLI exits by itself in the middle of its turn, leaving a member of its group. The
+    natural-exit bookkeeping is made FIRST: the turn fails once with the process's own exit ("the process exited ...
+    before the turn ended"), as main's reap fails it. Only then is the cleanup stop committed: no stop clock was set
+    while the turn was settled, and the stop fails nothing else."""
+    w = world
+    go = tmp_path / "member-go"
+    w.send(f"crash leave-member {go}")
+    la = attached(w)
+    try:
+        assert w.until(lambda: w.s.sup_settled and w.s.sup_cleanup), "settled, then cleaned up"
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and not ends[0]["ok"], ends
+        assert ends[0]["detail"].startswith("the process exited (code 3)"), ends[0]["detail"]
+        assert w.until(lambda: la.lifecycle == shimlaunch.Launch.RELEASED), "the member stopped on TERM: released"
+        assert len(w.reported("turn_ended", 1)) == 1, "nothing settled twice"
+    finally:
+        go.write_text("")
+
+
+def test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry(world, tmp_path, monkeypatch):
+    """(C3-2b-4c, Q1; Sol's #1) The CLI exits by itself after its turn, leaving a member. Its settlement RAISES on the
+    first pass (`_went_by_itself`): no cleanup stop is committed while the exit is unsettled. The next pass settles it
+    and commits the stop, once; every later pass observing the same exit (until its release) asks nothing more."""
+    w = world
+    go = tmp_path / "member-go"
+    w.send(f"one leave-member {go} exit-after 0.2")
+    la = attached(w)
+    asked = _count_commands(w.s)
+    real, calls, real_stop, stops = w.host._went_by_itself, [], w.host._sup_stop, []
+
+    def went(*a, **kw):
+        calls.append((w.s.stopping_since, w.s.sup_cleanup))
+        if len(calls) == 1:
+            raise RuntimeError("a settlement that fails once")
+        return real(*a, **kw)
+
+    def stop(s, now):
+        stops.append(s.sup_settled)
+        return real_stop(s, now)
+    monkeypatch.setattr(w.host, "_went_by_itself", went)
+    monkeypatch.setattr(w.host, "_sup_stop", stop)
+    try:
+        assert w.until(lambda: w.s.sup_settled and w.s.sup_cleanup), "settled on a retry, then cleaned up"
+        assert len(calls) == 2 and calls == [(None, False), (None, False)], ("no stop before each try", calls)
+        for _ in range(5):
+            w.step()        # (the same exit observed again, until its release)
+        assert stops == [True], ("one stop, asked only once settled", stops)
+        assert w.until(lambda: la.lifecycle == shimlaunch.Launch.RELEASED), "released on its proof"
+        assert [a[0] for a in asked] == ["TERM"], ("one stop, asked once", asked)
+        ends = w.reported("turn_ended", 1)
+        assert len(ends) == 1 and ends[0]["ok"], ends
+    finally:
+        go.write_text("")

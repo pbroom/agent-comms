@@ -913,6 +913,9 @@ class Session:
     # (Review 2, finding 1) a session END a route asked (a close, a fatal frame, a host error) whose stop met a BUSY
     # registry: nothing was settled; the end is made (`_end`) once the kept stop commits, or at the exit's settlement
     sup_end_wanted: str | None = None
+    # (C3-2b-4c, Q1) the cleanup stop of a CLI that exited by itself while its supervisor runs (a member of its group
+    # lives): asked once per launch, after its natural exit is settled (`_sup_cleanup`)
+    sup_cleanup: bool = False
     # (C3-2b-4a, L5) refused supervised starts of the message at the head of the inbox: (its id, how many, when the
     # next start may be reserved); kept across launches (a refused launch is released and replaced), keyed by the message
     refused_starts: tuple | None = None
@@ -3797,7 +3800,7 @@ class SessionHost:
         s.sup_expired = None                                    # (and review round 1, R1)
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
         s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
-        s.sup_stop_for = None
+        s.sup_stop_for, s.sup_cleanup = None, False                 # (C3-2b-4c, Q1: per launch)
         s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
@@ -4111,7 +4114,25 @@ class SessionHost:
             self._settle(s, now)
         if s.sup_seen == "lost" and s.sup_settled and not s.ended:
             self._end_held(s, self.LOST_ENDED, now)
+        self._sup_cleanup(s, now)
         return False
+
+    def _sup_cleanup(self, s: Session, now: float) -> None:
+        """(Ownership C3-2b-4c, Q1; under the runner lock) A supervised CLI that EXITED BY ITSELF while its supervisor
+        still runs (a member of its group lives): main's reap stops such a group. Asked only once its natural exit is
+        SETTLED (`sup_settled`: the turn's outcome is the natural one, made by `_went_by_itself` while no stop clock is
+        set), and ONCE per launch (`sup_cleanup`). It is the 4b-1 stop by command (`_sup_stop`: TERM, then KILL a full
+        grace later by the supervisor's own clock, through `_kill_if_due`; a busy registry keeps it and retries). A stop
+        already committed or kept is reused; no reason is kept, so nothing in the inbox is failed by it, and a settled
+        turn is not touched. The proof phase does the rest: the shim's end, its proof, the release. No numeric path.
+        Called by `finish_observation` only AFTER `_settle` has completed (a settlement that raises never reaches it), so
+        the stop clock can never suppress the natural outcome (`_settle` skips `_went_by_itself` once it is set)."""
+        if (not self._supervised(s) or s.child is None or s.sup_cleanup or s.sup_seen != "exit"
+                or s.child.shim_status is not None):
+            return
+        s.sup_cleanup = True
+        if s.stopping_since is None and not s.sup_stop_wanted:
+            self._sup_stop(s, now)
 
     def _end_held(self, s: Session, detail: str, now: float, out: list | None = None) -> None:
         """(C3-2b-4a, L3; under the runner lock) A supervised session whose launch can never be released here (LOST, or
@@ -4377,6 +4398,7 @@ class SessionHost:
             s.group_token = s.group_key = None
             s.sup_seen, s.sup_read, s.sup_settled = None, False, False
             s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
+            s.sup_cleanup = False
             s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
             s.sup_end_wanted, s.sup_stop_for = None, None
             if s.transcript_fd is not None:

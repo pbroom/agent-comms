@@ -128,6 +128,16 @@ def test_c3_2b4b2_rows_exist():
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
 
+def test_c3_2b4c_rows_exist():
+    """(C3-2b-4c) The supervisor-only items before the switch: Q1 two rows; each on a key that runs the supervised facts
+    tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4c ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)), names
+    assert len([n for n in names if n.startswith("C3-2b-4c Q1 ")]) == 2, names
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+
+
 @pytest.mark.parametrize("row", MINE + NEXT + TOUCHED + TRUST, ids=[r[1] for r in MINE + NEXT + TOUCHED + TRUST])
 def test_each_anchor_occurs_once_and_its_mutant_parses(row):
     key, name, old, new = row
