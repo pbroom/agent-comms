@@ -13,16 +13,20 @@ FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent
          # (D2b) the journal's Part 0 follow-ups (RJB), what the wiring asks of it (RJD), the switch (DD), the runner's
          # hooks (ND) and the delivery module (DL)
          "RJB": "agent_comms/report_journal.py", "RJD": "agent_comms/report_journal.py",
-         "DD": "agent_comms/dispatch.py", "ND": "agent_comms/node_sessions.py", "DL": "agent_comms/report_delivery.py"}
+         "DD": "agent_comms/dispatch.py", "ND": "agent_comms/node_sessions.py", "DL": "agent_comms/report_delivery.py",
+         # (D2b, Sol's review of 3b47f47) the hub's own code for a keyed report of a session it does not host
+         "HDB": "agent_comms/hosted.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
         "HP": ["tests/test_delivery_d2a_part0.py"],
         "RJ": ["tests/test_report_journal.py", "tests/test_report_journal_static.py"],
-        "RJB": ["tests/test_report_journal_d2b.py"], "RJD": ["tests/test_delivery_d2b.py"],
+        "RJB": ["tests/test_report_journal_d2b.py"],
+        "RJD": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_review.py"],
         "DD": ["tests/test_delivery_d2b_off.py"],
-        "ND": ["tests/test_delivery_d2b_off.py", "tests/test_delivery_d2b.py"],
-        "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py"]}
+        "ND": ["tests/test_delivery_d2b_off.py", "tests/test_delivery_d2b.py", "tests/test_delivery_d2b_review.py"],
+        "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py", "tests/test_delivery_d2b_review.py"],
+        "HDB": ["tests/test_delivery_d2b_review.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -33,7 +37,8 @@ ROWS = [
      '    with db.write_tx(board.conn) as c:\n        now = board.now()       # read under the write lock\n'
      '        r = _get(c, SESSION_PREFIX + _sid(session_id))\n'
      '        if not isinstance(r, dict) or r.get("node") != p.name:\n'
-     '            raise NotFound(f"session {session_id} is not hosted on this node")\n'
+     '            raise (NotFound if report_id is None else ReportSessionUnknown)(\n'
+     '                f"session {session_id} is not hosted on this node")\n'
      '        if report_id is not None:\n'
      '            # (R1) Under the write lock, once the node is known to be the session\'s, before any event is applied.\n'
      '            receipt = _get(c, _report_key(p.name, r["session_id"], report_id))\n',
@@ -41,7 +46,8 @@ ROWS = [
      '    with db.write_tx(board.conn) as c:\n        now = board.now()       # read under the write lock\n'
      '        r = _get(c, SESSION_PREFIX + _sid(session_id))\n'
      '        if not isinstance(r, dict) or r.get("node") != p.name:\n'
-     '            raise NotFound(f"session {session_id} is not hosted on this node")\n'
+     '            raise (NotFound if report_id is None else ReportSessionUnknown)(\n'
+     '                f"session {session_id} is not hosted on this node")\n'
      '        if report_id is not None:\n'
      '            # (R1) Under the write lock, once the node is known to be the session\'s, before any event is applied.\n'
      '            receipt = early\n'),
@@ -504,9 +510,9 @@ ROWS = [
      '                        or not self._sent(name, attempt.token)):\n                    return Decision(NOT_CURRENT)',
      '                        or name not in self._claims):\n                    return Decision(NOT_CURRENT)'),
     ('RJ', 'D2a R3 the claim is held until the decision is durable',
-     '                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)\n'
+     '                                                   rolled_back, now, what=str(status) if transient else None)\n'
      '            try:',
-     '                kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)\n'
+     '                                                   rolled_back, now, what=str(status) if transient else None)\n'
      '                del self._claims[name]\n            try:'),
     ('RJ', 'D2a R4 begin takes the claim\'s events only, in order',
      '                if not _projections(body["events"], [e["event"] for e in evs]):',
@@ -715,11 +721,11 @@ ROWS = [
      '        self._last_view: Any = None\n        self._restore()',
      '        self._last_view: Any = None'),
     ('DL', 'D2b W2 a source is let go only after its commit',
-     '                for s in done:\n                    s.committed = True',
-     '                for s in todo:\n                    s.committed = True'),
+     '                if ok:\n                    for s in items:\n                        s.committed = True',
+     '                if True:\n                    for s in items:\n                        s.committed = True'),
     ('DL', 'D2b W2 one sessions commit failure holds no other',
-     '                    continue\n                done.extend(items)',
-     '                    break\n                done.extend(items)'),
+     '            seen.add(picked[0])\n            self._commit_one(*picked)',
+     '            seen.add(picked[0])\n            if not self._commit_one(*picked):\n                break'),
     ('DL', 'D2b W2 the fence sees an end still in its source',
      '            if e.session_id == sid and e.kind in TERMINAL and (e.ident is None or e.ident[1] == gen):\n'
      '                return True',
@@ -748,4 +754,35 @@ ROWS = [
     ('DL', 'D2b W6 the shutdowns last pass is bounded',
      '            if not done.wait(FINAL_SECONDS):',
      '            if not done.wait():'),
+    # ---------------------------------------------------------------- D2b, Sol's review of 3b47f47
+    ('ND', 'D2b V1 the next message is not handed while the last end is not durable',
+     '            if self.delivery is not None and self.delivery.fenced(s):\n                continue        # (D2b: not handed',
+     '            if False:\n                continue        # (D2b: not handed'),
+    ('DL', 'D2b V2 the loop only wakes the publishers',
+     '        if self.publishers:\n            self.pub_wake.set()',
+     '        if False:\n            self.pub_wake.set()'),
+    ('DL', 'D2b V3 a sessions sends complete in order',
+     '        with self._guard(claim.session_id):\n            self._send_guarded(claim, final)',
+     '        with contextlib.nullcontext():\n            self._send_guarded(claim, final)'),
+    ('DL', 'D2b V4 one stamp at a time',
+     '        with self._stamp_lock:\n            return self.r._stamp()',
+     '        if True:\n            return self.r._stamp()'),
+    ('DL', 'D2b V4 one status write at a time',
+     '        with self._status_lock:\n            self._write_status_locked()',
+     '        if True:\n            self._write_status_locked()'),
+    ('DL', 'D2b V5 a 422 holds its session until a newer listing',
+     '                self.waiting[sid] = r.features_gen',
+     '                pass'),
+    ('RJD', 'D2b V5 a claim skips the sessions held back',
+     'at = None if name in held else self._due_at(name, s, now, status_due)',
+     'at = self._due_at(name, s, now, status_due)'),
+    ('DL', 'D2b V6 only the hubs own 404 forgets',
+     '            transient = status_code == 404 and not (isinstance(answer, dict)',
+     '            transient = False and not (isinstance(answer, dict)'),
+    ('RJB', 'D2b V6 a refusal that is not the hubs is retried',
+     'kind, decision, new = self._decide(s, a, None if transient else status, answer, fallback,',
+     'kind, decision, new = self._decide(s, a, status, answer, fallback,'),
+    ('HDB', 'D2b V6 the hub says its own code for a keyed report of an unknown session',
+     '            raise (NotFound if report_id is None else ReportSessionUnknown)(',
+     '            raise (NotFound if True else ReportSessionUnknown)('),
 ]
