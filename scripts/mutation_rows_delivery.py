@@ -156,9 +156,9 @@ ROWS = [
     # (Delivery D3) each parent's delivery isolated, its failures backed off for it alone, bounded, visible
     ('RD', 'D3 a failed parent undoes its own writes',
      '            c.execute("ROLLBACK TO hosted_results_parent")\n            c.execute("RELEASE hosted_results_parent")\n'
-     '            if isinstance(e, sqlite3.Error):',
+     '            if _store_failed(e):',
      '            c.execute("RELEASE hosted_results_parent")\n'
-     '            if isinstance(e, sqlite3.Error):'),
+     '            if _store_failed(e):'),
     ('RD', 'D3 a failed parent never ends the pass for the parents after it',
      '            _failed(c, pid, type(e).__name__, now)\n',
      '            _failed(c, pid, type(e).__name__, now)\n            return\n'),
@@ -198,14 +198,26 @@ ROWS = [
      '            if not _cooling(c, pid, now):'),
     # (Pre-merge review) S1: a shared failure costs no parent an attempt; S2: a new result starts a fresh cycle; N3
     ('RD', 'D3 an unreadable dispatcher record holds the parent as busy',
-     '            return True\n    return hosted._checkout_busy(board, r)',
-     '            raise\n    return hosted._checkout_busy(board, r)'),
+     '"checkout in use")\n            return True\n',
+     '"checkout in use")\n            raise\n'),
+    # (Pre-merge review round 2) finding 2: a parent's own path is its own; finding 1: only a store failure is shared
+    ('RD', 'D3 a parent\'s own path is its own failure',
+     '        if hosted_wake._occupied(board, r, dirs=dirs):     # (this parent\'s own path: its failure is its own)\n'
+     '            return True\n',
+     '        try:\n            if hosted_wake._occupied(board, r, dirs=dirs):\n                return True\n'
+     '        except Exception:\n            return True\n'),
+    ('RD', 'D3 show says a parent\'s checkout cannot be checked',
+     '    try:\n        held = busy(parent)\n    except Exception:\n',
+     '    held = busy(parent)\n    if False:\n'),
+    ('RD', 'D3 only a store failure is shared',
+     'return isinstance(e, sqlite3.Error) and type(code) is int and (code & 0xFF) in SHARED_SQLITE_CODES',
+     'return isinstance(e, sqlite3.Error)'),
     ('RD', 'D3 show uses delivery\'s busy rule',
      '            return _held_by_a_run(board, p)',
      '            return (p.get("isolation") != "worktree" and __import__("agent_comms.hosted_wake", '
      'fromlist=["_occupied"])._occupied(board, p)) or hosted._checkout_busy(board, p)'),
     ('RD', 'D3 a store error counts against no parent',
-     '            if isinstance(e, sqlite3.Error):',
+     '            if _store_failed(e):',
      '            if False:'),
     ('RD', 'D3 a new result starts a fresh cycle when nothing else waits',
      '        box.pop("failures", None)\n    _put(c, _key(pid, k), res, HUB, now)',
