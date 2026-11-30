@@ -540,7 +540,8 @@ class Node:
         except Exception:
             return False
 
-    def await_kills(self, others: Callable[[float], bool] | None = None) -> float:
+    def await_kills(self, others: Callable[[float], bool] | None = None,
+                    supervised: Callable[[float], bool] | None = None) -> float:
         """(C1, review rounds 4 and 5, R9, A2, R13 and R14) After the shutdown's initial KILL passes, before the runs'
         releases: watch, with no signal, every group still tracked that is not yet proved gone, and stop as soon as
         none is left, or at ONE shared deadline, POST_KILL_SECONDS from now. What is watched is decided by that one
@@ -551,13 +552,20 @@ class Node:
         window, once. It sends no signal and changes no signal's order, but a later signal of this shutdown can come
         up to the window later: the sessions' fallback when their first KILL raised (see `shut_down`). `others` is
         given the window's remaining budget (R14). Bounded by the clock and by a count of looks, so a clock that does
-        not move with the sleep cannot hold it. Returns the deadline, which the hosts' own watch then shares."""
+        not move with the sleep cannot hold it. Returns the deadline, which the hosts' own watch then shares.
+        (Ownership C3-2b-4b-2, PR review) `supervised`: given only when the sessions have supervised launches to watch
+        (`SessionRunner.watches_supervised`), else None, and then nothing here differs from main. A look that skips
+        `others` because a run is still unproved still advances the supervised watch's step (the same
+        `SessionRunner.unproved`, its answer unused): with a lock budget of at most one step, so the runs keep their
+        cadence and the window its one deadline."""
         deadline = self.clock() + POST_KILL_SECONDS
         for _ in range(int(POST_KILL_SECONDS / POST_KILL_STEP) + 1):
             waiting = [rid for rid, local in self.running.items() if not self._proved_gone(local)]
             left = deadline - self.clock()
             if not waiting and not (others is not None and others(max(left, 0.0))):
                 break
+            if waiting and supervised is not None:
+                supervised(max(min(left, POST_KILL_STEP), 0.0))
             left = deadline - self.clock()
             if left <= 0:
                 break
@@ -638,11 +646,14 @@ def shut_down(node: Node) -> None:
                 # reports (in their order). The order of everything after it is main's: when the sessions' KILL pass
                 # raised, their fallback KILL (in `sessions.shutdown()`, after the runs' reports, as on main) comes up
                 # to POST_KILL_SECONDS later than it would have (R14).
-                others = None
+                others = supervised = None
                 if sessions is not None:
                     def others(budget: float) -> bool:
                         return quietly(lambda: sessions.unproved(budget), True)     # (cannot tell: still unproved)
-                watched.append(quietly(lambda: node.await_kills(others)))
+                    if quietly(sessions.watches_supervised, False):
+                        # (C3-2b-4b-2, PR review) the supervised watch also advances while a run is unproved
+                        supervised = others
+                watched.append(quietly(lambda: node.await_kills(others, supervised)))
                 node.report_stopped()
             else:
                 node.stop_all()

@@ -118,9 +118,10 @@ def test_c3_2b4b2_rows_exist():
     # (Sol's review, finding 1: three new rows, "r1 F1 ", and one re-anchored; finding 2: one, "r1 F2 "; finding 3:
     # two, "r1 F3 ", one of them on node.py's grace wait, key NF; review 2: finding 1 one, "r2 F1 ", finding 2 two,
     # "r2 F2 "; review 3: finding 1 three, "r3 F1 ", finding 2 one, "r3 F2 "; review 4: finding 1 one, "r4 F1 ",
-    # finding 2 three, "r4 F2 ")
-    assert len(names) == len(set(names)) == 34, names
-    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF", "NF")] == [8, 25, 1], names
+    # finding 2 three, "r4 F2 "; the PR's review: two, "pr ", on node.py's post-KILL window, key NF)
+    assert len(names) == len(set(names)) == 36, names
+    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF", "NF")] == [8, 25, 3], names
+    assert len([n for n in names if n.startswith("C3-2b-4b-2 pr ")]) == 2, names
     for prefix, n in (("r1 F1 ", 3), ("r1 F2 ", 1), ("r1 F3 ", 2), ("r2 F1 ", 1), ("r2 F2 ", 2), ("r3 F1 ", 3),
                       ("r3 F2 ", 1), ("r4 F1 ", 1), ("r4 F2 ", 3)):
         assert len([x for x in names if x.startswith("C3-2b-4b-2 " + prefix)]) == n, (prefix, names)

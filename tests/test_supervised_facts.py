@@ -4458,6 +4458,65 @@ def test_sd18_a_turn_the_shutdown_interrupts_keeps_the_shutdowns_reason_when_its
         hold.write_text("")
 
 
+def test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_watch(world, tmp_path):
+    """(C3-2b-4b-2, the PR's review) node.py's own `shut_down` and its REAL post-KILL window (`Node.await_kills`), with
+    a stand-in node whose dispatched ordinary run is never proved gone (a member survives: `_proved_gone` False all
+    window), beside a supervised session in a turn whose CLI stops cleanly on its TERM. Every look of the window finds
+    the run waiting, so it never asks `others`; the supervised watch still advances on each look: the launch is proved
+    and released within the window, its record removed, and its turn failed with the shutdown's reason."""
+    from types import SimpleNamespace
+    from agent_comms import node as node_mod
+    w = world
+    hold = tmp_path / "hold"
+    w.send(f"hold {hold}")
+    la = attached(w)
+    looks = []
+
+    def proved_gone(local):
+        looks.append(time.monotonic())
+        return False                # (the ordinary run's group is never proved gone)
+    fake = SimpleNamespace(
+        sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
+        sleep=time.sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
+        running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None)
+    fake.await_kills = lambda others=None, supervised=None: node_mod.Node.await_kills(fake, others, supervised)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        began = time.monotonic()
+        node_mod.shut_down(fake)
+        took = time.monotonic() - began
+        assert took >= node_groups.POST_KILL_SECONDS - 0.1 and len(looks) >= 10, ("the run unproved all window", took)
+        assert took < _shutdown_budget(w.host.kill_grace), took
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids(), "proved and released"
+        assert w.s.launch is None, "applied by stop_all"
+        assert [e["detail"] for e in w.reported("turn_ended", 1)] == [SessionHost.SHUT_DOWN]
+    finally:
+        hold.write_text("")
+
+
+def test_sd20_a_node_with_no_supervision_keeps_mains_post_kill_window(tmp_path):
+    """(C3-2b-4b-2, the PR's review) With no supervision seam, `watches_supervised` is False (memory only), so node.py
+    gives its window no supervised step, and `Node.await_kills` is main's: while a run is unproved, the sessions'
+    `unproved` (the runner lock's timed acquire) is never asked; once no run waits, it is asked as before."""
+    from types import SimpleNamespace
+    from agent_comms import node as node_mod
+    config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
+    runner = SessionRunner(None, config, tmp_path / "logs", host=SessionHost(config, tmp_path / "logs"))
+    assert runner.watches_supervised() is False
+    gone, asked = [False], []
+    fake = SimpleNamespace(running={"run-1": object()}, _proved_gone=lambda local: gone[0], clock=time.monotonic,
+                           sleep=time.sleep)
+
+    def others(budget):
+        asked.append(budget)
+        return False
+    node_mod.Node.await_kills(fake, others, None)
+    assert asked == [], "a run unproved all window: the sessions were never asked (main)"
+    gone[0] = True
+    node_mod.Node.await_kills(fake, others, None)
+    assert len(asked) == 1, "no run waiting: asked once, as on main"
+
+
 def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_run_lives(world, tmp_path):
     """(C3-2b-4b-2, review finding 3) node.py's own `shut_down`, with a stand-in node whose ordinary dispatched run
     survives the whole grace (`runs_alive` True, so the sessions' `alive` is never asked). The supervised TERM meets
@@ -4483,7 +4542,8 @@ def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_ru
         sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
         sleep=time.sleep, signal_runs=lambda: None, runs_alive=runs_alive,
         kill_runs=lambda: seen.setdefault("at_kill", (w.s.sup_cmd, w.s.stopping_since is not None)),
-        await_kills=lambda others: time.monotonic(), report_stopped=lambda: None, stop_all=lambda: None)
+        await_kills=lambda others, supervised=None: time.monotonic(), report_stopped=lambda: None,
+        stop_all=lambda: None)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
         threading.Thread(target=lock, daemon=True).start()

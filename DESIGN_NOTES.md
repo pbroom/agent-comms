@@ -23498,3 +23498,38 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
   != ['the session host shut down']`.
 - **Every other C3-2b-4b-2 row** (33: NSF 8, HSF 24, NF 1) was re-applied on its key's two files with `-x`, run in
   parallel workers. Each was caught; the failing assertions are in the hand-back.
+
+### The PR's review bot: the supervised watch stood still while an ordinary run was unproved
+
+- **The finding, confirmed.** `Node.await_kills` asks `others` (the sessions' `unproved`, where the supervised watch's
+  step runs) only once no dispatched run is waiting: `if not waiting and not (others …)`. A run never proved gone
+  therefore kept the supervised watch from running for the whole window. No proof read, no release handed off or
+  collected, nothing recorded, so `stop_all` retained even a supervised launch that had stopped cleanly.
+- **The fix.** `await_kills` takes `supervised`, given by `shut_down` only when the sessions have the supervision seam
+  (`SessionRunner.watches_supervised`). On a look that skips `others` because a run is waiting, it asks
+  `supervised`: the same `unproved`, its answer unused. Its lock budget is at most one POST_KILL_STEP, so the runs
+  keep their cadence, and the window keeps its one deadline (no new time).
+- **No change without supervision.** `watches_supervised` is a memory read with no lock. For a node without the seam
+  it is False, `supervised` is None, and `await_kills` runs main's loop: the runner lock's timed acquire in `unproved`
+  is still never asked while a run waits.
+- **Pins:** `test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_watch` (node.py's own
+  `shut_down` and the real `Node.await_kills`; a run unproved all window beside a supervised CLI that stops cleanly:
+  proved, released, record removed, turn failed with the shutdown's reason) and
+  `test_sd20_a_node_with_no_supervision_keeps_mains_post_kill_window`.
+- **Rows** (key NF; each re-applied serially, the key's two files, `-q -p no:cacheprovider -x`): "pr the supervised
+  watch advances while an ordinary run is unproved" and "pr a node with supervision hands its window the supervised
+  step". Both killed by sd19 ("proved and released": `handed_off`). Re-anchored: "C1R6 R13 shut_down watches", killed
+  by its C1 pins.
+- **The same shape, checked elsewhere** (where an ordinary session or run could keep the supervised step from running):
+  - **The grace wait:** `runs_alive() or sessions.alive()` short-circuits, but `retry_stops` runs on every step
+    (review finding 3). The proof watch belongs to the post-KILL window, not the grace (H1).
+  - **`sessions.kill()`:** the supervised KILLs follow the ordinary ones unconditionally.
+  - **`unproved` itself:** the supervised step runs first, before the timed lock, whatever the ordinary sessions
+    are; a missed lock carries the completed releases to the next look.
+  - **The join, and `stop_all`:** the supervised loop runs whatever the ordinary sessions' state. `stop_all`'s own
+    ordinary KILL watch makes no supervised step, by design (H1: the watch is the node's window). A release that
+    completes during it has already done its durable part on its worker (the record removed).
+  - **A second SIGTERM:** the latch only counts it; no step is skipped.
+  - **The direct shutdown, and the fallback when the runs' signal or KILL raised** (`node.stop_all()`, no window):
+    no watch runs for anyone, ordinary or supervised; the supervised launch is stopped by command and retained (sd6).
+    This is the same for every session, not a skip caused by an ordinary one.

@@ -1992,6 +1992,11 @@ class SessionRunner:
                        if s.launch is not None and self.host._supervised(s) and s.child.shim_status is None]
         return ordinary or any(h.shim_poll() is None for h in handles)
 
+    def watches_supervised(self) -> bool:
+        """(C3-2b-4b-2, PR review) Whether this host can have supervised launches to watch at shutdown (its supervision
+        seam is set). Memory only, no lock. False (production today): the node's post-KILL window is main's."""
+        return self.host.supervision is not None
+
     def retry_stops(self) -> None:
         """(C3-2b-4b-2, review finding 3) The node's grace wait asks this on every step: each supervised stop still
         owed (a TERM answered PENDING, a stop kept on a busy registry) asked again, through the capability. The runner
