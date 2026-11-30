@@ -12,9 +12,10 @@ Publication (W2). An event is staged under the runner lock where main put it int
 sources in main's order without taking anything from them. `publish`, outside the runner lock, commits the staged
 events to the journal (file and directory synced), then, under the lock, acknowledges each source by the event's
 identity. Until then the session is fenced (`fenced`, asked by the host before it writes a turn: the runner's
-`turn_gate`): a terminal event still in its source, or staged, holds the session's next turn, wherever the host is
-about to write it (also from its own inbox inside `tick`). A commit that fails leaves the event in its source and
-the session fenced, and says so.
+`turn_gate`): a terminal event the host published, still in its source or staged from it, holds the START of the
+session's next turn, wherever the host is about to start it (also from its own inbox inside `tick`); never a turn
+already being written or in flight, nor for an end the runner made itself. A commit that fails leaves the event in
+its source and the session fenced, and says so.
 
 Sending (W4, W5). Worker threads (SEND_WORKERS) claim sessions from the journal, one report in flight per session,
 and POST its exact stored bytes; the loop's pass never waits on a POST. `send_by` and the hub's capability are
@@ -293,15 +294,23 @@ class Delivery:
                     self.wake.set()
 
     def fenced(self, s) -> bool:
-        """(The host's `turn_gate`, under the runner lock) The session's next turn waits while an end of its
-        current incarnation is not yet durable: still in the host's outbox or a watchdog lane (they are acknowledged
-        only after the commit), or staged."""
+        """(The host's `turn_gate` and the hand-over, under the runner lock) The START of the session's next turn
+        waits while an end the HOST published for its current incarnation is not yet durable: still in the host's
+        outbox or a watchdog lane (they are acknowledged only after the commit), or staged from one of them.
+        (Independent review of 1bc377a, blocker 1) Nothing else is fenced:
+        - a turn already being written, or in flight (the gate is asked again before every write of a turn and by
+          the steer gate): it started only once the end before it was durable, so the fence has nothing to hold;
+          answering False there would withdraw a half-written turn or refuse a steer into the turn in flight;
+        - an end the runner made itself (staged with no source: a cancelled queued message's, a LOST, a dropped
+          one's): no turn of this host ended in it, and a restart makes it again from what was handed over."""
+        if s.writing is not None or s.in_flight is not None:
+            return False
         r, sid = self.r, s.session_id
         gen = getattr(s, "gen", None)
         for e in (*r.host._outbox.current(), *r.watched_steer, *r.watched):
             if e.session_id == sid and e.kind in TERMINAL and (e.ident is None or e.ident[1] == gen):
                 return True
-        return any(x.sid == sid and x.event.get("kind") in TERMINAL for x in self.staged)
+        return any(x.sid == sid and x.source is not None and x.event.get("kind") in TERMINAL for x in self.staged)
 
     def unsettled(self) -> dict[str, str]:
         """(Third review, finding 1; the host's `_save_state`, on the runner's thread) Each session's latest message
