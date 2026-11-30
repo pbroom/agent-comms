@@ -79,6 +79,15 @@ class JournalUnreadable(Exception):
         self.reason = reason
 
 
+class SyncFailed(OSError):
+    """(C3-3, Sol's third review) `Journal.remove`'s directory sync failed; `unlinked`: whether that call had unlinked
+    the record first (so its retry must sync only, and never unlink again)."""
+
+    def __init__(self, unlinked: bool, cause: OSError):
+        super().__init__(cause.errno, f"the journal directory's sync failed: {cause.strerror or cause}")
+        self.unlinked = unlinked
+
+
 def new_launch_id() -> str:
     """A fresh launch id: 32 lowercase hex digits, drawn apart from the launch secret and the marker's name."""
     return secrets.token_hex(16)
@@ -297,22 +306,32 @@ class Journal:
             return True
         return True
 
-    def remove(self, launch_id: str) -> None:
+    def remove(self, launch_id: str, unlink: bool = True) -> bool:
         """Remove a record: unlink, then sync the directory. A record already gone is no error (the directory is
         synced all the same, so a removal whose sync failed is completed by a retry), and so is one whose journal
         directory does not exist (C3-2b-2, Part 0.2: nothing to sync). Raises OSError otherwise. Called
-        only after the launch's proof (shimlaunch.release): the only unlink in this module."""
+        only after the launch's proof (shimlaunch.release): the only unlink in this module.
+
+        (C3-3, Sol's third review) Returns whether THIS call unlinked the record. `unlink=False`: the directory's sync
+        only, never an unlink (the retry of a removal whose own unlink succeeded and whose sync failed). A failed sync
+        raises `SyncFailed` (an OSError), saying whether this call had unlinked the record first."""
         path = self._path(launch_id)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        unlinked = False
+        if unlink:
+            try:
+                os.unlink(path)
+                unlinked = True
+            except FileNotFoundError:
+                pass
         try:
             _sync_dir(self.directory)
         except FileNotFoundError:
             # (C3-2b-2, Part 0.2) No journal directory at all: no record of it was ever made durable (a commit that
             # failed before it created anything), so it is already gone, and there is nothing to sync.
-            return
+            return unlinked
+        except OSError as e:
+            raise SyncFailed(unlinked, e) from e
+        return unlinked
 
     def load(self) -> list[Record]:
         """Every record, or JournalUnreadable. Absent directory: []. The directory must be this user's private one,

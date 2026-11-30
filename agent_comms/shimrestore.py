@@ -53,6 +53,8 @@ LIFTING = "its record is removed; its checkout is freed on the next pass"
 ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
 REPLACED = "the journal's record for this launch is not the one this node restored: nothing was released"
 GONE = "this launch's record is no longer in the journal: nothing was released"
+REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
+              "nothing was released")
 
 # Worker answers
 _PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
@@ -246,18 +248,29 @@ class Restored:
         journal's record for this launch must still be the one restored (every field), else nothing is removed and the
         authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only
         when THIS removal already unlinked it (`unlinked`, from its earlier attempt); otherwise GONE. (What remains is
-        the window between this read and the unlink, open to a same-user writer: the same-user limit.)"""
+        the window between this read and the unlink, open to a same-user writer: the same-user limit.) (Sol's third
+        review) `unlinked` is recorded only from THIS worker's own unlink (`SyncFailed.unlinked`), and the sync-only
+        retry never unlinks: a record that reappeared is refused."""
         current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
-        if current is None and not unlinked:
+        if unlinked:
+            # (Sol's third review) The sync-only retry: this removal's own unlink succeeded earlier. A record there now
+            # REAPPEARED (an offline repair put it back): refused, never unlinked again, a person's
+            if current is not None:
+                return _VOID, REAPPEARED
+            self.journal.remove(r.launch_id, unlink=False)      # (the directory's sync only)
+            return _REMOVED, None
+        if current is None:
             return _VOID, GONE
-        if current is not None and current != r:
+        if current != r:
             return _VOID, REPLACED
         try:
-            self.journal.remove(r.launch_id)    # (unlink, then the directory's sync; already unlinked: synced again)
-        except Exception:
-            if not self.journal.exists(r.launch_id):
-                return _UNLINKED, None          # (unlinked, the sync failed: the next attempt syncs only)
+            did = self.journal.remove(r.launch_id)  # (unlink, then the directory's sync)
+        except shimjournal.SyncFailed as e:
+            if e.unlinked:
+                return _UNLINKED, None          # (THIS call's unlink succeeded, its sync failed: the retry syncs only)
             raise
+        if not did:
+            return _VOID, GONE      # (gone between the read and the unlink, by someone else: nothing lifted)
         return _REMOVED, None
 
     def _person(self, r: Record, checkout: str) -> tuple[str, Any]:

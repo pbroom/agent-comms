@@ -315,20 +315,77 @@ def test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_complete
     [r] = crafted(env, tmp_path, 1, verifiers=None)
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
-    real, calls = watch.journal.remove, []
-
-    def remove(launch_id):
-        calls.append(launch_id)
-        if len(calls) == 1:
-            os.unlink(Path(env.journal.directory) / f"{launch_id}.json")
-            raise OSError("the journal directory's sync failed")
-        return real(launch_id)
-    monkeypatch.setattr(watch.journal, "remove", remove)
+    calls = _sync_fails_once(watch, monkeypatch)
     assert watch.release_by_person(r.launch_id, r.cwd)
-    assert step_until(watch, lambda: len(calls) == 1 and (r.launch_id, "act") not in watch._jobs)
+    assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
     assert fenced(groups, r.cwd) and watch.held()[0]["reason"] == shimrestore.REMOVING, "the fence stays meanwhile"
-    assert step_until(watch, lambda: r.launch_id in watch.released) and len(calls) == 2
+    assert env.ids() == [], "the real removal unlinked it"
+    assert step_until(watch, lambda: r.launch_id in watch.released)
+    assert calls == [(r.launch_id, True), (r.launch_id, False)], "the retry only synced"
     assert not fenced(groups, r.cwd) and env.ids() == []
+
+
+def _sync_fails_once(watch, monkeypatch) -> list:
+    """The REAL `Journal.remove`, whose directory sync fails on its first call (after its unlink); its calls."""
+    from agent_comms import shimjournal
+    real_sync, real_remove, calls, failed = shimjournal._sync_dir, watch.journal.remove, [], []
+
+    def sync(path):
+        if not failed:
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real_sync(path)
+
+    def remove(launch_id, unlink=True):
+        calls.append((launch_id, unlink))
+        return real_remove(launch_id, unlink=unlink)
+    monkeypatch.setattr(shimjournal, "_sync_dir", sync)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    return calls
+
+
+def test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_and_never_unlinked(env, tmp_path,
+                                                                                                monkeypatch):
+    """(Sol's third review) The removal's own unlink succeeded and its sync failed; before the sync-only retry an
+    offline repair puts the SAME record back. The retry refuses it (REAPPEARED) and unlinks nothing: the record stays,
+    the fence kept, a person's."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    calls = _sync_fails_once(watch, monkeypatch)
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
+    assert env.ids() == []
+    env.journal.commit(r)                       # (the offline repair: the same record, back)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REAPPEARED)
+    assert calls == [(r.launch_id, True)], "the retry never called remove: nothing unlinked"
+    assert env.ids() == [r.launch_id] and fenced(groups, r.cwd) and watch.released == []
+    assert watch.held()[0]["final"] and r.launch_id not in watch._unlinked
+
+
+def test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink(env, tmp_path, monkeypatch):
+    """(Sol's third review) The record vanishes (someone else) before this removal's unlink, and then the sync fails:
+    this call unlinked nothing, so no sync-only retry is armed; the retry finds the record gone (GONE): nothing lifted."""
+    from agent_comms import shimjournal
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    real_remove, real_sync, failed = watch.journal.remove, shimjournal._sync_dir, []
+
+    def remove(launch_id, unlink=True):
+        os.unlink(Path(env.journal.directory) / f"{launch_id}.json")      # (someone else, just before)
+        return real_remove(launch_id, unlink=unlink)
+
+    def sync(path):
+        if not failed:
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real_sync(path)
+    monkeypatch.setattr(watch.journal, "remove", remove)
+    monkeypatch.setattr(shimjournal, "_sync_dir", sync)
+    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
+    assert watch._unlinked == set() and fenced(groups, r.cwd) and watch.released == []
 
 
 def _replace_between_authorization_and_removal(env, watch, r, monkeypatch, steps_until_authorized):

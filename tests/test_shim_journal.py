@@ -232,6 +232,28 @@ def test_remove_unlinks_and_syncs_the_directory_and_is_idempotent(journal, tmp_p
         journal.remove("../escape")
 
 
+def test_c3_3_remove_says_whether_it_unlinked_and_a_sync_only_call_never_unlinks(journal, tmp_path, monkeypatch):
+    """(C3-3, Sol's third review) `remove` returns whether THIS call unlinked the record; with `unlink=False` it only
+    syncs the directory and leaves a record there in place; a failed sync raises `SyncFailed` (an OSError) saying
+    whether that call had unlinked first."""
+    r = a_record(tmp_path)
+    journal.commit(r)
+    assert journal.remove(r.launch_id, unlink=False) is False and journal.load() == [r], "a sync only unlinks nothing"
+    assert journal.remove(r.launch_id) is True and journal.load() == []
+    assert journal.remove(r.launch_id) is False, "already gone: not this call's unlink"
+    journal.commit(r)
+
+    def fail(path):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(shimjournal, "_sync_dir", fail)
+    with pytest.raises(shimjournal.SyncFailed) as e:
+        journal.remove(r.launch_id)
+    assert e.value.unlinked is True and isinstance(e.value, OSError) and not journal.exists(r.launch_id)
+    with pytest.raises(shimjournal.SyncFailed) as e:
+        journal.remove(r.launch_id)
+    assert e.value.unlinked is False
+
+
 def test_part0_2_remove_with_no_journal_directory_is_already_gone(tmp_path):
     """(C3-2b-2, Part 0.2) A record whose journal directory does not exist (a launch whose commit never created
     anything) is already gone: `remove` returns, creates nothing and raises nothing. A launch's release on its proof
