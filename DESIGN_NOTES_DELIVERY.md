@@ -479,10 +479,22 @@ returns only once durable.
 **Reports (J2; Sol's items 3, 4).** `claim(limit, status_due, takes_ids)` gives at most `limit` ready sessions one
 claim each, round robin from the one after the session served last; a claimed session is not offered again until
 its claim's own `record` or `release` (review finding 3: never by age, since its send may still be under way; a
-restart ends every claim). A claim with an outstanding report is that report's exact bytes; otherwise the session's
-oldest events (at most BATCH_EVENTS_MAX and REPORT_MAX_BYTES less REPORT_SLACK_BYTES), or none for a status-only
-report the caller asked for. `begin(claim, body)` adds a fresh UUID as `report_id`, serialises once, persists the
-bytes, `seq`, event keys and retry state (first send, tries, next time, history, doubt), and only then returns them. A
+restart ends every claim). `claim` and `next_due` share one readiness rule (`_due_at`; review round 2, finding 5).
+A claim with an outstanding report is that report's exact bytes, sent only as `resend(claim)` returns them;
+otherwise the session's oldest events (at most BATCH_EVENTS_MAX and REPORT_MAX_BYTES less REPORT_SLACK_BYTES), or
+none for a status-only report the caller asked for. `begin(claim, body)` adds a fresh UUID as `report_id`, serialises
+once, persists the bytes, `seq`, event keys and retry state (first send, tries, next time, history, doubt, pending),
+and only then returns them.
+
+**Every send is reserved before it goes (review round 2, findings 1 and 2).** `begin` reserves the first send in its
+own write, and `resend(claim)` reserves each later one in a write that returns before the bytes are handed out: the
+try is counted and the backoff set at the reservation, and a send still unresolved from before (`pending`) is
+written down as doubt. So a timeout whose outcome could not be written still blocks a new id with no restart, and a
+send whose claim is only released still costs its try and its wait: the limits hold on every path. `resend` checks
+the limits again (a report whose age passed since its claim is quarantined, not sent). `record` resolves the
+reservation; a restart turns an unresolved one into doubt, exactly. `release` takes the session's write lock, so it
+waits for a decision being made durable and then finds its claim ended; `release(maybe_sent=False)` gives the
+reservation back (written; if that write fails, the reservation stands). A
 body with `held` (checkpoints keep their path) is refused, and so is one whose events are not the claim's, position
 by position, with at most `answered`, `restarted_by` or `steer` left out (review finding 4). Every resend is those
 bytes. `takes_ids` False (the hub's listing no longer names report ids): nothing is claimed, so a keyed report is
@@ -497,7 +509,7 @@ returns:
 | 2xx with a valid receipt for this report: `applied`, `stale` naming this session | CLEARED; `answer` passed on |
 | 2xx, `replayed` with `receipt.outcome` applied/stale | CLEARED; `answer` None (no state, no steer authority); `contact` True |
 | either, with `ignored` / `receipt.ignored` items that each name one of the report's own events | the items kept as a diagnostic IN THE CLEARING WRITE |
-| no answer, 408, 429, 5xx, other statuses, a 2xx without a valid receipt (another session, an ignored item that is not the hub's or not this report's) | RETRY: same bytes, jittered (0.75-1 of 2, 4, ... capped at 60 s, never under 2 s) |
+| no answer, 408, 429, 5xx, other statuses, a 2xx without a valid receipt (another session, an ignored item that is not the hub's or not this report's, any field of the wrong JSON type: checked before it is compared, never raising; review round 2, finding 3) | RETRY: same bytes, jittered (0.75-1 of 2, 4, ... capped at 60 s, never under 2 s) |
 | any but a valid receipt, past 24 h from the first send or RETRY_TRIES_MAX (2000) tries | QUARANTINED |
 | 409 | QUARANTINED |
 | 400, 404, 422 and `rolled_back` (the caller's word) | PAUSED: nothing changes, no try spent |
@@ -505,9 +517,9 @@ returns:
 | 400, 404, 422 otherwise (a send of this id may have committed, or no rung) | QUARANTINED |
 
 A send's outcome other than 400, 404, 409, 422 or 429 (which the hub gives before applying anything) leaves the
-attempt in DOUBT, persisted and never cleared; so does a claim released after its send (`maybe_sent`, the default),
-and every attempt found at a restart (a send is not written down first). An id in doubt never gets a fallback rung
-(review finding 1). A valid receipt is taken whenever it comes, even past the limits.
+attempt in DOUBT, persisted and never cleared; so does a send that was reserved and never resolved, found at the next
+reservation or at a restart. An id in doubt never gets a fallback rung (review finding 1). A valid receipt is taken
+whenever it comes, even past the limits.
 
 A report out keeps its session's later events behind it, through retries, quarantine and restarts (FIFO); a
 quarantined one holds them until a person calls `discard(sid, report_id)`, which gives it up and records that as a
@@ -522,14 +534,17 @@ SESSION_EVENT_BYTES_MAX (4 MiB), or the node over TOTAL_EVENT_BYTES_MAX (32 MiB)
 commit stored, everything accepted kept and still sent; a restart at capacity restores it all and still refuses.
 SESSIONS_MAX (256) files: a new session reserves its slot under the state lock for the length of its first write
 (review finding 6), else takes the place of the session holding diagnostics only whose last one is oldest (never one
-with work, never by waiting for its lock), else `JournalFull`. The write-lock registry holds an entry only while
-someone holds or waits for it. Per session: DIAG_MAX (16) diagnostics of at most IGNORED_MAX (100) items, HISTORY_MAX (20)
+with work, never by waiting for its lock), else `JournalFull`. A write that fails before its rename removes its
+temporary file; if it cannot, that name holds a slot until `repair` removes it (review round 2, finding 4), so failed
+first writes never fill the directory past the cap. The write-lock registry holds an entry only while someone holds
+or waits for it. Per session: DIAG_MAX (16) diagnostics of at most IGNORED_MAX (100) items, HISTORY_MAX (20)
 outcomes in a report's history (older ones counted). One report is at most REPORT_MAX_BYTES (1 MiB). So the disk holds
 at most about twice the event bound (a report repeats its events) plus 256 sessions' diagnostics.
 
 **Restore (J6).** A new `Journal` over the same directory rebuilds exactly the pending events, each report out with its
-bytes and retry state (now in doubt), the quarantined ones with their history, and the diagnostics; claims are not
-state. A file
+bytes and retry state (in doubt if a send of it was reserved and never resolved), the quarantined ones with their
+history, and the diagnostics; claims are not state. A temporary file found there is a write a dead process never
+committed (a live one removes its own). A file
 whose report is not its own bytes (its id, `seq` or number of events) or whose report does not cover its oldest events
 is damage.
 
@@ -584,14 +599,30 @@ paused by a rollback, a fallback past its age); finding 3,
 and `test_an_event_larger_than_any_the_hub_takes_keeps_its_outcome_and_says_so`; finding 8,
 `test_a_receipt_clears_only_when_its_shape_session_and_ignored_items_match_the_report`.
 
+Sol's review of 27acdfd (round 2): finding 1,
+`test_a_timeout_whose_outcome_write_failed_still_mints_no_new_id_without_a_restart` and
+`test_a_report_whose_age_passes_between_its_claim_and_its_send_is_not_sent`; finding 2,
+`test_a_release_waits_for_a_decision_being_made_durable` and
+`test_releasing_possibly_sent_reports_spends_tries_and_waits_and_reaches_the_cap`; finding 3,
+`test_a_malformed_receipt_of_any_json_shape_is_retried_keeping_the_events_and_ending_the_claim`; finding 4,
+`test_repeated_failed_first_writes_never_fill_the_directory_past_the_cap` (`[works]`, `[fails]`: the removal fails
+too, and `repair` clears it later); finding 5, `test_next_due_and_claim_agree_for_a_status_only_report_of_a_session_holding_diagnostics`.
+Six earlier pins now wait out the backoff a reserved send set before the report is offered again (after a release,
+a `begin` whose write failed after its rename, or a restart), and count the reserved try.
+
 ### Mutation rows
 
 Forty-four at first (HP: `D2a P1 the digest is total over a lone surrogate`, run against
 tests/test_delivery_d2a_part0.py; RJ: forty-three, run against the two journal test files). After Sol's review:
 sixty-seven (RJ sixty-six: twenty-five new, `D2a R1` to `D2a R8`, one per decision; ten retargeted to moved anchors;
 two retired with the behaviour they named, `D2a J4 an abandoned claim is taken again` and `D2a J4 the next claim pays
-an owed sync`). Each re-applied and caught before each hand-back: the RJ rows by a scratch harness that swapped each
-row's exact text into the loaded module and ran the two files in-process (not committed), the HP row by hand.
+an owed sync`). After its round 2: eighty (RJ seventy-nine: fourteen new, `D2a S1` to `D2a S5`; fourteen retargeted,
+among them the slow-sync row, whose mutant now holds the state lock across the file sync alone, since wrapping the
+whole write would deadlock now that a write takes that lock itself; one retired, `D2a R1 a released send is in doubt`,
+the reservation doing it now; and the receipt's outcome type check dropped with its row, which survived because a
+tuple membership test never hashes). Each re-applied and caught before each hand-back: the RJ rows by a scratch
+harness that swapped each row's exact text into the loaded module and ran the two files in-process (not committed),
+the HP row by hand.
 
 ### What D2b must do to wire it (node_sessions.py; Sol's items 1-4)
 
@@ -615,7 +646,9 @@ row's exact text into the loaded module and ran the two files in-process (not co
 4. **Sending, replacing `_post_pending` when on.** `journal.claim(K, status_due=[sid for sid, st in status.items()
    if reported.get(sid) != st], takes_ids="report_id" in hub_features and features_known)`. For a claim without a
    report: the body as `_post_pending` builds it today (`_for_hub`, status, tree, modes, `seq=_stamp()`), then
-   `attempt = journal.begin(claim, body)`. POST `attempt.data` with `content=` and `Content-Type: application/json`,
+   `attempt = journal.begin(claim, body)`; for a claim with its report out, `attempt = journal.resend(claim)` (None:
+   past its limits, nothing to send). Only an attempt `begin` or `resend` returned is sent: each reserved its send
+   first. POST `attempt.data` with `content=` and `Content-Type: application/json`,
    its own timeout. Then `journal.record(attempt, status_or_None, answer)`; on a 400/422 pass the next rung of
    `_rungs(json.loads(attempt.data) minus report_id)` as `fallback=` (the journal mints its id only if no send of the
    report may have committed), or `rolled_back=True` when the listing no longer names report ids. Every claim ends
@@ -641,7 +674,9 @@ row's exact text into the loaded module and ran the two files in-process (not co
 - A wall clock set back cannot make retries unbounded (RETRY_TRIES_MAX), but it lengthens the 24 hours. A report past
   its limits is shown quarantined (by `view`, and `discard` takes it) without a write of its own: the limit is
   computed from the persisted first send and tries.
-- Doubt is conservative: every attempt found at a restart is in doubt, even one never sent, so after a restart a
-  400/404/422 quarantines instead of trying a rung. A person sees it and may discard it.
+- Doubt is conservative where it must be: a reserved send that was never resolved is in doubt, even if its bytes never
+  left (a `begin` or `resend` whose caller then crashed or released without `maybe_sent=False`), so a later
+  400/404/422 quarantines instead of trying a rung. A person sees it and may discard it. Each send costs two writes
+  (its reservation and its outcome).
 - A claim abandoned by a caller that never ends it blocks its session until a restart (by design: its send may still
   be under way). D2b ends every claim in a `finally`.
