@@ -21486,9 +21486,8 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
     3, R8; this replaced review round 1's "a supervised steering pin", limit (iii));
-  - **the shared read path's unprocessed frames** (review round 2, R4), for ALL sessions: the shared read path drops
-    the unprocessed frames of a batch when one frame's handling raises: retain unprocessed frames across a raise and
-    make frame handling resumable;
+  - *Removed by PS1:* the shared read path's unprocessed frames (review round 2, R4), for ALL sessions: built (see
+    "The shared read path keeps a batch's unprocessed frames (all sessions)");
   - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
     (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
     waits behind that file I/O;
@@ -23800,3 +23799,75 @@ classified by WHERE it happened relative to the commit point of its step:
   any newer read, at EOF and in the final reads; a retained batch whose child is no longer the session's (an exit and
   a respawn before the resume) is dropped and counted, never fed to another process's stream. At most one batch per
   child: while work is retained, no new batch is read. No new turn is staged while work is retained.
+
+### As built
+
+- **The code** (session_host.py, every line on a path an ordinary session runs):
+  - `_read`: when nothing is retained (always, unless a recoverable fault happened), main's one line.
+  - `_take_lines`: main's steps in main's order; the tee, the `ended` check and `feed` inside a `try` whose `except`
+    only accounts and re-raises (`_abandon`); a stopping process's replies are not queued, as on main; the rest of
+    main's body moved, unchanged, into `_after_feed` (the stopping `ready` rule, then each event through `_on_event`
+    in order, inside a `try` whose handlers run only on a raise).
+  - `_on_event`: `ready`'s final `_save_state()` and `turn_ended`'s `_forget_restart(s)` + `_save_state()` run through
+    `_committed`, which calls them in the same order and only wraps a raise (`_AfterCommit`).
+  - `_steps`: one `if` before the steering and restart passes and the write, true only while a tail is retained for
+    the session's current child.
+  - `_drain_reads`: one `if` before the drain's locked read, true only while a tail is retained; it handles the tail
+    with no read and no lock, as one of the drain's STEER_DRAIN_READS, under the same deadline.
+  - New: `_after_feed`, `_committed`, `_recover`, `_abandon`, `_take_unread`; `FRAME_FAULTS_MAX` (3); four session
+    fields (`unread`, `unread_of`, `frame_faults`, `frame_faults_of`), all memory.
+- **No lock held longer than on main; nothing new under a lock.** The drain's lock still holds only `read_lines`; a
+  retained tail is handled outside it. The watchdog's deadlines are untouched (its paths take no new step; a save on
+  its thread is still left to the loop, `on_watch`).
+- **Bounded.** A retained tail is at most one read's (READ_BUDGET bytes of lines, and one frame's events) per child;
+  FRAME_FAULTS_MAX recoverable faults per incarnation, the next one terminal.
+- **Logs.** Three new lines, each with the session id, the event kind (the adapters' fixed vocabulary), counts and the
+  exception TYPE: never a frame, a message's text or the exception's text. Main's existing `log.exception("session %s
+  failed")` at the tick's boundary (a traceback, so the exception's text) is unchanged and outside this PR: it logs
+  every host error of every session as on main.
+- **Changed pin.** `test_r4_a_save_that_fails_after_a_frame_batch_…` (supervised) pinned main's loss: its pass-read
+  case now expects the result delivered once and the session not ended; its final-reads case (a stopping process:
+  late turn events dropped, as on main) is unchanged.
+
+### Pins (tests/test_read_path.py; the supervised ones in tests/test_supervised_facts.py)
+
+- Recoverable, Claude: a three-frame batch whose first (one `init` line, two events) raises after its commit; the
+  raise after the LAST frame's publication; an idempotent step that raises completed by the recovery in the read that
+  faulted; two raises in one batch (the second's tail into the next pass); a turn end's fault then the next turn's
+  frames correlating to their own turn, nothing staged over retained work; no turn staged while a tail survives the
+  pass's read; a batch split across reads, no newer batch while retained; a retained tail of a replaced child dropped,
+  never fed; the bound (three turns handled, the fourth fault terminal: "host error: OSError"); the bound per
+  incarnation; a stopping process's `ready` save.
+- Terminal: `feed` raising after changing its state (the turn failed once, the later frame teed, counted, never fed);
+  a turn end raising before its publication (put back in flight, failed once).
+- The steering drain: the tail first, no read and no lock for it; nothing past its deadline; the shared deadline not
+  moved.
+- Codex: `ready`'s and the turn end's faults with frames after each; every frame once, the turn once.
+- Real processes: the Claude and Codex stand-ins through real pipes, a `ready` save failing, the turn still ending ok.
+- Supervised: `test_r4_…` (pass-read: a real child under its supervisor, the result delivered after the fault).
+- Logs: every assertion on them checks that no frame content, reply text or exception text appears.
+
+### Identical when nothing raises: main's recordings
+
+- tests/fixtures/schema_free_main.json and the steering goldens untouched and passing; no steering or correlation
+  test file changed.
+- New: tests/fixtures/read_path_multiframe_main.json, three recordings (Claude: two turns' frames in one read, then a
+  turn with a denial; Codex: the handshake's answer, the turn and its answer in one read; supervised: a notification,
+  a compaction boundary and a second `init` before each result, through the supervisor). Each was RECORDED by its own
+  test run against origin/main's package (a worktree at 0e84952, where the file did not exist: that run also showed
+  main's package was the one loaded, every fault pin failing there) and is compared here: what is written to the
+  process, reported (every field but the publication identity), kept in the transcript and saved. Normalized: a fresh
+  UUID4 (Codex's `clientUserMessageId`; the stand-in's echo of the host's per-turn uuids) and the test's temporary
+  checkout path; nothing else.
+
+### Mutation rows (key HRP: session_host.py, run against tests/test_read_path.py)
+
+Fifteen, each named "PS1 …": a raise after an event commit point is recoverable; ready's save after its commit point
+is recoverable; a stopping process's ready save after resume is set is recoverable; the turn end's steps after its
+publication are recoverable; the rest of a read is retained after a recoverable fault; the next read handles the
+retained tail first; no newer batch is read while a tail is retained; a retained tail is bound to the child it came
+from; no new turn is staged over retained work; recoverable faults are bounded; the bound counts per process
+incarnation; the recovery completes the idempotent steps; a terminal raise keeps the rest of the read in the
+transcript; a turn end not yet published goes back in flight; the drain handles a retained tail first. All CAUGHT
+through the script, serially (two were missed at first: their pins could not reach the clause; both pins were
+rewritten to reach it).
