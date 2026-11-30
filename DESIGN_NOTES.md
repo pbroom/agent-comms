@@ -23977,3 +23977,31 @@ rewritten to reach it).
   new turn is staged over retained work": its pin's tail now meets the new guard first, so the script cannot catch it;
   the staging guard itself stays as stated defence in depth, for a tail a live steer attempt's drain makes inside this
   pass's timeout path and returns from without a stop (no cheap pin: it needs a live attempt).
+
+### The missed Q1 row, and the host error's log line (after approval, on cc4191f)
+
+- **"C3-2b-4c Q1 the natural exit is settled before the cleanup stop": retired.** The script missed it (serially,
+  alone). Its mutant moves `_sup_cleanup` before `_settle` in `finish_observation`. This PR's third review added
+  `or not s.sup_settled` to `_sup_cleanup`'s guard: under the mutant the cleanup returns without its once-flag, the
+  settlement completes, and the next pass's call stops after it, so the Q1 pins pass. Verified: with that guard also
+  removed, the mutant fails `test_q1_a_cli_exiting_mid_turn_keeps_its_natural_outcome_before_the_cleanup` and
+  `test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry`, the pins that used to catch it. The
+  call order stays (commented) as stated defence; the property is carried by the guard's own row, "PS1 third review
+  the Q1 cleanup stop waits for the settlement" (caught through the script, serially, by the R4 final-reads case).
+- **A host error's log line: no message text reaches the node's log.** The earlier hand-back said main's
+  `log.exception("session %s failed")` at the tick's boundary logs the exception's text; that was wrong. Every
+  host-side module logs through `hostlog`, whose snapshot of an exception is its type and frames only (`_exception`,
+  `_exc_text`: "frames only: no exception text, no source lines"), and which reduces any non-primitive argument to its
+  type name. Pinned: `test_a_host_error_writes_its_type_and_frames_to_the_nodes_log_never_its_message` (a handler raises
+  with a secret message; the node's log, in its own format after the writer's flush, has the session id, the fixed
+  diagnostic and the type only). Row: "PS1 a host error's log line carries the exception type, never its message"
+  (the line formatting the exception into its message: caught). tests/test_hostlog.py's
+  `test_nothing_is_formatted_at_a_log_call` is the static check for such a line (every message a literal, nothing
+  formatted at the call): it had nothing to catch here; its module list does not include node_groups.py.
+- **Audit** (session_host.py, node_sessions.py, node.py, node_groups.py): every `log.exception` has a literal
+  message with ids or states as arguments; the two `exc_info=True` lines are debug-level; every exception passed to a
+  log call goes through `hostlog.facts` (type and a reviewed integer, never text). None changed. Exception TEXT does go
+  into strings that are not log lines (reports and end reasons for the hub, outside this PR): node.py:429 (a run's
+  `error`), node_sessions.py:1229 and :1586 (an end reason; a refused message's `detail`), session_host.py:3845 and
+  :4004 (`could not start: TYPE: text`); and session_host.py:2010/2018 keep a `SupervisedRouteUnfinished`'s own
+  fixed text for its re-raise. Listed, not changed.
