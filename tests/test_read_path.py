@@ -293,6 +293,37 @@ def test_a_handler_that_raises_every_time_is_bounded_visible_and_the_other_frame
     no_content_logged(caplog, "R0", "R1", "R2")
 
 
+class SliceCountingBatch(list):
+    """A read's batch that counts every slice taken of it (the tail a recoverable fault would retain)."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.slices = 0
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            self.slices += 1
+        return super().__getitem__(key)
+
+
+def test_a_large_batch_of_short_frames_copies_no_tail_when_nothing_raises(henv):
+    """(Review F1) Twenty thousand short frames in one read (the CLI's stream-json lines that end no turn): when
+    nothing raises, the read path takes NO slice of the batch (the unread tail is materialized only on a raise), so a
+    batch costs linear work under the runner lock, as on main. A fault in the same kind of batch takes one."""
+    s, child, [mid] = started(henv, "first")
+    child.emit(init())
+    henv.host.tick()
+    frame = json.dumps({"type": "assistant", "session_id": SID, "message": {"content": []}}).encode()
+    batch = SliceCountingBatch([frame] * 20_000)
+    out = []
+    henv.host._take_lines(s, henv.host.clock(), out, batch)
+    assert batch.slices == 0 and s.unread is None and not s.ended
+    faulty = SliceCountingBatch([json.dumps(result()).encode()] + [frame] * 3)
+    fault = failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    henv.host._take_lines(s, henv.host.clock(), out, faulty)
+    assert fault["failed"] == 1 and faulty.slices == 1 and len(s.unread[1]) == 3
+
+
 # ------------------------------------------------------------ terminal: a raise before or inside a commit
 
 

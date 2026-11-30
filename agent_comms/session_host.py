@@ -2151,14 +2151,16 @@ class SessionHost:
             if s.stopping_since is None:        # (main: a stopping process's replies are not queued)
                 for data in replies:
                     s.outbuf += data
-            if not self._after_feed(s, events, lines[i + 1:], now, out, keep):
+            if not self._after_feed(s, events, lines, i + 1, now, out, keep):
                 return len(lines)
         return len(lines)       # (how many lines it read: a drain reads on while there are any)
 
-    def _after_feed(self, s: Session, events: list, rest: list, now: float, out: list[HostEvent], keep) -> bool:
+    def _after_feed(self, s: Session, events: list, lines: list, nxt: int, now: float, out: list[HostEvent],
+                    keep) -> bool:
         """(PS1) A fed frame's events, in order (main's body after `feed`; its replies are already queued). False: a
-        recoverable fault retained the frame's later events and `rest` (the read's later lines); a terminal one
-        raises (after `_abandon`)."""
+        recoverable fault retained the frame's later events and the read's later lines (`lines[nxt:]`); a terminal
+        one raises (after `_abandon`). (Review F1) That tail is materialized only on a raise: nothing is copied per
+        frame on the path where nothing raises."""
         if s.stopping_since is not None:
             # This process's turn was already given up: its late turn events are dropped. That the provider's
             # session exists still counts, or the next process would start it anew and be refused.
@@ -2168,7 +2170,7 @@ class SessionHost:
                 try:
                     self._committed(self._save_state)
                 except _AfterCommit as e:
-                    self._recover(s, e, "ready", (), rest, keep)
+                    self._recover(s, e, "ready", (), lines[nxt:], keep)
                     return False
             return True
         for j, ev in enumerate(events):
@@ -2176,12 +2178,12 @@ class SessionHost:
             try:
                 self._on_event(s, ev, now, out)
             except _AfterCommit as e:
-                self._recover(s, e, ev.kind, events[j + 1:], rest, keep)
+                self._recover(s, e, ev.kind, events[j + 1:], lines[nxt:], keep)
                 return False
             except Exception as e:
                 if before is not None and s.in_flight is None:
                     s.in_flight = before    # (PS1) its end was not published: the session's end fails it, once
-                self._abandon(s, e, events[j + 1:], rest, keep)
+                self._abandon(s, e, events[j + 1:], lines[nxt:], keep)
                 raise
         return True
 
@@ -2245,7 +2247,7 @@ class SessionHost:
                         "handled for another process", s.session_id, len(rest), len(events))
             return 0
         keep = getattr(s.provider, "transcript_line", None)
-        if events and not s.ended and not self._after_feed(s, events, rest, now, out, keep):
+        if events and not s.ended and not self._after_feed(s, events, rest, 0, now, out, keep):
             return len(events)      # (another recoverable fault: the rest retained again)
         # (an ended session's retained events are not handled, as its fed frames' are not; its lines are teed only)
         return len(events) + self._take_lines(s, now, out, rest)
