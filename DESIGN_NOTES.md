@@ -23479,3 +23479,22 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
     jobs are refused.
   - Rows: "r4 F2 a closed pool starts no worker", "r4 F2 a worker started during the closure exits" and "r4 F2 a closed
     pool takes no job". All killed by sd17 (two workers; the worker never exits; a job accepted).
+
+### The mutation script's miss on 8d51dd1
+
+- **The row:** "C3-2b-4b-2 a turn the shutdown's stop interrupts keeps the shutdown's reason" (`_sup_shutdown_stop`'s
+  `_sup_keep_reason(s, SHUT_DOWN)`). The script missed it in a parallel shard and alone.
+- **Why the hand check caught it and the script did not.** It was re-applied by hand on 2c7e2ac, before review 1.
+  Then the watch applied the release before `stop_all`, so without the kept reason the turn was never failed (sd1:
+  `([], [])`). Review 1 moved that application after `stop_all`'s `_fail(SHUT_DOWN)`. That fails any turn still
+  unsettled with the same reason, so in every pin the mutant gave the same outcome, and the script (HSF's two files,
+  `-x`) rightly found nothing. Reviews 1 to 4 re-applied only the rows they touched, not this one.
+- **Not dead.** The kept reason still decides the outcome when the supervisor is LOST during the shutdown and the
+  watch settles the loss. With the reason kept, the interrupted turn fails with the shutdown's reason (as an
+  ordinary session's at shutdown); without it, the loss branch fails it with LOST_DETAIL.
+- **Pin:** `test_sd18_a_turn_the_shutdown_interrupts_keeps_the_shutdowns_reason_when_its_supervisor_is_lost`. The
+  shim is killed through its handle right after `signal`. The row's anchor is unchanged. Under the mutant (HSF's
+  files, `-q -p no:cacheprovider -x`, serially) it fails with `['the supervisor of the session's process was lost …']
+  != ['the session host shut down']`.
+- **Every other C3-2b-4b-2 row** (33: NSF 8, HSF 24, NF 1) was re-applied on its key's two files with `-x`, run in
+  parallel workers. Each was caught; the failing assertions are in the hand-back.
