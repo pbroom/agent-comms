@@ -104,7 +104,8 @@ def test_c3_2b4b1_rows_exist():
     rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4b-1 ")]
     names = [r[1] for r in rows]
     assert len(names) == len(set(names)), names
-    for prefix, n in (("P1 ", 1), ("P2 ", 3), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
+    # (C3-2b-4c, Q2: P2's "a proof taken but not yet applied counts as proved" retired, its clause defence in depth)
+    for prefix, n in (("P1 ", 1), ("P2 ", 2), ("P3(a) ", 2), ("P3(b) ", 1), ("P3(d) ", 1),
                       ("S1 ", 5), ("S2 ", 6), ("S3 ", 2), ("S4 ", 1), ("S5 ", 2), ("rv", 12)):
         assert len([x for x in names if x.startswith("C3-2b-4b-1 " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
@@ -118,13 +119,25 @@ def test_c3_2b4b2_rows_exist():
     # (Sol's review, finding 1: three new rows, "r1 F1 ", and one re-anchored; finding 2: one, "r1 F2 "; finding 3:
     # two, "r1 F3 ", one of them on node.py's grace wait, key NF; review 2: finding 1 one, "r2 F1 ", finding 2 two,
     # "r2 F2 "; review 3: finding 1 three, "r3 F1 ", finding 2 one, "r3 F2 "; review 4: finding 1 one, "r4 F1 ",
-    # finding 2 three, "r4 F2 "; the PR's review: two, "pr ", on node.py's post-KILL window, key NF)
-    assert len(names) == len(set(names)) == 36, names
-    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF", "NF")] == [8, 25, 3], names
+    # finding 2 three, "r4 F2 "; the PR's review: two, "pr ", on node.py's post-KILL window, key NF; C3-2b-4c Q2: one
+    # retired, "H3 a completed release is carried ...", with the carry it mutated)
+    assert len(names) == len(set(names)) == 35, names
+    assert [len([r for r in rows if r[0] == k]) for k in ("NSF", "HSF", "NF")] == [7, 25, 3], names
     assert len([n for n in names if n.startswith("C3-2b-4b-2 pr ")]) == 2, names
     for prefix, n in (("r1 F1 ", 3), ("r1 F2 ", 1), ("r1 F3 ", 2), ("r2 F1 ", 1), ("r2 F2 ", 2), ("r3 F1 ", 3),
                       ("r3 F2 ", 1), ("r4 F1 ", 1), ("r4 F2 ", 3)):
         assert len([x for x in names if x.startswith("C3-2b-4b-2 " + prefix)]) == n, (prefix, names)
+    assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
+
+
+def test_c3_2b4c_rows_exist():
+    """(C3-2b-4c) The supervisor-only items before the switch: Q1 two rows, Q2 nine; each on a key that runs the
+    supervised facts tests."""
+    rows = [r for r in check.ROWS if r[1].startswith("C3-2b-4c ")]
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names)), names
+    assert len([n for n in names if n.startswith("C3-2b-4c Q1 ")]) == 2, names
+    assert len([n for n in names if n.startswith("C3-2b-4c Q2 ")]) == 9, names
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
 
 

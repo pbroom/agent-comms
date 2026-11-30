@@ -21474,14 +21474,14 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     visible as held work. (A handshake message is stranded in that state too; see "Review round 3".) **Settled by
     C3-2b-4a (L4):** see that section.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a, C3-2b-4b-1 and C3-2b-4b-2),
-  each as its own small PR where it touches every session:
+- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a, C3-2b-4b-1, C3-2b-4b-2 and
+  C3-2b-4c), each as its own small PR where it touches every session:
   - *Removed by C3-2b-4b-1:* the trust-boundary PR, merged as #131;
   - *Removed by C3-2b-4b-2:* the node's shutdown of a supervised session, now built (see that section);
-  - **a supervised CLI that exits by itself while a member of its group lives, in normal operation** (Sol, on the
-    C3-2b-4b-2 plan): the checkout is only fenced (STOPPING). Nothing stops the member, and with the shim still
-    running no proof deadline starts. Main's reap stops such a group, so this needs a stop by command first. The node's
-    shutdown already stops it (C3-2b-4b-2, sd3);
+  - *Removed by C3-2b-4c:* a supervised CLI that exits by itself while a member of its group lives (Q1), and the
+    release's journal removal and sync on the loop (Q2): both built (see that section);
+  - **hub visibility of held checkouts** (Sol, on the C3-2b-4c plan): the node exposes `stopping_checkouts()`, but
+    the hub has no field for a held checkout; part of the reporting work, before the switch;
   - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
@@ -21495,11 +21495,6 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - **restore after restart** (C3-3): a node that restarts finds its supervised launches in the journal (restored
     HELD) and must prove or hand them to a person; an ended LOST or expired session's launch is where C3-2b-4a leaves
     it, on the session (`s.launch`).
-  - **move the release's journal removal and sync off the loop** (C3-2b-4a review round 1, R2): `shimlaunch.release`
-    stays on the loop thread, serialized under the launch's lock, with `journal.remove` and its directory sync; a
-    stalled sync still stalls the loop (limit (i) stays for it; it is retired for marker reads only). (C3-2b-4b-2:
-    at the node's shutdown, releases run on workers, so a stalled sync never stalls the shutdown; the loop is
-    unchanged.)
   - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
@@ -23540,3 +23535,185 @@ There are 17 new rows ("C3-2b-4b-2 …": NSF 7, HSF 10). Each was re-applied by 
   (`lambda: sessions.…()`): a sessions object that lacks them, or raises, never keeps the runs from their shutdown.
   "r1 F3 every grace step asks the owed supervised stops again" was re-anchored and re-applied serially: killed by
   sd12.
+
+## Ownership C3-2b-4c: the supervisor-only items before the switch (test-driven only)
+
+The items from "To land before the switch is enabled" that touch supervised sessions only. The seam is still
+test-only: no config key, and production cannot select supervision. Every edit is reached through a supervised session
+or launch only (`_supervised(s)`, `self.supervision`, the release workers that only supervised launches use), so an
+ordinary session behaves as on main; tests/test_shim_static.py passes.
+
+### Q1: a CLI that exits by itself while a member of its group lives
+
+- **Ruling, as built.** `finish_observation` calls `_sup_cleanup` AFTER `_settle` has completed (a settlement that
+  raises never reaches it). When the exit is settled and the supervisor still runs, it asks the 4b-1 stop by command
+  (`_sup_stop`): TERM, then KILL a full grace later by the supervisor's own clock (`_kill_if_due`), with the busy-registry
+  retry. Once per launch (`sup_cleanup`). A stop already committed or kept is reused; no reason is kept, so nothing in
+  the inbox is failed, and a settled turn is untouched. The proof phase does the rest.
+- **Sol's #1, the order.** `_settle` skips `_went_by_itself` once a stop clock is set, and the final reads of a
+  stopping process drop its late turn events. So the clock is armed only after the natural-exit bookkeeping: the turn's
+  outcome is the natural one.
+- **No row for two guards whose mutants cannot change behaviour.** "Settled first" is carried by the call order
+  (the redundant `sup_settled` clause was removed). "Once per launch" is also guaranteed by the committed stop clock,
+  which stays set until the release.
+- **An exit with nothing left can race its shim's own end.** The CLI's exit may be applied a moment before the shim's
+  end is observed; the cleanup's TERM then reaches a shim on its way out (QUEUED or CLOSED, either harmless). With no
+  numeric probe, the node cannot tell an empty group from a live member.
+- **Older pins whose premise was a surviving member** (C3-2b-3b's "only fenced"): sd3 now expects the cleanup TERM
+  before the shutdown; `test_2_…`, `test_r3_an_exit_then_lost_…` and `test_r3_a_loss_first_seen_…` use a member that
+  ignores TERM with a long grace; `test_s5_a_stop_during_proof_pending_…` measures the close against the state just
+  before it. Each pin's stated claim is unchanged.
+
+### Q2: the release's journal removal and sync off the loop
+
+- **One mechanism** (Sol's #2 and #3), in normal operation and at shutdown:
+  - the WORKER's half, `shimlaunch.remove_record` (a release worker, under the launch's lock): the evidence validated,
+    the record removed (unlink, then the directory's sync) inside `Groups.prove_gone`, which fences admission first,
+    makes the entry HELD on anything but a True proof, and on a True proof LEAVES THE ENTRY FENCED. The launch is marked
+    `removed`;
+  - the RECEIVER's half, `shimlaunch.lift` (the loop, under the runner lock, in `SessionHost.apply_removed`, once per
+    pass before the proof targets are taken): the entry lifted (`Groups.try_lift`) and the launch detached
+    (`_detach`, memory only) in ONE hold of the registry's lock, one admission transition; the pipe ends, the
+    transcript and the save after it (`_released_io`; review F1, below). The launch's lock and the registry's are only
+    TRIED: a busy one leaves it for the next pass.
+- **One job per launch, whoever asks.** `prove` (the loop's proof phase and the shutdown's watch alike) hands an
+  authorized release to `ReleaseWorkers`; the sweep hands its parked launches' releases there too (the full
+  `release_if_abandoned`: no session to detach). The cap's check and the slot's reservation are one operation under
+  a small lock that the shutdown's watch only tries (review F3, below), at most RELEASE_JOBS_MAX (16) outstanding. A job's effect is recorded ON THE LAUNCH (`removed`, or RELEASED), so whoever
+  collects its completion (the loop, or the watch once stopping), nothing is lost or done twice. The shutdown's watch
+  counts a removed launch as proved; `stop_all` lifts it with the same non-blocking `lift`.
+- **The deadline** runs until the release is APPLIED (C3-2b-4b-1, P2). An expiry that finds the record already removed
+  promotes nothing (released in substance; `PROOF_EXPIRED_APPLYING`, review F4), and the application then lifts and detaches it,
+  the session staying ended. An expiry before the removal promotes the entry to HELD (`PROOF_EXPIRED_UNREMOVED` when
+  the proof was taken); a late, already-authorized success is then applied without reopening anything.
+- **A failed removal** (KEPT, the entry HELD) frees its slot and is asked again on a later pass: the fence is never
+  lifted for it.
+- **Limit (i) becomes:** no marker read and no release sync is made on the loop thread or under the runner lock any
+  more (normal operation and shutdown). What remains on the loop (Sol's #5): a launch's journal COMMIT and GO
+  (`run_attempt`), and main's locked stderr reads (`_correct_start_mode`), the latter its own PR for all sessions.
+
+### Q3: Sol's end-to-end pins
+
+- **Command backpressure:** `test_q3_a_full_command_pipe_during_a_stop_through_the_runner_and_the_hub` (new: the real
+  runner and hub; the sibling reported while TERM is owed). The watchdog's side was already pinned
+  (`test_s1_a_full_command_pipe_is_pending_retried_and_a_siblings_deadline_fires_on_time`).
+- **A CLOSED channel racing a valid proof:** `test_q3_a_closed_command_channel_racing_a_valid_proof_releases_on_the_proof`
+  (new, deterministic; `test_s5_a_stop_racing_the_clis_own_exit_settles_the_turn_once` allowed either answer).
+- **A setup attempt crossing the shutdown's join:** sd4 (parked after the join, retained) and sd8 (parked during the
+  watch, released), both through the release workers now.
+- **A hung classifier crossing its deadline:** `test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing`,
+  and through a real hub `test_rr1_r2_1_a_hung_marker_read_never_keeps_the_hub_waiting`.
+- **The hub refusing a supervised steer, the terminal reason, the retained checkout:**
+  `test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session` (the refusal at the hub) and
+  `test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held` (the terminal reason at the hub; the
+  checkout HELD in the node's registry and its journal record kept). Hub visibility of held checkouts is a
+  pre-switch follow-up (above).
+
+### Pins (tests/test_supervised_facts.py)
+
+- Q1: `test_q1_a_cli_that_exits_leaving_a_member_that_ignores_term_is_cleaned_up_by_command_once`,
+  `test_q1_a_cli_exiting_mid_turn_keeps_its_natural_outcome_before_the_cleanup`,
+  `test_q1_one_cleanup_stop_across_repeated_observations_and_a_settlement_retry`.
+- Q2: `test_q2_no_start_is_admitted_on_the_checkout_between_the_workers_removal_and_the_application`,
+  `test_q2_the_application_never_waits_for_a_held_lock` (the launch lock, the registry),
+  `test_q2_release_jobs_are_bounded`, `test_q2_a_sweeps_hung_journal_sync_never_stalls_the_loop`,
+  `test_q2_a_hung_journal_sync_never_keeps_the_hub_waiting`,
+  `test_q2_the_watch_counts_a_completed_release_job_as_proved_before_stop_all_lifts_it`,
+  `test_q2_a_release_job_blocked_in_its_sync_crosses_the_shutdown_once` (completes in the watch, or after the exit);
+  and, reworked to the two halves, `test_p2_a_hung_journal_sync_is_bounded_and_the_release_completes_later` (the loop
+  goes on) and the rr1 release-first and expiry-first pins (expiry on both sides of the worker's completion).
+- Q3: the two above.
+
+### Mutation rows
+
+Q1 two, Q2 nine ("C3-2b-4c …", the ninth: the worker takes a reader's result only through `take_proof`, pinned by
+`test_q2_the_workers_half_takes_only_its_own_handles_genuine_result`). Re-anchored: "C3-2b-4b-2 H3 the shutdown makes
+no synchronous release" (now: the loop neither), "C3-2b-4b-2 H3 a completed release is recorded as proved" (on the
+launch), "C3-2b-4b-2 r3 F1 the watch's release is a job …", "C3-2b-4a r1 R2 the marker is read by a reader …",
+"C3-2b-3b round 4 a launch the sweep released has its pipes closed", "C3-2b-4a L6 a release that raises still has its
+launch closed" and "C3-2b-4a r1 R3 each released handle is closed in its own target" (both now where the release is
+applied: `apply_removed`, and the close before any target). Retired with the code it mutated: "C3-2b-4b-2 H3 a
+completed release is carried to the look that applies it" (the carry is gone: a completed job records its effect on
+its launch). No row for `prove_gone`'s FENCED-to-STOPPING step: both fence admission, and in this flow the entry is
+already STOPPING from the observation. The loop's per-target close of a release a pass answered (`released_launches`)
+is kept as written: no release answer comes back from `prove` any more, so it closes nothing; its rows moved with the
+behaviour.
+
+**Re-applied serially** (the row key's files, `-q -p no:cacheprovider -x`, no `-n`), every row this PR touches: its
+eleven, the seven re-anchored, and the older rows whose covered behaviour it changes (4b-1 P2, P3(b), rv1; 4a R5,
+R1(b); 3b R3, C; 4b-2 r1 F1, r2 F1, H5 and the three parked-launch rows). Every one was caught but one: "C3-2b-4b-1 P2
+a proof taken but not yet applied counts as proved". Q2 made it uncatchable: a proof the loop takes is now applied in
+the same pass (`prove` returns it, and no synchronous release can hang before its application), so the view's proof
+is set whenever the handle holds it. Its clause is kept as stated defence in depth (an application that raised before
+setting the view's proof), and the row retired with that reason.
+
+### Review (Sol, on bc79c2d)
+
+- **F1 (blocker), the admission gap between the lift and the detach: fixed.** `shimlaunch.lift` dropped the fence and
+  let the registry's lock go before `_released` cleared the attachment, so a dispatched run (it takes only the
+  registry's lock) could be admitted on the checkout while the session still held its launch. `_released` is split:
+  `_detach` (memory only: the held publication, the attachment and the supervised fields cleared, the view and the
+  transcript fd handed back) and `_released_io` (the view's pipe ends, the transcript, the save). `lift(…, during=)`
+  passes the detach to `Groups.try_lift`, which runs it in the same hold of the registry's lock right after dropping
+  the entry; the I/O comes after. `apply_removed` and `stop_all` both use it (`stop_all` with no save of its own, as
+  before). Pin: `test_review_f1_no_start_is_admitted_between_the_lift_and_the_detach` (a pass, and `stop_all`): a start
+  asked the instant the lift lets the registry go finds the launch already detached. Both parametrizations fail under
+  the old ordering (lift, then detach).
+- **F2, parked completions dropped by a watch step that missed the runner lock: fixed.** `_close_parked` no longer
+  takes a list of completions: it scans the parked launches handed to a release worker (`_swept`: the sweep's and now
+  the watch's), and settles each whose job is over (no longer outstanding): its handle closed if RELEASED, else
+  forgotten (a later sweep hands it over again). The sweep records a launch after its submission, so a scan never
+  forgets one whose job has not been reserved yet. Pins:
+  `test_review_f2_a_parked_release_collected_by_a_step_that_missed_the_lock_still_closes_its_handle` and
+  `test_review_f2_a_swept_launch_whose_job_still_runs_is_closed_once_it_completes`.
+- **F3, the release cap's check and its reservation were separate: fixed.** `ReleaseWorkers.submit` takes `_slots` (a
+  plain lock, held only for the length check and the `setdefault`; the job is submitted outside it; registered in
+  test_hostlog's NOT_BOUNDARIES) around both. The loop takes it; the shutdown's watch only tries it (`wait=False`:
+  busy, nothing is submitted, asked again on its next look), for attached and parked launches. A slot is freed without
+  it (a free only lowers the count). Pins: `test_review_f3_two_submissions_racing_for_the_last_slot_take_one`,
+  `test_review_f3_the_watch_only_tries_the_slots_lock` and `…_for_a_parked_launch`.
+- **F4, an expiry after the durable removal reported "was released" while the fence stood: fixed.** Its reason is
+  `PROOF_EXPIRED_APPLYING` ("… released as soon as that release is applied"), and its log line says so.
+  `PROOF_EXPIRED_RELEASED` stays for an expiry that finds no entry at all. The rr1 release-first pin expects the new
+  reason.
+- **Rows.** Added: one GF row for F1, three for F2, three for F3 and one for F4. Re-anchored: L6, "Q2 the application
+  never waits for the registry", 4b-2 r1 F1 and r2 F1 (F1); round 4 (F2); 4b-2 H3 "no synchronous release", "Q2 one
+  release job per launch" and "Q2 release jobs are bounded" (F3); "Q2 an expiry after the removal promotes nothing"
+  (F4).
+- **Re-application.** The script, serially, over 26 rows (this round's and the older ones whose behaviour it touches):
+  every one CAUGHT. But seven were caught only by `test_sd19_…`, which fails on its own when run serially in this
+  environment (its window's looks come about 0.19 s apart where it needs at least ten; it fails the same way on
+  bc79c2d, so it is not this round's change, and it passes under `-n`). Those catches prove nothing. The new or
+  re-anchored ones among them were re-applied by hand with `-n auto` against their own pins: the two F3 rows and "Q2
+  release jobs are bounded" CAUGHT by their pins. Two were MISSED and are fixed:
+  - "4b-2 r1 F1 stop_all applies a completed release": after F1 its anchor (`_released_io`) is only the I/O, the
+    detach being inside the lift. The row now mutates the lift itself (caught by sd1, sd10, the F1 pin and the Q2
+    pins), and a new row, "C3-2b-4c F1 stop_all closes a released view's pipes after the lift", covers the I/O, pinned
+    by `test_q2_the_watch_counts_…` (now also asserting the view's pipe ends closed).
+  - "4a r2 R5 the expiry reports the checkout it actually left": F4 moved the rr1 pin to the removed case, so the
+    no-entry, no-removal case lost its pin. New pin:
+    `test_review_f4_an_expiry_that_finds_no_entry_and_no_removal_reports_the_checkout_released`.
+  The older rows caught only by sd19 ("4b-2 H3 a completed release is recorded as proved", "Q2 the application never
+  waits for the launch lock") were then re-checked by hand too, both CAUGHT by their own pins (the Q2 stop_all pins;
+  `test_q2_the_application_never_waits_for_a_held_lock[the-launch-lock]`).
+- **sd19 fixed (it is on main since #137).** Run alone and serially it failed 5 times in 5 on the clean head (and on
+  bc79c2d): `took >= POST_KILL_SECONDS - 0.1 and len(looks) >= 10` with 7 looks in about 1.45 s. Cause, measured: on
+  this host `time.sleep(0.05)` sleeps 0.16 to 0.20 s (`sleep(0.2)`: 0.34 s), while the supervised step takes under a
+  millisecond; the real one-second window then fits only 6 or 7 looks. The stand-in node's injected `sleep` now waits
+  to its deadline (yielding the GIL), so the window gets its 21 looks; every assertion, the window, its clock and its
+  deadline are unchanged (real time). 5 in 5 serial passes after; it still catches its row ("4b-2 pr the supervised
+  watch advances while an ordinary run is unproved", on its "proved and released" assertion).
+- **Hand re-check after the sd19 fix** (`-n auto`, the row key's files), every row new or changed in this round and
+  every row whose serial catch came from sd19: all CAUGHT, each by a pin of its own (L6; Q2 registry; F1 GF; F1
+  stop_all I/O; r1 F1 lift; r2 F1; round 4; F2 ×3; F3 ×3; 4b-2 H3 no synchronous release; Q2 one job, bounded,
+  expiry; F4; R5; 4b-2 H3 recorded as proved; Q2 launch lock).
+- **"C3-2b-4a r1 R1(a) hold promotes only an existing entry": missed by the script on ee7e842, now pinned.** Its
+  clause (`Groups.try_hold` adds the token to the HELD index only if an entry was found) is live: an expiry that finds
+  no entry for a launch whose record is not removed calls the real `try_hold`. Its old pin was the rr1 release-first
+  test, whose expiry reached `try_hold` after a synchronous release had removed the entry; since Q2 an expiry after
+  the removal promotes nothing without calling it, so that test no longer reaches the clause. On bc79c2d the script
+  still reported the row caught, but only by `test_sd19_…`, which was failing on its own (above): fixing sd19
+  exposed the gap; this round's F1 and F4 did not cause it. `test_review_f4_an_expiry_that_finds_no_entry_…` used to
+  stub `try_hold`; it now drops the entry through the registry (`Groups.try_lift`), so the expiry runs the real
+  `try_hold`, and it also asserts that nothing is installed (no entry, the token not in the HELD index). Through the
+  script, serially: R1(a) and R5 both CAUGHT by it. No product code changed.
