@@ -1903,19 +1903,28 @@ def test_real_pipes_a_hosted_codex_session_through_the_hub_and_a_node_restart(tm
         again.shutdown()
 
 
+E2E_LIMIT = 600     # (C3-3 Part 0, T3) about twice the script's measured time on an idle machine (about 300 s)
+
+
 def test_the_end_to_end_script_passes_with_the_stand_in(tmp_path):
     """scripts/session-host-e2e.py: a real hub and a real `board node` as subprocesses in a temp directory, driven
     through `board session`. Its timing limits are for an idle machine; a test run gets more slack.
 
     A run that takes too long is stopped with SIGTERM, on which the script stops its hub, its node and every session
     process and removes its temp directory; only if that does not end it is it killed. (Killed outright, as
-    `subprocess.run(timeout=...)` does, it would leave all of them running on this machine.)"""
+    `subprocess.run(timeout=...)` does, it would leave all of them running on this machine.)
+
+    (C3-3 Part 0, T3) Its limit: the script now says each scenario's time; measured with nothing else running, its
+    scenarios add up to about 300 s (the steering stage 80 s, of which Z8's two real 12 s turn timeouts and Z12's
+    real node crash and recovery are the bulk; the tree and pools stages about 30 s each), with no needless wait
+    found. The old limit (300 s) had no room even on an idle machine; E2E_LIMIT gives it twice that. What it checks is
+    unchanged."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_COMMS_", "BOARD_"))}
     proc = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "session-host-e2e.py"), "--max-latency", "10",
                              "--max-wake", "10"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=str(tmp_path))
     try:
-        out, err = proc.communicate(timeout=300)
+        out, err = proc.communicate(timeout=E2E_LIMIT)
     except subprocess.TimeoutExpired:
         proc.terminate()
         try:
@@ -1923,6 +1932,7 @@ def test_the_end_to_end_script_passes_with_the_stand_in(tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             out, err = proc.communicate()
-        pytest.fail("the end-to-end script did not finish in 300 seconds and was stopped:\n" + out[-4000:] + err[-2000:])
+        pytest.fail(f"the end-to-end script did not finish in {E2E_LIMIT} seconds and was stopped:\n" + out[-4000:]
+                    + err[-2000:])
     assert proc.returncode == 0, out + err
     assert "PASS" in out and "stand-in" in out

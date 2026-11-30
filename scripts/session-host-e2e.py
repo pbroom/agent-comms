@@ -4330,6 +4330,17 @@ def main() -> int:
     structured = args.only in (None, "structured") and not args.with_board
     check = args.only == "check"        # the in-turn check's scenarios alone (D7-D8; structured runs them too)
     run = Run(args)
+    # (C3-3 Part 0, T3) each scenario's time, said when it is over, so a run near its time limit shows where it went
+    for name in [n for n in dir(Run) if n.endswith("scenario") or n in ("start_services", "stop", "restart_node")]:
+        def timed(fn=getattr(run, name), name=name):
+            def call(*a, **k):
+                t0 = time.monotonic()
+                try:
+                    return fn(*a, **k)
+                finally:
+                    print(f"  ({name} took {time.monotonic() - t0:.1f} s)", flush=True)
+            return call
+        setattr(run, name, timed())
     if claude or tree or steer or structured or check or correlation:
         print("agent: " + (f"real Claude Code at {args.claude_bin}, --model haiku" if run.real
                            else "stand-in (tests/stand_in_claude.py), no model")
