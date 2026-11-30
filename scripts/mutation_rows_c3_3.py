@@ -91,6 +91,19 @@ ROWS = [
      '            if e.unlinked:\n                return _UNLINKED, None', '            if True:\n                return _UNLINKED, None'),
     ('RS3', "Sol third review a record gone before this call's unlink is not this removal",
      '        if not did:\n            return _VOID, GONE', '        if False:\n            return _VOID, GONE'),
+    ('RS3', 'Sol fourth review a record back after the sync is no removal',
+     '        if self.journal.exists(r.launch_id):\n            return _VOID, REAPPEARED',
+     '        if False:\n            return _VOID, REAPPEARED'),
+    ('RS3', 'Sol fourth review the sync-only retry checks again after its sync',
+     "            self.journal.remove(r.launch_id, unlink=False)      # (the directory's sync only)\n"
+     '            return self._durable(r)',
+     "            self.journal.remove(r.launch_id, unlink=False)      # (the directory's sync only)\n"
+     '            return _REMOVED, None'),
+    ('RS3', 'Sol fourth review the unlink-and-sync checks again after its sync',
+     '            return _VOID, GONE      # (gone between the read and the unlink, by someone else: nothing lifted)\n'
+     '        return self._durable(r)',
+     '            return _VOID, GONE      # (gone between the read and the unlink, by someone else: nothing lifted)\n'
+     '        return _REMOVED, None'),
     ('SJ3', "Sol third review the journal's sync-only call never unlinks",
      '        if unlink:\n            try:\n                os.unlink(path)', '        if True:\n            try:\n                os.unlink(path)'),
     ('RS3', 'Sol second review 1 an unlink whose sync failed is remembered',
