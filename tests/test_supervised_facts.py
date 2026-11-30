@@ -4023,6 +4023,7 @@ def test_sd2_a_cli_ignoring_term_with_its_commands_held_is_retained_and_its_supe
         assert la.handle.shim_poll() is None, "the CLI runs on: nothing was delivered"
         assert la.launch_id in w.sup.ids() and w.host.groups.state(la.token) == STOPPING, "record and fence retained"
         assert la.lifecycle != shimlaunch.Launch.RELEASED
+        assert w.s.sup_cmd == "KILL" and not w.s.killed, "its KILL still owed: a PENDING command advanced nothing"
         release.set()
         t.join(WAIT)
         eof = time.monotonic()
