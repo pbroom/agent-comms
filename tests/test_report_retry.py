@@ -112,6 +112,29 @@ def test_work_set_aside_under_stop_sends_again_when_restored_under_keep(root, cl
     assert all(k.record(x, 200, applied(x)).kind == rj.CLEARED for x in got.values())
 
 
+def test_under_stop_only_what_was_set_aside_for_age_is_marked_and_sent_again_under_keep(root, clock):
+    """Written under RETRY_STOP, three reports set aside as their age passed: A claimed just before 24 hours and
+    reserved just after (`resend` writes it aside), B's 422 that the caller judges a rollback answered past the age
+    (within its limits it would have paused), C's 400 with no rung answered past the age (a refusal, as within its
+    limits). Only A and B are marked `expiry`; restored under RETRY_KEEP they are sent again, C stays quarantined."""
+    j = opened(root, clock, retry=rj.RETRY_STOP)
+    for s in (A, B, C):
+        j.commit(s, [(1, 1, ev(1))])
+    a, b, c = take(j, A), take(j, B), take(j, C)
+    j.record(a, None)
+    clock.advance(DAY - 1)
+    [ca] = j.claim(10)
+    clock.advance(2)
+    assert j.resend(ca) is None
+    assert j.record(b, 422, rolled_back=True).kind == rj.QUARANTINED
+    assert j.record(c, 400).kind == rj.QUARANTINED
+    marks = {s: json.loads(open(file_of(root, s)).read())["attempt"]["quarantine"].get("expiry") for s in (A, B, C)}
+    assert marks == {A: True, B: True, C: None}
+    k = opened(root, clock, retry=rj.RETRY_KEEP)
+    assert (k.blocked(A), k.blocked(B), k.blocked(C)) == (False, False, True)
+    assert take(k, A).report_id == a.report_id and take(k, B).report_id == b.report_id
+
+
 def test_work_older_than_24_hours_under_keep_stops_when_restored_under_stop(root, clock):
     """Written under RETRY_KEEP: A's report still unanswered after more than 24 hours (and still being sent).
     Restored under RETRY_STOP: automatic sending stops at once; the report is shown expired, kept whole (its
@@ -125,7 +148,7 @@ def test_work_older_than_24_hours_under_keep_stops_when_restored_under_stop(root
     j.record(a, 503)
     clock.advance(rj.RETRY_MAX_SECONDS)
     s = opened(root, clock, retry=rj.RETRY_STOP)
-    assert s.claim(10) == [] and s.next_due() is None and s.blocked(A)
+    assert s.claim(10) == [] and s.next_due() is None and s.blocked(A) and s.view()["retry"] == rj.RETRY_STOP
     row = row_of(s, A)
     assert row["report"]["expired"] is not None and row["report"]["quarantined"] is None
     assert row["events"] == 2 and row["report"]["report_id"] == a.report_id

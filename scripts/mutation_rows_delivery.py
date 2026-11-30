@@ -17,7 +17,10 @@ FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent
          # (D2b, Sol's review of 3b47f47) the hub's own code for a keyed report of a session it does not host
          "HDB": "agent_comms/hosted.py",
          # (D2b, Sol's third review) the host's state file keeps a turn whose end is not yet durable
-         "SHB": "agent_comms/session_host.py"}
+         "SHB": "agent_comms/session_host.py",
+         # (D2b, the owner's decision of 2026-11-30) report_retry: its setting, the sender's reading of it, the journal
+         "DDR": "agent_comms/dispatch.py", "DLR": "agent_comms/report_delivery.py",
+         "RJR": "agent_comms/report_journal.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
@@ -28,7 +31,9 @@ ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "DD": ["tests/test_delivery_d2b_off.py"],
         "ND": ["tests/test_delivery_d2b_off.py", "tests/test_delivery_d2b.py", "tests/test_delivery_d2b_review.py"],
         "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py", "tests/test_delivery_d2b_review.py"],
-        "HDB": ["tests/test_delivery_d2b_review.py"], "SHB": ["tests/test_delivery_d2b_review.py"]}
+        "HDB": ["tests/test_delivery_d2b_review.py"], "SHB": ["tests/test_delivery_d2b_review.py"],
+        "DDR": ["tests/test_report_retry.py"], "DLR": ["tests/test_report_retry.py"],
+        "RJR": ["tests/test_report_retry.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -421,9 +426,10 @@ ROWS = [
      'order = [n for n in names if n > self._cursor] + [n for n in names if n <= self._cursor]',
      'order = names'),
     ('RJ', "D2a J4 a quarantined report holds its session's later events",
-     '            if a["quarantine"] is not None or _expired(a, now) is not None:\n                return None\n'
-     '            if a["next_at"] >= a["first_at"]',
-     '            if _expired(a, now) is not None:\n                return None\n            if a["next_at"] >= a["first_at"]'),
+     '            if a["quarantine"] is not None or _expired(a, now, self.stops) is not None:\n                return None\n'
+     '            if self.stops and a["next_at"] >= a["first_at"]',
+     '            if _expired(a, now, self.stops) is not None:\n                return None\n'
+     '            if self.stops and a["next_at"] >= a["first_at"]'),
     ('RJ', 'D2a J4 no try before its time',
      '            return a["next_at"]\n        if (s is not None and s.events)',
      '            return now\n        if (s is not None and s.events)'),
@@ -459,7 +465,7 @@ ROWS = [
      '                    with self._lock:\n                        s = self._sessions.get(v)\n'
      '                    if s is None:'),
     ('RJ', 'D2a J5 a discard needs the quarantined report',
-     '                        or not (s.quarantined() or _expired(s.attempt, self.clock()) is not None)):',
+     '                        or not (s.quarantined() or _expired(s.attempt, self.clock(), self.stops) is not None)):',
      '                        ):'),
     ('RJ', 'D2a J5 the view carries no payload',
      'row["report"] = {"report_id": a["id"], ',
@@ -499,11 +505,11 @@ ROWS = [
      '                s.attempt = dict(s.attempt, doubt=True, pending=False)',
      '                s.attempt = dict(s.attempt, pending=False)'),
     ('RJ', 'D2a R2 a report past its limits is never handed out',
-     '            if a["quarantine"] is not None or _expired(a, now) is not None:\n                return None',
+     '            if a["quarantine"] is not None or _expired(a, now, self.stops) is not None:\n                return None',
      '            if a["quarantine"] is not None:\n                return None'),
     ('RJ', 'D2a R2 no rung and no pause past the limits',
-     '        if status in (400, 404, 422) and (r := _expired(a, now)) is not None:',
-     '        if False and (r := _expired(a, now)) is not None:'),
+     '        if status in (400, 404, 422) and (r := _expired(a, now, self.stops)) is not None:',
+     '        if False and (r := _expired(a, now, self.stops)) is not None:'),
     ('RJ', 'D2a R2 a receipt is taken past the limits',
      '        receipt = (_receipt(',
      '        if _expired(a, now) is not None:\n            return self._quarantine(s, a, "expired", now)\n'
@@ -581,8 +587,9 @@ ROWS = [
      '        a["pending"] = False\n        a["history"]',
      '        a["history"]'),
     ('RJ', 'D2a S1 resend checks the limits',
-     '                if (r := _expired(a, now)) is not None:\n                    _, _, new = self._quarantine(s, a, r, now)',
-     '                if False:\n                    _, _, new = self._quarantine(s, a, r, now)'),
+     '                if (r := _expired(a, now, self.stops)) is not None:\n'
+     '                    _, _, new = self._quarantine(s, a, r, now, expiry=True)',
+     '                if False:\n                    _, _, new = self._quarantine(s, a, r, now, expiry=True)'),
     ('RJ', 'D2a S2 a reservation counts its try',
      '        a["pending"] = True\n        a["tries"] += 1\n',
      '        a["pending"] = True\n'),
@@ -628,7 +635,7 @@ ROWS = [
      '                if (maybe_sent or s is None or s.attempt is None\n'
      '                        or not s.attempt["pending"]):'),
     ('RJ', 'D2a T2 a send handle carries its deadline',
-     '                       a["first_at"] + RETRY_FOR_SECONDS)',
+     '                       a["first_at"] + RETRY_FOR_SECONDS if self.stops else float("inf"))',
      '                       float("inf"))'),
     ('RJ', 'D2a T2 a reservation written past its deadline hands out nothing',
      '        if self.clock() >= attempt.send_by:\n            self._end_claim(name, claim.token)\n            return None',
@@ -648,7 +655,7 @@ ROWS = [
      '"quarantined": dict(a["quarantine"]) if a["quarantine"] else ({"reason": r} if (r := _expired(a, now)) '
      'else None),'),
     ('RJB', 'D2b F2 a send past the deadline is never due',
-     '            if a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:\n                return None',
+     '            if self.stops and a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:\n                return None',
      '            if False:\n                return None'),
     ('RJB', 'D2b F3 an entry that cannot be removed fails nothing',
      '                except OSError:\n                    # (D2b, Part 0, F3) one entry that cannot be removed',
@@ -687,7 +694,7 @@ ROWS = [
      '            return [(s.sid, [json.loads(_dumps(e["event"])) for e in s.events])',
      '            return [] and [(s.sid, [json.loads(_dumps(e["event"])) for e in s.events])'),
     ('RJD', 'D2b a session held for a person is blocked',
-     '            return a is not None and (a["quarantine"] is not None or _expired(a, now) is not None)',
+     '            return a is not None and (a["quarantine"] is not None or _expired(a, now, self.stops) is not None)',
      '            return False'),
     ('DD', 'D2b the switch is off by default',
      '    report_journal: bool = False',
@@ -837,4 +844,48 @@ ROWS = [
     ('ND', 'D2b Y2 no second ended from a listing older than a taken one',
      'self.delivery is not None and self.delivery.took(sid, ("ended",), fetch_sent)):',
      'False):'),
+    # ---------------------------------------------------------------- D2b, report_retry (the owner's decision)
+    ('DDR', 'D2b R1 report_retry keeps retrying by default',
+     '    report_retry: str = "keep"',
+     '    report_retry: str = "stop_after_24h"'),
+    ('DDR', 'D2b R1 report_retry takes its other value',
+     '                c.report_retry = v',
+     '                pass'),
+    ('DLR', 'D2b R1 the senders journal follows the nodes setting',
+     'retry=getattr(runner.config.sessions, "report_retry", rj.RETRY_KEEP))',
+     'retry=rj.RETRY_KEEP)'),
+    ('RJR', 'D2b R2 the age and tries limits only under stop',
+     '    if a["quarantine"] is not None or not stops:\n        return None',
+     '    if a["quarantine"] is not None:\n        return None'),
+    ('RJR', 'D2b R2 the deadline rule for what is due only under stop',
+     '            if self.stops and a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:',
+     '            if a["next_at"] >= a["first_at"] + RETRY_FOR_SECONDS:'),
+    ('RJR', 'D2b R2 no send deadline under keep',
+     '                       a["first_at"] + RETRY_FOR_SECONDS if self.stops else float("inf"))',
+     '                       a["first_at"] + RETRY_FOR_SECONDS)'),
+    ('RJR', 'D2b R3 a retry past the limits is marked as set aside',
+     '            return self._quarantine(s, a, f"{r} ({what})", now, expiry=True)',
+     '            return self._quarantine(s, a, f"{r} ({what})", now)'),
+    ('RJR', 'D2b R3 a resend past the limits is marked as set aside',
+     '                    _, _, new = self._quarantine(s, a, r, now, expiry=True)',
+     '                    _, _, new = self._quarantine(s, a, r, now)'),
+    ('RJR', 'D2b R3 a refusal past the limits is marked only where it would have paused or taken a rung',
+     'expiry=rolled_back or (fallback is not None and not a["doubt"]))',
+     'expiry=True)'),
+    ('RJR', 'D2b R4 restored under keep what was set aside sends again',
+     '                if q is not None and q.get("expiry") is True:\n'
+     '                    s.attempt = dict(s.attempt) | {"quarantine": None}',
+     '                if False:\n                    s.attempt = dict(s.attempt) | {"quarantine": None}'),
+    ('RJR', 'D2b R4 a refusals quarantine is never lifted',
+     '                if q is not None and q.get("expiry") is True:\n',
+     '                if q is not None:\n'),
+    ('RJR', 'D2b R4 a quarantine marked expiry is a valid one',
+     'set(q) - {"expiry"} != {"reason", "at"}',
+     'set(q) != {"reason", "at"}'),
+    ('RJR', 'D2b R5 view says how long a report has waited',
+     '"waiting_seconds": max(0.0, now - a["first_at"])}',
+     '"waiting_seconds": 0.0}'),
+    ('RJR', 'D2b R5 view says the value in force',
+     '                    "retry": self.retry,\n',
+     '                    "retry": RETRY_KEEP,\n'),
 ]
