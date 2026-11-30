@@ -776,7 +776,7 @@ already gives it. node_sessions.py, each a guard that takes main's path when the
 - `_reconcile_listing`: the purge of `pending` for dropped sessions only when off (one line).
 - `active`: what is staged, not the journal's mirror; and a session the journal holds for a person keeps no short
   cadence (`journal.blocked`).
-- `start`: the report workers.
+- `start`: the publishers, report workers and status thread, before the loop thread (second review, finding 2).
 
 ### W1: restore first
 
@@ -864,8 +864,34 @@ written whole); a quarantine, an expiry and a damaged file are each said once, w
    (`record(..., transient=True)`: backoff, never a quarantine); pinned for a bare proxy page, a generic `not_found`
    and a framework's route 404, then the hub back (delivered once).
 
+### Sol's second review (612f9dd): three fixed, one kept and pinned
+
+1. Kept: the host still clears `in_flight` and saves its state as a turn ends, before the end is durable (as on
+   main, where the end was only in memory until its POST). The host's saved `turn` is read once, by the runner's
+   `recover`, and only to raise `handed`; `handed` is on disk before the host gets a message and is never lowered
+   for one that was written, so it is never below the host's `turn`. LOST is decided from `handed` and what is
+   pending (durable), never from the host's file: nothing is lost by the early save, and holding it back would
+   change main's host for no evidence. Pinned on both sides of the commit, the saved state read
+   (`test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit`).
+2. `SessionRunner.start` started the loop before the publishers existed: its first pass could publish and repair
+   inline and stall on restored sync debt before its listing. The delivery threads now start first, as the
+   checkpoint sender does (node_sessions.py `start`, a line moved); pinned with the real threads, a stuck repair and a
+   slow starting thread.
+3. After the hub's own 404, the runner's queue lost every event of the session, staged ones too, so an event
+   committed after the forget was durable and out of view. `journal.forget` now returns how many events it dropped
+   (None: refused); the queue loses exactly those, the session's oldest (`_cleared`). Pinned with an event staged
+   while the 404'd report was on its way.
+4. Every sender wrote the status file under one lock: one stuck write parked every sender. With the threads running
+   a status thread of its own writes it and the senders only wake it; shutdown's last pass writes it only if no
+   write is under way. Pinned with the write stuck: a healthy report delivered, the shutdown not waiting on it.
+
 ### Pins (real hub, real node, fresh temp directories)
 
+tests/test_delivery_d2b_review.py (the second review):
+`test_the_hosts_saved_state_is_not_the_recovery_evidence_on_either_side_of_the_commit` (2 cases);
+`test_at_startup_a_stalled_repair_never_holds_the_first_listing`;
+`test_a_forget_on_the_hubs_404_drops_from_the_queue_only_what_it_forgot`;
+`test_a_stalled_status_write_parks_no_sender_nor_the_shutdown`.
 tests/test_delivery_d2b_review.py (the review):
 `test_a_crash_while_an_end_is_not_durable_with_the_next_message_queued_loses_only_that_turn`;
 `test_a_stalled_commit_holds_neither_the_listing_nor_another_sessions_report`;
@@ -921,6 +947,12 @@ RJB and RJD row (131) by a scratch harness (each mutant on disk and in the loade
 in-process; for node_sessions.py the mutated SessionRunner's functions are grafted onto the class node.py holds),
 after a control run of each key's files unmutated. One survived first, 'D2b W2 one sessions commit failure holds no
 other': its pin passed whenever the healthy session happened to be staged first; it now runs both orders.
+
+The second review adds five X rows (ND 'D2b X2 the publishers start before the session loop'; DL 'D2b X3 the mirror
+loses only what the forget dropped', 'D2b X4 a sender only wakes the status thread', 'D2b X4 the shutdowns last pass
+never waits on a status write'; RJB 'D2b X3 forget says how many events it dropped') and retargets two ('D2b W4 a 404
+forgets the session', 'D2b V4 one status write at a time'). Re-applied by the same harness: every ND, DL, RJ, RJB
+and RJD row (136), each caught, after the unmutated controls.
 
 ### Not proven here, or done differently
 
