@@ -2434,6 +2434,45 @@ def test_rr1_r2_the_release_takes_only_its_own_handles_genuine_result(world):
     assert la.launch_id not in w.sup.ids() and w.host.groups.state(la.token) is None
 
 
+def test_q2_the_workers_half_takes_only_its_own_handles_genuine_result(world):
+    """(C3-2b-4c, Q2) As `test_rr1_r2_the_release_takes_only_its_own_handles_genuine_result`, for an ATTACHED launch's
+    worker half (`shimlaunch.remove_record`): a result for another marker, a forged secret, another status, a lost
+    result, or no evidence: KEPT, nothing removed. Its own genuine result: REMOVED (the record gone, the entry still
+    fenced), then REMOVED again (idempotent); the receiver's `lift` makes it RELEASED. No marker read."""
+    from dataclasses import replace
+    w = world
+    w.send("one exit-after 0.2")
+    la = attached(w)
+    real_take = w.host.readers.take
+    w.host.readers.take = lambda key, snap, wait=True: None     # (no result is ever collected: the test feeds them)
+    assert w.until(lambda: w.s.sup_settled and w.s.child.shim_status is not None), "exit applied and settled"
+    snap = la.handle.proof_snapshot()
+    genuine = shimchild.read_proof(snap)
+    sup = w.sup.supervision
+    forged = [shimchild.ProofRead(replace(snap, marker=snap.marker + ".other"), "empty", genuine.record),
+              shimchild.ProofRead(replace(snap, key=b"x" * len(snap.key)), "empty", genuine.record),
+              shimchild.ProofRead(replace(snap, status=groupshim.EXIT_UNSYNCED), "empty", genuine.record),
+              shimchild.ProofRead(snap, "lost", None), shimlaunch.NO_EVIDENCE]
+    reads = []
+    real_marker = shimchild.read_marker
+    shimchild.read_marker = lambda *a, **k: (reads.append(a), real_marker(*a, **k))[1]
+    try:
+        for ev in forged:
+            assert shimlaunch.remove_record(w.host.groups, sup.journal, sup.owners, la, evidence=ev) == shimlaunch.KEPT
+            assert la.launch_id in w.sup.ids() and not la.removed, ev
+        assert shimlaunch.remove_record(w.host.groups, sup.journal, sup.owners, la,
+                                        evidence=genuine) == shimlaunch.REMOVED
+        assert la.launch_id not in w.sup.ids() and w.host.groups.blocked(w.s.cwd), "removed; still fenced"
+        assert shimlaunch.remove_record(w.host.groups, sup.journal, sup.owners, la,
+                                        evidence=genuine) == shimlaunch.REMOVED
+        assert shimlaunch.lift(w.host.groups, sup.owners, la) == shimlaunch.RELEASED
+    finally:
+        shimchild.read_marker = real_marker
+        w.host.readers.take = real_take
+    assert reads == [], "the worker read no marker"
+    assert w.host.groups.state(la.token) is None
+
+
 def test_rr1_r3_a_released_handle_is_closed_before_the_next_targets_step(sup, tmp_path):
     """R3: two supervised sessions, A's target first; A's release succeeds in the pass under test (its proof read's
     result held back until then); the SECOND target's step (B's) then raises. At that moment A's pipes are ALREADY

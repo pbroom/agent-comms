@@ -434,7 +434,7 @@ def remove_record(groups: node_groups.Groups, journal: Journal, owners: Owners, 
 
         def proof() -> bool:
             proved = (handle.refused() if evidence == REFUSED_EVIDENCE
-                      else isinstance(evidence, ProofRead) and handle.take_proof(evidence))
+                      else (isinstance(evidence, ProofRead) and handle.take_proof(evidence)))
             if not proved:
                 return False
             journal.remove(launch.launch_id)

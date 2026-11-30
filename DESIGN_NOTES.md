@@ -23625,8 +23625,15 @@ ordinary session behaves as on main; tests/test_shim_static.py passes.
 
 ### Mutation rows
 
-Q1 two, Q2 eight ("C3-2b-4c …"); re-anchored: "C3-2b-4b-2 H3 the shutdown makes no synchronous release" (now: the
-loop neither), "C3-2b-4b-2 H3 a completed release is recorded as proved" (on the launch), "C3-2b-4b-2 r3 F1 the
-watch's release is a job …", "C3-2b-4a r1 R2 the marker is read by a reader …", "C3-2b-3b round 4 a launch the sweep
-released has its pipes closed". No row for `prove_gone`'s FENCED-to-STOPPING step: both fence admission, and in this
-flow the entry is already STOPPING from the observation.
+Q1 two, Q2 nine ("C3-2b-4c …", the ninth: the worker takes a reader's result only through `take_proof`, pinned by
+`test_q2_the_workers_half_takes_only_its_own_handles_genuine_result`). Re-anchored: "C3-2b-4b-2 H3 the shutdown makes
+no synchronous release" (now: the loop neither), "C3-2b-4b-2 H3 a completed release is recorded as proved" (on the
+launch), "C3-2b-4b-2 r3 F1 the watch's release is a job …", "C3-2b-4a r1 R2 the marker is read by a reader …",
+"C3-2b-3b round 4 a launch the sweep released has its pipes closed", "C3-2b-4a L6 a release that raises still has its
+launch closed" and "C3-2b-4a r1 R3 each released handle is closed in its own target" (both now where the release is
+applied: `apply_removed`, and the close before any target). Retired with the code it mutated: "C3-2b-4b-2 H3 a
+completed release is carried to the look that applies it" (the carry is gone: a completed job records its effect on
+its launch). No row for `prove_gone`'s FENCED-to-STOPPING step: both fence admission, and in this flow the entry is
+already STOPPING from the observation. The loop's per-target close of a release a pass answered (`released_launches`)
+is kept as written: no release answer comes back from `prove` any more, so it closes nothing; its rows moved with the
+behaviour.

@@ -314,10 +314,8 @@ class SessionRunner:
         self.lock = threading.Lock()
         self.watched: list[HostEvent] = []            # what the watchdog's self-stop reported, for the loop to post
         self.watched_steer: list[HostEvent] = []      # ... of a steer attempt's session: posted before LOST detection
-        # (C3-2b-4b-2) the shutdown's supervised watch: what its last look saw (targets, parked launches), and releases
-        # completed but not yet applied
+        # (C3-2b-4b-2) the shutdown's supervised watch: what its last look saw (targets, parked launches)
         self._sup_watch: tuple[list, list] = ([], [])
-        self._sup_done: list = []
         # (Enabling PR, ruling S5(c)) True while a listing is being reconciled: the watchdog's own lane (`watched`) is
         # handed off only after it, as on main, whichever host call returned events meanwhile (`_emit`)
         self.reconciling = False
@@ -2057,17 +2055,15 @@ class SessionRunner:
         applied from cached evidence with non-blocking transitions only (review finding 1: the fence by the registry's
         `try_` calls, the settlement once in memory; no final read, no save, no wait for the registry), the stops
         still owed asked again (never a wait), and the next look taken (attached and parked launches). A supervised
-        launch is unproved until its release has COMPLETED (`stop_all` applies it after the join); completed releases
-        the lock could not be taken for are kept for the next call."""
+        launch is unproved until its release has COMPLETED (`stop_all` applies it after the join). (C3-2b-4c, Q2) A
+        completed release is recorded on its launch (`removed`), so nothing collected needs carrying to a later call."""
         targets, parked = self._sup_watch
         results, done = self.host.sup_shutdown_step(targets, parked)
-        self._sup_done += done
         with hostlog.BOUNDARY:      # (R18.2: the native timed acquire and release, in main's shape, in a boundary)
             got = self.lock.acquire(timeout=budget) if budget > 0 else self.lock.acquire(blocking=False)
             if not got:
                 return True
             try:
-                done, self._sup_done = self._sup_done, []
                 self.host.sup_shutdown_apply(results, done)
                 self.host.sup_shutdown_stops()
                 self._sup_watch = self.host.sup_shutdown_watch()
