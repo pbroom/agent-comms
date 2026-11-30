@@ -109,8 +109,14 @@ pipe capture off the lock.
   siblings' records are unknown, and writing `{id: null}` alone would erase them); the session's `resume` is still
   corrected in memory, so this run starts the next process fresh; only a restart before the next successful record
   loses the mark. The pass's look reads the file again, off the lock, while there is no copy.
-- **A process that ended after the list was taken (a race).** No result yet: the read is submitted and the step waits
-  for the next pass, doing nothing it cannot repeat, with its checkout fenced as on main:
+- **A process that ended after the list was taken (a race; the orchestrator's option 1).** No result yet: the read is
+  submitted, and the reap waits for the WORKER's result under the runner lock, out of ONE budget for the whole pass
+  (FINAL_READ_LOCKED_BUDGET, 0.25 s, granted by the pass's look and shared by every reap of the pass that needs it;
+  never on the watchdog's thread, whose steps reap nothing: a guard only, unpinned). The read itself never runs on the
+  locked thread. A prompt read is so in memory at once and the reap is main's, in main's tick: a host that stops a
+  never-ready process in a pass (a timeout, a close) and sees it exit in that pass releases its checkout in that pass,
+  as main does. Once the pass's budget is spent (a stalled read), the step waits for the next pass, doing nothing it
+  cannot repeat, with its checkout fenced as on main:
   - the reap of a leader that went leaving members: the group is registered as stopping (no signal), as the steering
     latch's path does; nothing else (main's stop and failure come next pass, with the text);
   - the reap's release: the fence is installed by `Groups.release` as on main, and the proof is not taken this pass,
@@ -125,8 +131,11 @@ pipe capture off the lock.
 - **The bound, and what a session shows meanwhile.** At most FINAL_READ_SECONDS (5 s) after its submission a read is
   given up. Until then the session's turn is unsettled as it is on main between a process's exit and its reap: the
   hub shows the turn still running; nothing new is written or started for the session; its checkout stays fenced. A
-  sibling's deadline is never delayed by it: the wait is made with the runner lock let go, so the watchdog takes the
-  lock at once; only this node's loop waits (as it would on main, there without bound).
+  sibling's deadline is delayed by a stalled read AT MOST 0.25 s, once per pass, against an unbounded wait on main:
+  the look's wait is made with the runner lock let go (the watchdog takes the lock at once), and the race case's wait
+  under the lock is the pass's one 0.25 s budget, whatever the number of reaps; the watchdog's allowance for a late
+  deadline is its interval plus LOCK_SLACK_SECONDS (2 s). Only this node's loop waits longer (off the lock, at most
+  FINAL_READ_SECONDS per read; on main, without bound).
 - **Why a thread, not the loop.** An open of a FIFO or of a file on a dead mount stalls the thread that makes it, and
   the loop is the thread whose stall this PR exists to bound (Sol's plan check, item 4). The pool's threads are the
   existing `WatchPool` workers (already in tests/test_hostlog.py THREADS), each in `hostlog.enqueue_only()`; no line
@@ -143,7 +152,9 @@ pipe capture off the lock.
 - `SessionHost.run_attempt` (supervised launches only): the workers started there too, beside the shutdown watch's.
 - `SessionHost._correct_start_mode`: the text from memory (prompt: the same text main read), then main's body.
 - `SessionHost._reap`: `final_read_wait` cleared; the members-left branch waits only when the text is not in memory
-  (never when the look found it); the release path's `last_reads` the same, its proof held back only then.
+  (never when the look found it); the release path's `last_reads` the same, its proof held back only then. When the
+  text is not in memory, the worker's result is first waited for under the lock out of the pass's 0.25 s budget: a
+  prompt read then gives main's same-tick reap (option 1).
 - `SessionHost._release`: `hold` (None from every other caller: main's proof).
 - `SessionHost._steps`: skips only a session marked waiting.
 - `_provider_ids` / `_write_provider_ids` / `_record_fresh_start`: the copy in memory equals the file when only this
@@ -177,7 +188,15 @@ saved state, the provider ids' file and each process's start mode.
 - `test_a_result_completed_after_its_deadline_is_given_up` (finding 5).
 - `test_a_failed_provider_ids_read_never_costs_a_siblings_record[a good copy|no good copy]` (finding 2): the pass's
   listing read fails (EACCES) in the refusal's own pass, readable again at the correction.
-- `test_a_process_that_ended_after_the_look_waits_a_pass_with_its_checkout_fenced[its group gone|members left]`.
+- `test_a_process_that_ended_after_the_look_with_a_stalled_read_waits_a_pass_with_its_checkout_fenced[its group
+  gone|members left]` (reworked for option 1: a stalled read; the tick waits the budget, measured, then defers; the
+  read done, a later pass settles it as main).
+- `test_a_process_that_ended_after_the_look_with_a_prompt_read_is_reaped_in_main_s_tick[its group gone|members
+  left]` (option 1: main's same-tick reap).
+- `test_the_pass_s_budget_is_shared_and_bounds_the_real_watchdog_s_wait` (option 1): two stalled reads in one pass
+  cost the budget together (measured: 0.23 s to 0.40 s, never 0.5 s); `enforce_deadlines`, called again and again on
+  another thread meanwhile, waits at most the budget plus 0.15 s; both settle once their reads complete.
+- tests/test_structured_results.py's three goldens against schema_free_main.json, untouched, pass.
 - `test_each_process_s_correction_reads_its_own_text` (a respawn in the pass that reaps).
 - `test_a_supervised_settlement_reads_its_pipes_once_and_waits_only_for_its_text[group gone|member left]`.
 - `test_a_result_read_with_the_exit_still_settles_the_turn_through_the_node` (unchanged by this PR).
@@ -193,17 +212,23 @@ pool gives a new read up at once"), the pending bound, closed, a freed reader's 
 retargeted). Two survived first: the good-copy case (a later listing reread refreshed the copy; the failure is now in
 the refusal's own pass) and the look's reread (the next listing reread did it; the look is now called alone). The
 bound's row is caught as a hang (the never-completing read is never given up), stopped by a 60 s faulthandler exit.
+Option 1 added six rows (thirty-four in all): the budget's size (0.25 s, asserted as a number: the pins read the
+constant), its grant by each pass's look, its sharing across the pass, the defer once it is spent, and each reap
+branch's wait (group gone; members left); "the look starts the readers" was retargeted again. Each re-applied by hand
+and caught. Five existing rows of scripts/steering-mutation-check.py whose anchors this PR's lines had moved (A3, C1,
+C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each re-applied and caught.
 
 ## Not proven, or done differently
 
 - The PIPE reads and probes stay under the lock (the orchestrator's ruling; nonblocking, 4 MiB per read).
-- **One timing difference, the outcome unchanged.** A process that ends INSIDE a pass, after its look (the host
-  stopped it in that pass: a close or a timeout of a Claude process that was never ready; or it exited between the
-  look and its reap), has no text in memory at its reap: its release and settlement come one pass later than on main,
-  its checkout held until then. The same decisions, reports, state and order; one pass later. A slot it frees then
-  frees a pass later too, so a session waiting for that slot starts a pass later. One hosted test that waits for such
-  a start with exactly two passes (`test_a_caller_reaches_only_children_it_started_never_its_parents_siblings_or_the_
-  humans`) failed once in two full hosted runs; it passed alone, in its file, and in the other run.
+- **Correction: the earlier "one timing difference" was NOT acceptable.** An earlier version of these notes called it
+  harmless: a process that ends inside a pass, after its look (the host stopped it in that pass: a close or a timeout
+  of a Claude process that was never ready; or it exited between the look and its reap), was released and settled one
+  pass later than on main. That was wrong: tests/test_structured_results.py's three goldens against
+  tests/fixtures/schema_free_main.json failed on it (a timed-out never-ready process, its checkout freed a tick late,
+  so a sibling's delivery came a tick late), at 692331a already; they had not been run. The budget above (option 1)
+  removes it for a prompt read: the goldens pass, untouched. What remains: a STALLED read in that case (past the pass's
+  0.25 s) still defers its reap to a later pass; that is a stall main would have waited out under the lock.
 - `_on_event` (the live `start_failed`) is untouched: Codex reads no stderr. A future provider that emits
   `start_failed` AND decides from stderr would submit and go on without the correction on that path (no such provider).
 - The watchdog pin's timing is real time. Its first form failed about once in eight runs of the real code (a deadline
