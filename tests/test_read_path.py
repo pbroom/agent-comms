@@ -306,6 +306,25 @@ class SliceCountingBatch(list):
         return super().__getitem__(key)
 
 
+def test_a_fault_first_met_in_the_final_reads_hands_over_the_result_before_the_turn_is_settled(henv):
+    """(Review F2) The process writes its turn's `init` and its native result and exits; the pass's first read finds
+    nothing, so the batch is first read by the reap's LAST reads. The `ready` save fails there (recoverable): the
+    result is retained, and the final read goes on until no tail is retained for that child, BEFORE the exit is
+    settled and the child let go. The turn ends once with its native result, never failed as "exited"; nothing is
+    retained once the child is gone."""
+    s, child, [mid] = started(henv, "first")
+    batch = [json.dumps(init()).encode(), json.dumps(result(text="NATIVE")).encode()]
+    script = [[], batch]
+    child.read_lines = lambda: script.pop(0) if script else []
+    fault = failing_saves(henv.host, 1, lambda: s.ready)
+    child.code = 0
+    events = henv.host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert fault["failed"] == 1 and not script, "the batch read by the last reads"
+    assert [(e.message_id, e.ok, e.text) for e in ends] == [(mid, True, "NATIVE")], ends
+    assert s.child is None and s.unread is None and not s.ended
+
+
 def test_a_large_batch_of_short_frames_copies_no_tail_when_nothing_raises(henv):
     """(Review F1) Twenty thousand short frames in one read (the CLI's stream-json lines that end no turn): when
     nothing raises, the read path takes NO slice of the batch (the unread tail is materialized only on a raise), so a

@@ -2130,6 +2130,16 @@ class SessionHost:
             return got + self._take_lines(s, now, out, s.child.read_lines())
         return self._take_lines(s, now, out, s.child.read_lines())
 
+    def _read_final(self, s: Session, now: float, out: list[HostEvent]) -> None:
+        """(PS1, review F2) A FINAL read (the process is over: its exit's settlement, the reap's last reads, a leader
+        that went leaving members, the shutdown's last read): `_read`, then, while this child still has a retained tail
+        (a recoverable fault in it), read again, so the caller never settles, fails the turn or lets the child go with
+        work retained. Bounded: each read handles at least the retained frame that faulted, an exited child's output
+        is finite, and the FRAME_FAULTS_MAX+1st fault is terminal. When nothing raises, `_read` once, as on main."""
+        self._read(s, now, out)
+        while s.unread is not None and s.child is not None and s.unread_of is s.child:
+            self._read(s, now, out)
+
     def _take_lines(self, s: Session, now: float, out: list[HostEvent], lines: list) -> int:
         """What `_read` does with the lines read (main's body of it): a drain reads under the stop latch's lock and
         does this after (R7-04). (PS1) A raise while handling line k: TERMINAL if it came before or inside the
@@ -2442,7 +2452,7 @@ class SessionHost:
                 return
             if s.stopping_since is None:
                 # It went by itself, leaving members of its group behind (a tool it started, say).
-                self._read(s, now, out)
+                self._read_final(s, now, out)       # (PS1, review F2: no settlement with a tail retained)
                 live = self.live_attempt(s)
                 now = self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote first (R3-05)
                 if not s.ready:
@@ -2465,7 +2475,7 @@ class SessionHost:
 
         def last_reads() -> None:
             # (C1, review round 2, A3: after the release rule fenced the checkout) main's last reads of it
-            self._read(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
+            self._read_final(s, now, out)     # what it wrote on its way out (a result that just made it still counts)
             self._drain_before_stop(s, now, out)      # a live steer attempt: all it wrote, across reads (R3-05)
             if not s.ready:
                 self._correct_start_mode(s)
@@ -4606,7 +4616,7 @@ class SessionHost:
     def _final_reads(self, s: Session, now: float, out: list[HostEvent]) -> None:
         """Main's bounded final-read path at a process's end (the reap's `last_reads`): what it wrote and is there, a
         live steer attempt's drain, the start-mode correction."""
-        self._read(s, now, out)
+        self._read_final(s, now, out)       # (PS1, review F2: no settlement with a tail retained)
         self._drain_before_stop(s, now, out)
         if not s.ready:
             self._correct_start_mode(s)
@@ -5180,7 +5190,7 @@ class SessionHost:
                 # (Review round 4, ruling T) every step of the traversal per session: one session's fault (its
                 # read, close or cleanup) skips no other, and the final save runs in the `finally`
                 steps = (lambda: self._flush_tee(s),       # (ruling W: what a watchdog's drain left, first)
-                         lambda: self._read(s, now, out),     # the transcript keeps what was written until the end
+                         lambda: self._read_final(s, now, out),     # the transcript keeps what was written until the end
                          lambda: (getattr(s.child, "close", None) or (lambda: None))(),
                          lambda: (os.close(s.transcript_fd) if s.transcript_fd is not None else None))
                 failed_here = s.session_id in failed

@@ -1379,12 +1379,12 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
     leaves the pipe in one read. The `ready` frame's state save fails (ENOSPC). (PS1, the shared read path keeps a
     batch's unprocessed frames) That save is after the frame's commit point: a RECOVERABLE fault, so the result,
     already out of the pipe, is no longer lost. Read by the pass's own read before the exit is applied: the result is
-    handled after the fault (retained, then handled once) and the turn ends with its own native outcome, the session
-    NOT ended (on main the host error ended it and failed the turn). Read by the exit's application (main's final
-    reads, the process already stopping): its late turn events are dropped as main drops them, so the turn fails with
-    the exit's reason, as before. Either way: exactly ONE turn end; nothing delivered twice (no consumed frame
-    replayed); the journal record and the fence stay until the settlement is complete AND the proof is read; only
-    then the release."""
+    handled after the fault (retained, then handled once). Read by the exit's application (main's final reads, the
+    process NOT stopping: its CLI went by itself): the final read goes on until no tail is retained for that child
+    (review F2), BEFORE the exit is settled. Either way the turn ends ONCE with its own native outcome and the session
+    is NOT ended (on main the result was lost: the host error ended the session, or the exit failed the turn);
+    nothing delivered twice (no consumed frame replayed); the journal record and the fence stay until the settlement
+    is complete AND the proof is read; only then the release."""
     import errno
     w = world
     w.send("one exit-after 0")
@@ -1425,11 +1425,9 @@ def test_r4_a_save_that_fails_after_a_frame_batch_left_the_pipe_fails_the_turn_o
         assert fault["at"] == (LIVE, True, [], 0, False) and refusals == [], (fault, refusals)
     ends = w.reported("turn_ended")
     assert len(ends) == 1 and ends[0]["message"] == 1, ends
-    if by == "final-reads":
-        assert not ends[0]["ok"] and ends[0]["detail"] == "the process exited (code 0) before the turn ended", ends
-    else:
-        # (PS1) the result read in the same batch as the faulting `ready` is handled: the turn's own native end
-        assert ends[0]["ok"] and not w.s.ended, ends
+    # (PS1, and its review F2 for the final reads) the result read in the same batch as the faulting `ready` is
+    # handled, either way: the turn's own native end, once
+    assert ends[0]["ok"] and not w.s.ended, ends
     assert calls and all(seen == 1 for _, seen, _ in calls), "every release after the one settlement"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in w.sup.ids()
 
