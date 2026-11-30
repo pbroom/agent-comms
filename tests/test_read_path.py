@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -689,6 +690,40 @@ def test_an_ordinary_save_pays_an_owed_save(henv):
     henv.clock.advance(session_host.SAVE_RETRY_MAX)
     henv.host.tick()
     assert True not in retries[1:], "nothing owed: no retry attempt"
+
+
+def test_a_short_write_never_replaces_the_state_file_nor_pays_the_owed_save(henv, monkeypatch, caplog):
+    """(PS1b, review) The owed save's retry meets a filesystem that takes only half of the state's JSON, then refuses
+    the rest (ENOSPC). The save fails: the previous state file stays whole (still valid JSON, byte for byte), the
+    save stays owed and nothing says it was saved. The next retry, the disk free again, writes the current state."""
+    caplog.set_level(logging.INFO)
+    s, child, [mid] = started(henv, "first")
+    failing_saves(henv.host, 1, lambda: s.in_flight is None)
+    child.emit(init(), result())
+    henv.host.tick()
+    assert henv.host._save_owed
+    before = (henv.log_dir / STATE_FILE).read_bytes()
+    real_write, short = os.write, {"fd": None, "taken": 0}
+
+    def write(fd, data):
+        if short["fd"] == fd:
+            short["fd"] = None          # (once: a closed descriptor's number is reused)
+            raise OSError(errno.ENOSPC, "no space left")
+        if bytes(data[:2 + len(SID)]) == b'{"' + SID.encode():     # (the state's JSON: its keys are session ids)
+            short["fd"], short["taken"] = fd, len(data) // 2
+            return real_write(fd, bytes(data[:len(data) // 2]))
+        return real_write(fd, data)
+    monkeypatch.setattr(os, "write", write)
+    henv.clock.advance(session_host.SAVE_RETRY_FIRST)
+    henv.host.tick()
+    monkeypatch.setattr(os, "write", real_write)
+    assert short["taken"] > 0, "the retry met the short write"
+    assert (henv.log_dir / STATE_FILE).read_bytes() == before and json.loads(before)[SID]["turn"] == mid
+    assert henv.host._save_owed
+    assert not any("saved again" in r.getMessage() for r in caplog.records)
+    henv.clock.advance(session_host.SAVE_RETRY_MAX)
+    henv.host.tick()
+    assert not henv.host._save_owed and _state(henv)["turn"] is None
 
 
 def test_a_disk_that_stays_full_costs_a_bounded_number_of_attempts_and_never_breaks_the_pass(henv, caplog):

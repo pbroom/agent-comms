@@ -83,6 +83,7 @@ messages and drives `tick()`; everything the host learned in a pass comes back a
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -1361,7 +1362,15 @@ class SessionHost:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, json.dumps(data).encode())
+            # (PS1b, review) the whole payload, or no replacement: a filesystem out of space can take part of it; the
+            # rest is written, and a write that takes nothing (or raises) fails the save before `os.replace`, so the
+            # previous state file stays and an owed save stays owed. One write when it takes everything, as on main.
+            payload = memoryview(json.dumps(data).encode())
+            while payload:
+                n = os.write(fd, payload)
+                if n <= 0:
+                    raise OSError(errno.ENOSPC, "the state file took no bytes")
+                payload = payload[n:]
         finally:
             os.close(fd)
         os.replace(tmp, self._state_path())
