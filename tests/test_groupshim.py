@@ -1524,7 +1524,8 @@ def test_r1_a_kill_sent_to_the_pid_is_replayed_to_the_group_once_established(kit
 def test_r2_the_marker_reader_takes_only_a_complete_record_in_a_regular_file_and_never_waits(tmp_path):
     """R2 and A5: one reader for every use. A FIFO (with no writer, or with one that supplies a matching record), a
     directory and a device are refused without waiting; so are a truncated or doubled record, a version that is
-    `true`, `2.0` or `"2"`, an over-size file, another key or boot, and any key or type that is not exactly the
+    `true`, `2.0`, `"2"` or the current version as a float, an over-size file, another key or boot, and any key or type
+    that is not exactly the
     shim's (each of those AUTHENTIC under this launch's key: the type checks stand on their own); and a MAC that is not
     64 lowercase hex digits. (On ae9866f the FIFO with no writer blocks the reader, and the FIFO with a writer and
     `true` are proof.)"""
@@ -1557,6 +1558,9 @@ def test_r2_the_marker_reader_takes_only_a_complete_record_in_a_regular_file_and
         "truncated": line[:-6], "no newline": line[:-1], "two records": line + line,
         "v true": signed(v=True), "v 2.0": signed(v=2.0), "v '2'": signed(v="2"), "v 1": signed(v=1),
         "v 2": signed(v=2), "v 4": signed(v=4), "other key": dump(record(b"b" * groupshim.KEY_BYTES, boot)),
+        # (C3-3) the current version as a float: equal by value, so only the strict type check refuses it (`2.0`
+        # stopped being that case when the version went to 3); tied to MARKER_VERSION so it follows the version
+        "v current as a float": signed(v=float(groupshim.MARKER_VERSION)),
         # (C3-3) the restart attestation: exactly 64 lowercase hex digits, this launch's, for this outcome
         "restart upper-case": signed(restart=groupshim.restart_value(nonce, "empty").upper()),
         "restart short": signed(restart=groupshim.restart_value(nonce, "empty")[:-1]),
