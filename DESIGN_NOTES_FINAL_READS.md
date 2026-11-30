@@ -459,3 +459,18 @@ this PR at a process's final reads. The merge's four session_host.py resolutions
   read stuck; the self-stop during the wait; the last member gone; the grace past and `kill_due` run: no TERM, no KILL;
   the next reap releases the group, still no signal). **Row.** "PS2 a waiting survivor branch signals nothing on its
   older probe" (hand-checked with parallel workers: caught at "no signal on the older probe, no stop clock").
+- **Sol's review of 5fa0b90 (blocker): the shutdown too. Right, fixed.** The first fix exempted the shutdown, and
+  the node's own shutdown steps never asked: the runner's `signal()` sent SIGTERM to every ordinary session whose
+  group `may_signal` allows (a STOPPING one included), and its `kill()` and `stop_all`'s bulk KILL sent SIGKILL to
+  any group a probe found (a probe by number). Now one predicate, `SessionHost.awaiting_text` (the leader reaped, its
+  reap waiting for its text, no stop sent), holds back every numeric signal site: `_stop` (the shutdown's no longer
+  exempt), the runner's `signal()` and `kill()`, and `stop_all`'s bulk KILL (each a first step inside main's own
+  `may_signal` check, which is unchanged). Ownership is kept: nothing is released on the way; `stop_all`'s final
+  release proves the group gone, or keeps it HELD with the session's process handle and its record (C1's rule for a
+  group not proved gone at shutdown; a survivor left then is the next node process's recovery's, as for any HELD
+  group). Identical to main whenever the read was prompt. Pin:
+  `test_a_shutdown_never_signals_a_reaped_leaders_group_whose_text_is_awaited[the node's signal, kill and shutdown |
+  a direct shutdown]` (a member alive, the read stuck: no TERM, no KILL at any step; HELD, the handle kept). Rows: each
+  of the four sites, and the shutdown's exemption put back; each hand-checked with parallel workers and caught. (A
+  first version of this fix rewrote the `may_signal` lines and broke five existing rows' anchors; the repair keeps
+  those lines as they were.)
