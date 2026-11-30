@@ -1105,21 +1105,13 @@ IGNORED_WHY = frozenset({"unknown", "settled", "ended"})     # hosted._ignored_e
 
 
 def _receipt(answer: Any, report_id: str, session_id: str, events: list) -> tuple[str, list] | None:
-    """(Review round 2, finding 3) Total: any answer, of any JSON shape, is a receipt or None, never an exception
-    (a field's type is checked before it is compared or looked up; and anything unforeseen is None)."""
-    try:
-        return _receipt_of(answer, report_id, session_id, events)
-    except Exception:
-        return None
-
-
-def _receipt_of(answer: Any, report_id: str, session_id: str, events: list) -> tuple[str, list] | None:
     """A valid receipt for exactly this report, as (outcome, ignored items), or None (then nothing is cleared).
     (Sol's review, finding 8) Its shape is the hub's (hosted._report_answer, hosted._replayed): `applied` and
     `stale` name THIS session (their answer is the session's view, passed to the caller); `replayed` carries its
     receipt. Every ignored item is the hub's exactly ({index, kind, message, why}) and names one of the events this
     report carried (`events`, as the journal holds them, in order): its index, once, with that event's kind (a
-    turn's end) and message, for one of the hub's reasons."""
+    turn's end) and message, for one of the hub's reasons. (Review round 2, finding 3) Total over any JSON value:
+    every field's type is checked before it is hashed, looked up or compared, so nothing here raises."""
     if type(answer) is not dict or type(answer.get("report_id")) is not str or answer["report_id"] != report_id:
         return None
     outcome = answer.get("outcome")

@@ -441,6 +441,22 @@ def test_releasing_possibly_sent_reports_spends_tries_and_waits_and_reaches_the_
     assert row["report"]["tries"] == 4 and row["report"]["quarantined"] is not None
 
 
+def test_a_report_whose_age_passes_between_its_claim_and_its_send_is_not_sent(root, clock):
+    """(Review round 2, findings 1 and 2) `resend` checks the limits again when it reserves the send: a report
+    claimed just before its 24 hours and reserved just after is quarantined (written), not sent, and its claim
+    ends."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    a = take(j, A)
+    j.record(a, None)
+    clock.advance(rj.RETRY_FOR_SECONDS - 1)
+    [c] = j.claim(10)
+    clock.advance(2)
+    assert j.resend(c) is None
+    assert rj._name(A) not in j._claims
+    assert json.loads(open(file_of(root, A)).read())["attempt"]["quarantine"] is not None
+
+
 def test_a_send_released_unsent_keeps_the_fallback_open(root, clock):
     j = opened(root, clock)
     j.commit(A, [(1, 1, ev(1))])
