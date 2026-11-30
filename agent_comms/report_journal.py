@@ -58,7 +58,6 @@ DIAG_MAX = 16                           # diagnostics kept per session (oldest d
 IGNORED_MAX = 100                       # ignored items kept per diagnostic (the rest counted)
 HISTORY_MAX = 20                        # an attempt's last outcomes kept (the rest counted)
 COMMITTED_MEMORY = 65536                # keys this process committed, remembered for idempotency after clearing
-CLAIM_SECONDS = 300.0                   # a claim not recorded or released by then is abandoned (taken again)
 
 RETRY_MIN_SECONDS = 2.0
 RETRY_MAX_SECONDS = 60.0
@@ -156,6 +155,8 @@ class Attempt:
     data: bytes
     seq: int
     events: int                 # how many of the session's events it carries
+    # (Sol's review, finding 3) the claim it was handed out under: only that claim's `record` or `release` ends it
+    token: int = field(default=0, compare=False)
 
     @property
     def path(self) -> str:
@@ -166,7 +167,8 @@ class Attempt:
 class Claim:
     """A session's turn to send. `attempt`: its outstanding report, to send again as it is. Else `events` (oldest
     first; possibly none, for a status-only report the caller asked for): the caller builds the report's body from
-    them and calls `begin`. Either way the claim must end in `record` or `release`."""
+    them and calls `begin`. Either way the claim must end in `record` or `release` (in a `finally`): a claim is
+    never taken back by age, since its send may still be under way (Sol's review, finding 3); a restart ends them all."""
     session_id: str
     attempt: Attempt | None
     events: tuple = ()
@@ -288,7 +290,7 @@ class Journal:
         self._session_locks: dict[str, threading.Lock] = {}
         self._sessions: dict[str, _Session] = {}       # by file name (the session id's hash)
         self._damaged: dict[str, str] = {}             # file name -> why its committed state cannot be read
-        self._claims: dict[str, tuple[int, float]] = {}    # file name -> (claim token, when)
+        self._claims: dict[str, int] = {}               # file name -> its claim's token
         self._tokens = 0
         self._cursor = ""                               # round robin: the file name served last
         self._known: OrderedDict = OrderedDict()       # (name, gen, pub) committed by this process
@@ -559,26 +561,26 @@ class Journal:
             for name in order:
                 if len(out) >= limit:
                     break
-                c = self._claims.get(name)
-                if c is not None and now - c[1] < CLAIM_SECONDS:
-                    continue
+                if name in self._claims:
+                    continue        # (one report in flight per session: its claim ends only by record or release)
                 if name in self._damaged:
                     continue
                 s = self._sessions.get(name)
                 if s is not None and s.unsynced:
                     continue
+                token = self._next_token()
                 if s is not None and s.attempt is not None:
                     a = s.attempt
                     if a["quarantine"] is not None or a["next_at"] > now:
                         continue
-                    claim = Claim(s.sid, self._attempt_of(s), (), self._next_token())
+                    claim = Claim(s.sid, self._attempt_of(s, token), (), token)
                 elif s is not None and s.events:
-                    claim = Claim(s.sid, None, tuple(self._batch(s.events)), self._next_token())
+                    claim = Claim(s.sid, None, tuple(self._batch(s.events)), token)
                 elif name in status_due:
-                    claim = Claim(status_due[name], None, (), self._next_token())
+                    claim = Claim(status_due[name], None, (), token)
                 else:
                     continue
-                self._claims[name] = (claim.token, now)
+                self._claims[name] = token
                 self._cursor = name
                 out.append(claim)
         return out
@@ -618,19 +620,20 @@ class Journal:
         return out
 
     @staticmethod
-    def _attempt_of(s: _Session) -> Attempt:
+    def _attempt_of(s: _Session, token: int) -> Attempt:
         a = s.attempt
-        return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]))
+        return Attempt(s.sid, a["id"], a["data"].encode("ascii"), a["seq"], len(a["keys"]), token)
 
     def _held(self, name: str, token: int) -> bool:
-        c = self._claims.get(name)
-        return c is not None and c[0] == token
+        return self._claims.get(name) == token
 
-    def release(self, claim: Claim) -> None:
-        """The caller abandons its claim: nothing changes (an outstanding report keeps its bytes and retry state)."""
-        name = _name(claim.session_id)
+    def release(self, handle: "Claim | Attempt") -> None:
+        """The caller's send under this claim has ENDED (or never started) without an answer to record: the claim
+        ends and nothing else changes (an outstanding report keeps its bytes and retry state). A claim or an attempt
+        whose claim has already ended or been replaced: nothing."""
+        name = _name(handle.session_id)
         with self._lock:
-            if self._held(name, claim.token):
+            if self._held(name, handle.token):
                 del self._claims[name]
 
     def begin(self, claim: Claim, body: dict) -> Attempt:
@@ -675,7 +678,7 @@ class Journal:
             except BaseException:
                 self.release(claim)     # (not sent: before the rename nothing changed; after it, its sync is owed)
                 raise
-            return self._attempt_of(new)
+            return self._attempt_of(new, claim.token)
 
     # -------------------------------------------------------- outcomes (J3)
 
@@ -694,21 +697,27 @@ class Journal:
           names report ids): PAUSED, nothing changes, the report waits for a hub that takes ids. `fallback` (the
           caller's next compatibility rung, built from the original body, without `report_id`): FALLBACK, a NEW report
           id is persisted for it (same events, same retry age). Neither: QUARANTINED.
-        Never raises for the hub's answer; raises OSError if the decision could not be made durable (the claim is
-        then released, the attempt unchanged on disk or its sync owed, and the caller may record it again)."""
+        Never raises for the hub's answer; raises OSError if the decision could not be made durable (the claim then
+        ends, the attempt unchanged on disk or its sync owed).
+        (Sol's review, finding 3) Only the claim this attempt was handed out under completes it: a late completion
+        from an earlier claim is NOT_CURRENT and changes nothing. The claim is kept until the decision is durable,
+        so no other sender can claim the session's old state while it is being written."""
         name = _name(attempt.session_id)
         with self._session_lock(name):
             with self._lock:
                 s = self._sessions.get(name)
-                c = self._claims.get(name)
-                if s is None or s.attempt is None or s.attempt["id"] != attempt.report_id or c is None:
+                if (s is None or s.attempt is None or s.attempt["id"] != attempt.report_id
+                        or not self._held(name, attempt.token)):
                     return Decision(NOT_CURRENT)
-                self._claims.pop(name, None)
                 now = self.clock()
                 a = dict(s.attempt)
                 kind, decision, new = self._decide(s, a, status, answer, fallback, rolled_back, now)
-            if new is not None:
+            try:
                 self._write(name, s, new)
+            finally:
+                with self._lock:
+                    if self._held(name, attempt.token):
+                        del self._claims[name]
             return decision
 
     def _decide(self, s: _Session, a: dict, status, answer, fallback, rolled_back, now):

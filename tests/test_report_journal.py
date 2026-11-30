@@ -231,8 +231,8 @@ def test_a_report_is_persisted_before_it_is_sent_and_every_resend_is_byte_identi
     after = take(j2, A)
     assert after == a
     j2.release(rj.Claim(A, after, (), 0))       # (a token that is not the claim's: nothing released)
-    [held] = [c for c in j2._claims]
-    clock.advance(rj.CLAIM_SECONDS)             # (abandoned: offered again, unchanged)
+    assert j2.claim(10) == []
+    j2.release(after)                           # (its send ended without an answer: offered again, unchanged)
     assert take(j2, A) == a
 
 
@@ -246,7 +246,9 @@ def test_a_fallback_needs_a_definitive_refusal_and_gets_a_new_persisted_id(root,
     first = json.loads(a.data)
     assert j.record(a, 503, fallback={"events": [], "seq": 7}).kind == rj.RETRY
     clock.advance(rj.RETRY_MAX_SECONDS)
-    assert take(j, A) == a
+    again = take(j, A)
+    assert again == a
+    a = again
     rung = {k: v for k, v in first.items() if k not in ("report_id", "pid")}
     d = j.record(a, 422, fallback=rung)
     assert d.kind == rj.FALLBACK
@@ -309,7 +311,9 @@ def test_an_answer_without_a_valid_matching_receipt_never_clears(root, clock):
                    applied(a) | {"ignored": None}, None, "applied"):
         assert j.record(a, 200, answer).kind == rj.RETRY, answer
         clock.advance(rj.RETRY_MAX_SECONDS)
-        assert take(j, A) == a
+        again = take(j, A)
+        assert again == a
+        a = again
 
 
 def test_the_backoff_is_jittered_doubles_from_2_to_60_seconds_and_ends_in_quarantine_after_24_hours(root, clock):
@@ -396,7 +400,7 @@ def test_ready_sessions_take_turns_with_a_bounded_number_of_claims_and_one_repor
     for c in first + second:
         j.release(c)
     served = [c.session_id for c in j.claim(1)]
-    j.release(rj.Claim(served[0], None, (), j._claims[rj._name(served[0])][0]))
+    j.release(rj.Claim(served[0], None, (), j._claims[rj._name(served[0])]))
     nxt = [c.session_id for c in j.claim(1)]
     assert nxt != served, "the one served last goes to the back"
 
@@ -598,6 +602,53 @@ def test_a_restart_rebuilds_exactly_the_pending_and_quarantined_state(root, cloc
     after = opened(root, clock).view()
     assert before["sessions"] == after["sessions"]
     assert {c.session_id for c in opened(root, clock).claim(10)} == {C}, "A waits for its time, B is quarantined"
+
+
+# ------------------------------------------------------------ Sol's review, finding 3: completion is the claim's
+
+
+def test_a_stalled_decision_keeps_its_session_claimed_until_it_is_durable(root, clock, monkeypatch):
+    """(Finding 3) A's `record` is stuck in its file sync: another sender's `claim` meanwhile never offers A's old
+    state (a second send of it), however long it waits, while B is claimed; once the decision is durable, A is
+    offered as decided."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    j.commit(B, [(1, 1, ev(1))])
+    a = take(j, A)
+    stuck, go = threading.Event(), threading.Event()
+    real = rj._fullsync
+
+    def slow(fd):
+        if threading.current_thread().name == "record-a":
+            stuck.set()
+            go.wait(10)
+        real(fd)
+    monkeypatch.setattr(rj, "_fullsync", slow)
+    t = threading.Thread(target=lambda: j.record(a, 503), name="record-a")
+    t.start()
+    assert stuck.wait(5)
+    clock.advance(3600)
+    assert [c.session_id for c in j.claim(10)] == [B]
+    go.set()
+    t.join(5)
+    assert [c.session_id for c in j.claim(10)] == [A]
+
+
+def test_a_late_completion_from_an_earlier_claim_changes_nothing(root, clock):
+    """(Finding 3) A's report is handed out, its claim released (the caller says that send ended), then handed out
+    again under a new claim. The first claim's answer arriving late is NOT_CURRENT: it neither clears nor ends the
+    new claim; the new claim's own answer does."""
+    j = opened(root, clock)
+    j.commit(A, [(1, 1, ev(1))])
+    first = take(j, A)
+    j.release(first)
+    second = take(j, A)
+    assert second == first and second.token != first.token
+    before = open(file_of(root, A)).read()
+    assert j.record(first, 200, applied(first)).kind == rj.NOT_CURRENT
+    assert j.record(first, None).kind == rj.NOT_CURRENT
+    assert open(file_of(root, A)).read() == before and j.claim(10) == []
+    assert j.record(second, 200, applied(second)).kind == rj.CLEARED
 
 
 # ------------------------------------------------------------ locks: a slow sync never holds anything else
