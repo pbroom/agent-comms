@@ -699,3 +699,54 @@ the HP row by hand.
   (its reservation and its outcome).
 - A claim abandoned by a caller that never ends it blocks its session until a restart (by design: its send may still
   be under way). D2b ends every claim in a `finally`.
+
+## Delivery D2b: the node sends its reports through the journal, behind a switch that is off by default
+
+### Part 0: the journal's follow-ups (D2a's independent review, the Codex review bot)
+
+**F1, forgetting (Sol's plan check, item 3).** `forget(sid, UNKNOWN_SESSION)` drops a session's work only on
+authoritative evidence that delivery can no longer proceed: its report quarantined because the hub answered 404 (the
+hub does not know the session, so it keeps no receipt for it either). Never on a listing's omission: listings omit
+ended sessions, and the hub still takes their ends, worktree removals and replays of earlier commits. Refused while
+the session is claimed (taken under its write lock: serialised with the sender and with publication). What a person
+keeps: one diagnostic (`outcome` "forgotten") naming the report and, for every event dropped, its kind and message
+number, with the disposition; the session then holds diagnostics only, evictable at the cap (counted in `view`). No
+automatic eviction of stopped work (refused or expired): that would not keep expired work intact (item 1); at
+SESSIONS_MAX the journal refuses admission, explicitly and visibly, until a person discards. An open question for
+the owner, with F2's.
+
+**F2, the 24-hour limit (Sol's plan check, item 1, binding over the brief).** The automatic send cutoff stays: a
+report is not sent again 24 hours after its first send. The hub keeps a receipt 48 hours (hosted.REPORT_RECEIPT_
+SECONDS); after that the same id and bytes are a NEW report there: its settled-message guards drop a second result
+for a turn already settled (an ignored item, no second result row), but an old `approval_requested` report is applied
+again and can overwrite a session's denials. Retention is apart from retry: an expired report is shown as `expired`
+(with its time), not as `quarantined`, and is kept whole (its events, bytes and history) until a person discards it;
+a report whose next send would fall past its deadline is never due. The try count (RETRY_TRIES_MAX, 2000) stays as a
+bound: at the capped backoff (waits of 45 to 60 s once capped) at most about 1,925 sends fit in 24 hours, so the count
+cannot stop a report during an ordinary outage (a weekend offline stops it by age, pinned); it bounds only a wall
+clock set back. NOT BUILT: a setting that keeps retrying past 24 hours. Item 1: it changes the delivery guarantee and
+needs the owner's explicit decision first (the brief's recommendation was one such setting, default no age stop).
+
+**F3, opening never fails on one entry.** A leftover temporary entry that cannot be unlinked holds a slot until
+`repair()` removes it; a failed directory sync after restore's removals is owed and paid by `repair()`. `view()`
+shows both (`temporary_left`, `sync_owed`); every session is restored. A listing of the directory that fails is still
+`JournalUnreadable` (the journal cannot be used at all).
+
+**F4, validation at restore (the Codex review bot on #136).** Every attempt key (none filtered, no more than the
+events), every history entry and every diagnostic (its fields and items, as `view` reads them) is checked when a
+file is restored: a malformed part marks only its own session damaged, and `view()` never raises for the others.
+
+**F5.** An event that is not serialisable is a ValueError (the commit contract's one error), nothing stored.
+`next_due(takes_ids=False)` says nothing is due, as `claim` refuses everything then. `view()` counts the diagnostics
+eviction dropped (`diagnostics_evicted`). `begin` may return None (annotation and docstring). A restored file owned by
+another user is damage; one open to its group or to others is made 0600 again before it is read.
+
+Pins (tests/test_report_journal_d2b.py): F1 `test_a_session_the_hub_does_not_know_is_forgotten_keeping_what_was_dropped_for_a_person`,
+`test_nothing_is_forgotten_without_the_hubs_404` (waiting, refused for 409, expired, claimed, unknown); F2
+`test_an_outage_stops_automatic_sending_at_24_hours_by_age_never_by_the_try_count`; F3
+`test_an_entry_that_cannot_be_removed_or_a_failed_sync_at_restore_never_fails_the_open`; F4
+`test_a_malformed_part_of_a_file_damages_only_its_session_and_the_view_never_raises` (six damages); F5
+`test_an_event_that_is_not_json_is_a_value_error_and_nothing_is_stored`,
+`test_next_due_says_nothing_is_due_while_the_hub_takes_no_ids`, `test_the_view_counts_the_diagnostics_eviction_dropped`,
+`test_a_restored_file_open_to_others_is_made_private_again`. Three D2a pins (tests/test_report_journal.py) now read
+`expired` where expiry was shown as `quarantined`.
