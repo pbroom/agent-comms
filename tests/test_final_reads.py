@@ -747,9 +747,10 @@ def test_a_provider_ids_file_of_invalid_utf8_is_mains_invalid_record(tmp_path):
 
 @pytest.mark.parametrize("copy, fail_first_write", [
     ("a good copy", False), ("no copy, readable at the correction", False), ("no copy, unreadable through it", False),
-    ("no copy, unreadable through it", True)],
+    ("no copy, unreadable through it", True), ("no copy, unreadable through it", "then a newer thread")],
     ids=["a good copy", "no copy, readable at the correction", "no copy, unreadable through it",
-         "no copy, unreadable through it, its first write failing"])
+         "no copy, unreadable through it, its first write failing",
+         "no copy, unreadable through it, its first write failing, then a newer thread recorded"])
 def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, caplog, monkeypatch, copy,
                                                                   fail_first_write):
     """(Sol's reviews: of 692331a, finding 2; of f04c435, finding 2) A Codex session and a sibling's record are in
@@ -846,6 +847,32 @@ def test_a_failed_provider_ids_read_never_costs_a_siblings_record(tmp_path, capl
         host.prefetch_final_reads()
         assert failures and json.loads(path.read_text()) == before, "the first write failed"
         assert host._ids_pending == {sid: None}, "the mark still waits"
+    if fail_first_write == "then a newer thread":
+        # (Sol's review of 8c21561) every write that holds the old mark keeps failing, while the session's next
+        # process starts a NEW thread, recorded by a write that succeeds; then writes succeed again: the older mark
+        # must never be written over the newer thread's id
+        marker_writes = []
+
+        def replace_failing_marks(src, dst, *a, **kw):
+            if str(dst).endswith(session_host.PROVIDER_FILE) and json.loads(pathlib.Path(src).read_text()).get(
+                    sid, "absent") is None and sid in json.loads(pathlib.Path(src).read_text()):
+                marker_writes.append(1)
+                raise OSError(5, "injected")
+            return real_replace(src, dst, *a, **kw)
+        monkeypatch.setattr(session_host.os, "replace", replace_failing_marks)
+        send(env, sid, "third")
+        tick(env)
+        fresh = children(env)[-1]
+        fresh.emit(cx.reply(1, cx.INIT_RESULT))
+        tick(env)
+        codex_handshake(env, fresh, thread=cx.CHILD)
+        assert marker_writes, "the old mark's retries failed meanwhile"
+        assert json.loads(path.read_text())[sid] == cx.CHILD, "the newer thread's id, written"
+        monkeypatch.setattr(session_host.os, "replace", real_replace)
+        tick(env, times=2)
+        assert json.loads(path.read_text()) == {**before, sid: cx.CHILD}, "never the older mark over it"
+        assert host._ids_pending == {}
+        return
     host.prefetch_final_reads()     # (the pass's look alone, no lock held)
     assert json.loads(path.read_text()) == {**before, sid: None}, "the waiting mark written once a copy is known"
     assert host._ids_pending == {}

@@ -1591,6 +1591,12 @@ class SessionHost:
                 ids[sid] = value
         return ids
 
+    def _supersede(self, session_id: str, value: Any) -> None:
+        """(Sol's review of 8c21561) A newer record for a session replaces the one still waiting for it: an older
+        waiting record is never written over a newer one (a failed write keeps the NEWER one waiting)."""
+        if session_id in self._ids_pending:
+            self._ids_pending[session_id] = value
+
     def _keep_pending(self, session_id: str, value: Any) -> None:
         """(On a node, no copy) A record kept until a copy is known (`_ids_known`); said once, with no content."""
         self._ids_pending[session_id] = value
@@ -1649,6 +1655,7 @@ class SessionHost:
             if ids is None:
                 self._keep_pending(session_id, _NO_RECORD if keep is None else keep)
                 return
+            self._supersede(session_id, _NO_RECORD if keep is None else keep)
         else:
             ids = self._provider_ids()
         if keep is None:
@@ -1681,6 +1688,7 @@ class SessionHost:
             if ids is None:
                 self._keep_pending(session_id, None)
                 return
+            self._supersede(session_id, None)
         else:
             ids = self._provider_ids()
         if session_id in ids and ids[session_id] is None:
@@ -1713,6 +1721,8 @@ class SessionHost:
             ids = self._ids_copy()          # (a node: never read under the runner lock)
             if ids is None:
                 return      # (main's failed read: `{}`, nothing to drop)
+            # (a record waits only for a session of this host; one leaves it by `forget`, whose own record, the
+            # drop, supersedes what waited: so nothing dropped here is waiting)
         else:
             ids = self._provider_ids()
         kept = {k: v for k, v in ids.items() if k in session_ids or k in self.sessions}
