@@ -3932,3 +3932,151 @@ def test_rv3_a_busy_self_stop_is_retried_after_hub_contact_returns(world, tmp_pa
         w.runner._silent = real_silent
         gate.set()
         hold.write_text("")
+
+
+# ---------------------------------------------------------------- C3-2b-4b-2: the node's shutdown
+
+
+def _node_shutdown(runner, grace: float) -> float:
+    """The sessions' part of the node's own shutdown, in node.py `shut_down`'s order and windows: `signal`; the grace
+    wait while anything is `alive`; `kill`; ONE post-KILL watch of `unproved`, POST_KILL_SECONDS from then, looked at
+    every POST_KILL_STEP (`Node.await_kills`); then `shutdown`, sharing that watch's deadline. Returns its duration."""
+    began = time.monotonic()
+    runner.signal()
+    deadline = time.monotonic() + grace
+    while runner.alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    runner.kill()
+    watch = time.monotonic() + node_groups.POST_KILL_SECONDS
+    for _ in range(int(node_groups.POST_KILL_SECONDS / node_groups.POST_KILL_STEP) + 1):
+        left = watch - time.monotonic()
+        if not runner.unproved(max(left, 0.0)):
+            break
+        left = watch - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(node_groups.POST_KILL_STEP, left))
+    runner.shutdown(watched_until=watch)
+    return time.monotonic() - began
+
+
+def _shutdown_budget(grace: float) -> float:
+    """The node's existing budget for the sessions' shutdown: the grace, the post-KILL window, the loop's join, and
+    the slack the steps themselves take (no new budget, no extension: H1)."""
+    from agent_comms.node_sessions import JOIN_SECONDS
+    return grace + node_groups.POST_KILL_SECONDS + JOIN_SECONDS + 1.0
+
+
+def test_sd1_a_node_shutdown_stops_a_running_supervised_cli_by_command_as_an_ordinary_one(sup, tmp_path):
+    """(C3-2b-4b-2, H1, H3, H5, H6) One host, the same stand-in CLI for a supervised and an ordinary session, each in a
+    held turn. The node shuts down in its own order: the ordinary CLI gets main's SIGTERM; the supervised one is
+    stopped by COMMAND (TERM to its supervisor); within the existing budget its shim's end is observed, its proof read
+    by a reader and its release made by a worker and applied: released, its record gone. Each session's final status
+    is the same: its turn failed with "the session host shut down". The next start finds no record."""
+    p = Pair(sup, tmp_path)
+    hold = tmp_path / "hold"
+    try:
+        p.send(f"hold {hold}")
+        assert p.until(lambda: all(p.host.sessions[s].begun for s in (SID, SIB))), "both turns run"
+        la = p.host.sessions[SID].launch
+        took = _node_shutdown(p.runner, p.host.kill_grace)
+        assert took < _shutdown_budget(p.host.kill_grace), took
+        assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sup.ids(), "proved and released"
+        assert p.host.sessions[SID].launch is None, "detached"
+        sup_out, ord_out = p.outcome(SID), p.outcome(SIB)
+        assert sup_out == ord_out == ([(1, False, SessionHost.SHUT_DOWN)], []), (sup_out, ord_out)
+    finally:
+        hold.write_text("")
+
+
+def test_sd2_a_cli_ignoring_term_with_its_commands_held_is_retained_and_its_supervisor_finishes_after(world, tmp_path):
+    """(C3-2b-4b-2, H1, H5; Sol's #5) The CLI ignores TERM, and the command lock is held (as a GO's write or a close
+    would hold it) for the whole shutdown: every command is PENDING, never waited for. The node's shutdown still ends
+    within its budget; the launch is unproved, so its record and reservation are RETAINED (what the next start finds).
+    Then the node is gone (its command pipe's EOF: the lock let go, the endpoint closed, as the exit closes it): the
+    SUPERVISOR finishes the job, TERM at once and KILL a full grace after it, measured from the EOF to its exit."""
+    w = world
+    hold, noted = tmp_path / "hold", tmp_path / "term-times"
+    w.send(f"hold {hold} ignore-term {noted}")
+    la = attached(w)
+    held, release = threading.Event(), threading.Event()
+
+    def lock():
+        with la.handle._wlock:
+            held.set()
+            release.wait(WAIT * 2)
+    t = threading.Thread(target=lock, daemon=True)
+    try:
+        assert w.until(lambda: w.s.begun), "its turn runs"
+        t.start()
+        assert held.wait(WAIT)
+        took = _node_shutdown(w.runner, w.host.kill_grace)
+        assert took < _shutdown_budget(w.host.kill_grace), ("the shutdown never waited for the lock", took)
+        assert la.handle.shim_poll() is None, "the CLI runs on: nothing was delivered"
+        assert la.launch_id in w.sup.ids() and w.host.groups.state(la.token) == STOPPING, "record and fence retained"
+        assert la.lifecycle != shimlaunch.Launch.RELEASED
+        release.set()
+        t.join(WAIT)
+        eof = time.monotonic()
+        la.handle.close_commands()          # (the node's exit closes it: EOF for the supervisor)
+        assert wait_for(lambda: la.handle._observe() is not None, WAIT, 0.01), "its supervisor finished the job"
+        took = time.monotonic() - eof
+        assert w.host.kill_grace - 0.1 <= took <= w.host.kill_grace + 2.0, ("KILL a full grace after its TERM", took)
+        assert noted.exists(), "its supervisor's TERM reached the CLI (which ignored it)"
+    finally:
+        release.set()
+        hold.write_text("")
+
+
+def test_sd3_a_cli_ended_with_a_live_member_and_a_stuck_journal_sync_is_retained(world, tmp_path, monkeypatch):
+    """(C3-2b-4b-2, H2, H3, H5; Sol's #4, #5) The CLI exits leaving a member of its group that IGNORES TERM: its shim
+    runs on, so the shutdown's stop by command and its KILL reach the member (tracked by the shim, not the CLI). The
+    group goes, the proof is read by a reader; the release's journal removal then HANGS (a stuck sync) on the
+    worker's thread. The shutdown never waits for it: it ends within its budget with the launch unproved, its record
+    and reservation RETAINED for the next start."""
+    w = world
+    gone, quit_ = tmp_path / "member-go", tmp_path / "quit"
+    w.send(f"one stubborn-member {gone} exit-on {quit_}")
+    la = attached(w)
+    gate, inside, real = threading.Event(), threading.Event(), w.sup.journal.remove
+
+    def remove(launch_id):
+        inside.set()
+        assert gate.wait(WAIT * 2)
+        return real(launch_id)
+    try:
+        assert w.until(lambda: w.reported("turn_ended", 1)), "its turn answered"
+        quit_.write_text("")
+        assert wait_for(lambda: (la.handle._pump(), la.handle.leader_code is not None)[1]), "the CLI exited"
+        assert la.handle.shim_poll() is None, "the shim runs on: the member lives"
+        monkeypatch.setattr(w.sup.journal, "remove", remove)
+        took = _node_shutdown(w.runner, w.host.kill_grace)
+        assert took < _shutdown_budget(w.host.kill_grace), took
+        assert la.handle.shim_poll() is not None, "the member killed through the supervisor: the group gone"
+        assert inside.is_set(), "the release reached its journal removal, on a worker"
+        assert la.launch_id in w.sup.ids() and la.lifecycle != shimlaunch.Launch.RELEASED, "retained"
+    finally:
+        gate.set()
+        gone.write_text("")
+
+
+def test_sd4_a_launch_in_go_parked_after_the_snapshot_outlives_the_join_owned_and_retained(rsup):
+    """(C3-2b-4b-2, H2, H4; Sol's #3) A supervised launch is blocked in GO on the loop thread when the node shuts down.
+    The node's full shutdown runs (its watch never sees the launch: not attached, not yet parked) and its join gives up
+    on the blocked loop. GO then completes: the attempt sees the withdrawal, is never attached, and is given up OWNED
+    (parked, ABANDONED) with its writer closed on the loop's own thread; its shim stops its CLI and proves the group
+    gone. Nothing released it without a proof run here (the shutdown is over): its record is RETAINED for the next
+    start, and its reservation fenced."""
+    runner = rsup.runner
+    sid, la, t, errors = blocked_in_go(rsup)
+    runner.thread = t
+    took = _node_shutdown(runner, runner.host.kill_grace)
+    assert took < _shutdown_budget(runner.host.kill_grace) and t.is_alive(), took
+    la.handle._kill_shim(signal.SIGCONT)
+    t.join(WAIT)
+    assert not t.is_alive() and errors == [], errors
+    s = runner.host.sessions[sid]
+    assert s.launch is None and s.attempt is None, "never attached"
+    assert la in rsup.owners.parked() and la.lifecycle == shimlaunch.Launch.ABANDONED, "owned, not released"
+    assert la.launch_id in rsup.ids() and runner.host.groups.blocked(la.cwd), "its record retained, fenced"
+    assert wait_for(lambda: la.handle.shim_poll() is not None), "its writer closed: its supervisor stopped it"
