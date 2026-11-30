@@ -431,6 +431,51 @@ class ProofReaders:
             del self.failed[key]
 
 
+class ReleaseWorkers:
+    """(Ownership C3-2b-4b-2, H3 and H5; Sol's plan check #4) The node's SHUTDOWN makes no synchronous release: it
+    never removes a journal record, syncs a directory or waits on a launch's `state_lock` on its own thread. A release
+    the shutdown's watch may make (on genuine evidence: a proof reader's result, or a refusal) is handed to a worker
+    thread here, ONE per launch at a time; the watch collects COMPLETED releases without waiting (`collect`). A
+    release still running at the watch's cutoff is simply not collected: its launch is unproved, its reservation and
+    record are retained, and recovery is the next start's (the record, at worst, is removed after a valid proof)."""
+
+    def __init__(self):
+        self._done: queue.SimpleQueue = queue.SimpleQueue()
+        self.outstanding: set[str] = set()
+
+    def submit(self, launch_id: str, release: Callable[[], str]) -> None:
+        """Start `release()` on its own thread, unless one is outstanding for this launch. Never waits."""
+        if launch_id in self.outstanding:
+            return
+        worker = threading.Thread(target=self._run_release, args=(launch_id, release), daemon=True,
+                                  name=f"supervised-release-{launch_id}")
+        self.outstanding.add(launch_id)
+        try:
+            worker.start()
+        except BaseException:
+            self.outstanding.discard(launch_id)     # (as R4: no worker exists to complete it; asked again)
+            raise
+
+    def _run_release(self, launch_id: str, release: Callable[[], str]) -> None:
+        with hostlog.enqueue_only():        # (a lifecycle thread: it only enqueues)
+            try:
+                answer = release()
+            except BaseException:
+                answer = None
+            self._done.put((launch_id, answer))
+
+    def collect(self) -> list[tuple[str, str | None]]:
+        """The completed releases, (launch id, its answer), taken without waiting."""
+        done = []
+        while True:
+            try:
+                launch_id, answer = self._done.get_nowait()
+            except queue.Empty:
+                return done
+            self.outstanding.discard(launch_id)
+            done.append((launch_id, answer))
+
+
 def group_alive(pgid: int) -> bool:
     """Whether any process is left in this process group (signal 0: nothing is sent). A group this user may not
     signal is not one of ours; macOS also answers EPERM for the instant in which a killed group holds only
@@ -1008,6 +1053,8 @@ class SessionHost:
         self.proof_deadline: float | None = None
         # (C3-2b-4a, review round 1, R2) the proof reads, off the loop thread: requested and collected by the loop only
         self.readers = ProofReaders()
+        # (C3-2b-4b-2, H3) the shutdown's releases, off its own thread
+        self.releasers = ReleaseWorkers()
         self._attempts: list[_Attempt] = []
         self._attempt_seq = itertools.count(1)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
@@ -3767,7 +3814,7 @@ class SessionHost:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
         return results
 
-    def prove(self, targets: list[tuple]) -> list[tuple]:
+    def prove(self, targets: list[tuple], release_with: Callable[[Any, Any], None] | None = None) -> list[tuple]:
         """(C3-2b-3b, B.2; review round 1, R2 and decision 1) The proof phase's SECOND sub-phase, OFF the runner lock,
         once every terminal observation of the first is applied and fenced. The runner calls it for ONE target at a
         time and applies that target's result under the lock before it proves the next (`_launch_phase`). For each:
@@ -3784,6 +3831,8 @@ class SessionHost:
           or, while it is still outstanding, the target is returned with no proof and no release, and asked again on
           a later pass. A result is taken by its own handle only (`ShimChild.take_proof`: its marker, secret, boot and
           observed status), and the release is given that result as its evidence, so it reads no marker either.
+        (C3-2b-4b-2, H3) `release_with(launch, evidence)`: the node's shutdown, which makes no synchronous release, hands
+        the release to it (a worker: `ReleaseWorkers`) and gets no answer here (it collects completed releases).
         Reads and writes nothing of a session."""
         sup = self.supervision
         results = []
@@ -3805,7 +3854,10 @@ class SessionHost:
                         # result only through `take_proof`, so a lost or foreign one proves nothing there either)
                         # (C3-2b-4b-1, P2: a journal removal that raises is no proof to `Groups.release`, which then
                         # answers KEPT with the token HELD; the observation, its proof included, is applied as usual)
-                        rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
+                        if release_with is not None:
+                            release_with(la, evidence)      # (C3-2b-4b-2: the shutdown's, on a worker, never here)
+                        else:
+                            rel = shimlaunch.release(self.groups, sup.journal, sup.owners, la, evidence=evidence)
             except Exception:
                 log.exception("session %s: its supervised process could not be observed; the next pass retries", sid)
                 continue
@@ -4512,6 +4564,97 @@ class SessionHost:
 
     # ------------------------------------------------------------ shutdown
 
+    # ------------------------------------------------------------ (C3-2b-4b-2) the node's shutdown, supervised sessions
+
+    SHUT_DOWN = "the session host shut down"    # (the reason main's `stop_all` fails a turn in flight with)
+
+    def _sup_shutdown_stop(self, s: Session, now: float, kill: bool = False) -> None:
+        """(C3-2b-4b-2, H5, H6; under the runner lock) One non-blocking step of a supervised session's stop at shutdown,
+        tracked by its SHIM (a CLI leader that exited with members alive still needs escalation): while its shim
+        runs, a stop not asked yet is asked (4b-1's `_sup_stop`: fence, intent clock, stdin cut; its turn's failure
+        kept with the shutdown's reason, bound to that turn, for the settlement), and, `kill`, KILL is owed; then any
+        command still owed, or a stop kept on a busy registry, is asked again (`_kill_if_due`: the capability, never
+        a wait, never a number). The shim enforces the full grace from ITS first TERM attempt, whenever KILL is queued
+        (S3), and EOF on its command pipe (the node's exit) hands it the rest."""
+        if s.child is None or not self._supervised(s) or s.child.shim_status is not None:
+            return
+        if s.stopping_since is None and not s.sup_stop_wanted:
+            if s.in_flight is not None or s.writing is not None:
+                self._sup_keep_reason(s, self.SHUT_DOWN)
+            self._sup_stop(s, now)
+        if kill and s.stopping_since is not None and not s.killed:
+            s.sup_cmd = "KILL"
+        self._kill_if_due(s, now)
+
+    def sup_shutdown_stops(self, kill: bool = False) -> None:
+        """(C3-2b-4b-2; under the runner lock) `_sup_shutdown_stop` for every attached supervised session: the node's
+        `signal` (after admission is closed), its grace wait (the retries the stopped watchdog no longer makes), its
+        `kill` (`kill`: KILL owed), and its post-KILL watch."""
+        now = self.clock()
+        for s in list(self.sessions.values()):
+            try:
+                self._sup_shutdown_stop(s, now, kill)
+            except Exception:
+                log.exception("session %s: its supervised stop at shutdown could not be asked yet", s.session_id)
+
+    def sup_shutdown_watch(self) -> tuple[list, list]:
+        """(C3-2b-4b-2, H2; under the runner lock) What the post-KILL watch looks at, taken now (admission is closed:
+        `withdraw_starts`, and the loop attaches nothing once stopping): every attached supervised launch (its proof
+        target, with its authorization; a CLI that ended with its group unproved included) and every parked launch
+        (`Owners`: an abandoned start, also one parked after an earlier look). Memory only."""
+        if self.supervision is None:
+            return [], []
+        return self.proof_targets(), list(self.supervision.owners.parked())
+
+    def sup_shutdown_step(self, targets: list, parked: list) -> tuple[list, list]:
+        """(C3-2b-4b-2, H3; OFF the runner lock, on the shutdown's thread) One bounded step of the watch: each target
+        observed without blocking (`observe_quickly`), its proof read collected from a reader without waiting, and a
+        release the evidence supports HANDED to a worker (`ReleaseWorkers`), never made here: no marker read, no journal
+        removal or sync, no wait on a launch's `state_lock`, GO or the loop. The same for each parked launch (on a
+        reader's result or a refusal only). Returns (the observations, the releases completed so far)."""
+        sup = self.supervision
+        if sup is None:
+            return [], []
+
+        def submit(la, evidence):
+            self.releasers.submit(la.launch_id, lambda: shimlaunch.release(self.groups, sup.journal, sup.owners, la,
+                                                                           evidence=evidence))
+        results = self.prove(targets, release_with=submit)
+        for la in parked:
+            try:
+                waiting, evidence = self._sweep_evidence(la)
+                if not waiting and (isinstance(evidence, shimchild.ProofRead)
+                                    or evidence == shimlaunch.REFUSED_EVIDENCE):
+                    self.releasers.submit(la.launch_id, lambda la=la, ev=evidence: shimlaunch.release_if_abandoned(
+                        self.groups, sup.journal, sup.owners, la, evidence=ev))
+            except Exception:
+                log.exception("a parked supervised start could not be looked at during the shutdown")
+        return results, self.releasers.collect()
+
+    def sup_shutdown_apply(self, results: list, done: list) -> None:
+        """(C3-2b-4b-2; under the runner lock) A step's observations applied (`apply_proofs`: fence, settle once) and
+        each COMPLETED release applied to its own session (`finish_observation`: detached). A release not completed is
+        not applied: its launch stays attached, its reservation and record retained."""
+        self.apply_proofs(results)
+        now = self.clock()
+        for launch_id, answer in done:
+            if answer not in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
+                continue
+            for s in list(self.sessions.values()):
+                if s.launch is not None and s.launch.launch_id == launch_id:
+                    try:
+                        self.finish_observation(s, answer, now)
+                    except Exception:
+                        log.exception("session %s: its release at shutdown could not be applied", s.session_id)
+
+    def sup_shutdown_unproved(self) -> bool:
+        """(C3-2b-4b-2; under the runner lock, memory only) Whether any supervised launch is still unreleased: one still
+        attached to its session, or a parked one not RELEASED."""
+        if self.supervision is None:
+            return False
+        return (any(s.launch is not None and self._supervised(s) for s in self.sessions.values())
+                or any(la.lifecycle != shimlaunch.Launch.RELEASED for la in self.supervision.owners.parked()))
+
     def stop_all(self, watched_until: float | None = None) -> list[HostEvent]:
         """Shutdown: terminate every session's process group, wait the grace period, kill what remains of each group
         (its leader may be gone while a member is not). A turn in flight is reported failed. Sessions are not ended:
@@ -4523,11 +4666,12 @@ class SessionHost:
         out = self._outbox
         now = self.clock()
         self.withdraw_starts("shutdown")    # (C3-2b-3, B.3: no pending supervised start attaches after this)
-        # (C3-2b-3) A supervised process is left out of main's shutdown below (its stop is a command: C3-2b-4's) and
-        # refused loudly once every other session has been shut down and the state saved
-        # (C3-2b-3b) one whose CLI is over has nothing to stop: it stays attached, its record held, until its proof
-        unfinished = [s.session_id for s in self.sessions.values()
-                      if s.child is not None and self._supervised(s) and not s.child.over]
+        # (C3-2b-4b-2) A supervised process is left out of main's shutdown below (`live`: its TERM, grace, KILL and
+        # C1's proof are numeric): its stop is by command (`_sup_shutdown_stop`, asked here too if the node's earlier
+        # steps did not run: a direct shutdown, or one of them failed; KILL owed), its turn still unsettled is failed
+        # as an ordinary one's, and it stays attached, its record and reservation retained, unless its release was
+        # applied by the watch; EOF on its command pipe at the node's exit hands the rest to its supervisor
+        supervised = [s for s in self.sessions.values() if s.child is not None and self._supervised(s)]
         live = [s for s in self.sessions.values() if s.child is not None and not self._supervised(s)]
         self._at_once = self._defer_save = True     # a held end is published here, at main's point (shutdown simplified)
         try:
@@ -4535,6 +4679,12 @@ class SessionHost:
                 try:        # (ruling N) one session's fault never skips the others
                     self._fail(s, "the session host shut down", out)
                     self._stop(s, now, shutdown=True)
+                except Exception:
+                    log.exception("session %s: could not stop it at shutdown", s.session_id)
+            for s in supervised:
+                try:
+                    self._sup_shutdown_stop(s, now, kill=True)
+                    self._fail(s, self.SHUT_DOWN, out)
                 except Exception:
                     log.exception("session %s: could not stop it at shutdown", s.session_id)
         finally:
@@ -4615,7 +4765,4 @@ class SessionHost:
                 s.sealed_by = s.confirmed_by = None     # this host is done: what its processes said goes with it
         finally:
             self._save_state()
-        if unfinished:
-            raise SupervisedRouteUnfinished(f"sessions {', '.join(unfinished)}: the shutdown of a supervised process "
-                                            f"is not built yet (C3-2b-4)")
         return self._take_outbox()
