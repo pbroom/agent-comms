@@ -290,11 +290,44 @@ C1R5 S2, C3-2b-3b C, C3-2b-4c Q1) are re-anchored with the same mutation; each r
   deadline is set from the moment A's read stuck (2 s into a 5 s wait), and the stop is recorded where it is made.
 - The pending bound (64) and a closed reader are pinned at the unit level only; a node never has 64 sessions'
   processes ending in one pass under the default `max_live` (4).
-- With no good copy of the provider ids' file, a fresh start is not put on record (above): a restart before the next
-  successful record would resume the refused session once (main would have written the mark, erasing siblings'
-  records). Reaching it takes every read of the file since the node started to have failed.
 - The runner's start still reads the provider ids' file once on its own thread (`enable_final_reads`): no lock is
   held and the loop has not started, so no deadline waits on it; a stall there delays the node's start, as main's
   first read of the file would.
 - A host's spawn still stats the stderr log for its offset (`os.path.getsize`) under the lock: that is a start, not a
   final read (outside this PR).
+
+## After main's read-path merge (#140, e1edde3; the orchestrator's merge 52860ba)
+
+The read path's retained tail (DESIGN_NOTES.md, "The shared read path keeps a batch's unprocessed frames") meets
+this PR at a process's final reads. The merge's four session_host.py resolutions, reviewed:
+
+- **The session's fields:** both sets, independent. Right.
+- **The reap's last reads:** `_defer_tail(s)` first, then the start-mode correction that may wait for its text.
+  Main's own order (#140 corrects after `_defer_tail` too). With a tail retained, the release is not proved this pass
+  (`_tail_of`), and the next pass's last reads run the correction again: idempotent (`resume` flips once; a Codex
+  mark is written once; the stderr result is the same key's, from memory). Right.
+- **The release's proof:** not while the final reads wait for their text, nor while a tail is retained, and the group
+  proved gone. Either condition HOLDS the token (fenced) for a later pass. Right.
+- **The supervised settlement:** `corrected = self._final_reads(...)`; then, a tail retained, return before anything
+  of the final reads is recorded; only then `start_mode_due`, then `sup_read`. With a tail, the next pass's
+  settlement makes the final reads again (the other PR's design: the tail first, then main's one read). The
+  correction then runs a second time: idempotent, as above; its stderr text is the same process's (the key), already
+  in memory, or submitted and waited for by that pass's look (`ended`: `not s.sup_read`). The 0.25 s budget is spent
+  only by a correction whose text is not in memory; the first pass's wait is bounded by it and changes nothing that
+  the retry does not redo. `start_mode_due` is set only from the pass whose settlement goes on, so it is never left
+  stale by a deferred one. "Its pipes are read once" now means: once per settlement that completes; a retained tail
+  makes the settlement repeat the final reads, by #140's design. Right; no change.
+- **One observation, not changed (#140's and main's):** with a tail retained, the correction runs while `s.ready` is
+  still as before the tail's frames; a tail holding the process's `ready` would, on main before #140, have been
+  handled first. It needs a recoverable fault in the final read itself.
+- **Rows.** Re-anchored on the merged text, same mutations, re-applied by hand and caught: "C1R5 S2 a failed final
+  read still says the hold" (`test_s2_a_failed_final_read_still_says_the_hold_once`) and "C3-2b-3b C the exit's final
+  output is read before it is settled" (its mutant now `corrected = True`; `test_3_final_output_arriving_with_the_exit_
+  is_delivered`). "C3-2b-4c Q1 the natural exit is settled before the cleanup stop" stays retired: applied on the
+  merged code, it survives the Q1 pins and this PR's supervised pins, since `_sup_cleanup`'s own `sup_settled` guard
+  (#140) carries the property; this PR's early return after an unsettled `_settle` is a second carrier, not a reason
+  to restore it.
+- **"PS2 the look submits the read of an ended process"** (missed by the script on a913c9a): since option 1, the
+  reap's budgeted wait submits the read itself and a later pass settles it, so no pin needed the look. Re-pinned
+  pass-exact: `test_a_stalled_stderr_read_that_completes_in_time_settles_the_session_as_main` now has the process exit
+  before one pass and its read stuck 1 s; that one pass settles it, having waited off the lock. Caught by hand.
