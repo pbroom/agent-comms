@@ -149,6 +149,25 @@ def test_k2_on_with_a_refusing_machine_says_so_once_and_never_starts_unsupervise
     assert len([r for r in caplog.records if "cannot supervise" in r.getMessage()]) == 1, "said once"
 
 
+def test_k2_a_known_checkout_that_overlaps_the_runtime_is_said_once_at_the_start(tmp_path, monkeypatch, caplog):
+    """(K2; Sol's plan check 2) The runtime-overlap check is per checkout, so each launch keeps making it; at the start
+    the node also checks its KNOWN checkouts (configured projects, checkout roots) for diagnostics, and says once each
+    one that overlaps the supervisor's runtime (here: a project that is this very repository, which holds the package
+    root the tests import from), with the fixed reason. The others say nothing."""
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    caplog.set_level(logging.WARNING, logger="agent_comms.node_sessions")
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
+                      worktrees={PROJECT: str(env.work), P2: str(repo), P3: str(env.work)})
+    env.node = node = make_node(env, config=cfg, log_dir=env.tmp / "diag-logs")
+    said = [r.getMessage() for r in caplog.records if "overlaps the supervisor's runtime" in r.getMessage()]
+    assert said == [f"[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime, so a "
+                    f"session there is refused: project {P2}: {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})"], said
+    assert node.sessions.host.supervision.refusal is None, "a diagnostic, not a refusal of the node"
+
+
 def test_k2_the_preflight_judges_the_machine_wide_readiness(monkeypatch):
     """The readiness check: the platform, this boot's identity, and B2 on the runtime (the trust boundary's
     `writable_runtime`); each refusal says which, in fixed words (never a path); a check that raises refuses."""

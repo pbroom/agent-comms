@@ -209,6 +209,9 @@ class Supervision:
     test_gate: str | None = None
     pause: Callable[[str, Any], None] | None = None     # shimlaunch.launch's test-only pauses
     refusal: str | None = None
+    # (C3-2b-5, K2) the node's known checkout directories that overlap the runtime (start-up diagnostics only: a launch
+    # there is refused by its own check)
+    diagnostics: tuple = ()
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
@@ -223,7 +226,11 @@ def node_supervision(config: DispatchConfig, log_dir: Any) -> Supervision | None
     if getattr(getattr(config, "sessions", None), "supervisor", False) is not True:
         return None
     journal, owners, marker, refusal = shimlaunch.node_supervision_parts(log_dir)
-    return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal)
+    known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
+    known |= {f"checkout root {i + 1}": v for i, v in enumerate(getattr(config, "checkout_roots", None) or ())}
+    diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()
+    return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal,
+                       diagnostics=diagnostics)
 
 
 class _Attempt:

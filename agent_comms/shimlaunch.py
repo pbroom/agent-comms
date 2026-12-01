@@ -354,6 +354,23 @@ def node_supervision_parts(log_dir: Any, python: str | None = None) -> tuple[Jou
     return journal, owners, marker, refusal
 
 
+def checkout_diagnostics(dirs: dict, python: str | None = None) -> list[str]:
+    """(Ownership C3-2b-5, K2; Sol's plan check 2) The trust boundary's B1 (the runtime and a checkout must not overlap)
+    over the node's KNOWN checkout directories (`dirs`: a name for each, its configured project or checkout root ->
+    its path), for its start-up diagnostics only: one line per directory that overlaps the runtime, with the fixed
+    reason (`shimtrust.shares_checkout`). A launch in such a directory is refused by its own check, which every launch
+    still makes (a dynamically resolved checkout too); nothing here allows or refuses anything."""
+    out = []
+    for name, path in sorted(dirs.items()):
+        try:
+            found = shimtrust.shares_checkout(str(path), shimchild._PACKAGE_ROOT, python or sys.executable)
+        except Exception as e:
+            found = ("not checked", type(e).__name__)
+        if found is not None:
+            out.append(f"{name}: {found[0]} ({found[1]})")
+    return out
+
+
 def restart_verifiers(launch_id: str, handle: ShimChild) -> dict:
     """(C3-3) The launch's restart verifiers for its record: per releasing outcome, the one-way commitment
     (shimjournal `verifier_of`) to the attestation the shim will publish (its handle's `restart_attestations`)."""
