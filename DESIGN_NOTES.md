@@ -24427,6 +24427,30 @@ After Sol's fifth review:
   token check, the CLI's token, the whole write). Checked in parallel by hand, each applied alone: all 7 caught. The
   rows now number 63.
 
+After the orchestrator's checks on ccf6504:
+
+- **A whole-suite run in one process** failed both cases of the launching-process pin, with "filedescriptor out of
+  range in select()". The fault was the pin's own `select.select` on its child's stdout (test code; the product waits
+  with `poll`): earlier tests had left over a thousand descriptors open. It now polls, and it runs with descriptors
+  numbered low and above FD_SETSIZE (an `fds` fixture, as tests/test_supervised_facts.py's, skipped under a low soft
+  limit). With `select.select` put back, the high-descriptor cases fail with that exact error.
+- **Three rows the serial mutation run missed:**
+  - "Sol finding 3 a person's release checks the WHOLE restored record". The removal's own exact-record check (Sol's
+    second review) voids a replaced record with the same reason, so the pin could not tell. It now also asserts that
+    no removal is ever authorized or attempted for a replaced record. Hand-applied: caught, for that reason.
+  - "C3-3 a request needs the person's confirmation that the group is gone". The pin's request was still version 1,
+    so it was refused before that clause. It is now a valid version-2 request (the current token, the right
+    checkout) with `group_gone: false`, and the pin asserts it never reaches the person's release. Hand-applied:
+    caught.
+  - "Sol finding 3 a person's authorized removal is kept across a failed sync": RETIRED as an equivalent mutant. Since
+    Sol's third review, an unlink whose sync failed comes back `_UNLINKED`, never `_RETRY`, and its retry only syncs.
+    Three rows pin that path: "Sol second review 1 an unlink whose sync failed is remembered", "Sol third review
+    unlinked is recorded only from this call's own unlink" and "Sol third review the sync-only retry never unlinks".
+    On any other `_RETRY` the mutant's fresh check ends where the kept authorization does (allowed and removed; or
+    refused, REPLACED or GONE, as the removal's own check voids it). Hand-applied: not caught, as that predicts.
+
+  The rows now number 62.
+
 Pins (independent review and Codex):
 
 - `test_review_s1_a_release_asked_while_the_launch_is_still_being_proved_is_refused` (the reviewer's reproduction,
