@@ -528,6 +528,9 @@ def _node_held(a, out, data_dir=None) -> None:
             if status["closed"] is None:
                 print("no supervised launch is held on this machine"
                       + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+            elif not node_release.node_running(d) and not reading:      # (nit 6: a stale closed-only view too)
+                print("(no running node reads release requests here now: this view is from a node that has "
+                      "stopped)")
             return
         for h in held or []:
             print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
@@ -541,7 +544,8 @@ def _node_held(a, out, data_dir=None) -> None:
             print(f"held in the live node: {c['checkout']}: {c.get('reason')}"
                   + (f"  (session {c['session']})" if c.get("session") else "")
                   + (f"  (waiting: {', '.join(waiting)})" if waiting else ""))
-        if held and not reading:
+        # (The independent reviewer's nit 6) whenever the view is stale, whatever it shows: its node no longer runs
+        if not node_release.node_running(d) and not reading:
             print("(no running node reads release requests here now: this view is from a node that has stopped)")
         return
     if not a.confirm_gone:

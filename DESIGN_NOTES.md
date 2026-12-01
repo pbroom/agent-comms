@@ -24666,6 +24666,10 @@ PR and must use the shared resolver below.
   has it too.
 - **`board node-held`** prints a closed admission first ("admission closed: this node starts no session and no run:
   ..."), then the restored launches, then each checkout held in the live node with the work waiting on it.
+  (The independent reviewer's nit 6) Whenever the view is stale, whatever it shows (held launches, live checkouts
+  only, or a closed admission only), it says it is a stopped node's view. Stale means no node runs on the data
+  directory (`node_release.node_running`: the node's data-directory lock is free), not the consumer lock, which a live
+  node holds only while launches it restored are pending.
 - **Node-release is not authentication**, as before; nothing here adds a way to release.
 
 ### R5 S2 and S4: the restore watch (area C)
@@ -24710,7 +24714,10 @@ SIGTERM and SIGHUP to the shim are handled as EOF on its command pipe.
 - **The handler only records the stop.** It never raises, so it cannot land between the fork and the anchor, or
   interrupt an escalation. A wakeup fd wakes the kqueue waits, and the loops consume the stop.
 - **Before GO, nothing is launched:** `NOGO signal` and the never-started proof; before the secret, no marker, as for
-  no secret. A stop recorded before RELEASE never releases the child.
+  no secret. A stop recorded before RELEASE never releases the child. (The independent reviewer's nit 4) This holds
+  from the moment the supervisor installs its handlers (`install_stop_signals`, early in `_main`): a TERM or HUP during
+  the interpreter's own start-up, before that, still ends it outright, as on main. That fails closed: the handle reads
+  it as lost (no proof), the checkout stays held, and the CLI never ran.
 - **After the fork,** the stop is taken ONCE: TERM now, KILL after the grace, then the proof.
 - **The child** gets its intended dispositions first: ignored if the node's spawn ignored them, else the default. It
   gets no wakeup fd.

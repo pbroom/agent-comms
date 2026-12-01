@@ -250,6 +250,25 @@ def let_go(fd: int) -> None:
         pass
 
 
+def node_running(data_dir: Any) -> bool:
+    """(The independent reviewer's nit 6) Whether a node process runs on this data directory: its data-directory lock
+    (`supervisor_state.LOCK_FILE`, held for that process's life) is held. Unlike `consuming`, which a node holds only
+    while launches it restored are pending, this says whether the view's writer is alive at all."""
+    try:
+        fd = os.open(Path(data_dir) / "node.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
 def consuming(data_dir: Any) -> bool:
     """(`board node-release`) Whether a running node reads requests here: its consumer lock is held."""
     try:

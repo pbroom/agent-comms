@@ -213,6 +213,29 @@ def test_bot_the_hub_cuts_an_oversized_waiter_list_and_still_drops_a_malformed_o
     assert r.status_code == 200 and "held_checkouts" not in nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")
 
 
+@pytest.mark.parametrize("left", ["checkouts only", "closed only"])
+def test_n6_a_view_left_by_a_node_that_has_stopped_says_so_whatever_it_holds(tmp_path, capsys, left):
+    """(The independent reviewer's nit 6) A status file left by a node that has exited (no consumer lock held) with
+    only live checkouts, or only a closed admission, says it is a stopped node's view."""
+    d = tmp_path / "logs"
+    if left == "checkouts only":
+        node_release.publish(d, [], checkouts=[{"checkout": "/x", "reason": "r", "session": None,
+                                                "waiting_sessions": [], "waiting_runs": []}])
+    else:
+        node_release.publish(d, [], closed="the journal cannot be read")
+    assert not node_release.consuming(d)
+    out = _node_held(d, capsys)
+    assert "this view is from a node that has stopped" in out, out
+    from agent_comms import supervisor_state
+    _, own = supervisor_state.take(d, environ={})       # (a node running on it: its data-directory lock held)
+    try:
+        assert node_release.node_running(d)
+        assert "this view is from a node that has stopped" not in _node_held(d, capsys), "a live node's view"
+    finally:
+        for fd in own.fds:
+            os.close(fd)
+
+
 def test_r2_nothing_held_sends_the_hello_it_sent_before(nenv):
     bodies = _bodies(nenv.node)
     nenv.node.hello()

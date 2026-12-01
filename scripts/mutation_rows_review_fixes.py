@@ -216,6 +216,15 @@ ROWS = [
      '    admission_closed = admission_closed'),
     ('NLRF', 'R5 S1 the held view carries a closed admission',
      '    if closed is not None:\n        body["closed"] = closed', '    if False:\n        body["closed"] = closed'),
+    # (The independent reviewer's nit 6) a stale view says so, whatever it shows
+    ('CLRF', 'N6 a view whose node no longer runs says so, whatever it shows',
+     '        if not node_release.node_running(d) and not reading:\n            print(',
+     '        if False:\n            print('),
+    ('NLRF', "N6 a node is running while its data-directory lock is held",
+     '    except BlockingIOError:\n        return True\n    except OSError:\n        return False\n    finally:\n'
+     '        os.close(fd)\n    return False\n\n\ndef consuming',
+     '    except BlockingIOError:\n        return False\n    except OSError:\n        return False\n    finally:\n'
+     '        os.close(fd)\n    return False\n\n\ndef consuming'),
     ('CLRF', 'R5 S1 board node-held prints a closed admission',
      '            print(f"admission closed: this node starts no session and no run: {status[\'closed\']}")',
      '            pass'),
