@@ -1493,7 +1493,8 @@ class SessionRunner:
             return reused
         token = (WORKTREE_TOKEN, sid)
         why: list = []
-        if not self.host.groups.reserve_maintenance(path, token, why):
+        # (Part 0, P2) `creating`: an ancestor being stopped or held does not refuse a NEW path (as on main)
+        if not self.host.groups.reserve_maintenance(path, token, why, creating=True):
             raise Conflict(WORKTREE_REFUSALS.get(why[0] if why else "blocked", WORKTREE_BLOCKED))
         try:
             return session_worktrees.ensure(self.config, checkout, sid)

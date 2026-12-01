@@ -24585,9 +24585,13 @@ PR and must use the shared resolver below.
   AROUND the path counts only in a blocking state (held, stopping, fenced, provisional). The first form counted every
   state: with `[dispatch] worktree_dir` inside a checkout the parent session (always live there when it starts a
   child) refused the child's worktree, and finished worktrees were kept while anything lived in the checkout, which
-  main never did. So main's behaviour with supervision off is restored, and pinned with the reviewer's reproduction
-  (`worktree_dir = <work>/.worktrees`: the child starts, its worktree is made, and removed when it finishes while the
-  parent lives) and the home-folder case. Still refused, and pinned: a blocking ancestor; any entry at or inside. The
+  main never did. That restored main's behaviour for a LIVE ancestor only, and is pinned with the reviewer's
+  reproduction (`worktree_dir = <work>/.worktrees`: the child starts, its worktree is made, and removed when it
+  finishes while the parent lives) and the home-folder case. It did NOT restore main for a BLOCKING ancestor at
+  creation: a child opened while a sibling in the same checkout was in its kill grace was ended with a Conflict,
+  where main made its worktree at once and left it `starting`. That was fixed in "Ownership C3-2b-6", Part 0, P2:
+  creation skips the ancestor rule. Still refused, and pinned: a blocking ancestor for a REMOVAL; any entry at or
+  inside, for both. The
   refusal says what was found: "a process of this node runs at or inside it", or "a process group at, in or above it
   is being stopped, or was not proved gone" (never "a supervised launch" when none is involved), in the creation's
   Conflict and the drop's log line. The other R1 sites re-read for the same mistake:
