@@ -24,6 +24,8 @@ import signal
 import socket
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -213,8 +215,7 @@ class DeliveryGroup:
         self.db = run.hub_home / "data" / "board.db"
         self.times: list[tuple[str, float]] = []
         self.sids: list[str] = []
-        self.left_open: set[str] = set()     # sessions a scenario closes itself and does not wait to end (E6)
-        self.findings: list[str] = []        # open findings: reproduced, the group's verdict FAIL (session-host-e2e)
+        self.left_open: set[str] = set()     # sessions a scenario closes itself (E6)
         # The provider every session of the group runs on, chosen explicitly (`--delivery-provider`): three agents
         # of it (one ROOT session each per checkout at the hub): plain, one whose turns may `sleep`, and a second.
         self.provider = run.args.delivery_provider
@@ -345,7 +346,7 @@ class DeliveryGroup:
         raise SystemExit(f"FAIL: timed out ({seconds:g}s) waiting for {what}")
 
     def until_or_none(self, check, seconds: float):
-        """`until`, without failing: the first true value, or None when the time is up."""
+        """`until`, without failing: the first true value, or None when the time is up (the caller checks it)."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             got = check()
@@ -353,6 +354,16 @@ class DeliveryGroup:
                 return got
             time.sleep(0.2)
         return None
+
+    def node_board(self, *argv: str, ok: bool = True) -> tuple[int, str, str]:
+        """`board ...` as a person on the NODE's machine: its home (`AGENT_COMMS_HOME`, so its log directory), no
+        token (the node-local commands read and write files there only). (exit status, stdout, stderr)"""
+        r = subprocess.run([sys.executable, "-m", "agent_comms.cli", *argv], cwd=str(self.run.tmp),
+                           capture_output=True, text=True, timeout=60,
+                           env=self.run.env | {"AGENT_COMMS_HOME": str(self.run.node_home)})
+        if ok and r.returncode != 0:
+            raise SystemExit(f"FAIL: `board {' '.join(argv)}` on the node exited {r.returncode}:\n{r.stdout}{r.stderr}")
+        return r.returncode, r.stdout, r.stderr
 
     def done(self, sid: str, n: int, seconds: float = 90.0) -> dict:
         return self.until(f"session {sid}'s message {n} to be done at the hub",
@@ -623,17 +634,19 @@ class DeliveryGroup:
     def e6(self) -> None:
         run = self.run
         print("  a 409 for one session (answered by the proxy as the hub's report conflict): held for a person")
+        # (the report that carries turn 1's end is the one refused: so the held report always holds that end)
         c = self.start("gamma", other=True)
-        self.proxy.set(c, Rule("statuses", statuses=[409], repeat=True))
+        self.proxy.set(c, Rule("statuses", statuses=[409], repeat=True, match=lambda b: 1 in ends_in(b)))
         d = self.start("delta")
         row = self.until("the conflicted report to be quarantined in the node's status",
                          lambda: (r := self.status_row(c)) and (r.get("report") or {}).get("quarantined") and r, 40)
         rid = row["report"]["report_id"]
         md = self.done(d, 1)
         run.check(md["state"] == "done", "the other session is unaffected: its result stored")
-        run.check((self.msg(c, 1) or {}).get("state") != "done" and not self.receipts(c),
-                  "the conflicted session's result is not at the hub, and no receipt")
         held_bytes = self.journal(c)["attempt"]["data"]
+        run.check((self.msg(c, 1) or {}).get("state") != "done" and 1 in ends_in(held_bytes.encode())
+                  and not [r for r in self.receipts(c) if r["report_id"] == rid],
+                  "the held report carries turn 1's end; the result is not at the hub, and no receipt for it")
         tries = len(self.reports(c))
         code = self.stop_node()
         self.start_node()
@@ -644,30 +657,55 @@ class DeliveryGroup:
                   and row2["report"].get("quarantined") and j["attempt"]["data"] == held_bytes,
                   "after a node restart it is still quarantined, the rejected attempt kept whole on disk")
         run.check(len(self.reports(c)) == tries, "nothing of it is sent again automatically")
-        self.proxy.clear(c)
-        # What a person does next: close the session. The expected outcome is a session ended at the hub. Measured:
-        # its process is stopped on the node, but its `ended` is queued in the journal behind the quarantined report,
-        # so the hub is never told, and the agent's one root session in this checkout stays taken. That is OPEN
-        # FINDING F1 (not a pass): kept as a reproduction here, the group's verdict FAIL until the owner decides.
+        # SEEN by a person: `board report-held` on the node's machine (the view the running node publishes)
+        out = self.until("board report-held to list it", lambda: (o := self.node_board("report-held")[1])
+                         and rid in o and o, 20)
+        run.check(c in out and "held: 409 (refused by the hub)" in out and "turn_ended #1" in out
+                  and "GAMMA" not in out.upper(),
+                  f"board report-held lists it: session, report {rid[:8]}, why (409), its events by kind and message "
+                  "number, no reply text")
+        self.proxy.clear(c)     # (the hub would take a NEW id; the held one is never sent again by itself)
+        # A CLOSE MEANWHILE waits behind it: the order within a session is strict, the close never passes it
         self.left_open.add(c)
-        run.board("session", "close", c, ok=False)
-        self.until("the node to stop the quarantined session's process",
+        run.board("session", "close", c)
+        self.until("the session's `ended` to be committed behind the held report",
                    lambda: any(e["event"].get("kind") == "ended" for e in (self.journal(c) or {}).get("events", [])),
                    30)
-        ended = self.until_or_none(lambda: self.session(c).get("state") == "ended", 15)
-        rec, j = self.session(c), self.journal(c) or {}
-        if ended:
-            print("  ok: the close of a quarantined session ended it at the hub (F1 no longer reproduces)")
-        else:
-            self.findings.append(
-                f"F1 (E6): a session whose report the hub refused with 409 cannot be closed. After the human's close "
-                f"its process was stopped on the node and its `ended` committed to the journal behind the "
-                f"quarantined report ({(j.get('attempt') or {}).get('id', '?')[:8]}, {len(j.get('events', []))} "
-                f"events waiting); 15 s later the hub's record is still state={rec.get('state')!r}, "
-                f"stop={rec.get('stop')!r}, so the agent cannot start another root session in this checkout. No "
-                f"supported command releases it (Journal.discard is internal).")
-            print("  OPEN FINDING " + self.findings[-1])
-        self.e6_quarantined = c
+        out = self.until("board report-held to show the close waiting behind it",
+                         lambda: (o := self.node_board("report-held")[1]) and "ended" in o.split("waiting behind it:")[-1]
+                         and o, 20)
+        time.sleep(3)
+        rec = self.session(c)
+        code, _, err = self.run.board_rc("session", "start", str(run.project), self.text("again"), "--agent",
+                                         self.agents[2], *self.model, "--json")
+        run.check(rec.get("state") != "ended" and code != 0 and "already has a hosted session" in err,
+                  f"while it is held the close waits (the hub's record: state={rec.get('state')!r}, "
+                  f"stop={rec.get('stop')!r}) and {self.agents[2]} cannot start another session in this checkout")
+        # DISCARDED by a person: refused without --confirm-loss, then asked; the running node applies it
+        code, _, err = self.node_board("report-discard", c, rid, ok=False)
+        run.check(code != 0 and "--confirm-loss" in err, "board report-discard asks nothing without --confirm-loss")
+        _, out, _ = self.node_board("report-discard", c, rid, "--confirm-loss")
+        run.check(out.startswith("asked:"), "board report-discard --confirm-loss asked the running node")
+        rec = self.until("the hub to end the session once the held report is given up",
+                         lambda: (r := self.session(c)).get("state") == "ended" and r, 30)
+
+        def discarded():
+            st = self.status_row(c) or {}
+            return [d for d in st.get("ignored", []) if d.get("outcome") == "discarded" and d.get("report_id") == rid]
+        gone = self.until_or_none(discarded, 15) or []
+        listed = self.until_or_none(lambda: rid not in self.node_board("report-held")[1], 15)
+        run.check(bool(gone) and {"kind": "turn_ended", "message": 1, "why": "discarded by a person (held: 409)"}
+                  in gone[0]["items"] and bool(listed),
+                  "the person's discard: the close went through and the hub ended the session; the loss is visible "
+                  "in the node's status (a `discarded` diagnostic naming turn 1's end and why it was held); "
+                  "board report-held no longer lists it")
+        run.check((self.msg(c, 1) or {}).get("state") != "done" and self.no_duplicate(c) == [],
+                  f"turn 1, whose end was given up, is not done at the hub (state "
+                  f"{(self.msg(c, 1) or {}).get('state')!r}); nothing ignored as settled")
+        e = self.start("again", other=True)
+        me = self.done(e, 1)
+        run.check(me["state"] == "done", f"{self.agents[2]} then starts a new session in this checkout, and it runs")
+        self.until("the discarded session's journal to settle", lambda: self.settled(c), 30)
 
     # E7 ------------------------------------------------------------------------------------------------------------
 
@@ -785,23 +823,17 @@ class DeliveryGroup:
                   and not (off / "data" / "node-logs" / "report-journal-status.json").exists(),
                   "no journal directory and no journal status file in the fresh node directory")
         run.check(not self.receipts(sid), "no receipt at the hub")
-        c = self.e6_quarantined
-        rec = self.until("the fresh node to settle E6's closed session", lambda: (r := self.session(c)).get(
-            "state") == "ended" and r, 30)
-        old = self.journal(c) or {}
-        note = (f"E6's quarantined session, closed, was ended at the hub by the node on the FRESH directory "
-                f"(ended_by={rec.get('ended_by')!r}); the old directory's journal still holds its rejected report "
-                f"({'attempt kept' if old.get('attempt') else 'no attempt'}, {len(old.get('events', []))} events) and "
-                f"nothing will send it: work in a journal is only ever sent by a node with the switch on over THAT "
-                f"directory")
-        print("  observed: " + note)
-        if self.findings and self.findings[0].startswith("F1 "):
-            self.findings[0] += (" (E10: the only way out the run found is not a remedy: " + note + ".)")
+        logs = off / "data" / "node-logs"
+        made = [n for n in ("report-held.json", "report-discard", "report-discard.lock") if (logs / n).exists()]
+        r = subprocess.run([sys.executable, "-m", "agent_comms.cli", "report-held"], cwd=str(run.tmp),
+                           capture_output=True, text=True, timeout=60, env=run.env | {"AGENT_COMMS_HOME": str(off)})
+        run.check(made == [] and r.returncode == 0 and "no running node with [dispatch.sessions] report_journal on"
+                  in r.stdout,
+                  "no held-report view, request directory or consumer lock either; board report-held there says no "
+                  "node with the journal on publishes")
 
 
-def run_group(run, e2e) -> list[str]:
-    """E1-E10. Returns the open findings (each reproduced by its scenario): the caller's verdict is FAIL while any."""
+def run_group(run, e2e) -> None:
+    """E1-E10."""
     run.e2e = e2e
-    group = DeliveryGroup(run)
-    group.run_group()
-    return group.findings
+    DeliveryGroup(run).run_group()

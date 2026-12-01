@@ -4385,18 +4385,12 @@ def main() -> int:
         if delivery:
             sys.path.insert(0, str(ROOT / "scripts"))
             import e2e_delivery
-            findings = e2e_delivery.run_group(run, sys.modules[__name__])
+            e2e_delivery.run_group(run, sys.modules[__name__])
             print("\n[E] stopping the node (SIGTERM) and the hub")
             run.stop()
             run.check(run.leftovers() == [], "no session process is left behind")
             if run.real_codex:
                 run.check_codex_config(config_before)   # the user's Codex configuration, as before the run
-            if findings:
-                # Every check passed, but a scenario reproduced a problem that needs the owner's decision: the group
-                # is not rollout evidence while it stands.
-                print("\nOPEN FINDINGS (reproduced; each needs a decision):\n" + "\n".join("  " + f for f in findings))
-                print(f"\nFAIL: {len(findings)} open finding(s) awaiting a decision; every check passed")
-                return 1
         if codex or claude or args.with_board or steer or structured or check:
             run.start_services()
             if codex:
