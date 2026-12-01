@@ -214,14 +214,40 @@ class DeliveryGroup:
         self.times: list[tuple[str, float]] = []
         self.sids: list[str] = []
         self.left_open: set[str] = set()     # sessions a scenario closes itself and does not wait to end (E6)
+        self.findings: list[str] = []        # open findings: reproduced, the group's verdict FAIL (session-host-e2e)
+        # The provider every session of the group runs on, chosen explicitly (`--delivery-provider`): three agents
+        # of it (one ROOT session each per checkout at the hub): plain, one whose turns may `sleep`, and a second.
+        self.provider = run.args.delivery_provider
+        e2e = self.e2e
+        if self.provider == "codex":
+            self.agents = (e2e.CODEX_AGENT, "codex-host-b", "codex-host-c")
+            self.runtime, self.real_cli = "codex-cli", run.real_codex
+            self.model = ["--model", run.args.codex_model]
+        else:
+            self.agents = (e2e.AGENT, e2e.STEER_AGENT, e2e.CORR_AGENT)
+            self.runtime, self.real_cli = "claude-code", run.real
+            self.model = ["--model", "haiku"]
 
     # ------------------------------------------------------------ set-up
 
     def settings(self) -> None:
         """The run's own settings (Run.write_settings), and for this group: child sessions on at the hub; the
         checkout a git repository with a commit; on the node a worktree directory and `report_journal = true`."""
-        run = self.run
+        run, e2e = self.run, self.e2e
         hub = (run.hub_home / "board.toml").read_text()
+        if self.provider == "codex":
+            # Two more Codex agents beside the run's own, on the same Codex runner (the stand-in, or --codex-bin)
+            for name in self.agents[1:]:
+                e2e.create_agent(run.hub_home / "agents.toml", name, "codex-cli")
+            base = [e2e.AGENT, e2e.CODEX_AGENT, e2e.STEER_AGENT, e2e.CORR_AGENT]
+            assert f"agents = {e2e.toml_list(base)}" in hub
+            hub = hub.replace(f"agents = {e2e.toml_list(base)}", f"agents = {e2e.toml_list(base + list(self.agents[1:]))}")
+            node = (run.node_home / "board.toml").read_text()
+            line = f"{e2e.CODEX_AGENT} = {e2e.toml_list(run.codex_runner())}\n"
+            assert line in node
+            node = node.replace(line, line + "".join(f"{a} = {e2e.toml_list(run.codex_runner())}\n"
+                                                     for a in self.agents[1:]))
+            (run.node_home / "board.toml").write_text(node)
         (run.hub_home / "board.toml").write_text(hub + "\n[dispatch.sessions.spawn]\nenabled = true\nmax_children = 4\n")
         run.git("init", "-q") if not (run.project / ".git").exists() else None
         (run.project / "README").write_text("the e2e checkout\n")
@@ -318,6 +344,16 @@ class DeliveryGroup:
             time.sleep(0.1)
         raise SystemExit(f"FAIL: timed out ({seconds:g}s) waiting for {what}")
 
+    def until_or_none(self, check, seconds: float):
+        """`until`, without failing: the first true value, or None when the time is up."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            got = check()
+            if got:
+                return got
+            time.sleep(0.2)
+        return None
+
     def done(self, sid: str, n: int, seconds: float = 90.0) -> dict:
         return self.until(f"session {sid}'s message {n} to be done at the hub",
                           lambda: (m := self.msg(sid, n)) is not None and m.get("state") in ("done", "failed") and m,
@@ -326,22 +362,28 @@ class DeliveryGroup:
     # ------------------------------------------------------------ sessions
 
     def text(self, word: str, sleep: float = 0.0) -> str:
-        if self.run.real:
+        if self.real_cli:
             return (f"Run the shell command `sleep {sleep:g}`, then reply with exactly the word: {word}" if sleep
                     else f"Reply with exactly the word: {word}")
         return f"sleep {sleep:g} {word}" if sleep else word
 
     def start(self, word: str, sleep: float = 0.0, parent: str | None = None, other: bool = False) -> str:
-        """A session (one open per agent and checkout at the hub: `other` picks the second runner that may sleep)."""
-        agent = (self.e2e.CORR_AGENT if other else self.e2e.STEER_AGENT) if (sleep or other) else self.e2e.AGENT
-        model = ["--model", "haiku"]
+        """A session of the group's provider (one open root per agent and checkout at the hub: plain, `sleep` the
+        agent whose turns may sleep, `other` the third). The hub's record must name that provider's agent and
+        runtime, so a run asked for one provider can never pass on another."""
+        plain, sleepy, third = self.agents
+        agent = third if other else sleepy if sleep else plain
         if parent is None:
             out, _, _ = self.run.board("session", "start", str(self.run.project), self.text(word, sleep), "--agent",
-                                       agent, *model, "--json")
+                                       agent, *self.model, "--json")
         else:
-            out, _, _ = self.run.board("session", "start", "--parent", parent, "--access", "read-only", *model,
-                                       self.text(word, sleep), "--json")
+            out, _, _ = self.run.board("session", "start", "--parent", parent, "--agent", agent, "--access",
+                                       "read-only", *self.model, self.text(word, sleep), "--json")
         sid = json.loads(out)["session"]["session_id"]
+        rec = self.session(sid)
+        if rec.get("agent") != agent or rec.get("runtime") != self.runtime:
+            raise SystemExit(f"FAIL: session {sid} is {rec.get('agent')!r} on {rec.get('runtime')!r}, not {agent!r} "
+                             f"on {self.runtime!r} ({self.provider} was asked for)")
         self.sids.append(sid)
         return sid
 
@@ -390,6 +432,10 @@ class DeliveryGroup:
                 self.timed(name, fn)
         finally:
             self.proxy.close()
+        runtimes = {self.session(s).get("runtime") for s in self.sids}
+        run.check(runtimes == {self.runtime},
+                  f"every session of the group ran on {self.provider} ({len(self.sids)} sessions, runtime "
+                  f"{sorted(runtimes)}; E10's switch-off session included)")
         print("\ndelivery scenario times: " + ", ".join(f"{n} {t:.1f}s" for n, t in self.times))
 
     # E1 ------------------------------------------------------------------------------------------------------------
@@ -406,8 +452,9 @@ class DeliveryGroup:
         run.check(m1["state"] == m2["state"] == "done" and m1["ok"] is m2["ok"] is True
                   and (r1["reply_for"], r2["reply_for"]) == (1, 2) and bool(r1["reply"]) and bool(r2["reply"]),
                   "both turns are stored at the hub as done, each with its reply (the session's record)")
-        if not run.real:
-            run.check((r1["reply"], r2["reply"]) == ("turn 1: ONE", "turn 2: TWO"), "the stand-in's replies, unchanged")
+        if not self.real_cli:
+            run.check((r1["reply"], r2["reply"]) == ("turn 1: ONE", "turn 2: TWO"),
+                      f"the {self.provider} stand-in's replies, unchanged")
         self.until("its journal to settle", lambda: self.settled(sid), 30)
         run.check(self.settled(sid), "its journal holds no pending, in-flight or quarantined work")
         posts, checkpoints = self.reports(sid), self.proxy.entries(sid, "checkpoint")
@@ -598,18 +645,28 @@ class DeliveryGroup:
                   "after a node restart it is still quarantined, the rejected attempt kept whole on disk")
         run.check(len(self.reports(c)) == tries, "nothing of it is sent again automatically")
         self.proxy.clear(c)
-        # What a person sees next: closing the session. Its process is stopped on the node, but its `ended` is queued
-        # in the journal behind the quarantined report, so the hub is never told (measured, not assumed).
+        # What a person does next: close the session. The expected outcome is a session ended at the hub. Measured:
+        # its process is stopped on the node, but its `ended` is queued in the journal behind the quarantined report,
+        # so the hub is never told, and the agent's one root session in this checkout stays taken. That is OPEN
+        # FINDING F1 (not a pass): kept as a reproduction here, the group's verdict FAIL until the owner decides.
         self.left_open.add(c)
         run.board("session", "close", c, ok=False)
         self.until("the node to stop the quarantined session's process",
                    lambda: any(e["event"].get("kind") == "ended" for e in (self.journal(c) or {}).get("events", [])),
                    30)
-        time.sleep(5)
-        rec = self.session(c)
-        print(f"  observed: after its close the hub's record is state={rec.get('state')!r}, stop={rec.get('stop')!r};"
-              f" its `ended` waits in the journal behind the quarantined report; the agent's root slot in this "
-              f"checkout stays taken until a person clears the quarantine (no supported command on this base)")
+        ended = self.until_or_none(lambda: self.session(c).get("state") == "ended", 15)
+        rec, j = self.session(c), self.journal(c) or {}
+        if ended:
+            print("  ok: the close of a quarantined session ended it at the hub (F1 no longer reproduces)")
+        else:
+            self.findings.append(
+                f"F1 (E6): a session whose report the hub refused with 409 cannot be closed. After the human's close "
+                f"its process was stopped on the node and its `ended` committed to the journal behind the "
+                f"quarantined report ({(j.get('attempt') or {}).get('id', '?')[:8]}, {len(j.get('events', []))} "
+                f"events waiting); 15 s later the hub's record is still state={rec.get('state')!r}, "
+                f"stop={rec.get('stop')!r}, so the agent cannot start another root session in this checkout. No "
+                f"supported command releases it (Journal.discard is internal).")
+            print("  OPEN FINDING " + self.findings[-1])
         self.e6_quarantined = c
 
     # E7 ------------------------------------------------------------------------------------------------------------
@@ -668,8 +725,16 @@ class DeliveryGroup:
         run.check(mk["state"] == "done" and len(res) == 1 and carrier["state"] == "done",
                   f"the child's result is stored once and delivered to its parent once (carrier message "
                   f"{res[0]['carrier']}, done)")
-        if not run.real:
-            run.check(len(run.carriers(kid)) == 1, "the parent's process was given it once")
+        given = self.carriers(kid)
+        run.check(len(given) == 1, f"the parent's {self.provider} process was given it once (its wrapper's stdin log)")
+
+    def carriers(self, kid: str) -> list[str]:
+        """The turns written to the provider's processes that carry a result of this child (from the wrapper's stdin
+        log, as the run's own `carriers`; for Codex its JSON-RPC lines, a `turn/start` whose input names the child)."""
+        if self.provider == "claude":
+            return self.run.carriers(kid)
+        lines = self.run.codex_stdin_log.read_text().splitlines()
+        return [t for t in lines if '"turn/start"' in t and "Results from" in t and f"(id {kid}," in t]
 
     # E9 ------------------------------------------------------------------------------------------------------------
 
@@ -724,13 +789,19 @@ class DeliveryGroup:
         rec = self.until("the fresh node to settle E6's closed session", lambda: (r := self.session(c)).get(
             "state") == "ended" and r, 30)
         old = self.journal(c) or {}
-        print(f"  observed: E6's quarantined session, closed, was ended at the hub by the node on the FRESH directory "
-              f"(ended_by={rec.get('ended_by')!r}); the old directory's journal still holds its rejected report "
-              f"({'attempt kept' if old.get('attempt') else 'no attempt'}, {len(old.get('events', []))} events) and "
-              f"nothing will send it: work in a journal is only ever sent by a node with the switch on over THAT "
-              f"directory")
+        note = (f"E6's quarantined session, closed, was ended at the hub by the node on the FRESH directory "
+                f"(ended_by={rec.get('ended_by')!r}); the old directory's journal still holds its rejected report "
+                f"({'attempt kept' if old.get('attempt') else 'no attempt'}, {len(old.get('events', []))} events) and "
+                f"nothing will send it: work in a journal is only ever sent by a node with the switch on over THAT "
+                f"directory")
+        print("  observed: " + note)
+        if self.findings and self.findings[0].startswith("F1 "):
+            self.findings[0] += (" (E10: the only way out the run found is not a remedy: " + note + ".)")
 
 
-def run_group(run, e2e) -> None:
+def run_group(run, e2e) -> list[str]:
+    """E1-E10. Returns the open findings (each reproduced by its scenario): the caller's verdict is FAIL while any."""
     run.e2e = e2e
-    DeliveryGroup(run).run_group()
+    group = DeliveryGroup(run)
+    group.run_group()
+    return group.findings
