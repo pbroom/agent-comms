@@ -84,10 +84,14 @@ FORGOTTEN_WHY = "the hub does not know the session (404)"
 DISCARDED_WHY = "discarded by a person"     # (`give_up`) the diagnostic's word for each event given up
 
 
+HELD_BEHIND_SHOWN = 20     # (`held`) the events waiting behind a held report shown by kind; the rest counted
+HELD_TEXT_MAX = 40         # (`held`) an event's kind cut to a bound (the node's kinds are at most 18); a reason to 200
+
+
 def _kind_message(e: dict) -> dict:
-    """An event as a person's view shows it: its kind and message number, nothing else."""
+    """An event as a person's view shows it: its kind (cut to HELD_TEXT_MAX) and message number, nothing else."""
     ev = e["event"]
-    return {"kind": ev.get("kind") if type(ev.get("kind")) is str else None,
+    return {"kind": ev.get("kind")[:HELD_TEXT_MAX] if type(ev.get("kind")) is str else None,
             "message": ev.get("message") if type(ev.get("message")) is int else None}
 
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
@@ -1123,8 +1127,10 @@ class Journal:
     def held(self) -> list[dict]:
         """(`board report-held`, through report_held.py) Every session's HELD report: quarantined (the hub refused it,
         or its file says so) or past its limits under stop_after_24h. Per report: the session, its id, why it is
-        held, since when, how long it has waited from its first send, its tries, and the kind and message number of
-        each event it carries and of each event waiting behind it. NO payload: no text, detail, meta or bytes."""
+        held, since when, how long it has waited from its first send, its tries, the kind and message number of each
+        event it carries (at most BATCH_EVENTS_MAX: a report's bound) and of the first HELD_BEHIND_SHOWN events waiting
+        behind it, with both totals. NO payload: no text, detail, meta or bytes. (Sol's review of dcffa87) Bounded per
+        report: SESSIONS_MAX reports of it stay well under report_held.MAX_STATUS_BYTES, whatever waits behind them."""
         now = self.clock()
         out = []
         with self._lock:
@@ -1139,11 +1145,13 @@ class Journal:
                     if reason is None:
                         continue
                 n = len(a["keys"])
-                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason,
+                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason[:200],
                             "expiry": a["quarantine"] is None or a["quarantine"].get("expiry") is True,
                             "since": since, "waited_seconds": max(0.0, now - a["first_at"]), "tries": a["tries"],
-                            "events": [_kind_message(e) for e in s.events[:n]],
-                            "behind": [_kind_message(e) for e in s.events[n:]]})
+                            "events": [_kind_message(e) for e in s.events[:min(n, BATCH_EVENTS_MAX)]],
+                            "events_total": n,
+                            "behind": [_kind_message(e) for e in s.events[n:n + HELD_BEHIND_SHOWN]],
+                            "behind_total": len(s.events) - n})
         return out
 
     def forget(self, session_id: str, evidence: str) -> int | None:

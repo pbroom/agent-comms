@@ -565,11 +565,15 @@ def _age(seconds: Any) -> str:
     return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
-def _events(items: Any) -> str:
-    if not isinstance(items, list) or not items:
-        return "none"
-    return ", ".join(f"{i.get('kind')}" + (f" #{i['message']}" if isinstance(i.get("message"), int) else "")
-                     for i in items if isinstance(i, dict))
+def _events(items: Any, total: Any = None) -> str:
+    """Events by kind and message number; with the total, how many are not shown (a bounded or trimmed view)."""
+    shown = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    text = ", ".join(f"{i.get('kind')}" + (f" #{i['message']}" if isinstance(i.get("message"), int) else "")
+                     for i in shown)
+    more = total - len(shown) if isinstance(total, int) and total > len(shown) else 0
+    if more:
+        return (text + f", and {more} more" if text else f"{more} event(s), not listed here")
+    return text or "none"
 
 
 def _report_held(a, data_dir=None) -> None:
@@ -596,8 +600,8 @@ def _report_held(a, data_dir=None) -> None:
             print(f"session {h['session_id']}  report {h['report_id']}  held: {h.get('reason')}"
                   + (" (set aside past its limits)" if h.get("expiry") else " (refused by the hub)")
                   + f"  waited {_age(h.get('waited_seconds'))} over {h.get('tries')} tries")
-            print(f"  carries: {_events(h.get('events'))}")
-            print(f"  waiting behind it: {_events(h.get('behind'))}")
+            print(f"  carries: {_events(h.get('events'), h.get('events_total'))}")
+            print(f"  waiting behind it: {_events(h.get('behind'), h.get('behind_total'))}")
         if not reading:
             print("(no running node reads discard requests here now: this view is from a node that has stopped)")
         return

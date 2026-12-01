@@ -218,6 +218,83 @@ def test_only_the_delivery_and_the_cli_import_it():
     assert set(users) == {("report_delivery.py", ("Delivery", "__init__")), ("cli.py", ("_report_held",))}
 
 
+# ------------------------------------------------------------ (Sol's review of dcffa87) the view's size bound
+
+
+def _quarantined(j, sid, events):
+    from test_report_journal import take
+    j.commit(sid, [(1, n + 1, e) for n, e in enumerate(events)])
+    a = take(j, sid)
+    j.record(a, 409, {"error": "report_conflict"})
+    return a
+
+
+def test_a_held_report_with_a_full_session_behind_it_shows_a_bounded_sample_and_the_totals(tmp_path, capsys):
+    from agent_comms import report_journal as rj
+    from test_report_journal import Clock, opened
+    j = opened(tmp_path / "data" / rj.JOURNAL_DIR, Clock())
+    sid = str(uuid.uuid4())
+    a = _quarantined(j, sid, [{"kind": "turn_ended", "message": n} for n in range(1, rj.SESSION_EVENTS_MAX + 1)])
+    [h] = j.held()
+    assert (h["report_id"], h["events_total"], h["behind_total"]) == (a.report_id, rj.BATCH_EVENTS_MAX,
+                                                                     rj.SESSION_EVENTS_MAX - rj.BATCH_EVENTS_MAX)
+    assert len(h["events"]) == rj.BATCH_EVENTS_MAX and len(h["behind"]) == rj.HELD_BEHIND_SHOWN
+    report_held.publish(tmp_path / "logs", j.held())
+    cli._report_held(argparse.Namespace(cmd="report-held"), data_dir=tmp_path / "logs")
+    out = capsys.readouterr().out
+    assert f"turn_ended #{rj.BATCH_EVENTS_MAX + rj.HELD_BEHIND_SHOWN}, and " \
+           f"{rj.SESSION_EVENTS_MAX - rj.BATCH_EVENTS_MAX - rj.HELD_BEHIND_SHOWN} more" in out
+
+
+def test_the_journals_worst_case_of_held_reports_fits_the_view_every_report_listed(tmp_path):
+    """SESSIONS_MAX sessions, each at SESSION_EVENTS_MAX events with kinds longer than the cap, every one held: the
+    view the node publishes is within MAX_STATUS_BYTES untrimmed, and `board report-held` reads every report."""
+    from agent_comms import report_journal as rj
+    from test_report_journal import Clock, opened
+    j = opened(tmp_path / "data" / rj.JOURNAL_DIR, Clock())
+    long_kind = "k" * 80        # (longer than the cap; any longer and 256 x 1000 of them pass TOTAL_EVENT_BYTES_MAX)
+    sids = [str(uuid.uuid4()) for _ in range(rj.SESSIONS_MAX)]
+    for sid in sids:
+        _quarantined(j, sid, [{"kind": long_kind, "message": 10 ** 9 + n} for n in range(rj.SESSION_EVENTS_MAX)])
+    held = j.held()
+    assert len(held) == rj.SESSIONS_MAX
+    assert {len(e["kind"]) for h in held for e in h["events"] + h["behind"]} == {rj.HELD_TEXT_MAX}, "kinds are cut"
+    data = report_held.encode(held)
+    assert len(data) <= report_held.MAX_STATUS_BYTES and b'"trimmed"' not in data
+    print(f"the journal's worst case of held reports: {len(data)} bytes of {report_held.MAX_STATUS_BYTES}")
+    report_held.publish(tmp_path / "logs", held)
+    assert {h["session_id"] for h in report_held.held(tmp_path / "logs")} == set(sids)
+
+
+def test_a_view_past_the_size_bound_is_trimmed_and_every_held_report_stays_listed_and_discardable(tmp_path, capsys):
+    """Past MAX_STATUS_BYTES (rows larger than any the journal makes, standing for whatever might make them so):
+    the node's view keeps every row with its ids, reason, tries and totals and leaves the event lists out; the CLI
+    still lists each report (saying how many events are not listed) and still asks a discard for any of them."""
+    rows = [{"session_id": str(uuid.uuid4()), "report_id": str(uuid.uuid4()), "reason": "409", "expiry": False,
+             "since": 1.0, "waited_seconds": 5.0, "tries": 1,
+             "events": [{"kind": "turn_ended", "message": n} for n in range(5000)], "events_total": 5000,
+             "behind": [], "behind_total": 0} for _ in range(256)]
+    assert len(json.dumps(rows)) > report_held.MAX_STATUS_BYTES
+    logs_dir = tmp_path / "logs"
+    report_held.publish(logs_dir, rows)
+    assert os.path.getsize(logs_dir / report_held.STATUS) <= report_held.MAX_STATUS_BYTES
+    got = report_held.held(logs_dir)
+    assert [(h["session_id"], h["report_id"], h["events_total"]) for h in got] == \
+           [(r["session_id"], r["report_id"], 5000) for r in rows]
+    fd = report_held.hold(logs_dir)        # (a running node reads requests here)
+    try:
+        cli._report_held(argparse.Namespace(cmd="report-held"), data_dir=logs_dir)
+        out = capsys.readouterr().out
+        assert all(r["report_id"] in out for r in rows) and "5000 event(s), not listed here" in out
+        last = rows[-1]
+        cli._report_held(argparse.Namespace(cmd="report-discard", session=last["session_id"],
+                                            report=last["report_id"], confirm_loss=True), data_dir=logs_dir)
+        assert "asked:" in capsys.readouterr().out
+        assert report_held.take(logs_dir) == [(last["session_id"], last["report_id"])]
+    finally:
+        report_held.let_go(fd)
+
+
 def test_the_cli_refuses_ids_that_are_not_ids(jenv):
     a, b, by, refuse = held_a(jenv)
     with pytest.raises(SystemExit, match="as board report-held lists them"):

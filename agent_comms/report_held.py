@@ -45,9 +45,10 @@ CONSUMER = "report-discard.lock"
 STATUS_VERSION = 1
 REQUEST_VERSION = 1
 MAX_REQUEST_BYTES = 4096
-MAX_STATUS_BYTES = 1 << 22
+MAX_STATUS_BYTES = 1 << 22  # the view's bound, written and read (`encode`, `held`)
 MAX_REQUESTS = 64           # read per pass (the rest wait for the next)
-_HELD_KEYS = ("session_id", "report_id", "reason", "expiry", "since", "waited_seconds", "tries", "events", "behind")
+_HELD_KEYS = ("session_id", "report_id", "reason", "expiry", "since", "waited_seconds", "tries", "events",
+              "events_total", "behind", "behind_total")
 
 
 def log_dir() -> Path:
@@ -68,12 +69,25 @@ def is_id(v: Any) -> bool:
 
 # ---------------------------------------------------------------- the status (the node writes, the person reads)
 
+def encode(held: list[dict]) -> bytes:
+    """The view's bytes, never more than MAX_STATUS_BYTES, so `held` (the CLI) always reads it (Sol's review of
+    dcffa87). `Journal.held` bounds each row (a report's events, a sample of what waits behind it, kinds and reasons
+    cut), so SESSIONS_MAX rows fit; should a view still not fit, every row is kept with its ids, reason, tries and
+    totals and its event lists are left out (`trimmed`): every held report stays listed, so discoverable and
+    discardable. The rows are the journal's own, one per session, at most SESSIONS_MAX of them."""
+    rows = [{k: h.get(k) for k in _HELD_KEYS} for h in held]
+    data = (json.dumps({"v": STATUS_VERSION, "held": rows}, sort_keys=True) + "\n").encode()
+    if len(data) <= MAX_STATUS_BYTES:
+        return data
+    rows = [r | {"events": [], "behind": [], "reason": str(r.get("reason"))[:200]} for r in rows]
+    return (json.dumps({"v": STATUS_VERSION, "held": rows, "trimmed": True}, sort_keys=True) + "\n").encode()
+
+
 def publish(data_dir: Any, held: list[dict]) -> None:
-    """(The node's report delivery) The held reports, for `board report-held` (`Journal.held`'s rows)."""
+    """(The node's report delivery) The held reports, for `board report-held` (`Journal.held`'s rows; `encode`)."""
     d = Path(data_dir)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    body = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS} for h in held]}
-    _write_private(d / STATUS, (json.dumps(body, sort_keys=True) + "\n").encode())
+    _write_private(d / STATUS, encode(held))
 
 
 def held(data_dir: Any) -> list[dict] | None:
