@@ -22,6 +22,7 @@ import ctypes
 import os
 import sys
 import threading
+import unicodedata
 from typing import Any, Callable, Hashable
 
 from . import hostlog
@@ -149,6 +150,15 @@ def group_absent(pgid: int) -> bool:
     return members is not None and not members
 
 
+def fold(path: str) -> str:
+    """(Supervisor review fixes; Sol's third review, on 87a5b96) A path as the maintenance fence compares it: Unicode
+    decomposed (NFD) and case-folded. macOS volumes ignore case and Unicode normalization by default, and
+    `os.path.realpath` keeps the spelling it is given, so two spellings of one directory must compare equal. Folding on
+    every volume is a SUPERSET of what any volume treats as the same: it can only fence MORE (a directory differing only
+    in case from one under maintenance waits for that one git call), never less."""
+    return unicodedata.normalize("NFD", path).casefold()
+
+
 def key(cwd: Any) -> Hashable:
     """A directory's identity: (device, inode); its real path if it cannot be stat'ed."""
     try:
@@ -219,7 +229,8 @@ class Groups:
             return False
         if not real:
             return True
-        return any(m == real or real.startswith(m.rstrip("/") + "/") or m.startswith(real.rstrip("/") + "/")
+        mine = fold(real)       # (Sol's third review: folded, as the reservation is)
+        return any(m == mine or mine.startswith(m.rstrip("/") + "/") or m.startswith(mine.rstrip("/") + "/")
                    for m in self.maintaining.values())
 
     def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
@@ -598,21 +609,22 @@ class Groups:
         k = key(path)
         # (Sol's review of 65ffc8a, finding 1) resolved before the lock, as every admission resolves its own path
         real = os.path.realpath(path)
-        spellings = {os.path.normpath(os.path.abspath(path)), real}
+        # (Sol's third review) folded: another casing or normalization of a recorded directory matches too
+        spellings = {fold(os.path.normpath(os.path.abspath(path))), fold(real)}
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None or self.entries.get(k) or self._maintained(path, real):
                 return False
             for groups in self.entries.values():
                 for _, cwd in groups.values():
                     if isinstance(cwd, str):
-                        theirs = os.path.normpath(os.path.abspath(cwd))
+                        theirs = fold(os.path.normpath(os.path.abspath(cwd)))
                         if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/")
                                or mine.startswith(theirs.rstrip("/") + "/") for mine in spellings):
                             return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
             # (Sol's review of 3ef583c, finding 1) and by resolved path: honoured by every admission whatever the
             # directory's identity becomes while git makes or removes it, through any spelling of it
-            self.maintaining[token] = real
+            self.maintaining[token] = fold(real)
             return True
 
     def end_maintenance(self, token: Hashable) -> None:

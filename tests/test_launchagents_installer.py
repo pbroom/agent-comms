@@ -246,3 +246,12 @@ def test_review_r3_a_board_home_holding_the_state_directory_is_refused(tmp_path,
     monkeypatch.setattr(sys, 'argv', args + ['--dry-run', '--node', 'laptop', '--hub', 'https://h.ts.net'])
     with pytest.raises(SystemExit):
         installer.main()
+
+
+def test_sol_87a_the_board_home_check_folds_case_and_normalization():
+    """(Sol's third review, on 87a5b96; a neighbouring path) The installer's refusal of a board home holding the
+    supervisor state compares as macOS volumes do by default."""
+    import unicodedata
+    assert installer.overlaps(Path('/Users/x/Library/Application Support/A'), Path('/users/X/library'))
+    assert installer.overlaps(Path('/a/café'), Path(unicodedata.normalize('NFD', '/A/CAFÉ/sub')))
+    assert not installer.overlaps(Path('/a/b'), Path('/a/bc'))

@@ -31,7 +31,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from . import shimjournal
+from . import node_groups, shimjournal
 
 ENV = "AGENT_COMMS_SUPERVISOR_STATE"
 MARKER_DIR = "supervisor-markers"
@@ -62,6 +62,15 @@ def _has_records(journal_dir: str) -> bool:
     return any(n != shimjournal.FINDER_FILE for n in names)
 
 
+def _same_dir(a: str, b: str) -> bool:
+    """(Sol's third review, on 87a5b96) Whether two resolved paths name one directory: by identity when both exist (a
+    case-insensitive volume keeps the casing it is given), else by the fence's folded comparison."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return node_groups.fold(a) == node_groups.fold(b)
+
+
 def _pointer(data_dir: str) -> str | None:
     try:
         with open(os.path.join(data_dir, POINTER_FILE), encoding="utf-8") as f:
@@ -87,6 +96,8 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                    f"location")
     else:
         root = os.path.realpath(raw)
+    if root != data and _same_dir(root, data):
+        root = data     # (Sol's third review: another spelling of the data directory itself is today's location)
     external = root != data
     if refusal is None:
         here = shimjournal.journal_for(data).directory
@@ -95,7 +106,7 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                        f"{shimjournal.journal_for(root).directory!r}: move the records there (no CLI of theirs "
                        f"running) or unset the variable")
         last = _pointer(data)
-        if refusal is None and last is not None and last != root:
+        if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
             if not last or _has_records(old):
                 refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "

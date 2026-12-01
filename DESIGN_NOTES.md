@@ -24570,6 +24570,21 @@ PR and must use the shared resolver below.
   maintenance is under way: a node that maintains nothing does no extra I/O), so neither the directory's change of
   identity while git makes or removes it, nor another spelling of it (a symlinked parent), lets an admission past.
   One that looked before a maintenance began, or whose path cannot be resolved, is refused once and asked again.
+  (Sol's third review, on 87a5b96) The comparison is FOLDED (`node_groups.fold`: Unicode-decomposed and case-folded),
+  since macOS volumes ignore case and normalization by default and `realpath` keeps the spelling it is given: git can
+  make `session-abc` while a start names `SESSION-ABC`. Folding on every volume is a superset of what any volume
+  treats as the same: it can only fence more (one git call's wait), never less. The reservation's check against
+  recorded directories folds too. Neighbouring paths checked for the same fault:
+  - `supervisor_state.resolve` (the variable naming the data directory with other casing; a pointer naming the root
+    with other casing): now compared by identity when both exist, folded otherwise. Before, it closed admission and
+    the node refused to lock its own data directory twice;
+  - the installer's board-home check: folded;
+  - `shimtrust.within`: already identity-based after its component comparison, so a case variant was caught;
+  - the registry's directory identity (`key`): an inode for an existing directory; a missing one's path key keeps its
+    spelling, but nothing can start in a missing directory;
+  - `session_worktrees.registered`, the person's release (`shimrestore._person`) and `board node-release`: an exact
+    comparison that REFUSES on another spelling (fail-safe; a person who types other casing is told no and asks
+    again); left.
 - **Pins:**
   - a real git worktree, a real restore (a journal record for it), then the first listing: the worktree is kept and
     still fenced, and the next sweep removes it once the launch is released on proof;

@@ -156,6 +156,55 @@ def test_sol_65f_f1_admission_through_a_symlinked_parent_stays_fenced_while_the_
     assert groups.maintaining == {} and not groups.blocked(through)
 
 
+def _case_insensitive(d) -> bool:
+    probe = d / "case-probe"
+    probe.mkdir(exist_ok=True)
+    return (d / "CASE-PROBE").exists()
+
+
+def test_sol_87a_admission_with_other_casing_stays_fenced_while_the_worktree_is_made(wtenv, monkeypatch):
+    """(Sol's third review, on 87a5b96) On a case-insensitive volume (macOS's default), a start and a supervised
+    admission that name the worktree being made with OTHER CASING (`SESSION-...` for `session-...`: realpath keeps the
+    casing it is given) are refused until maintenance returns."""
+    if not _case_insensitive(wtenv.tmp):
+        pytest.skip("this volume is case-sensitive: the case cannot arise")
+    _child_with_worktree(wtenv)
+    runner, groups = wtenv.node.sessions, wtenv.node.groups
+    sid = "0b3e3f0e-2a3c-4f4a-9d4e-444444444444"
+    checkout = str(wtenv.work)
+    path = session_worktrees.path_for(wtenv.node.config, checkout, sid)
+    other = os.path.join(os.path.dirname(path), os.path.basename(path).upper())
+    seen, real = [], session_worktrees.ensure
+
+    def made(config, co, s):
+        out = real(config, co, s)
+        assert os.path.isdir(other), "git made it; the other casing names the same directory"
+        seen.append(_admitted_from_another_thread(groups, other))
+        return out
+    monkeypatch.setattr(session_worktrees, "ensure", made)
+    assert runner._ensure_worktree(checkout, sid, path) == path
+    assert seen == [{"start": (False, None), "provisional": False, "blocked": True}], seen
+    assert groups.maintaining == {}
+
+
+def test_sol_87a_the_fence_folds_case_and_unicode_normalization(tmp_path):
+    """(Sol's third review) The comparison, by itself: a reserved path matches another casing of itself and another
+    Unicode normalization of itself (macOS volumes ignore both by default), and still nothing unrelated."""
+    import unicodedata
+    g = node_groups.Groups()
+    wt = tmp_path / "Wt-café"
+    wt.mkdir()
+    assert g.reserve_maintenance(str(wt), ("worktree", "a"))
+    for spelling in (str(wt).upper(), unicodedata.normalize("NFD", str(wt)), str(wt / "SUB")):
+        assert g._maintained(spelling, spelling), spelling
+    assert not g._maintained(str(tmp_path / "other"), str(tmp_path / "other"))
+    # a held launch recorded with OTHER casing of a directory since deleted: nothing is made there, in any casing
+    h = node_groups.Groups()
+    gone = tmp_path / "gone-checkout"
+    h.restore_held(("supervised", "c" * 32), [("path", str(gone).upper())], str(gone).upper())
+    assert not h.reserve_maintenance(str(gone), ("worktree", "b")), "refused by the folded recorded directory"
+
+
 def test_sol_65f_f2_every_creation_runs_under_the_reservation_and_reuse_never_creates(wtenv, monkeypatch):
     """(Sol's review of 65ffc8a, finding 2) The one call that makes a worktree (`ensure_run_worktree`) only ever runs
     under the session's maintenance reservation. Reuse is validation only: a worktree that disappears between the look
@@ -204,7 +253,7 @@ def test_sol_65f_f2_every_creation_runs_under_the_reservation_and_reuse_never_cr
     sid = "0b3e3f0e-2a3c-4f4a-9d4e-333333333333"
     fresh = session_worktrees.path_for(wtenv.node.config, checkout, sid)
     assert runner._ensure_worktree(checkout, sid, fresh) == fresh, "made, under the reservation"
-    assert len(made) == 1 and set(made[0].values()) == {os.path.realpath(fresh)}, made
+    assert len(made) == 1 and set(made[0].values()) == {node_groups.fold(os.path.realpath(fresh))}, made
 
 
 def test_sol_f1_admission_stays_fenced_after_git_removes_the_directory_and_before_maintenance_returns(wtenv,

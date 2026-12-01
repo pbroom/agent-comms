@@ -42,6 +42,27 @@ def test_r3_unset_is_todays_location_and_a_set_root_holds_journal_and_markers(tm
     assert resolve(data, environ={ENV: str(data)}).external is False, "the data directory itself: today's location"
 
 
+def test_sol_87a_another_spelling_of_the_data_directory_is_todays_location(tmp_path):
+    """(Sol's third review, on 87a5b96; a neighbouring path) On a case-insensitive volume the variable may name the data
+    directory with other casing: it is the same directory (today's location), never an "external" root that refuses
+    admission or locks the directory twice; nor is a pointer naming the root with other casing a move."""
+    data = tmp_path / "data"
+    data.mkdir()
+    if not (tmp_path / "DATA").exists():
+        pytest.skip("this volume is case-sensitive: the case cannot arise")
+    s = resolve(data, environ={ENV: str(tmp_path / "DATA")})
+    assert (s.external, s.refusal, s.root) == (False, None, os.path.realpath(data))
+    state, own = take(data, environ={ENV: str(tmp_path / "DATA")})
+    for fd in own.fds:
+        os.close(fd)
+    ext = tmp_path / "state"
+    ext.mkdir()
+    for fd in take(data, environ={ENV: str(ext)})[1].fds:      # (the pointer names `state`)
+        os.close(fd)
+    journal_of(ext).commit(record_for(tmp_path))
+    assert resolve(data, environ={ENV: str(tmp_path / "STATE")}).refusal is None, "the same root, spelled otherwise"
+
+
 @pytest.mark.parametrize("value", ["", "relative/state"])
 def test_r3_an_unusable_value_closes_admission_and_is_never_replaced_by_the_default(tmp_path, value):
     s = resolve(tmp_path / "data", environ={ENV: value})

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import re
 import tomllib
+import unicodedata
 
 
 SUPERVISOR_STATE_ENV = "AGENT_COMMS_SUPERVISOR_STATE"     # (agent_comms.supervisor_state.ENV)
@@ -24,6 +25,13 @@ def supervisor_state_dir() -> Path:
     proofs), outside every checkout: beside the runtimes, never inside the board home (which may itself be a checkout
     sessions work in)."""
     return Path.home() / "Library/Application Support/Agent Comms/supervisor-state"
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    """(Sol's third review, on 87a5b96) Whether one path is the other or inside it, compared as macOS volumes compare
+    names by default: case-folded and Unicode-decomposed (a superset: it can only refuse more)."""
+    fa, fb = (unicodedata.normalize("NFD", str(p)).casefold().rstrip("/") for p in (a, b))
+    return fa == fb or fa.startswith(fb + "/") or fb.startswith(fa + "/")
 
 
 def job(label: str, command: list[str], board_home: Path, runtime: Path,
@@ -241,7 +249,7 @@ def main() -> None:
             parser.error("--node needs --hub")
         # (Supervisor review fixes, R3) the node's supervision state outside every checkout, the board home included
         state_dir = supervisor_state_dir()
-        if state_dir == board_home or board_home in state_dir.parents or state_dir in board_home.parents:
+        if overlaps(state_dir, board_home):
             parser.error(f"The supervisor state directory {state_dir} must be outside the board home")
         jobs = [job("dev.agentcomms.node", ["node", "--hub", args.hub, "--name", args.node], board_home, runtime,
                     runner_path, log_dir / "node.log", extra_env={SUPERVISOR_STATE_ENV: str(state_dir)})]
