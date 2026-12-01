@@ -286,6 +286,31 @@ def make_marker_dir(path: str) -> str:
     return path
 
 
+PREFLIGHT_PLATFORM = "this platform has no process-group supervisor (macOS only)"
+PREFLIGHT_BOOT = "this boot's identity cannot be read (kern.bootsessionuuid)"
+
+
+def preflight(python: str | None = None) -> str | None:
+    """(Ownership C3-2b-5, the switch; Sol's plan check 2) The MACHINE-WIDE readiness of supervised launches, judged once
+    at a node's start, before any supervised work is admitted: the platform, this boot's identity, and the trust
+    boundary's B2 on the runtime every launch would use (`shimtrust.writable_runtime`: the four package source files'
+    kind, modes and link counts, the package directory, the interpreter's resolved target). None when ready; else the
+    reason, in words (fixed facts, never a path). The checkout-specific B1 (`shimtrust.shares_checkout`) is NOT judged
+    here: each launch still judges its own checkout (`shimlaunch.launch`). Reads only; never an exception."""
+    try:
+        if sys.platform != "darwin":
+            return PREFLIGHT_PLATFORM
+        if groupshim.boot_id() is None:
+            return PREFLIGHT_BOOT
+        found = shimtrust.writable_runtime(_PACKAGE_ROOT, python or sys.executable)
+        if found is not None:
+            reason, what = found
+            return f"the supervisor's runtime is refused by its trust checks: {reason} ({what})"
+        return None
+    except Exception as e:      # (a check that cannot be made refuses: never a silent pass)
+        return f"the supervisor's readiness could not be checked: {type(e).__name__}"
+
+
 def _new_marker_name() -> str:
     """A fresh marker name for one launch, drawn apart from the launch secret (so neither tells anything of the other)
     and never reused."""

@@ -18,6 +18,7 @@ its release and its `accept` (review round 2, R6). No logging: results are retur
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -329,6 +330,28 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
 RESTART_LEGACY = "its record was written before restart evidence existed (it has no verifier)"
 RESTART_NO_PROOF = "its supervisor has left no proof yet"
 RESTART_BAD_PROOF = "its supervisor's proof does not verify"
+
+
+MARKER_DIR = "supervisor-markers"       # (C3-2b-5) the node's private marker directory, in its log directory
+
+
+def node_supervision_parts(log_dir: Any, python: str | None = None) -> tuple[Journal, "Owners", str | None, str | None]:
+    """(Ownership C3-2b-5, the switch) What a node with `[dispatch.sessions] supervisor = true` supervises with: its
+    journal at the node's OWN journal location (`shimjournal.journal_for(log_dir)`, the one `shimjournal.restore`
+    restored at the node's start), fresh owners, and its private marker directory (`MARKER_DIR` in its log directory,
+    created mode 0700 and checked, `shimchild.make_marker_dir`), with the machine-wide readiness judged once
+    (`shimchild.preflight`). Returns (journal, owners, marker directory or None, None or the reason every supervised
+    start is refused). Nothing is launched here."""
+    journal, owners = shimjournal.journal_for(log_dir), Owners()
+    refusal = shimchild.preflight(python)
+    marker = None
+    if refusal is None:
+        try:
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            marker = shimchild.make_marker_dir(os.path.join(str(log_dir), MARKER_DIR))
+        except Exception as e:
+            refusal = f"the supervisor's marker directory is refused: {type(e).__name__}"
+    return journal, owners, marker, refusal
 
 
 def restart_verifiers(launch_id: str, handle: ShimChild) -> dict:

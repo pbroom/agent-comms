@@ -194,9 +194,12 @@ class SupervisedRouteUnfinished(RuntimeError):
 @dataclass
 class Supervision:
     """(Ownership C3-2b-3) THE seam that makes a host start a session's process through the per-group supervisor
-    (`shimlaunch.launch`): TEST-ONLY. No production code passes it (tests/test_supervised_launch.py pins that nothing
-    under agent_comms/ does), and no config key selects it (`SessionsConfig.from_dict` refuses an unknown key): the
-    switch is C3-2b-5's. `selects(session)`: which sessions it supervises (all of them when None)."""
+    (`shimlaunch.launch`). (Ownership C3-2b-5, the switch) Production builds it in ONE place, `node_supervision`, for a
+    node's session runner with `[dispatch.sessions] supervisor = true`, and nowhere else (tests/test_supervised_launch.py
+    pins that); tests also build it directly. `selects(session)`: which sessions it supervises (all of them when None:
+    production passes None, there is no per-session choice). `refusal`: set when the node's machine-wide readiness
+    failed at its start (`shimchild.preflight`, the marker directory): every supervised start is then refused with it,
+    and never falls back to an unsupervised one."""
     journal: Any
     owners: Any
     marker_dir: str
@@ -205,9 +208,22 @@ class Supervision:
     go_timeout: float = 5.0
     test_gate: str | None = None
     pause: Callable[[str, Any], None] | None = None     # shimlaunch.launch's test-only pauses
+    refusal: str | None = None
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
+
+
+def node_supervision(config: DispatchConfig, log_dir: Any) -> Supervision | None:
+    """(Ownership C3-2b-5, the switch) THE production construction point (Sol's plan check 1): the `Supervision` of a
+    node's session runner when `[dispatch.sessions] supervisor = true`, else None (and then nothing of it is built,
+    read or created: the node is main's). Its journal is the node's own journal location (the one restored at the
+    node's start, before any admission), its registry the host's own (the node's shared one); its readiness is judged
+    here, once (`shimlaunch.node_supervision_parts`): a refusal is kept on it, for every supervised start to refuse."""
+    if getattr(getattr(config, "sessions", None), "supervisor", False) is not True:
+        return None
+    journal, owners, marker, refusal = shimlaunch.node_supervision_parts(log_dir)
+    return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal)
 
 
 class _Attempt:
@@ -4388,8 +4404,12 @@ class SessionHost:
             except OSError:
                 s.stderr_from = 0
             if self.supervision is not None and self.supervision.selects(s):
-                # (C3-2b-3, B.1; the test-only seam) the start is RESERVED here, under the runner lock; the loop thread
-                # launches it once it has let the lock go (`run_attempt`), and attaches it under the lock again
+                if self.supervision.refusal is not None:
+                    # (C3-2b-5, K2) the node's supervised launches are refused machine-wide (said once at its start):
+                    # this start is refused with that reason, as a launch blocker is; NEVER started unsupervised
+                    raise LookupError(f"supervised starts are refused on this node: {self.supervision.refusal}")
+                # (C3-2b-3, B.1) the start is RESERVED here, under the runner lock; the loop thread launches it once
+                # it has let the lock go (`run_attempt`), and attaches it under the lock again
                 self._reserve(s, argv)
                 return
             token = ("session", s.session_id, next(self._group_seq))

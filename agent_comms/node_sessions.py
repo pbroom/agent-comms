@@ -93,7 +93,8 @@ import httpx
 
 from . import hostlog, session_access, session_worktrees
 from .dispatch import DispatchConfig
-from .session_host import STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, SessionHost, SupervisedRouteUnfinished
+from .session_host import (STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, SessionHost, SupervisedRouteUnfinished,
+                           node_supervision)
 
 log = hostlog.get("agent_comms.node_sessions")     # (host-side logging: every line a deferred record, hostlog)
 
@@ -214,7 +215,17 @@ class SessionRunner:
                  watch_seconds: float | None = None, **host_kw):
         self.client, self.log_dir, self.clock = client, Path(log_dir), clock
         self.config = config
+        if host is None and "supervision" not in host_kw:
+            # (Ownership C3-2b-5, the switch) the node's ONE production construction point: None unless
+            # `[dispatch.sessions] supervisor = true` (then nothing of it is built or read: main's runner)
+            host_kw["supervision"] = node_supervision(config, self.log_dir)
         self.host = host or SessionHost(config, self.log_dir, clock=clock, **host_kw)
+        sup = self.host.supervision
+        if sup is not None and sup.refusal is not None:
+            # (K2) said ONCE, at the start; every hosted start is then refused with it (never started unsupervised)
+            log.error("[dispatch.sessions] supervisor = true, but this node cannot supervise: %s. Every hosted "
+                      "session start is refused until that is fixed and the node restarted (dispatched runs and the "
+                      "restore of held launches go on)", sup.refusal)
         # (Review round 5, ruling X) the host keeps what it published until this node took it (`_deliver`): every
         # handoff is a put by the event's identity, then the source's removal; `receipts` are the identities taken
         # and not yet removed from their source (a second put of one is a no-op)

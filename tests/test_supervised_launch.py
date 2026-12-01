@@ -620,20 +620,35 @@ def test_the_state_file_records_no_number_for_a_supervised_process_even_if_its_v
 # ---------------------------------------------------------------- the seam is test-only
 
 
-def test_no_code_under_agent_comms_passes_the_supervision_seam_and_no_config_key_selects_it():
-    """The seam is unreachable from production: no call under agent_comms/ passes `supervision=` (nor a `**` mapping
-    to a SessionHost or SessionRunner that could carry it, beyond the runner's own pass-through of its keywords), and
-    `[dispatch.sessions]` refuses a `supervisor` key (C3-2b-5 adds the switch)."""
-    found = []
+def test_production_builds_the_supervision_seam_in_one_place_and_only_the_key_selects_it():
+    """(Ownership C3-2b-5, the switch; this pin said "no config key selects it" until the switch) Production reaches the
+    seam through ONE construction point and ONE key: no call under agent_comms/ passes `supervision=`; `Supervision(`
+    is built only in `session_host.node_supervision`, and that is called only by `SessionRunner.__init__` (where it
+    builds its own host); `[dispatch.sessions] supervisor` is False when omitted, and only a boolean is accepted."""
+    found, built, called = [], [], []
     for path in sorted((ROOT / "agent_comms").rglob("*.py")):
-        for n in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            for n in ast.walk(fn):
+                if not isinstance(n, ast.Call):
+                    continue
+                name = ast.unparse(n.func).rsplit(".", 1)[-1]
+                if name == "Supervision":
+                    built.append((path.name, fn.name))
+                if name == "node_supervision":
+                    called.append((path.name, fn.name))
+        for n in ast.walk(tree):
             if isinstance(n, ast.Call) and any(k.arg == "supervision" for k in n.keywords):
                 found.append((path.name, n.lineno))
     assert found == [], found
-    with pytest.raises(ValueError, match="unknown setting"):
-        SessionsConfig.from_dict({"supervisor": False})
-    with pytest.raises(ValueError, match="unknown setting"):
-        SessionsConfig.from_dict({"supervisor": True})
+    assert built == [("session_host.py", "node_supervision")], built
+    assert called == [("node_sessions.py", "__init__")], called
+    assert SessionsConfig.from_dict({}).supervisor is False
+    assert SessionsConfig.from_dict({"supervisor": False}).supervisor is False
+    assert SessionsConfig.from_dict({"supervisor": True}).supervisor is True
+    for bad in ("true", 1, None):
+        with pytest.raises(ValueError, match="supervisor must be true or false"):
+            SessionsConfig.from_dict({"supervisor": bad})
 
 
 # ---------------------------------------------------------------- review round 1

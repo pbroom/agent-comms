@@ -1172,6 +1172,15 @@ class SessionsConfig:
     # reported, no steer reaches a Claude turn and no end is held (a steer for a running Claude turn is refused as
     # for a CLI that cannot steer). Codex steering does not read it.
     claude_steer: bool = True
+    # (Ownership C3-2b-5, the switch) Every hosted session this node starts runs under its own process-group
+    # supervisor (groupshim.py, through shimlaunch.launch): its process group is stopped and PROVED gone before its
+    # checkout is released, across node crashes and restarts. Read on the node when it starts (a change needs a node
+    # restart). OFF by default: then no supervisor is ever started, no launch record is written, and the node does
+    # exactly what it did before (a journal left by an earlier run with it on is still restored and held, and proved
+    # or handed to a person: turning it off never forgets a held checkout). On: a node whose runtime would refuse every
+    # supervised launch says so once at its start and refuses hosted starts; it never falls back to unsupervised ones.
+    # DESIGN_NOTES "What is true when the switch is on" has what is built, what stays refused, and the limits.
+    supervisor: bool = False
     # (Delivery D2b) The node sends its session reports through its durable report journal (report_delivery.py):
     # every report survives a node crash and an unreachable hub, is retried byte for byte under its report id, and
     # one session's bad report holds back no other. Read on the node when it starts. Off by default: then no journal
@@ -1198,7 +1207,7 @@ class SessionsConfig:
             raise ValueError(f"{where} must be a table")
         c = cls()
         for k, v in d.items():
-            if k in ("enabled", "codex", "allow_full_access", "steer", "claude_steer", "report_journal"):
+            if k in ("enabled", "codex", "allow_full_access", "steer", "claude_steer", "report_journal", "supervisor"):
                 if not isinstance(v, bool):
                     raise ValueError(f"{where} {k} must be true or false")
                 setattr(c, k, v)
