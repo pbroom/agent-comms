@@ -346,6 +346,7 @@ GRANTS = {"permissions": {"allow": ["Bash(*)", "Write", "Edit", "Read"]}}     # 
 BYPASS_BY_SETTINGS = {"permissions": {"defaultMode": "bypassPermissions"}}
 WAKE_INTERVAL = 6               # the hub's [dispatch.sessions] wake_min_interval_seconds for this run
 SUP_GRACE = 3                   # (C3-2b-5, --only supervised) the node's kill_grace_seconds: the supervisor's grace
+FIXTURE_AGENT = "claude-fixture"    # (C3-2b-5) its runner is always the stand-in: the controlled-behaviour scenarios'
 SUP_TIMEOUT = 20                # ... and its turn time limit, in seconds (the timeout scenario's turn waits longer)
 MARKER = "E2E-BODY-MARKER-4c1e9a"
 BODY_WORDS = ("zebra", "quartz", "lantern")
@@ -4272,8 +4273,23 @@ max_live = 8
         # session's binding), and child sessions on at the hub
         runner = next(line for line in text.splitlines() if line.startswith(f"{AGENT} = "))
         text = text.replace(runner, runner + "\n" + runner.replace(f"{AGENT} = ", f"{SPAWN_AGENT} = ", 1), 1)
+        # The FIXTURE agent: ALWAYS the stand-in (tests/stand_in_claude.py), also when --claude-bin names the real CLI,
+        # for the scenarios that need a controlled behaviour (a held turn, a tool's child, a member that ignores TERM):
+        # Sol's plan check 4 keeps those deterministic. The real CLIs take V1 (Claude) and V10 (Codex)
+        fixture = self.tmp / "stand-in-fixture" / "claude"
+        fixture.parent.mkdir(exist_ok=True)
+        fixture.write_text(f"#!{sys.executable}\n" + (ROOT / "tests" / "stand_in_claude.py").read_text())
+        fixture.chmod(0o700)
+        exe = self.tmp / "bin-fixture" / "claude"           # (the adapter goes by the executable's name)
+        exe.parent.mkdir(exist_ok=True)
+        exe.write_text(WRAPPER.format(python=sys.executable, log=str(self.tmp / "logs" / "fixture-stdin.log"),
+                                      real=str(fixture)))
+        exe.chmod(0o700)
+        text = text.replace(runner, runner + "\n" + f"{FIXTURE_AGENT} = "
+                            + toml_list([str(exe), "-p", "{prompt}", "--permission-mode", "dontAsk"]), 1)
         path.write_text(text)
         agents = self.hub_home / "agents.toml"
+        create_agent(agents, FIXTURE_AGENT, "claude-code")
         tokens = self.tmp / "tokens"
         tokens.chmod(0o700)
         token_file = tokens / f"{SPAWN_AGENT}.token"
@@ -4282,7 +4298,8 @@ max_live = 8
         hub = (self.hub_home / "board.toml").read_text()
         listed = f"agents = {toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT])}"
         assert listed in hub
-        hub = hub.replace(listed, f"agents = {toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT, SPAWN_AGENT])}")
+        hub = hub.replace(listed, "agents = " + toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT, SPAWN_AGENT,
+                                                           FIXTURE_AGENT]))
         (self.hub_home / "board.toml").write_text(hub + "\n[dispatch.sessions.spawn]\nenabled = true\n")
 
     @staticmethod
@@ -4346,8 +4363,8 @@ max_live = 8
 
     def admits(self, what: str) -> str:
         """The checkout admits a session again: a same-checkout start, its turn done. Returns its session id."""
-        out, _, _ = self.board("session", "start", str(self.project), f"admitted after {what}", "--agent", AGENT,
-                               "--wait", "--json")
+        out, _, _ = self.board("session", "start", str(self.project), f"admitted after {what}", "--agent",
+                               FIXTURE_AGENT, "--wait", "--json")
         data = json.loads(out)
         self.check(data["message"]["state"] == "done", f"the checkout admits a new session after {what}")
         return data["session"]["session_id"]
@@ -4378,7 +4395,7 @@ max_live = 8
                    AGENT_COMMS_TOKEN=self.node_token)
         self.wait_for("the node to connect again", lambda: self.log_text("node").count("connected to") >= self.node_runs)
 
-    def running_session(self, text: str, agent: str = AGENT) -> tuple[str, tuple[int, object]]:
+    def running_session(self, text: str, agent: str = FIXTURE_AGENT) -> tuple[str, tuple[int, object]]:
         """A session whose first turn is in flight, and its process's identity (taken now, from the OS)."""
         out, _, _ = self.board("session", "start", str(self.project), text, "--agent", agent, "--json")
         sid = json.loads(out)["session"]["session_id"]
@@ -4410,7 +4427,7 @@ max_live = 8
         self.board("session", "grant", str(self.project), "--agent", SPAWN_AGENT, "--access", "workspace", "--hours", "1")
         hold, child = self.tmp / "v11-hold", self.tmp / "v11-child"
         [made] = self.mcp_calls(SPAWN_AGENT, [["board_session_spawn", {
-            "task": f"hold {hold} tool-child {child}", "child_agent": AGENT, "access": "read-only"}]], rid)
+            "task": f"hold {hold} tool-child {child}", "child_agent": FIXTURE_AGENT, "access": "read-only"}]], rid)
         self.check(not made["error"], "the parent started a child")
         kids = [k for k in self.show(rid).get("children", []) if (k.get("spawned_by") or {}).get("session") == rid]
         self.check(len(kids) == 1, "one child of the parent")
@@ -4499,7 +4516,7 @@ max_live = 8
               f"after the supervisor's grace ({SUP_GRACE} s)")
         member = self.tmp / "v6-member"
         out, _, _ = self.board("session", "start", str(self.project), f"ready stubborn-member {member}", "--agent",
-                               AGENT, "--wait", "--json")
+                               FIXTURE_AGENT, "--wait", "--json")
         sid = json.loads(out)["session"]["session_id"]
         cli = self.identity(self.live_pid(sid))
         kept = self.member_identity(member)
@@ -4591,8 +4608,11 @@ max_live = 8
         self.close_gone(sid)
 
     def _v1_turns(self) -> None:
-        print("\n[V1] a supervised session: a turn and a second turn")
-        out, _, took = self.board("session", "start", str(self.project), "ready", "--agent", AGENT, "--wait", "--json")
+        print("\n[V1] a supervised session: a turn and a second turn" + (" (the REAL Claude CLI)" if self.real else ""))
+        first, second = (("Reply with exactly the word: ready", "Reply with exactly the word: pong") if self.real
+                         else ("ready", "pong"))
+        out, _, took = self.board("session", "start", str(self.project), first, "--agent", AGENT, "--model", "haiku",
+                                  "--wait", "--json")
         data = json.loads(out)
         sid = data["session"]["session_id"]
         self.check(data["message"]["state"] == "done" and bool(data["reply"].strip()), "the first turn ended with a reply")
@@ -4602,7 +4622,7 @@ max_live = 8
                    "the hub's view says the session is supervised, on a supervising node")
         self.check(self.supervised_by_shim(pid), f"its process (pid {pid}) runs under a per-group supervisor (ps)")
         self.check(len(self.journal_ids()) == 1, "one launch record in the node's journal")
-        out, _, _ = self.board("session", "send", sid, "pong", "--wait")
+        out, _, _ = self.board("session", "send", sid, second, "--wait")
         self.check(bool(out.strip()) and self.show(sid)["pid"] == pid, "a second turn, in the same process")
         ident = self.identity(pid)
         self.close_gone(sid)
@@ -4613,8 +4633,8 @@ max_live = 8
     def _v2_close_with_a_tool_child(self) -> None:
         print("\n[V2] close while a tool's child process runs: the child really gone, the checkout released")
         hold, child = self.tmp / "v2-hold", self.tmp / "v2-child"
-        out, _, _ = self.board("session", "start", str(self.project), f"hold {hold} tool-child {child}", "--agent", AGENT,
-                               "--json")
+        out, _, _ = self.board("session", "start", str(self.project), f"hold {hold} tool-child {child}", "--agent",
+                               FIXTURE_AGENT, "--json")
         sid = json.loads(out)["session"]["session_id"]
         self.message(sid, 1, lambda m: m["state"] == "delivered", 30)
         cli = self.identity(self.live_pid(sid))
