@@ -139,7 +139,7 @@ def test_a_discard_of_a_report_no_longer_held_is_refused_by_the_node(jenv):
     a, b, by, refuse = held_a(jenv)
     [h] = report_held.held(logs(jenv))
     j = jenv.node.sessions.delivery.journal
-    assert j.give_up(a, h["report_id"]) == {"events": len(h["events"]), "reason": "409"}
+    assert j.give_up(a, h["report_id"]) == {"events": len(h["events"]), "reason": "409", "synced": True}
     assert j.give_up(a, h["report_id"]) is None and not j.discard(a, h["report_id"])
 
 
@@ -269,15 +269,13 @@ def test_a_discard_whose_directory_sync_fails_after_its_rename_is_given_up_and_t
     from agent_comms import report_journal as rj
     a, b, held = both_held(jenv)
     j = jenv.node.sessions.delivery.journal
-    real_give_up, real_sync, inside, raised = j.give_up, rj._sync_dir, [], []
+    real_give_up, real_sync, inside, returned = j.give_up, rj._sync_dir, [], []
 
     def give_up(sid, rid):
         inside.append(sid)
         try:
-            return real_give_up(sid, rid)
-        except OSError as e:
-            raised.append(e)
-            raise
+            returned.append(real_give_up(sid, rid))
+            return returned[-1]
         finally:
             inside.clear()
 
@@ -290,13 +288,58 @@ def test_a_discard_whose_directory_sync_fails_after_its_rename_is_given_up_and_t
     report_held.ask(logs(jenv), a, held[a])
     caplog.set_level(logging.INFO)
     jtick(jenv)
-    assert len(raised) == 1, "give_up raised: its rename was done, its directory sync failed"
-    assert not j.blocked(a), "given up all the same"
+    assert [r["synced"] for r in returned] == [False], "the journal says: given up, its directory sync owed"
+    assert not j.blocked(a), "given up"
     assert not [e for x, e in jenv.node.sessions.pending if x == a and e.get("message") == 1], "the mirror followed"
     assert any("was discarded at a person's request" in r.getMessage() for r in caplog.records)
     monkeypatch.setattr(rj, "_sync_dir", real_sync)
     jtick(jenv, times=2)
     assert not j.view()["sync_owed"], "repair paid it"
+
+
+def test_a_discard_that_fails_before_its_rename_changes_nothing_even_when_the_clock_steps_back(tmp_path, monkeypatch,
+                                                                                                caplog):
+    """(Sol's review of e41a2a6) Under stop_after_24h a report past its 24 hours is held by the clock alone (not marked
+    in its file). A person's discard of it fails before its rename, and meanwhile the wall clock steps back below the
+    cutoff: the held view no longer lists it, yet nothing was given up. The node must not take the view's word: the
+    report and its events stay in the journal, the runner's mirror keeps them, no discard is logged; once the clock
+    is past the cutoff again it is listed held again."""
+    from test_delivery_d2b import later
+    from test_hosted_sessions import session_env, start, tick
+    env = session_env(tmp_path, config=lambda env: jconfig(env, report_retry="stop_after_24h"))
+    sid = start(env)["session_id"]
+    jtick(env)
+    wire(env, lambda m, path, body: 500 if path.endswith(sid) else None)
+    [child] = children(env)
+    child.emit(init(sid), result(sid, text=SECRET))
+    jtick(env)
+    d = env.node.sessions.delivery
+    j = d.journal
+    wall0 = d.wall
+    later(env.node, 25 * 3600)
+    [row] = [r for r in j.view()["sessions"] if r["session_id"] == sid]
+    assert row["report"]["expired"] is not None and row["report"]["quarantined"] is None, "held by the clock alone"
+    [h] = j.held()
+    rid, mirror = h["report_id"], [e for x, e in env.node.sessions.pending if x == sid]
+    assert mirror
+
+    def store(name, s):
+        d.wall = wall0          # (the wall clock steps back, below the cutoff)
+        raise OSError(28, "No space left on device")      # (before the rename: nothing written)
+    monkeypatch.setattr(j, "_store", store)
+    report_held.ask(logs(env), sid, rid)
+    caplog.set_level(logging.INFO)
+    d.persons()
+    assert j.held() == [], "the trap: the view no longer lists it"
+    [row] = [r for r in j.view()["sessions"] if r["session_id"] == sid]
+    assert row["report"]["report_id"] == rid and row["events"] == len(mirror), "nothing given up in the journal"
+    assert [e for x, e in env.node.sessions.pending if x == sid] == mirror, "the mirror keeps them"
+    said = [r.getMessage() for r in caplog.records]
+    assert not any("was discarded" in m for m in said)
+    assert any("could not be applied (OSError)" in m and rid in m for m in said)
+    monkeypatch.undo()
+    later(env.node, 25 * 3600)
+    assert [x["report_id"] for x in j.held()] == [rid], "held again once past the cutoff"
 
 
 # ------------------------------------------------------------ (Sol's review of dcffa87) the view's size bound

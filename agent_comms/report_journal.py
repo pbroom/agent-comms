@@ -1102,7 +1102,8 @@ class Journal:
         report must be the session's own report out, held, and not claimed. Recorded as a diagnostic (`outcome`
         "discarded") naming, for each event given up, its kind and message number (no payload), with why it was held,
         so the loss stays visible. Returns {"events": the number given up (the session's oldest), "reason": why it
-        was held}, or None: nothing done (no such report, not held, or claimed)."""
+        was held, "synced": False when its write was installed but a sync after its rename failed (owed; repair pays
+        it)}, or None: nothing done (no such report, not held, or claimed). Raises only when NOTHING changed."""
         name = _name(session_id)
         with self._session_lock(name):
             with self._lock:
@@ -1121,8 +1122,19 @@ class Journal:
                 dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
                 new = _Session(s.sid, s.events[n:], None, diag[-DIAG_MAX:], dropped,
                                s.event_bytes - sum(e["size"] for e in s.events[:n]))
-            self._write(name, s, new)
-            return {"events": n, "reason": reason}
+            try:
+                self._write(name, s, new)
+            except Exception:
+                # (Sol's review of e41a2a6) Whether it was given up is this journal's own fact, never inferred from a
+                # view that moves with the clock: `_write` installs the new state only when its rename was done and
+                # a sync after it failed (its sync owed, repair pays it). Installed: done, said `synced` False.
+                # Otherwise nothing changed: the error goes to the caller and the report stays held.
+                with self._lock:
+                    installed = self._sessions.get(name) is new
+                if not installed:
+                    raise
+                return {"events": n, "reason": reason, "synced": False}
+            return {"events": n, "reason": reason, "synced": True}
 
     def held(self) -> list[dict]:
         """(`board report-held`, through report_held.py) Every session's HELD report: quarantined (the hub refused it,

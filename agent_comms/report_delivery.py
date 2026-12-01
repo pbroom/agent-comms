@@ -739,16 +739,10 @@ class Delivery:
         those events (the session's oldest), the session's later events go in order, its close included. Logged as
         a person's discard: the session, the report id, why it was held; nothing else."""
         with self._guard(sid):
-            before = next((h for h in self.journal.held() if h["session_id"] == sid and h["report_id"] == rid), None)
-            try:
-                done = self.journal.give_up(sid, rid)
-            except Exception:
-                # A write that failed after its rename installed the new state, its sync owed (`_write`; repair pays
-                # it): the report is given up all the same, and the mirror must lose those events. Otherwise nothing
-                # changed: the caller says so and the report stays held.
-                if before is None or any(h["report_id"] == rid for h in self.journal.held()):
-                    raise
-                done = {"events": before["events_total"], "reason": before["reason"]}
+            # The journal says whether it was given up (Sol's review of e41a2a6): it raises only when nothing changed
+            # (the caller says so, the report stays held); a write installed with its sync owed is returned as done
+            # (`synced` False; repair pays it), and the mirror then loses those events
+            done = self.journal.give_up(sid, rid)
             if done is None:
                 log.warning("a person's request to discard report %s of session %s was refused: it is not that "
                             "session's held report", rid, sid)

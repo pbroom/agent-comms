@@ -971,10 +971,13 @@ ROWS = [
     ('DLH', 'F1b one requests failure never keeps another from being applied',
      '                    try:\n                        self._discard(sid, rid)\n                    except Exception as e:\n',
      '                    if True:\n                        self._discard(sid, rid)\n                    if False:\n'),
-    ('DLH', 'F1b a discard installed despite its failed sync is done',
-     '                if before is None or any(h["report_id"] == rid for h in self.journal.held()):\n'
-     '                    raise\n',
+    # (Sol's review of e41a2a6) whether a discard was installed is the journal's own fact, never the clock's view
+    ('RJH', 'F1b a discard installed despite its failed sync is done',
+     '                if not installed:\n                    raise\n',
      '                raise\n'),
+    ('RJH', 'F1c a discard is done only when its state was installed',
+     '                    installed = self._sessions.get(name) is new\n',
+     '                    installed = True\n'),
     ('RH', 'F1b the view is never written past its bound',
      '    if len(data) <= MAX_STATUS_BYTES:\n        return data\n',
      '    return data\n'),
