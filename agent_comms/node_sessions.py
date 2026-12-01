@@ -92,6 +92,7 @@ from typing import Any, NamedTuple, Callable
 import httpx
 
 from . import hostlog, session_access, session_worktrees
+from .core import Conflict
 from .dispatch import DispatchConfig
 from .session_host import STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, SessionHost, SupervisedRouteUnfinished
 
@@ -162,6 +163,9 @@ PARENT_ENDED = "its parent session ended"
 PARENT_GONE = ("its parent session is not open on this node (it could not be opened here, or has ended): a child "
                "session runs only under its parent")
 PARENT_UNKNOWN = "its parent session's access is not known on this node"
+WORKTREE_TOKEN = "worktree"     # (Supervisor review fixes, R1) a session worktree's maintenance reservation's kind
+WORKTREE_HELD = ("the session's worktree path is held by this node (a supervised launch there is not proved gone, or a "
+                 "process is in or around it): nothing is made there until it is released")
 ROOT_ACCESS = ("the hub named an access level for a session that has no parent. A session of its own runs as this "
                "node's runner for its agent says; an access word is only taken for a child, which is held to its "
                "parent's")
@@ -265,6 +269,7 @@ class SessionRunner:
         self.subtree_open: set[str] = set()
         self.worktrees: dict[str, dict] = self._load_worktrees()
         self.swept = float("-inf")
+        self._worktree_held_said: set[str] = set()   # (R1) sessions whose held worktree the log has said (once each)
         self.max_live, self.idle_seconds = config.sessions.max_live, config.sessions.idle_hours * 3600
         self.self_stop_seconds, self.long_poll, self.sync_seconds = self_stop_seconds, long_poll, sync_seconds
         self.watch_seconds = WATCH_SECONDS if watch_seconds is None else watch_seconds
@@ -1399,7 +1404,7 @@ class SessionRunner:
             self.worktrees[sid] = {"path": path, "checkout": checkout}
             self._save_worktrees()      # on record before it exists: a crash in between leaves nothing unknown
             try:
-                kw["cwd"] = session_worktrees.ensure(self.config, checkout, sid)
+                kw["cwd"] = self._ensure_worktree(checkout, sid, path)
             except Exception:
                 if not known:
                     del self.worktrees[sid]
@@ -1470,17 +1475,45 @@ class SessionRunner:
             self.tree[sid] = tree
             self.reported.pop(sid, None)        # say how it stands again, with these
 
+    def _ensure_worktree(self, checkout: str, sid: str, path: str) -> str:
+        """(Supervisor review fixes, R1) The session's worktree, made or reused. REUSING the session's own registered
+        worktree changes nothing on disk, and a process is admitted there only by the registry (a held one waits).
+        MAKING one is maintenance: the path is reserved first, so nothing is made where the registry holds anything,
+        a launch's checkout since deleted included (refused, said as a Conflict); git runs outside the registry lock."""
+        if os.path.lexists(path):
+            return session_worktrees.ensure(self.config, checkout, sid)
+        token = (WORKTREE_TOKEN, sid)
+        if not self.host.groups.reserve_maintenance(path, token):
+            raise Conflict(WORKTREE_HELD)
+        try:
+            return session_worktrees.ensure(self.config, checkout, sid)
+        finally:
+            self.host.groups.end_maintenance(token)
+
     def _drop_worktree(self, sid: str) -> None:
         """The session is over here: remove its own worktree if nothing unique is in it, and tell the hub. One that
         holds uncommitted work, or commits on no branch, stays where it is and is looked at again later."""
         w = self.worktrees.get(sid)
         if w is None:
             return
+        # (Supervisor review fixes, R1) BOTH drop sites (the sweep and a session's end) come here. The directory is
+        # reserved in the shared registry first, in one step with admission: one a restored supervised launch holds
+        # (or any process group, or a start under way) is never removed. It is kept, and asked again by the next sweep.
+        token = (WORKTREE_TOKEN, sid)
+        if not self.host.groups.reserve_maintenance(w["path"], token):
+            if sid not in self._worktree_held_said:
+                self._worktree_held_said.add(sid)
+                log.info("session %s: its worktree %s is kept: the node holds its directory (a supervised launch not "
+                         "proved gone, or a process there); it is looked at again later", sid, w["path"])
+            return
+        self._worktree_held_said.discard(sid)
         try:
-            outcome = session_worktrees.remove_if_safe(w["checkout"], w["path"])
+            outcome = session_worktrees.remove_if_safe(w["checkout"], w["path"])     # (git: outside the registry lock)
         except Exception:
             log.exception("session %s: could not look at its worktree", sid)
             outcome = "kept"
+        finally:
+            self.host.groups.end_maintenance(token)
         if outcome == "kept":
             log.info("session %s: its worktree %s is kept (uncommitted work, or commits on no branch)", sid, w["path"])
             return

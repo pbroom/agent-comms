@@ -542,6 +542,38 @@ class Groups:
             finally:
                 self.lock.release()
 
+    def reserve_maintenance(self, path: str, token: Hashable) -> bool:
+        """(Supervisor review fixes, R1; Sol's plan check, point 1) Reserve a directory for maintenance (a session
+        worktree's removal or creation) under the registry's lock, in one step with admission: refused (False, nothing
+        changed) while admission is closed, while ANY entry is at the directory's identity (live, stopping, held,
+        fenced or provisional: a restored supervised launch's HELD one included), or while any entry's recorded
+        directory is the path, inside it or around it (so another spelling, or a directory since replaced, is caught
+        too). Else a PROVISIONAL entry under `token` fences the directory: nothing is admitted there until
+        `end_maintenance`. The caller runs git OUTSIDE this lock and ends the reservation in `finally`. The directory's
+        identity is read before the lock (no I/O under it); the recorded directories are compared as normalized
+        absolute paths."""
+        k = key(path)
+        mine = os.path.normpath(os.path.abspath(path))
+        with hostlog.BOUNDARY, self.lock:
+            if self.closed is not None or self.entries.get(k):
+                return False
+            for groups in self.entries.values():
+                for _, cwd in groups.values():
+                    if isinstance(cwd, str):
+                        theirs = os.path.normpath(os.path.abspath(cwd))
+                        if (theirs == mine or theirs.startswith(mine.rstrip("/") + "/")
+                                or mine.startswith(theirs.rstrip("/") + "/")):
+                            return False
+            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
+            return True
+
+    def end_maintenance(self, token: Hashable) -> None:
+        """(R1) End a reservation `reserve_maintenance` made: its PROVISIONAL entry goes (an entry of the token in any
+        other state is left as it is)."""
+        with hostlog.BOUNDARY, self.lock:
+            for k in [k for k, groups in self.entries.items() if groups.get(token, [None])[0] == self.PROVISIONAL]:
+                self._drop(k, token)
+
     def close_admission(self, reason: str) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`
         answers True, for the life of the process (the supervised-launch journal could not be read: which checkouts

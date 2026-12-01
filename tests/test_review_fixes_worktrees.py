@@ -1,0 +1,139 @@
+"""Supervisor review fixes, R1 (area B, blocker B1; Sol's plan check, point 1): a session worktree the registry holds is
+never removed, by the sweep or at a session's end, and nothing is made where the registry holds anything. Removal and
+creation reserve the directory in the shared registry, in one step with admission; git runs outside the registry lock;
+a held worktree is kept and asked again. A REAL git worktree, a REAL restore at the node's start (a journal record for
+the worktree, as a supervised child's launch leaves it), then the node's first listing: the order area B reproduced."""
+from __future__ import annotations
+
+import json
+import os
+import threading
+
+import pytest
+
+from agent_comms import node_groups, session_worktrees
+from agent_comms.node_sessions import WORKTREE_HELD, WORKTREE_TOKEN, WORKTREES_FILE
+
+from test_hosted_sessions import make_node, show, tick
+from test_hosted_tree import TREE, child, git, git_config, root  # noqa: F401
+from test_hosted_sessions import session_env
+from test_shim_restore import journal_of, record_for
+
+
+@pytest.fixture
+def wtenv(tmp_path):
+    return session_env(tmp_path, dispatch=TREE, config=git_config)
+
+
+def _child_with_worktree(env):
+    sid = root(env)
+    kid = child(env, sid, "w", isolation="worktree")["session_id"]
+    tick(env)
+    path = show(env, kid)["worktree"]
+    assert os.path.isdir(path)
+    return sid, kid, path
+
+
+def _restart_holding(env, path):
+    """The node restarts over a journal that holds a supervised launch in `path` (its CLI not proved gone)."""
+    r = record_for(path)
+    journal_of(env.tmp / "laptop-logs").commit(r)
+    env.node = node = make_node(env, config=git_config(env), log_dir=env.tmp / "laptop-logs")
+    assert node.groups.state(r.token) == node.groups.HELD
+    return node, r
+
+
+def test_r1_the_first_listing_after_a_restore_never_removes_a_held_worktree(wtenv, caplog):
+    """Area B's B1, end to end at its order: the child ended at the hub while the node was down; the restore holds its
+    worktree; the first listing's sweep (and a session end) keeps it, says so once, and keeps it on record. Once the
+    launch is released on proof, the next sweep removes it."""
+    import logging
+    _, kid, path = _child_with_worktree(wtenv)
+    assert wtenv.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200    # (the node is away)
+    node, r = _restart_holding(wtenv, path)
+    caplog.set_level(logging.INFO, logger="agent_comms.node_sessions")
+    node.hello()
+    tick(wtenv, node, times=3)
+    assert os.path.isdir(path) and path in git(wtenv.work, "worktree", "list"), "kept"
+    assert node.groups.blocked(path), "and still held (the HELD entry is the directory's own identity)"
+    assert kid in json.loads((wtenv.tmp / "laptop-logs" / WORKTREES_FILE).read_text()), "kept on record"
+    node.sessions._drop_worktree(kid)       # (the session-end drop site: the same answer)
+    assert os.path.isdir(path)
+    said = [x for x in caplog.records if "the node holds its directory" in x.getMessage()]
+    assert len(said) == 1, [x.getMessage() for x in caplog.records]
+    assert node.groups.release(r.token, lambda: True, lambda: None) is True     # (its proof, as the watch takes it)
+    assert not node.groups.blocked(path)
+    wtenv.clock.advance(3601)
+    node.hello()
+    tick(wtenv, node, times=2)
+    assert not os.path.exists(path), "released on proof: removed by the next sweep"
+
+
+def test_r1_admission_is_fenced_while_git_removes_and_the_registry_lock_is_free(wtenv, monkeypatch):
+    """Sol 1: the reservation fences the directory for the whole removal; git runs OUTSIDE the registry lock, so a
+    concurrent same-checkout admission (another thread) is answered at once, refused; the reservation goes in
+    `finally`."""
+    _, kid, path = _child_with_worktree(wtenv)
+    groups = wtenv.node.groups
+    seen = []
+    real = session_worktrees.remove_if_safe
+
+    def during(checkout, p):
+        out = {}
+        t = threading.Thread(target=lambda: out.update(
+            start=groups.start(p, ("run", "r9"), lambda: object()),
+            provisional=groups.admit_provisional(p, ("supervised", "x" * 32))))
+        t.start()
+        t.join(5)
+        assert not t.is_alive(), "the registry lock is free while git runs"
+        seen.append((out, groups.state((WORKTREE_TOKEN, kid))))
+        return real(checkout, p)
+    monkeypatch.setattr(session_worktrees, "remove_if_safe", during)
+    assert wtenv.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200
+    tick(wtenv, times=3)
+    assert seen == [({"start": (False, None), "provisional": False}, groups.PROVISIONAL)], seen
+    assert not os.path.exists(path) and groups.state((WORKTREE_TOKEN, kid)) is None, "removed; reservation gone"
+    assert node_groups.key(path) not in groups.entries
+
+
+def test_r1_a_failing_removal_ends_its_reservation(wtenv, monkeypatch):
+    _, kid, path = _child_with_worktree(wtenv)
+
+    def broken(checkout, p):
+        raise OSError("disk")
+    monkeypatch.setattr(session_worktrees, "remove_if_safe", broken)
+    assert wtenv.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200
+    tick(wtenv, times=3)
+    assert os.path.isdir(path) and wtenv.node.groups.state((WORKTREE_TOKEN, kid)) is None
+
+
+def test_r1_nothing_is_made_where_the_registry_holds_a_launch_whose_checkout_was_deleted(wtenv):
+    """Creation is maintenance too: a worktree path whose directory is gone but whose launch is still held (recorded at
+    that path) is refused, never made again under the held launch."""
+    _, kid, path = _child_with_worktree(wtenv)
+    node, r = _restart_holding(wtenv, path)
+    git(wtenv.work, "worktree", "remove", "--force", path)        # (deleted behind the node's back)
+    assert not os.path.exists(path)
+    with pytest.raises(Exception) as e:
+        node.sessions._ensure_worktree(str(wtenv.work), kid, path)
+    assert WORKTREE_HELD in str(e.value) and not os.path.exists(path)
+    assert node.groups.state((WORKTREE_TOKEN, kid)) is None
+
+
+def test_r1_the_reservation_refuses_any_entry_at_or_around_the_directory(tmp_path):
+    g = node_groups.Groups()
+    wt = tmp_path / "wt"
+    (wt / "sub").mkdir(parents=True)
+    assert g.reserve_maintenance(str(wt), ("worktree", "a"))
+    assert g.start(str(wt), ("run", "1"), lambda: 1) == (False, None), "fenced while reserved"
+    assert not g.reserve_maintenance(str(wt), ("worktree", "b"))
+    g.end_maintenance(("worktree", "a"))
+    assert g.entries == {}
+    assert g.start(str(wt / "sub"), ("run", "2"), lambda: 1)[0]     # a live process INSIDE the worktree
+    assert not g.reserve_maintenance(str(wt), ("worktree", "c"))
+    g2 = node_groups.Groups()
+    assert g2.start(str(wt), ("run", "3"), lambda: 1)[0]            # a live one AT it
+    assert not g2.reserve_maintenance(str(wt), ("worktree", "d"))
+    g3 = node_groups.Groups()
+    g3.close_admission("x")
+    assert not g3.reserve_maintenance(str(wt), ("worktree", "e"))
