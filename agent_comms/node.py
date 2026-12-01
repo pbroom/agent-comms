@@ -428,8 +428,9 @@ class Node:
             if self.clock() - self.last_contact >= SELF_STOP_SECONDS:
                 for local in self.running.values():
                     self._stop(local, "terminate")
-            if self._status_thread is None:
-                self.status_step()      # (no thread of its own: tests; production steps it on `start_status`'s)
+            # (Supervisor review fixes, R5 S4) ONE decision of who steps the watch, in `status_step` itself: here a
+            # no-op once the `node-status` thread runs (production); the step itself while no such thread exists (tests)
+            self.status_step()
             self._reap()
 
     # ------------------------------------------------------------ the status owner (R2, R5 S1 and S4)

@@ -190,9 +190,13 @@ ROWS = [
     ('NRF', 'R5 S4 the status thread steps the watch',
      '                self.status_step()\n                self._status_stop.wait(',
      '                pass\n                self._status_stop.wait('),
-    ('NRF', 'R5 S4 with its own thread the tick no longer steps it',
-     '            if self._status_thread is None:\n                self.status_step()      # (no thread',
-     '            if True:\n                self.status_step()      # (no thread'),
+    # (Retired: 'R5 S4 with its own thread the tick no longer steps it'. The mutation script found it an equivalent
+    # mutant: `status_step` itself does nothing off its owner's thread, so the tick's own check decided nothing. The
+    # tick now always calls `status_step`, and the ONE decision is the owner check, rowed here instead.)
+    ('NRF', "R5 S4 only the status owner's thread steps the watch once it runs",
+     '        if self._status_thread is not None and threading.current_thread() is not self._status_thread:\n'
+     '            return',
+     '        if False:\n            return'),
     # R8 (area C): the boot identity, refused requests, the consumer lock, one record per release
     ('RSRF', 'R8 an unreadable boot identity is not a restart',
      '            if boot is None:\n                self._finalize(lid, BOOT_UNKNOWN)',
