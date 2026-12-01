@@ -137,3 +137,9 @@ def test_r1_the_reservation_refuses_any_entry_at_or_around_the_directory(tmp_pat
     g3 = node_groups.Groups()
     g3.close_admission("x")
     assert not g3.reserve_maintenance(str(wt), ("worktree", "e"))
+    # the same directory under another spelling (a symlink to it): only its identity says it is the same one
+    alias = tmp_path / "alias"
+    alias.symlink_to(wt)
+    g4 = node_groups.Groups()
+    assert g4.start(str(alias), ("run", "4"), lambda: 1)[0]
+    assert not g4.reserve_maintenance(str(wt), ("worktree", "f")), "refused by the directory's identity"
