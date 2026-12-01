@@ -476,7 +476,13 @@ class Node:
         waiting there. The registry's own decision (its directory identity) matches them, aliases included."""
         from .node_groups import SUPERVISED
         from .node_sessions import WORKTREE_TOKEN
-        restored = {r.token for r in self.restored.pending.values()} if self.restored is not None else set()
+        # (Sol's review of 3ef583c, finding 3) a launch restored at the start fences its checkout as much as any group:
+        # the work waiting on it is matched here too, with the launch's own reason and session (its own view,
+        # `held_launches`, is kept as it is)
+        restored: dict = {}
+        if self.restored is not None:
+            why = {h["launch"]: h["reason"] for h in self.restored.held()}
+            restored = {r.token: (r.session, why.get(lid)) for lid, r in self.restored.pending.items()}
         host = self.sessions.host if self.sessions is not None else None
         owner: dict = {}
         sessions = list(host.sessions.items()) if host is not None else []
@@ -484,14 +490,24 @@ class Node:
             if getattr(s, "group_token", None) is not None:
                 owner[s.group_token] = sid
         by_key: dict = {}
+        by_token: dict = {}     # (one entry per group, under every key it fences: a restored launch has two)
         for k, state, token, cwd in self.groups.fenced():
-            if token in restored or (isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,)):
-                continue        # (shown as a restored launch; a worktree's maintenance lasts one git call)
-            supervised = isinstance(token, tuple) and token[:1] == (SUPERVISED,)
-            sid = owner.get(token) or (token[1] if isinstance(token, tuple) and token[:1] == ("session",)
-                                       and len(token) > 1 and isinstance(token[1], str) else None)
-            entry = by_key.setdefault(k, {"checkout": str(cwd), "reason": _fence_reason(state, supervised),
-                                          "session": sid, "waiting_sessions": [], "waiting_runs": []})
+            if isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,):
+                continue        # (a worktree's maintenance lasts one git call)
+            if token in restored:
+                sid, why_held = restored[token]
+                reason = f"a supervised launch restored at this node's start is held there: {why_held}"[:300]
+            else:
+                supervised = isinstance(token, tuple) and token[:1] == (SUPERVISED,)
+                sid = owner.get(token) or (token[1] if isinstance(token, tuple) and token[:1] == ("session",)
+                                           and len(token) > 1 and isinstance(token[1], str) else None)
+                reason = _fence_reason(state, supervised)
+            entry = by_key.get(k) or by_token.get(token)
+            if entry is None:
+                entry = {"checkout": str(cwd), "reason": reason, "session": sid, "waiting_sessions": [],
+                         "waiting_runs": []}
+            by_key.setdefault(k, entry)
+            by_token.setdefault(token, entry)
             if entry["session"] is None:
                 entry["session"] = sid
         if not by_key:
@@ -499,13 +515,14 @@ class Node:
         for sid, s in sessions:
             if s.child is None and not s.ended and s.inbox:
                 k = key(s.cwd)
-                if k in by_key and sid != by_key[k]["session"]:
+                if k in by_key and sid != by_key[k]["session"] and sid not in by_key[k]["waiting_sessions"]:
                     by_key[k]["waiting_sessions"].append(sid)
         for rid, cwd in list(self.waiting_runs.items()):
             k = key(cwd)
-            if k in by_key:
+            if k in by_key and rid not in by_key[k]["waiting_runs"]:
                 by_key[k]["waiting_runs"].append(rid)
-        return sorted(by_key.values(), key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
+        unique = list({id(e): e for e in by_key.values()}.values())
+        return sorted(unique, key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
 
     def _publish_status(self, snap: dict) -> None:
         """The person's view (`board node-held`): written by a worker, one at a time, when it changed. With a restore

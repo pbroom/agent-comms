@@ -112,6 +112,11 @@ ROWS = [
      '                    for token, (state, cwd) in groups.items() if state == "stopping"]'),
     ('NRF', 'R2 the hello carries the live held checkouts',
      '            body["held_checkouts"] = [dict(h) for h in snap["held_checkouts"]]', '            pass'),
+    ('NRF', "Sol f3 a restored launch's fence is matched for the work waiting on it",
+     '            if isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,):\n'
+     '                continue        # (a worktree\'s maintenance lasts one git call)',
+     '            if token in restored or (isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,)):\n'
+     '                continue        # (a worktree\'s maintenance lasts one git call)'),
     ('NRF', 'R2 the sessions waiting on a held checkout are named',
      '                    by_key[k]["waiting_sessions"].append(sid)', '                    pass'),
     ('NRF', 'R2 the runs waiting on a held checkout are named',

@@ -242,12 +242,14 @@ def test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_and_not
         body = kw.get("json") or {}
         if path == "/api/nodes/hello":
             bodies.append("held_launches" in body)
-            if "held_launches" in body:
+            # (restated by the supervisor review fixes, Sol's finding 3: a restored launch's checkout is also in the
+            # newer `held_checkouts`, which a hub from before C3-3 refuses too; it is dropped first, then this one)
+            if "held_launches" in body or "held_checkouts" in body:
                 return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
         return real(method, path, **kw)
     node.client = SimpleNamespace(request=request)
     assert node.hello()["node"] == "laptop"
     node.hello()
-    assert bodies == [True, False, False]
+    assert bodies == [True, True, False, False]
     assert "refused this node's held supervised launches" in caplog.text
     assert node.groups.blocked(str(env.work)), "still held here"

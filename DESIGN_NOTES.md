@@ -24587,6 +24587,11 @@ PR and must use the shared resolver below.
   - `admission_closed`: the reason.
 
   A new hub keeps them, dropping malformed entries (never a refusal). An older node sends none, and nothing is shown.
+  (Sol's review of 3ef583c, finding 3) A launch restored at the start fences its checkout too: `held_checkouts` now
+  carries it as well (its reason "a supervised launch restored at this node's start is held there: ...", its session),
+  ONE entry under every key it is fenced by, so a sibling session or a dispatched run waiting on it, through any
+  spelling of the directory, gets its reason. Its own view, `held_launches` (and the session's `held_by_node`), is kept
+  as it was.
 - **At the hub:** a waiting session's view has `waiting_on_node` ({checkout, reason}), shown by `board session show`.
   For a closed node it is the closed reason, on any session with no process yet. A waiting dispatched run's listing
   has it too.

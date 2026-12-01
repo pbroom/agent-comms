@@ -139,6 +139,46 @@ def test_r2_a_run_waiting_on_a_live_held_checkout_says_why_at_the_hub(nenv):
     assert run["waiting_on_node"]["checkout"] == nenv.node_dir
 
 
+def test_sol_f3_a_sibling_session_waiting_on_a_restored_checkout_through_an_alias_says_why(tmp_path, capsys):
+    """(Sol's review of 3ef583c, finding 3) A launch restored at the node's start holds a checkout, its record naming it
+    through a symlink; another session, started at the checkout's real path, waits there. The hub shows that session
+    why (matched by the registry's identity, not the spelling); the launch's own view stays in `held_launches`."""
+    from test_hosted_sessions import make_node, session_env, show, start, tick
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "laptop-logs"
+    alias = env.tmp / "alias-of-checkout"
+    alias.symlink_to(env.work)
+    r = record_for(str(alias))
+    journal_of(log_dir).commit(r)
+    env.node = node = make_node(env, log_dir=log_dir)
+    node.hello()
+    sid = start(env, "first")["session_id"]
+    tick(env, times=2)
+    assert node.session_spawner.calls == [], "it waits: the restored launch holds the checkout"
+    bodies = _bodies(node)
+    node.hello()
+    [held] = bodies[-1]["held_checkouts"]
+    assert held["checkout"] == str(alias) and "restored at this node's start" in held["reason"]
+    assert held["waiting_sessions"] == [sid]
+    assert [h["launch"] for h in bodies[-1]["held_launches"]] == [r.launch_id], "the launch's own view, kept"
+    assert show(env, sid)["waiting_on_node"]["reason"] == held["reason"]
+
+
+def test_sol_f3_a_run_waiting_on_a_restored_checkout_through_an_alias_says_why(nenv, tmp_path):
+    from agent_comms import dispatch
+    alias = tmp_path / "alias-of-node-checkout"
+    alias.symlink_to(nenv.node_dir)
+    journal_of(nenv.node.log_dir).commit(record_for(str(alias)))
+    node = fresh_node(nenv)
+    assign_a_run(nenv)
+    node.tick()
+    assert nenv.node_spawner.calls == []
+    node.hello()
+    [run] = [x for x in dispatch.list_runs(nenv.board, nenv.p["human"]) if x.get("node") == "laptop"]
+    assert "restored at this node's start" in run["waiting_on_node"]["reason"]
+    assert run["waiting_on_node"]["checkout"] == str(alias)
+
+
 def test_r2_nothing_held_sends_the_hello_it_sent_before(nenv):
     bodies = _bodies(nenv.node)
     nenv.node.hello()
