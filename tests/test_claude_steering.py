@@ -4763,8 +4763,8 @@ def test_r8_c1_once_free_reservation_claim_sigterm_publication_in_order(env):
     order = []
     real_try, real_fin, real_pub = host.groups.try_stopping, host._finalize_hold, host._publish_hold
 
-    def try_stopping(token, barrier=None):
-        got = real_try(token, barrier)
+    def try_stopping(token, barrier=None, **kw):     # (Sol's review of 1d25b8e: the cached `resolved` passes through)
+        got = real_try(token, barrier, **kw)
         if got in (host.groups.RESERVED, host.groups.ALREADY):
             order.append("reserve")
         return got

@@ -280,7 +280,9 @@ def test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_liv
     assert p.hold_if_provisional(sup)
     refused(p, "held")
     b = Groups()
-    assert b.try_stopping(("run", "b"), barrier=(node_groups.key(a), a)) == Groups.RESERVED
+    # (Sol's review of 1d25b8e) the barrier's resolved directory is the caller's cached one: no lookup in try_stopping
+    assert b.try_stopping(("run", "b"), barrier=(node_groups.key(a), a),
+                          resolved=node_groups.resolve_dir(a)) == Groups.RESERVED
     refused(b, "a barrier")
     f = Groups()
     assert not f.release(("run", "f"), lambda: False, lambda: None, fence=(node_groups.key(a), a))
@@ -292,6 +294,26 @@ def test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_liv
     assert not h.prove_gone(("run", "h"), lambda: h._gone(("run", "h")) or False, fence=(node_groups.key(a), a))
     assert h.state(("run", "h")) == Groups.HELD
     refused(h, "a refused proof's fence")
+
+
+def test_sol_1d2_try_stopping_makes_no_filesystem_call_and_keeps_the_given_resolved_directory(tmp_path, monkeypatch):
+    """(Sol's review of 1d25b8e) The steering watchdog calls `try_stopping` under the runner and steering-stop locks:
+    it resolves nothing (a resolver or `realpath` that would stall raises here instead), and a barrier inserted on a
+    miss keeps the resolved directory its caller gave."""
+    from agent_comms.node_groups import Groups
+    d = str(tmp_path)
+    k, real = node_groups.key(d), node_groups.resolve_dir(d)
+    g = Groups()
+
+    def stalls(*a, **kw):
+        raise AssertionError("a filesystem lookup in try_stopping")
+    with monkeypatch.context() as m:
+        m.setattr(node_groups, "resolve_dir", stalls)
+        m.setattr(node_groups.os.path, "realpath", stalls)
+        m.setattr(node_groups.os, "stat", stalls)
+        assert g.try_stopping(("session", "s", 1), barrier=(k, d), resolved=real) == Groups.RESERVED
+        assert g.try_stopping(("session", "s", 1), barrier=(k, d), resolved=real) == Groups.ALREADY
+    assert g.resolved_dirs == {("session", "s", 1): real}
 
 
 def test_sol_07f_an_entry_whose_directory_could_not_be_resolved_is_compared_by_its_folded_spelling(tmp_path,

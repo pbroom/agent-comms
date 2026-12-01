@@ -1117,6 +1117,10 @@ class Session:
     # (Enabling PR, review round 1, A3) The registry key (its checkout's identity) that entry was made under, computed
     # once by `_spawn` and given to `Groups.start`; set and cleared with the live process, as `group_token` is
     group_key: Any = None
+    # (Sol's review of 1d25b8e) That checkout resolved and folded (node_groups.resolve_dir), computed once by `_spawn`
+    # beside the key and given to `Groups.start`; the reserved stop's barrier keeps it with no filesystem call. Set and
+    # cleared with the key
+    group_dir: str | None = None
     # Restart (the module text). `restart_by`: the message the caller asked to interrupt the turn `restart_into` for.
     # `restart_mark`: where the interrupt's bytes sit in `outbuf` (start, length) until all of them reached the
     # process (`restart_written`).
@@ -3060,7 +3064,7 @@ class SessionHost:
 
         def forget() -> None:
             s.child, s.proc_start, s.ready = None, None, False
-            s.group_token = s.group_key = None
+            s.group_token = s.group_key = s.group_dir = None
         fence = (s.group_key if s.group_key is not None else node_groups.key(s.cwd), s.cwd)
         # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
         # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
@@ -4363,7 +4367,7 @@ class SessionHost:
         with hostlog.BOUNDARY, self._steer_stop_lock:
             if self.steer_stopped or (s.steer is not None and s.steer.stopping):
                 return False
-            got = self.groups.try_stopping(token, barrier)
+            got = self.groups.try_stopping(token, barrier, resolved=s.group_dir)     # (cached: no filesystem call)
             if got == self.groups.BUSY:
                 return False
             if fresh and got == self.groups.RESERVED:
@@ -4401,13 +4405,15 @@ class SessionHost:
                 return
             token = ("session", s.session_id, next(self._group_seq))
             k = node_groups.key(s.cwd)      # (A3: once, here; the very key the entry is made under)
+            real = node_groups.resolve_dir(s.cwd)   # (Sol's review of 1d25b8e: once, here, as the key is)
             started, child = self.groups.start(s.cwd, token, lambda: self.spawner(
-                argv, cwd=s.cwd, env=self._env(s), log_path=self.sessions_dir / f"{s.session_id}.stderr.log"), k=k)
+                argv, cwd=s.cwd, env=self._env(s), log_path=self.sessions_dir / f"{s.session_id}.stderr.log"), k=k,
+                resolved=real)
             if not started:
                 # A process group of this node is being stopped in that directory (a session's, or a dispatched
                 # run's): nothing starts beside it. The message waits in the inbox.
                 return
-            s.group_token, s.group_key = token, k
+            s.group_token, s.group_key, s.group_dir = token, k, real
         except Exception as e:
             log.warning("could not start session %s: %s", s.session_id, hostlog.facts(e))
             self._end(s, f"could not start: {type(e).__name__}: {e}", now, out)
@@ -4584,7 +4590,7 @@ class SessionHost:
                 if started and not (s is not None and s.launch is la
                                     and self.groups.state(la.token) == node_groups.Groups.LIVE):
                     if s is not None and s.launch is la:
-                        s.launch = s.child = s.group_token = s.group_key = None
+                        s.launch = s.child = s.group_token = s.group_key = s.group_dir = None
                     shimlaunch.abandon(self.groups, la)
                     give_up.append(la)
         return give_up
@@ -4603,7 +4609,7 @@ class SessionHost:
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
         s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
         s.sup_stop_for, s.sup_cleanup = None, False                 # (C3-2b-4c, Q1: per launch)
-        s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
+        s.launch, s.child, s.group_token, s.group_key, s.group_dir = la, view, la.token, la.key, None
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
             ok = la.accept(self.groups)
@@ -4611,7 +4617,7 @@ class SessionHost:
             log.exception("session %s: accepting its supervised start raised", s.session_id)
             ok = la.is_live(self.groups)
         if not ok:
-            s.launch = s.child = s.group_token = s.group_key = None
+            s.launch = s.child = s.group_token = s.group_key = s.group_dir = None
             log.warning("session %s: its supervised start was refused at acceptance: it is stopped", s.session_id)
             return False
         self._started(s, view, getattr(la.record, "shim_start", None), now, bind)    # (S1: the reserve's binding)
@@ -5310,7 +5316,7 @@ class SessionHost:
         if s.steer is not None and s.steer.outcome is not None:
             s.steer = None
         s.child, s.launch, s.proc_start, s.ready = None, None, None, False
-        s.group_token = s.group_key = None
+        s.group_token = s.group_key = s.group_dir = None
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
         s.sup_cleanup = False

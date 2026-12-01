@@ -53,6 +53,8 @@ POST_KILL_STEP = 0.05               # between two looks within that window
 # (Ownership C3-2b-1) The registry token kind of a supervised launch: (SUPERVISED, its launch id). Never a session's
 # ("session", ...) or a dispatched run's ("run", ...): those never touch a supervised one, nor the reverse.
 SUPERVISED = "supervised"
+# (Sol's review of 1d25b8e) `start`'s `resolved` when the caller gives none: resolved there, before the lock
+_RESOLVE = object()
 
 
 def _libproc():
@@ -159,7 +161,7 @@ def fold(path: str) -> str:
     return unicodedata.normalize("NFD", path).casefold()
 
 
-def _resolve_dir(cwd: Any) -> str | None:
+def resolve_dir(cwd: Any) -> str | None:
     """(Before the registry lock: it reads the file system) An entry's directory resolved and folded, as
     `reserve_maintenance` compares it; None when it is not a path or cannot be resolved (then only its recorded spelling
     is compared, as before)."""
@@ -223,7 +225,7 @@ class Groups:
         # spelling of the same directory (a symlinked parent) matches too
         self.maintaining: dict[Hashable, str] = {}
         # (The independent reviewer's nit 5; Sol's review of 07fb81c, finding 2) EVERY entry's recorded directory as
-        # RESOLVED when it was installed (folded; `_resolve_dir`, before the lock): a restored launch's, and a live
+        # RESOLVED when it was installed (folded; `resolve_dir`, before the lock): a restored launch's, and a live
         # node's (a start, a supervised admission, a barrier or a fence for a registry miss). An entry recorded through
         # a symlink (whose directory may since have been deleted) is then compared by its canonical path too: an
         # ancestor reached through an alias still blocks maintenance of a worktree named canonically. Token -> path
@@ -254,19 +256,23 @@ class Groups:
 
     def _keep_resolved(self, token: Hashable, resolved: str | None) -> None:
         """(Under the lock; no I/O) The entry just installed for `token` keeps its directory as resolved before the lock
-        (`_resolve_dir`): `reserve_maintenance` compares it beside the recorded spelling. It goes with the token's last
+        (`resolve_dir`): `reserve_maintenance` compares it beside the recorded spelling. It goes with the token's last
         entry (`_gone`, `try_lift`, a failed spawn)."""
         if resolved is not None:
             self.resolved_dirs[token] = resolved
 
-    def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
+    def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None,
+              resolved: Any = _RESOLVE) -> tuple[bool, Any]:
         """Start a process group in `cwd` unless one being stopped is there (or admission is closed: C3-2b-1): (False,
         None) and nothing is spawned; else the group is recorded live and `spawn()` runs under the lock: (True, what it
         returned). A spawn that raises records nothing. `k`: the directory's key, computed once by the caller (who
-        keeps it with the process: session_host `_spawn`, review round 1 of the enabling PR, A3); else computed here."""
+        keeps it with the process: session_host `_spawn`, review round 1 of the enabling PR, A3); else computed here.
+        `resolved`: (Sol's review of 1d25b8e) likewise the directory as `resolve_dir` gives it, computed once by the
+        caller who keeps it (for a later `try_stopping` barrier, which makes no filesystem call); else computed here."""
         k = key(cwd) if k is None else k
         real = self._resolved(cwd)
-        resolved = _resolve_dir(cwd)        # (Sol's review of 07fb81c, finding 2: kept with the entry)
+        if resolved is _RESOLVE:
+            resolved = resolve_dir(cwd)     # (Sol's review of 07fb81c, finding 2: kept with the entry)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)
                 return False, None
@@ -294,7 +300,7 @@ class Groups:
             raise ValueError("a provisional admission takes a supervised token")
         k = key(cwd) if k is None else k
         real = self._resolved(cwd)
-        resolved = _resolve_dir(cwd)        # (Sol's review of 07fb81c, finding 2: kept with the entry)
+        resolved = resolve_dir(cwd)         # (Sol's review of 07fb81c, finding 2: kept with the entry)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:
                 return False
@@ -340,7 +346,8 @@ class Groups:
 
     RESERVED, ALREADY, BUSY, MISSING = "reserved", "already", "busy", "missing"
 
-    def try_stopping(self, token: Hashable, barrier: tuple[Hashable, Any] | None = None) -> str:
+    def try_stopping(self, token: Hashable, barrier: tuple[Hashable, Any] | None = None,
+                     resolved: str | None = None) -> str:
         """`stopping`, only if the registry is free at once (review rounds 8 and 9, rulings C1, D3 and E1: a steering-
         only stop never waits behind a spawn that holds the registry across process creation). What happened:
         RESERVED (this call marked the group STOPPING), ALREADY (it was STOPPING before: a barrier this call did not
@@ -349,8 +356,12 @@ class Groups:
         checkout's key, its directory), given by a caller whose probe found the group alive: on a miss the normal
         STOPPING entry is inserted for `token` under that key (RESERVED: this call made it), so nothing is admitted on
         that checkout until the verified reap removes it (`gone`). Nothing is ever undone here: once reserved, the
-        caller arms the stop's escalation before anything else (session_host `_reserved_stop`)."""
-        resolved = _resolve_dir(barrier[1]) if barrier is not None else None    # (Sol's review of 07fb81c)
+        caller arms the stop's escalation before anything else (session_host `_reserved_stop`).
+
+        (Sol's review of 1d25b8e) NO FILESYSTEM CALL here: the steering watchdog reaches this under the runner lock and
+        the steering-stop lock. `resolved`: the barrier's directory as `resolve_dir` gave it when the process started
+        (the caller's cached value, as its key is), kept with an inserted barrier; None keeps only its recorded
+        spelling."""
         with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)
             if not self.lock.acquire(blocking=False):
                 return self.BUSY
@@ -449,7 +460,7 @@ class Groups:
         so the process is then on its way out and the entry goes with it."""
         # (Sol's review of 07fb81c, finding 2) a fence installed for a registry miss keeps its resolved directory too;
         # resolved before anything is installed (an interrupt here leaves the token exactly as it was)
-        resolved = _resolve_dir(fence[1]) if fence is not None else None
+        resolved = resolve_dir(fence[1]) if fence is not None else None
         proved = begun = False
         try:
             with hostlog.BOUNDARY, self.lock:
@@ -481,7 +492,7 @@ class Groups:
         entry IN PLACE, fenced (a temporary FENCED one becomes STOPPING): its checkout keeps refusing admission until
         the receiver lifts it (`try_lift`) in the same critical section in which it detaches the launch, one admission
         transition. Never removes an entry."""
-        resolved = _resolve_dir(fence[1]) if fence is not None else None    # (as `release`)
+        resolved = resolve_dir(fence[1]) if fence is not None else None     # (as `release`)
         begun = proved = False
         try:
             with hostlog.BOUNDARY, self.lock:
@@ -605,7 +616,7 @@ class Groups:
             raise ValueError("a restored reservation takes a supervised token")
         # (The independent reviewer's nit 5) its directory as resolved now, before the lock; consulted by
         # `reserve_maintenance` beside the recorded spelling
-        resolved = _resolve_dir(cwd)
+        resolved = resolve_dir(cwd)
         with hostlog.BOUNDARY, self.lock:
             for k in keys:
                 self.entries.setdefault(k, {})[token] = [self.HELD, cwd]

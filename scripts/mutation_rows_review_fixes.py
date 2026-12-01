@@ -18,7 +18,8 @@ FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py"
 ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
         "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS,
         "NSRF": _WORKTREES + ["tests/test_review_fixes_turns.py"],
-        "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py"],
+        "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py",
+                 "tests/test_claude_steering_enable.py"],
         "RSRF": _STORAGE + _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
         "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"],
         "SCRF": ["tests/test_review_fixes_signals.py"], "SWRF": _WORKTREES}
@@ -339,4 +340,14 @@ ROWS = [
     ('NGRF', "Sol 07f a refused release's HELD fence keeps its entry's resolved directory",
      '            self.entries.setdefault(k, {})[token] = [self.HELD, cwd]\n            self._keep_resolved(token, resolved)',
      '            self.entries.setdefault(k, {})[token] = [self.HELD, cwd]'),
+    # (Sol's review of 1d25b8e) the reserved stop's barrier makes no filesystem call: its resolved directory is cached
+    ('NGRF', 'Sol 1d2 try_stopping makes no filesystem call',
+     "        with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)",
+     "        resolved = resolve_dir(barrier[1]) if barrier is not None else resolved\n"
+     "        with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)"),
+    ('SHRF', 'Sol 1d2 the spawn caches its resolved checkout',
+     '            s.group_token, s.group_key, s.group_dir = token, k, real',
+     '            s.group_token, s.group_key, s.group_dir = token, k, None'),
+    ('SHRF', "Sol 1d2 the reserved stop's barrier keeps the cached resolved directory",
+     'got = self.groups.try_stopping(token, barrier, resolved=s.group_dir)', 'got = self.groups.try_stopping(token, barrier)'),
 ]

@@ -24603,9 +24603,15 @@ PR and must use the shared resolver below.
   (`Groups.resolved_dirs`, which replaces `resolved_held`). Before, a live node's entry kept only its recorded
   spelling. So a STOPPING or HELD group started through a symlinked spelling of an ANCESTOR did not stop a worktree
   named by its canonical path from being removed: the identity lookup compares the worktree's inode, not the
-  ancestor's. Now the directory is resolved (`_resolve_dir`: realpath, folded) before the registry lock wherever an
+  ancestor's. Now the directory is resolved (`resolve_dir`: realpath, folded) before the registry lock wherever an
   entry is installed: `start`, `admit_provisional`, `restore_held`, a `try_stopping` barrier, and a `release` or
-  `prove_gone` fence for a registry miss. It is dropped with the token's last entry. The cost is one realpath per start,
+  `prove_gone` fence for a registry miss. It is dropped with the token's last entry.
+  (Sol's review of 1d25b8e) Except in `try_stopping`, which makes NO filesystem call: the steering watchdog reaches it
+  under the runner and steering-stop locks, and a stalled lookup there would delay sibling deadlines and shutdown.
+  `_spawn` resolves the checkout once, beside its registry key (`Session.group_dir`, set and cleared with
+  `group_key`), and gives it to `Groups.start` and later to the reserved stop's barrier. Pinned by the reserved-path
+  no-filesystem test (its trap now includes `node_groups.resolve_dir`, and it checks that the barrier keeps the cached
+  directory) and by `test_sol_1d2_try_stopping_makes_no_filesystem_call_and_keeps_the_given_resolved_directory`. The cost is one realpath per start,
   where before there was none while nothing was being maintained. A LIVE ancestor through the alias still never
   refuses (ruling B1). A directory that cannot be resolved keeps only its recorded spelling, compared folded as before.
   Pins: `test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_live_one_does_not` and
