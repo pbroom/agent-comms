@@ -493,8 +493,9 @@ def _node_held(a, out, data_dir=None) -> None:
     `board node-release` asks only when ALL of these hold, else it says why and asks nothing (independent review, S1
     and S5): `--confirm-gone`; a running node reads requests here (its consumer lock); that node lists this launch for
     this checkout; it lists it HANDED TO A PERSON (final), not still being proved; and no process seems to run in the
-    checkout (`processes_in`, a read-only lsof listing; when that cannot be told, it says so and asks). The node then
-    checks the launch is final and its record is the one restored. NOT authentication: any process of this user can
+    checkout (`processes_in`, a read-only lsof listing; when that cannot be told, it says so and asks). The request
+    carries the final entry's release token from the view (Sol's fifth review). The node then checks the launch is
+    final with that same token and its record is the one restored. NOT authentication: any process of this user can
     run it (node_release.py)."""
     from . import node_release
     d = data_dir if data_dir is not None else node_release.log_dir()
@@ -535,7 +536,7 @@ def _node_held(a, out, data_dir=None) -> None:
     if pids is None:
         print("(could not check for processes running in the checkout: lsof gave no answer)")
     try:
-        node_release.ask(d, a.launch, checkout)
+        node_release.ask(d, a.launch, checkout, entry.get("release_token"))     # (the final entry's token)
     except (ValueError, OSError) as e:
         raise SystemExit(f"not asked: {e}")
     print("asked: the running node rechecks the launch's record and releases it on its next pass; board node-held "

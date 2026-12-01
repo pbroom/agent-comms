@@ -45,6 +45,12 @@ def fenced(groups, cwd) -> bool:
     return groups.blocked(cwd) and refused and not spawned
 
 
+def person(watch, launch_id, checkout) -> bool:
+    """A person's release as `board node-release` makes it: against the launch's current final entry, with its release
+    token (none while it is not final: refused)."""
+    return watch.release_by_person(launch_id, checkout, watch.token_of(launch_id))
+
+
 def step_until(watch, cond, timeout=WAIT) -> bool:
     return wait_for(lambda: (watch.step(), cond())[1], timeout, 0.05)
 
@@ -104,7 +110,8 @@ def test_review_s1_a_release_asked_while_the_launch_is_still_being_proved_is_ref
     with pytest.raises(SystemExit, match="still being proved"):
         cli._node_held(ask, None, data_dir=logs)
     assert not (logs / node_release.REQUESTS).exists() or os.listdir(logs / node_release.REQUESTS) == []
-    assert watch.release_by_person(launch.launch_id, env.cwd) is False, "the watch refuses it too"
+    assert watch.token_of(launch.launch_id) is None, "no release token while it is being proved"
+    assert watch.release_by_person(launch.launch_id, env.cwd, "0" * 32) is False, "the watch refuses it too"
     for _ in range(10):
         watch.step()
         time.sleep(0.1)
@@ -212,10 +219,73 @@ def test_review_nit_a_publish_stalled_on_disk_never_stops_the_persons_requests(e
     try:
         watch._published = None         # (the view to be written again: that write hangs)
         assert step_until(watch, lambda: watch._publish_busy)
-        node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd)
+        node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd, watch.token_of(r.launch_id))
         assert step_until(watch, lambda: r.launch_id in watch.released), "the request read while the publish hangs"
     finally:
         gate.set()
+
+
+def test_sol_r5_a_request_queued_before_expiry_and_consumed_after_it_is_refused(env, tmp_path, monkeypatch):
+    """(Sol's fifth review) A request is written while the launch is still being proved (by a writer that bypassed the
+    CLI's guard, or left behind), and the inbox's take stalls until after the deadline. When the take returns, the
+    launch is final, but the request was not made against that final entry: REFUSED, nothing released."""
+    from agent_comms import node_release
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.5)
+    monkeypatch.setattr(shimlaunch, "restart_proof", lambda rec: (None, shimlaunch.RESTART_NO_PROOF))
+    [r] = crafted(env, tmp_path, 1)
+    logs = env.kit.tmp / "logs"
+    gate, real_take, entered = threading.Event(), node_release.take, threading.Event()
+
+    def take(data_dir):
+        entered.set()
+        assert gate.wait(WAIT * 2)
+        return real_take(data_dir)
+    monkeypatch.setattr(node_release, "take", take)
+    groups, watch = restart(env)
+    try:
+        assert step_until(watch, entered.is_set)
+        assert not watch.held()[0]["final"]
+        _queue_request_as_of_now(logs, watch, r)            # (while it is still being proved)
+        assert step_until(watch, lambda: watch.held()[0]["final"]), "expired"
+    finally:
+        gate.set()
+    assert step_until(watch, lambda: not watch._take_busy)
+    for _ in range(5):
+        watch.step()
+        time.sleep(0.05)
+    assert watch.released == [] and fenced(groups, r.cwd) and env.ids() == [r.launch_id]
+    assert r.launch_id in watch.ignored, "refused: not made against the final entry"
+
+
+def test_sol_r5_each_final_entry_gets_a_fresh_token_and_an_earlier_ones_request_is_refused(env, tmp_path):
+    """(Sol's fifth review) A person's request for the wrong checkout is refused, which makes the launch final again,
+    for that reason: a NEW release token. A request carrying the earlier final entry's token is refused, even for the
+    right checkout; one with the current token is accepted and releases."""
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    first = watch.token_of(r.launch_id)
+    assert watch.release_by_person(r.launch_id, str(tmp_path), first)
+    assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.ANOTHER_CHECKOUT)
+    second = watch.token_of(r.launch_id)
+    assert second and second != first and watch.held()[0]["release_token"] == second
+    assert watch.release_by_person(r.launch_id, r.cwd, first) is False, "the earlier entry's token: refused"
+    assert watch.release_by_person(r.launch_id, r.cwd, second)
+    assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
+
+
+def _queue_request_as_of_now(logs, watch, r):
+    """A request for `r` as a writer would make it now, while the launch is still being proved: well-formed, but with
+    no token of a final entry to give (the view shows none yet), so whatever token it carries is not the one the
+    launch's final entry will get."""
+    import json
+    from agent_comms import node_release
+    assert watch.token_of(r.launch_id) is None
+    d = logs / node_release.REQUESTS
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (d / f"{r.launch_id}.json").write_text(json.dumps(
+        {"v": node_release.REQUEST_VERSION, "launch": r.launch_id, "checkout": r.cwd, "group_gone": True,
+         "token": "0" * 32}) + "\n")
 
 
 def _alive(pid: int) -> bool:
@@ -243,13 +313,13 @@ def test_a_supervisor_killed_with_no_proof_stays_held_until_a_persons_release(en
     for _ in range(5):
         watch.step()
     assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id], "no timeout releases it"
-    assert watch.release_by_person(launch.launch_id, str(env.kit.tmp))
+    assert person(watch, launch.launch_id, str(env.kit.tmp))
     assert step_until(watch, lambda: "another checkout" in watch.held()[0]["reason"])
     assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id], "nothing released for another checkout"
-    assert watch.release_by_person(launch.launch_id, env.cwd)
+    assert person(watch, launch.launch_id, env.cwd)
     assert step_until(watch, lambda: launch.launch_id in watch.released)
     assert not fenced(groups, env.cwd) and env.ids() == []
-    assert not watch.release_by_person(launch.launch_id, env.cwd), "nothing is held for it any more"
+    assert not person(watch, launch.launch_id, env.cwd), "nothing is held for it any more"
 
 
 @pytest.mark.parametrize("how", ["forged", "damaged", "legacy"])
@@ -354,7 +424,7 @@ def test_sol_1_a_valid_proof_from_before_a_reboot_does_not_release(env, monkeypa
     [held] = watch.held()
     assert held["reason"] == shimrestore.REBOOTED and held["final"] and read == []
     assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id] and watch.released == []
-    assert watch.release_by_person(launch.launch_id, env.cwd)
+    assert person(watch, launch.launch_id, env.cwd)
     assert step_until(watch, lambda: launch.launch_id in watch.released) and not fenced(groups, env.cwd)
 
 
@@ -375,9 +445,12 @@ def test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing
         watch.step()
         assert sum(1 for _, p in watch._jobs if p == "read") == shimrestore.JOBS_MAX
         assert step_until(watch, lambda: all(h["final"] for h in watch.held()))
-        assert {h["reason"] for h in watch.held()} == {shimrestore.EXPIRED.format(seconds=watch.watch_seconds)}
+        reasons = sorted(h["reason"] for h in watch.held())
+        expired, unread = (x.format(seconds=watch.watch_seconds) for x in (shimrestore.EXPIRED, shimrestore.UNREAD))
+        # (Sol's fifth review) the JOBS_MAX launches whose reads stalled expired; the two never read say so: all HELD
+        assert reasons == sorted([expired] * shimrestore.JOBS_MAX + [unread] * 2), reasons
         first = records[0]
-        assert watch.release_by_person(first.launch_id, first.cwd)
+        assert person(watch, first.launch_id, first.cwd)
         assert step_until(watch, lambda: first.launch_id in watch.released), "a person's release is not starved"
     finally:
         gate.set()
@@ -442,7 +515,7 @@ def test_sol_3_a_replaced_record_refuses_the_persons_release(env, tmp_path):
     assert step_until(watch, lambda: watch.held()[0]["final"])
     os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")     # (the file replaced: a same-user writer)
     env.journal.commit(dataclasses.replace(r, shim_pid=4242))
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REPLACED)
     assert fenced(groups, r.cwd) and env.ids() == [r.launch_id] and watch.released == []
 
@@ -456,7 +529,7 @@ def test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_complete
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
     calls = _sync_fails_once(watch, monkeypatch)
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
     assert fenced(groups, r.cwd) and watch.held()[0]["reason"] == shimrestore.REMOVING, "the fence stays meanwhile"
     assert env.ids() == [], "the real removal unlinked it"
@@ -493,7 +566,7 @@ def test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_an
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
     calls = _sync_fails_once(watch, monkeypatch)
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
     assert env.ids() == []
     env.journal.commit(r)                       # (the offline repair: the same record, back)
@@ -511,7 +584,7 @@ def test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_r
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
     _sync_fails_once(watch, monkeypatch)
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
     real_load = watch.journal.load
 
@@ -537,7 +610,7 @@ def test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal(
         os.unlink(Path(env.journal.directory) / f"{launch_id}.json")      # (someone else, just before)
         return real_remove(launch_id, unlink=unlink)
     monkeypatch.setattr(watch.journal, "remove", remove)
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
     assert fenced(groups, r.cwd) and watch.released == []
 
@@ -570,7 +643,7 @@ def test_sol_r4_a_record_restored_during_a_blocked_sync_keeps_its_entry_and_fenc
     assert step_until(watch, lambda: watch.held()[0]["final"])
     gate = threading.Event()
     reached = _scripted_sync(monkeypatch, [gate] if path == "unlink-and-sync" else ["fail", gate])
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     try:
         assert step_until(watch, reached.is_set)
         assert env.ids() == [], "this removal unlinked it"
@@ -605,7 +678,7 @@ def test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink(env, tmp_
         return real_sync(path)
     monkeypatch.setattr(watch.journal, "remove", remove)
     monkeypatch.setattr(shimjournal, "_sync_dir", sync)
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.GONE)
     assert watch._unlinked == set() and fenced(groups, r.cwd) and watch.released == []
 
@@ -638,7 +711,7 @@ def test_sol_r2_1_a_record_replaced_after_a_persons_authorization_is_not_removed
     [r] = crafted(env, tmp_path, 1, verifiers=None)
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     _replace_between_authorization_and_removal(env, watch, r, monkeypatch, lambda: r.launch_id in watch.removing)
     for _ in range(5):
         watch.step()
@@ -668,7 +741,7 @@ def test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_no
     assert step_until(watch, lambda: watch.held()[0]["final"])
     gate, real = threading.Event(), watch._remove
     monkeypatch.setattr(watch, "_remove", lambda rec, unlinked: (gate.wait(WAIT * 2), real(rec, unlinked))[1])
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     try:
         assert step_until(watch, lambda: (r.launch_id, "act") in watch._jobs and r.launch_id in watch.removing)
         os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")
@@ -705,7 +778,7 @@ def test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again(env, tmp_pa
     fake = _NoThreads(shimrestore.threading.Thread)
     monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
     fake.failing = True
-    assert watch.release_by_person(r.launch_id, r.cwd)
+    assert person(watch, r.launch_id, r.cwd)
     for _ in range(3):
         watch._next_poll = float("-inf")
         watch.step()
@@ -726,7 +799,7 @@ def test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_
     fake = _NoThreads(shimrestore.threading.Thread)
     monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
     fake.failing = True
-    node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd)
+    node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd, watch.token_of(r.launch_id))
     watch._published = None             # (a view to publish too: its thread cannot start either)
     for _ in range(3):
         watch._next_poll = float("-inf")

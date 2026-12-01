@@ -25,6 +25,7 @@ directory (mode 0700). A request is consumed when read: a node that dies before 
 and the person asks again."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -39,13 +40,14 @@ REQUESTS = "supervised-release"
 CONSUMER = "supervised-release.lock"
 LSOF = "/usr/sbin/lsof"
 LSOF_SECONDS = 10.0
-REQUEST_VERSION = 1
+REQUEST_VERSION = 2         # (Sol's fifth review) 2 carries the final entry's release token
 STATUS_VERSION = 1
 MAX_REQUEST_BYTES = 4096
 MAX_STATUS_BYTES = 1 << 20
 MAX_REQUESTS = 64           # read per pass (the rest wait for the next)
 _LAUNCH = re.compile(r"[0-9a-f]{32}")
-_HELD_KEYS = ("launch", "checkout", "session", "reason", "final", "shim_pid")
+_TOKEN = re.compile(r"[0-9a-f]{32}")       # a final entry's release token (shimrestore `_finalize`)
+_HELD_KEYS = ("launch", "checkout", "session", "reason", "final", "shim_pid", "release_token")
 
 
 def log_dir() -> Path:
@@ -71,15 +73,29 @@ def _read_private(path: Path, limit: int) -> bytes | None:
 
 
 def _write_private(path: Path, data: bytes) -> None:
-    """Write whole, then rename into place (never a partial file under the final name), mode 0600."""
+    """Write whole, then rename into place (never a partial file under the final name), mode 0600. (Sol's fifth review)
+    A short write is continued until every byte is written; a write that takes nothing, or any failure, raises and
+    removes the temporary file, so the destination is never replaced by a truncated one."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        try:
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError(errno.ENOSPC, "the file took no bytes")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- the status (the node writes, the person reads)
@@ -110,24 +126,28 @@ def held(data_dir: Any) -> list[dict] | None:
 
 # ---------------------------------------------------------------- the requests (the person writes, the node reads)
 
-def ask(data_dir: Any, launch: str, checkout: str) -> Path:
+def ask(data_dir: Any, launch: str, checkout: str, token: str) -> Path:
     """(`board node-release`) A person's release of ONE launch for ONE checkout, after they verified its process group
-    is gone. Only asked: the running node applies it (rechecking the record) on its next pass."""
+    is gone, against the final entry whose release `token` the held view shows (Sol's fifth review: a request made
+    against any other state of the launch is refused by the node, whenever it is read). Only asked: the running node
+    applies it (rechecking the token and the record) on its next pass."""
     if _LAUNCH.fullmatch(launch) is None:
         raise ValueError("a launch id is 32 lowercase hex digits (board node-held lists them)")
     if not os.path.isabs(checkout) or "\0" in checkout:
         raise ValueError("the checkout must be an absolute path")
+    if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
+        raise ValueError("no release token: the launch is not handed to a person in the node's view")
     d = Path(data_dir) / REQUESTS
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = d / f"{launch}.json"
-    body = {"v": REQUEST_VERSION, "launch": launch, "checkout": checkout, "group_gone": True}
+    body = {"v": REQUEST_VERSION, "launch": launch, "checkout": checkout, "group_gone": True, "token": token}
     _write_private(path, (json.dumps(body, sort_keys=True) + "\n").encode())
     return path
 
 
-def take(data_dir: Any) -> list[tuple[str, str]]:
-    """(The restore watch's worker) Every well-formed request, removed as it is read: (launch id, checkout). A file
-    that is not one is removed too (and never acted on)."""
+def take(data_dir: Any) -> list[tuple[str, str, str]]:
+    """(The restore watch's worker) Every well-formed request, removed as it is read: (launch id, checkout, release
+    token). A file that is not one (a version-1 request without a token included) is removed too, never acted on."""
     d = Path(data_dir) / REQUESTS
     try:
         names = sorted(os.listdir(d))[:MAX_REQUESTS]
@@ -147,12 +167,13 @@ def take(data_dir: Any) -> list[tuple[str, str]]:
             body = json.loads(data) if data is not None else None
         except ValueError:
             body = None
-        if (type(body) is dict and set(body) == {"v", "launch", "checkout", "group_gone"}
+        if (type(body) is dict and set(body) == {"v", "launch", "checkout", "group_gone", "token"}
                 and body["v"] == REQUEST_VERSION and body["group_gone"] is True
                 and type(body["launch"]) is str and _LAUNCH.fullmatch(body["launch"])
                 and name == f"{body['launch']}.json"
-                and type(body["checkout"]) is str and os.path.isabs(body["checkout"])):
-            out.append((body["launch"], body["checkout"]))
+                and type(body["checkout"]) is str and os.path.isabs(body["checkout"])
+                and type(body["token"]) is str and _TOKEN.fullmatch(body["token"])):
+            out.append((body["launch"], body["checkout"], body["token"]))
     return out
 
 

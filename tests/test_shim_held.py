@@ -86,7 +86,7 @@ def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_re
 
 def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_nothing(tmp_path):
     env, node, sid, r, log_dir = held_node(tmp_path)
-    node_release.ask(log_dir, "e" * 32, str(env.work))      # (another launch: one this node does not hold)
+    node_release.ask(log_dir, "e" * 32, str(env.work), "1" * 32)    # (another launch: one this node does not hold)
     bad = log_dir / node_release.REQUESTS / f"{r.launch_id}.json"
     bad.write_text(json.dumps({"v": 1, "launch": r.launch_id, "checkout": str(env.work), "group_gone": False}) + "\n")
     assert step(env, node, lambda: os.listdir(log_dir / node_release.REQUESTS) == [])
@@ -95,7 +95,7 @@ def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_noth
         node._restore_step()
     assert node.restored.ignored == ["e" * 32] and node.restored.released == []
     assert [x.launch_id for x in journal_of(log_dir).load()] == [r.launch_id] and node.groups.blocked(str(env.work))
-    node_release.ask(log_dir, r.launch_id, str(tmp_path))     # (its id, another checkout)
+    node_release.ask(log_dir, r.launch_id, str(tmp_path), node.restored.token_of(r.launch_id))  # (another checkout)
     assert step(env, node, lambda: "another checkout" in node.restored.held()[0]["reason"])
     assert node.restored.released == [] and node.groups.blocked(str(env.work)), "the record's identity rechecked"
 
@@ -138,7 +138,7 @@ def test_review_s5_the_node_clears_a_stale_view_and_the_cli_says_when_no_node_re
     log_dir = env.tmp / "laptop-logs"
     node_release.publish(log_dir, [{"launch": "e" * 32, "checkout": str(env.work), "session": None,
                                      "reason": "waiting for its supervisor's proof", "final": False, "shim_pid": None}])
-    node_release.ask(log_dir, "e" * 32, str(env.work))
+    node_release.ask(log_dir, "e" * 32, str(env.work), "1" * 32)
     env.node = make_node(env, log_dir=log_dir)
     assert env.node.restored is None
     assert not (log_dir / node_release.STATUS).exists() and os.listdir(log_dir / node_release.REQUESTS) == []
@@ -176,6 +176,27 @@ def test_review_s1_when_the_liveness_hint_cannot_be_told_the_cli_says_so_and_ask
     monkeypatch.setattr(node_release, "processes_in", lambda checkout: [4242])
     with pytest.raises(SystemExit, match=r"processes still run in this checkout \(pids 4242\)"):
         cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+
+
+def test_sol_r5_a_private_file_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    """(Sol's fifth review) The held view and a request are written whole: a write that takes one byte at a time is
+    continued to the end; one that takes nothing raises, leaves the destination as it was, and leaves no temporary
+    file behind."""
+    real_write = os.write
+    view = [{"launch": "a" * 32, "checkout": str(tmp_path), "session": None, "reason": "why " * 200, "final": True,
+             "shim_pid": None, "release_token": "b" * 32}]
+    monkeypatch.setattr(node_release.os, "write", lambda fd, data: real_write(fd, bytes(data[:1])))
+    node_release.publish(tmp_path, view)
+    node_release.ask(tmp_path, "a" * 32, str(tmp_path), "b" * 32)
+    monkeypatch.setattr(node_release.os, "write", real_write)
+    assert node_release.held(tmp_path) == view, "every byte written"
+    assert node_release.take(tmp_path) == [("a" * 32, str(tmp_path), "b" * 32)]
+    monkeypatch.setattr(node_release.os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError):
+        node_release.publish(tmp_path, [])
+    monkeypatch.setattr(node_release.os, "write", real_write)
+    assert node_release.held(tmp_path) == view, "the destination as it was"
+    assert [n for n in os.listdir(tmp_path) if n.endswith(".tmp")] == [], "no temporary file left"
 
 
 def test_a_node_with_an_empty_journal_sends_the_hello_it_sent_before(tmp_path):

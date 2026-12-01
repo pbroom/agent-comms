@@ -38,8 +38,10 @@ and it never logs (the node logs the transitions it reads from `held` and `by_pe
 """
 from __future__ import annotations
 
+import hmac
 import os
 import queue
+import secrets
 import threading
 from typing import Any, Callable
 
@@ -54,6 +56,8 @@ JOBS_MAX = 4                # outstanding jobs per pool (reads; actions): a stal
 # Why a restored launch is held, in a person's words (shimlaunch's RESTART_* for the proof's own answers).
 WAITING = "waiting for its supervisor's proof"
 EXPIRED = "its supervisor left no proof within {seconds:g} s of this node's start"
+UNREAD = ("its supervisor's proof could not be read within {seconds:g} s of this node's start (its readers were busy "
+          "or stalled)")
 REBOOTED = "the machine restarted since this launch: a restart is not proof, so it waits for a person"
 REMOVING = "its release is authorized; its record's removal is not durable yet (asked again)"
 LIFTING = "its record is removed; its checkout is freed on the next pass"
@@ -104,11 +108,27 @@ class Restored:
         self._jobs: set[tuple[str, str]] = set()    # (launch id, pool) outstanding: a stalled read never holds an action
         self._done: queue.SimpleQueue = queue.SimpleQueue()
         self._asked: dict[str, str] = {}        # launch id -> the checkout a person released it for (`release_by_person`)
+        # (Sol's fifth review) launch id -> the RELEASE TOKEN of its current final entry: fresh each time it becomes
+        # final, published in the held view, required in a person's request (`release_by_person`)
+        self._tokens: dict[str, str] = {}
         for lid, r in self.pending.items():
             if boot is None or r.boot != boot:
-                self.final[lid] = REBOOTED      # (R5: decided here, before any read; never watched)
+                self._finalize(lid, REBOOTED)   # (R5: decided here, before any read; never watched)
             else:
                 self.waiting.add(lid)
+
+    def _finalize(self, lid: str, why: str) -> None:
+        """The launch is handed to a person, for `why`: watched no more, and a FRESH release token minted for this final
+        entry (a request made against any earlier state of it, or none, no longer matches)."""
+        self.final[lid] = why
+        self.waiting.discard(lid)
+        self._tokens[lid] = secrets.token_hex(16)
+
+    def token_of(self, launch_id: str) -> str | None:
+        """The release token of the launch's current final entry (None: not final, or not held here)."""
+        if launch_id in self.final and launch_id not in self.removing and launch_id not in self.lift_owed:
+            return self._tokens.get(launch_id)
+        return None
 
     # ------------------------------------------------------------ the node's loop
 
@@ -129,8 +149,8 @@ class Restored:
                 continue
             if lid == _TAKE:
                 self._take_busy = False
-                for launch, checkout in (why if kind == _ASKED else ()):
-                    if not self.release_by_person(launch, checkout):
+                for launch, checkout, token in (why if kind == _ASKED else ()):
+                    if not self.release_by_person(launch, checkout, token):
                         self.ignored.append(launch)
                 continue
             self._jobs.discard((lid, pool))
@@ -139,14 +159,15 @@ class Restored:
             self._apply(lid, kind, why)
         if self.clock() >= self.deadline:
             for lid in list(self.waiting):      # (the loop's own deadline: no read needs to have come back)
-                self.final[lid] = EXPIRED.format(seconds=self.watch_seconds)
-                self.waiting.discard(lid)
+                # (Sol's fifth review) one never read (its readers busy or stalled) says so; HELD either way
+                self._finalize(lid, (EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))
         for lid in list(self.lift_owed):
             r = self.pending[lid]
             if self.groups.try_lift(r.token) == node_groups.Groups.BUSY:
                 continue        # (asked again on the next step; the record is gone, the fence still holds)
             self.lift_owed.discard(lid)
             self.final.pop(lid, None)
+            self._tokens.pop(lid, None)
             self._asked.pop(lid, None)
             if lid in self._person_ok:
                 self.by_person[lid] = r.cwd     # (S4: the node logs it as a person's release)
@@ -164,7 +185,9 @@ class Restored:
             elif lid in self._asked:
                 self._start(lid, _ACT, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
         # Reads, in their own pool, FAIRLY (the Codex review's finding): the launch read longest ago (or never) first,
-        # so every watched launch is read before the deadline however many there are
+        # so no launch is starved while reads come back. NOT a promise that every launch is read before the deadline
+        # (Sol's fifth review): with reads stalled in every slot, or more launches than JOBS_MAX x the polls in the
+        # window, some may never be read; at the deadline those are HELD for a person all the same (UNREAD)
         due = [lid for lid in self.pending
                if lid in self.waiting and (lid, _READ) not in self._jobs and lid not in self.removing]
         for lid in sorted(due, key=lambda x: self._last_read.get(x, float("-inf"))):
@@ -195,8 +218,7 @@ class Restored:
                 self.removing.add(lid)
         elif kind == _BAD:
             if lid in self.waiting:
-                self.final[lid] = why
-                self.waiting.discard(lid)
+                self._finalize(lid, why)
         elif kind == _ALLOWED:
             if self._asked.pop(lid, None) is not None:
                 self.waiting.discard(lid)
@@ -204,8 +226,7 @@ class Restored:
                 self._person_ok.add(lid)
         elif kind == _REFUSED:
             if self._asked.pop(lid, None) is not None and lid not in self.removing:
-                self.final[lid] = why       # (a person's request that failed its check: not asked again)
-                self.waiting.discard(lid)
+                self._finalize(lid, why)    # (a person's request that failed its check: not asked again; a new token)
         elif kind == _REMOVED:
             if lid in self.removing:
                 self.removing.discard(lid)
@@ -218,8 +239,7 @@ class Restored:
             if lid in self.removing:
                 self.removing.discard(lid)
                 self._unlinked.discard(lid)
-                self.final[lid] = why       # (the record changed under the authorization: a person's, fence kept)
-                self.waiting.discard(lid)
+                self._finalize(lid, why)    # (the record changed under the authorization: a person's, fence kept)
         # (_NO_PROOF: watched on, until the deadline; _RETRY: asked again on the next poll, the fence kept)
 
     def held(self) -> list[dict]:
@@ -233,10 +253,10 @@ class Restored:
             return self.final.get(lid, WAITING)
         return [{"launch": lid, "checkout": r.cwd, "session": r.session, "reason": reason(lid),
                  "final": lid in self.final and lid not in self.removing and lid not in self.lift_owed,
-                 "shim_pid": r.shim_pid}
+                 "shim_pid": r.shim_pid, "release_token": self.token_of(lid)}
                 for lid, r in sorted(self.pending.items())]
 
-    def release_by_person(self, launch_id: str, checkout: str) -> bool:
+    def release_by_person(self, launch_id: str, checkout: str, token: Any = None) -> bool:
         """(R4) A person's explicit release of ONE restored launch, for the checkout they name, after they verified
         its process group is gone: asked here, then checked by a worker against the whole restored record and the
         checkout, and, passing, an authorized removal (`step` lifts the fence of this launch's token only, once the
@@ -245,8 +265,14 @@ class Restored:
         (Independent review, S1) Only for a launch HANDED TO A PERSON (final): while it is still being proved (watched:
         its supervisor may still be stopping its processes) the request is REFUSED (False), as it is for a launch not
         held here. Nothing here checks who asked: the request comes from a file a process of this user can write (the
-        same-user limit, node_release.py)."""
-        if launch_id not in self.pending or launch_id not in self.final:
+        same-user limit, node_release.py).
+
+        (Sol's fifth review) And only with the RELEASE TOKEN of the launch's CURRENT final entry (`token_of`, published
+        in the held view since it became final): a request made while it was still being proved, or against an earlier
+        final entry, or left over, carries no such token and is refused, whenever it is read."""
+        current = self.token_of(launch_id)
+        if (launch_id not in self.pending or launch_id not in self.final or current is None
+                or not isinstance(token, str) or not hmac.compare_digest(token, current)):
             return False
         if launch_id not in self.removing and launch_id not in self.lift_owed:
             self._asked[launch_id] = checkout
