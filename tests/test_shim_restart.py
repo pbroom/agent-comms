@@ -459,18 +459,23 @@ def test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing
         expired, unread = (x.format(seconds=watch.watch_seconds) for x in (shimrestore.EXPIRED, shimrestore.UNREAD))
         # (Sol's fifth review) the JOBS_MAX launches whose reads stalled expired; the two never read say so: all HELD
         assert reasons == sorted([expired] * shimrestore.JOBS_MAX + [unread] * 2), reasons
-        first = records[0]
+        # The person releases a launch whose OWN read is still stalled (its read job outstanding): its action is not
+        # held by that read. (Chosen from the stalled reads, not by position: which launches got the read workers
+        # follows the restore's order, so `records[0]` was sometimes one never read, and this was not tested.)
+        first = next(r for r in records if (r.launch_id, "read") in watch._jobs)
         assert person(watch, first.launch_id, first.cwd)
         assert step_until(watch, lambda: first.launch_id in watch.released), "a person's release is not starved"
+        assert (first.launch_id, "read") in watch._jobs, "released while its own read was still stalled"
     finally:
         gate.set()
     time.sleep(0.3)
     for _ in range(10):
         watch.step()
         time.sleep(0.02)
-    assert watch.removing == set() and watch.released == [records[0].launch_id], "late proofs authorize nothing"
-    assert sorted(env.ids()) == sorted(r.launch_id for r in records[1:])
-    assert all(fenced(groups, r.cwd) for r in records[1:])
+    rest = [r for r in records if r is not first]
+    assert watch.removing == set() and watch.released == [first.launch_id], "late proofs authorize nothing"
+    assert sorted(env.ids()) == sorted(r.launch_id for r in rest)
+    assert all(fenced(groups, r.cwd) for r in rest)
 
 
 def test_sol_2_a_proof_taken_after_the_deadline_authorizes_nothing_even_in_the_step_that_expires(env, tmp_path,
