@@ -801,7 +801,12 @@ def test_one_sessions_failures_never_delay_a_sibling_and_its_order_holds_behind_
     assert [c.session_id for c in j.claim(10)] == [B], "A's later events stay behind its quarantined report"
     assert j.discard(A, a.report_id)
     a2 = take(j, A)
-    assert [e["message"] for e in json.loads(a2.data)["events"]] == [2, 3]
+    # (Delivery end to end, independent review S1) the discarded end's place is taken by a truthful FAILED end for
+    # message 1 (its result is never sent), then the later events, in order
+    sent = json.loads(a2.data)["events"]
+    assert [e["message"] for e in sent] == [1, 2, 3] and a2.report_id != a.report_id
+    assert sent[0]["ok"] is False and sent[0]["text"] == "" and sent[0]["detail"].startswith(rj.DISCARDED_DETAIL)
+    assert SECRET not in a2.data.decode() and "d1" not in sent[0]["detail"]
     row = {r["session_id"]: r for r in j.view()["sessions"]}[A]
     assert row["ignored"][-1]["outcome"] == "discarded" and row["ignored"][-1]["report_id"] == a.report_id
 
