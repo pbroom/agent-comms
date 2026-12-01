@@ -44,10 +44,20 @@ ROWS = [
     ('SJ3', "C3-3 a version-2 record's session is checked on load",
      '        if not (session is None or _uuid_shaped(session)):', '        if False:'),
     # the restore watch
-    ('RS3', 'C3-3 no timeout releases: an expired watch holds for a person (re-anchored: Sol finding 2)',
-     '                self.final[lid] = EXPIRED.format(seconds=self.watch_seconds)\n'
-     '                self.waiting.discard(lid)',
+    ('RS3', 'C3-3 no timeout releases: an expired watch holds for a person (re-anchored: Sol finding 2, fifth review)',
+     '                self._finalize(lid, (EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))',
      '                self.removing.add(lid)\n                self.waiting.discard(lid)'),
+    ('RS3', 'Sol fifth review a launch never read says so at the deadline (held all the same)',
+     '(EXPIRED if lid in self._last_read else UNREAD)', 'EXPIRED'),
+    ('RS3', 'Sol fifth review each final entry gets a FRESH release token',
+     '        self._tokens[lid] = secrets.token_hex(16)', '        self._tokens.setdefault(lid, secrets.token_hex(16))'),
+    ('RS3', "Sol fifth review a person's request must carry the current final entry's token",
+     '                or not isinstance(token, str) or not hmac.compare_digest(token, current)):',
+     '                ):'),
+    ('CL3', "Sol fifth review board node-release carries the final entry's token",
+     '        node_release.ask(d, a.launch, checkout, entry.get("release_token"))', '        node_release.ask(d, a.launch, checkout, "0" * 32)'),
+    ('NRL', 'Sol fifth review a private file is written whole before it replaces the destination',
+     '            while view:\n                n = os.write(fd, view)', '            if view:\n                n = os.write(fd, view)'),
     ('RS3', 'C3-3 R5 another boot is handed over at once, even with a valid proof (re-anchored: Sol finding 1)',
      '            if boot is None or r.boot != boot:', '            if False:'),
     # (Retired after Sol's review: "a stale completion acts on nothing" is now an equivalent mutant. Each kind in
@@ -125,9 +135,10 @@ ROWS = [
      '        node_release.publish(self.data_dir, view)\n        return _PUBLISHED, None',
      '        return _PUBLISHED, None'),
     # (Independent review and the Codex review) S1, S4, S5, the fair reads and the nits
-    ('RS3', "Independent review S1 the watch refuses a person's release while the launch is proved",
-     '        if launch_id not in self.pending or launch_id not in self.final:\n            return False',
-     '        if launch_id not in self.pending:\n            return False'),
+    ('RS3', "Independent review S1 the watch refuses a person's release while the launch is proved (re-anchored: fifth)",
+     '        if (launch_id not in self.pending or launch_id not in self.final or current is None\n'
+     '                or not isinstance(token, str) or not hmac.compare_digest(token, current)):',
+     '        if launch_id not in self.pending:'),
     ('RS3', "Independent review S4 the watch remembers a person's release",
      '            if lid in self._person_ok:\n                self.by_person[lid] = r.cwd',
      '            if False:\n                self.by_person[lid] = r.cwd'),
