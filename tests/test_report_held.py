@@ -62,7 +62,7 @@ def test_a_held_report_is_seen_its_close_waits_and_a_persons_discard_lets_the_se
     # SEEN: the view the running node publishes, private, no payload
     [h] = report_held.held(logs(jenv))
     assert (h["session_id"], h["reason"], h["expiry"]) == (a, "409", False)
-    assert {"kind": "turn_ended", "message": 1} in h["events"] and h["tries"] >= 1 and h["waited_seconds"] >= 0
+    assert {"kind": "turn_ended", "message": 1} in h["events"] and h["tries"] >= 1 and h["first_at"] > 0
     path = logs(jenv) / report_held.STATUS
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600 and SECRET not in path.read_text()
     out = listing(jenv, capsys)
@@ -110,6 +110,39 @@ def test_a_held_report_is_seen_its_close_waits_and_a_persons_discard_lets_the_se
     # and the agent starts a new session in that checkout
     r = jenv.human.post("/api/hosted-sessions", json={"project": PROJECT, "message": "again"})
     assert r.status_code == 200, r.text
+
+
+def test_while_nothing_changes_the_view_is_never_rewritten_and_the_command_computes_the_age(jenv, monkeypatch,
+                                                                                            capsys):
+    """(Independent review S2) The view carries when the report was first sent, never an age: five idle passes, the
+    clock a second further each time, publish nothing; `board report-held` computes how long it has waited."""
+    from test_delivery_d2b import later
+    a, b, by, refuse = held_a(jenv)
+    d = jenv.node.sessions.delivery
+    d.persons()
+    published = []
+    monkeypatch.setattr(report_held, "publish", lambda *a: published.append(a))
+    for _ in range(5):
+        later(jenv.node, 1)
+        d.persons()
+    assert published == [], "nothing changed, nothing written"
+    [h] = report_held.held(logs(jenv))
+    monkeypatch.setattr(cli.time, "time", lambda: h["first_at"] + 3700)
+    assert "waited 1h01m over" in listing(jenv, capsys)
+
+
+def test_a_request_that_cannot_be_written_is_said_by_its_type_never_its_path(jenv, monkeypatch):
+    """(Independent review N2) An OSError writing the request is said by its type and errno: its message, with the
+    path, is not printed."""
+    a, b, by, refuse = held_a(jenv)
+    [h] = report_held.held(logs(jenv))
+
+    def ask(*_):
+        raise PermissionError(13, "Permission denied", str(logs(jenv) / "report-discard" / "x.json"))
+    monkeypatch.setattr(report_held, "ask", ask)
+    with pytest.raises(SystemExit) as e:
+        discard(jenv, a, h["report_id"])
+    assert str(e.value) == "not asked: the request could not be written (PermissionError, errno 13)"
 
 
 def test_the_node_rechecks_a_request_when_it_applies_it(jenv, caplog):
@@ -161,8 +194,9 @@ def test_with_no_running_node_reading_the_cli_asks_nothing_and_a_request_is_neve
     [h] = report_held.held(logs(jenv))
     jenv.node.sessions.delivery._stop_reading()
     assert not report_held.consuming(logs(jenv))
-    assert "this view is from a node that has stopped" in listing(jenv, capsys)
-    with pytest.raises(SystemExit, match="no running node"):
+    assert "discard requests have no reader here now: this view is from a node that has stopped" in listing(jenv,
+                                                                                                       capsys)
+    with pytest.raises(SystemExit, match="discard requests have no reader"):
         discard(jenv, a, h["report_id"])
     report_held.ask(logs(jenv), a, h["report_id"])     # (written past the CLI)
     jtick(jenv, times=2)
@@ -395,7 +429,7 @@ def test_a_view_past_the_size_bound_is_trimmed_and_every_held_report_stays_liste
     the node's view keeps every row with its ids, reason, tries and totals and leaves the event lists out; the CLI
     still lists each report (saying how many events are not listed) and still asks a discard for any of them."""
     rows = [{"session_id": str(uuid.uuid4()), "report_id": str(uuid.uuid4()), "reason": "409", "expiry": False,
-             "since": 1.0, "waited_seconds": 5.0, "tries": 1,
+             "since": 1.0, "first_at": 1.0, "tries": 1,
              "events": [{"kind": "turn_ended", "message": n} for n in range(5000)], "events_total": 5000,
              "behind": [], "behind_total": 0} for _ in range(256)]
     assert len(json.dumps(rows)) > report_held.MAX_STATUS_BYTES

@@ -584,42 +584,53 @@ def _report_held(a, data_dir=None) -> None:
     running node reads requests here (its consumer lock); that node's view lists this report as this session's held
     one. The node then asks its journal, which re-checks it (that session's report out, held, not claimed) before it
     is given up. NOT authentication: any process of this user can run it (report_held.py)."""
+    # (Independent review B1) This command's wording is its own: no line of it repeats node-release's, whose texts an
+    # older mutation row module (scripts/mutation_rows_c3_3.py) anchors on.
     from . import report_held
     d = data_dir if data_dir is not None else report_held.log_dir()
     held = report_held.held(d)
-    reading = report_held.consuming(d)
+    consumer = report_held.consuming(d)
+    stale = "(discard requests have no reader here now: this view is from a node that has stopped)"
     if a.cmd == "report-held":
         if not held:
             print("no session report is held for a person on this machine"
-                  + ("" if reading or held is not None else
+                  + ("" if consumer or held is not None else
                      " (no running node with [dispatch.sessions] report_journal on publishes held reports here)"))
-            if held is not None and not reading:
-                print("(no running node reads discard requests here now: this view is from a node that has stopped)")
+            if held is not None and not consumer:
+                print(stale)
             return
+        now = time.time()
         for h in held:
+            # (Independent review S2) the age is computed here, from when the report was first sent: the view itself
+            # is rewritten only when something in it changes
+            first = h.get("first_at")
+            waited = now - first if isinstance(first, (int, float)) else None
             print(f"session {h['session_id']}  report {h['report_id']}  held: {h.get('reason')}"
                   + (" (set aside past its limits)" if h.get("expiry") else " (refused by the hub)")
-                  + f"  waited {_age(h.get('waited_seconds'))} over {h.get('tries')} tries")
+                  + (f"  waited {_age(waited)}" if waited is not None else "") + f" over {h.get('tries')} tries")
             print(f"  carries: {_events(h.get('events'), h.get('events_total'))}")
             print(f"  waiting behind it: {_events(h.get('behind'), h.get('behind_total'))}")
-        if not reading:
-            print("(no running node reads discard requests here now: this view is from a node that has stopped)")
+        if not consumer:
+            print(stale)
         return
     if not a.confirm_loss:
         raise SystemExit("not asked: the events in a discarded report are given up (a turn's result in it never "
                          "reaches the hub). Run this again with --confirm-loss if that is what you want")
     if not report_held.is_id(a.session) or not report_held.is_id(a.report):
         raise SystemExit("not asked: give the session id and the report id as board report-held lists them")
-    if not reading:
-        raise SystemExit("not asked: no running node on this machine reads discard requests (the held report waits "
+    if not consumer:
+        raise SystemExit("discard not asked: discard requests have no reader on this machine (the held report waits "
                          "in its journal; ask again once a node with the journal on runs)")
     if not any(h["session_id"] == a.session and h["report_id"] == a.report for h in held or []):
         raise SystemExit("not asked: this machine's node holds no such report for that session (board report-held "
                          "lists what it holds)")
     try:
         report_held.ask(d, a.session, a.report)
-    except (ValueError, OSError) as e:
-        raise SystemExit(f"not asked: {e}")
+    except ValueError as e:
+        raise SystemExit(f"not asked: {e}")     # (report_held's own wording: no path, no payload)
+    except OSError as e:
+        # (Independent review N2) by its type and errno only: an OSError's message carries the path
+        raise SystemExit(f"not asked: the request could not be written ({type(e).__name__}, errno {e.errno})")
     print("asked: the running node re-checks that the report is still that session's held one and gives it up on its "
           "next pass; the session's later events then go, in order. board report-held no longer lists it once done")
 

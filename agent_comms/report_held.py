@@ -47,7 +47,7 @@ REQUEST_VERSION = 1
 MAX_REQUEST_BYTES = 4096
 MAX_STATUS_BYTES = 1 << 22  # the view's bound, written and read (`encode`, `held`)
 MAX_REQUESTS = 64           # read per pass (the rest wait for the next)
-_HELD_KEYS = ("session_id", "report_id", "reason", "expiry", "since", "waited_seconds", "tries", "events",
+_HELD_KEYS = ("session_id", "report_id", "reason", "expiry", "since", "first_at", "tries", "events",
               "events_total", "behind", "behind_total")
 
 

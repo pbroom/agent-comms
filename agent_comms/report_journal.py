@@ -1159,7 +1159,9 @@ class Journal:
                 n = len(a["keys"])
                 out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason[:200],
                             "expiry": a["quarantine"] is None or a["quarantine"].get("expiry") is True,
-                            "since": since, "waited_seconds": max(0.0, now - a["first_at"]), "tries": a["tries"],
+                            # (Independent review S2) no age: the view changes only when what it says changes; the
+                            # command computes how long it has waited from `first_at`
+                            "since": since, "first_at": a["first_at"], "tries": a["tries"],
                             "events": [_kind_message(e) for e in s.events[:min(n, BATCH_EVENTS_MAX)]],
                             "events_total": n,
                             "behind": [_kind_message(e) for e in s.events[n:n + HELD_BEHIND_SHOWN]],

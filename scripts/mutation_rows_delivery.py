@@ -978,6 +978,13 @@ ROWS = [
     ('RJH', 'F1c a discard is done only when its state was installed',
      '                    installed = self._sessions.get(name) is new\n',
      '                    installed = True\n'),
+    # (Independent review S2, N2) the view carries no age; an OSError is said by its type, never its path
+    ('RJH', 'S2 the held view carries when it was first sent, not an age',
+     '"since": since, "first_at": a["first_at"], "tries"',
+     '"since": since, "first_at": now, "tries"'),
+    ('CLH', 'N2 a request not written is said by its type, never its path',
+     '        raise SystemExit(f"not asked: the request could not be written ({type(e).__name__}, errno {e.errno})")',
+     '        raise SystemExit(f"not asked: {e}")'),
     ('RH', 'F1b the view is never written past its bound',
      '    if len(data) <= MAX_STATUS_BYTES:\n        return data\n',
      '    return data\n'),
@@ -1012,6 +1019,6 @@ ROWS = [
      '    if not any(h["session_id"] == a.session and h["report_id"] == a.report for h in held or []):',
      '    if False:'),
     ('CLH', 'F1 discard asks only while a node reads requests',
-     '    if not reading:\n        raise SystemExit("not asked: no running node on this machine reads discard requests',
-     '    if False:\n        raise SystemExit("not asked: no running node on this machine reads discard requests'),
+     '    if not consumer:\n        raise SystemExit("discard not asked: discard requests have no reader',
+     '    if False:\n        raise SystemExit("discard not asked: discard requests have no reader'),
 ]
