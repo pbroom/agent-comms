@@ -296,6 +296,22 @@ def test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_liv
     refused(h, "a refused proof's fence")
 
 
+def test_r1_an_entry_whose_directory_was_moved_since_still_refuses_by_identity(tmp_path):
+    """(R1, re-pinned after Sol's review of 07fb81c) An entry AT the directory's identity refuses maintenance even when
+    neither its recorded spelling nor its resolved one names the path any more: the directory was moved after the
+    entry was made (a LIVE process there, in any state). Only the identity check sees it; the path comparisons, which
+    now also catch every alias, cannot."""
+    from agent_comms.node_groups import Groups
+    old, new = tmp_path / "checkout-before", tmp_path / "checkout-after"
+    old.mkdir()
+    g = Groups()
+    assert g.start(str(old), ("run", "moved"), lambda: 1)[0]
+    old.rename(new)
+    why: list = []
+    assert not g.reserve_maintenance(str(new), ("worktree", "x"), why), "refused by the directory's identity"
+    assert why == [Groups.MAINTENANCE_PROCESS], why
+
+
 def test_sol_1d2_try_stopping_makes_no_filesystem_call_and_keeps_the_given_resolved_directory(tmp_path, monkeypatch):
     """(Sol's review of 1d25b8e) The steering watchdog calls `try_stopping` under the runner and steering-stop locks:
     it resolves nothing (a resolver or `realpath` that would stall raises here instead), and a barrier inserted on a
