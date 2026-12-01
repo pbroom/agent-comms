@@ -113,6 +113,71 @@ def test_r5_a_launch_from_before_a_reboot_with_no_proof_is_held_for_a_person_at_
     assert node.restored.held()[0]["reason"] == shimrestore.REBOOTED and node.groups.blocked(str(env.work))
 
 
+def test_review_s4_a_persons_release_is_logged_as_a_persons_with_its_identity(tmp_path, caplog, monkeypatch):
+    """(Independent review, S4) The node's log is where a release is audited: a person's release is logged as a
+    person's (never as its supervisor's proof), with the launch and checkout and nothing else."""
+    import logging
+    monkeypatch.setattr(node_release, "processes_in", lambda checkout: [])
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    assert step(env, node, lambda: node_release.held(log_dir))
+    caplog.set_level(logging.INFO, logger="agent_comms.node")
+    cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+    assert step(env, node, lambda: r.launch_id in node.restored.released)
+    said = [rec.getMessage() for rec in caplog.records if r.launch_id in rec.getMessage() and "released" in
+            rec.getMessage()]
+    assert said == [f"a supervised launch restored from the journal was released by a person's request: launch "
+                    f"{r.launch_id}, checkout {env.work}"], said
+    assert not any("supervisor's proof" in rec.getMessage() for rec in caplog.records)
+
+
+def test_review_s5_the_node_clears_a_stale_view_and_the_cli_says_when_no_node_reads(tmp_path, capsys):
+    """(Independent review, S5) An earlier node process left its held view and an unread request, then stopped. A node
+    that starts with an empty journal clears both (and creates nothing); `board node-release` then asks nothing and
+    says no running node reads requests; `board node-held` lists nothing."""
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "laptop-logs"
+    node_release.publish(log_dir, [{"launch": "e" * 32, "checkout": str(env.work), "session": None,
+                                     "reason": "waiting for its supervisor's proof", "final": False, "shim_pid": None}])
+    node_release.ask(log_dir, "e" * 32, str(env.work))
+    env.node = make_node(env, log_dir=log_dir)
+    assert env.node.restored is None
+    assert not (log_dir / node_release.STATUS).exists() and os.listdir(log_dir / node_release.REQUESTS) == []
+    with pytest.raises(SystemExit, match="no running node on this machine reads release requests"):
+        cmd(log_dir, "node-release", launch="e" * 32, checkout=str(env.work), confirm_gone=True)
+    assert os.listdir(log_dir / node_release.REQUESTS) == [], "nothing left for nobody to read"
+    cmd(log_dir, "node-held")
+    assert "no supervised launch is held" in capsys.readouterr().out
+
+
+def test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held(tmp_path, monkeypatch):
+    """(Independent review, S5) While the node holds a launch it reads requests (its consumer lock); once nothing is
+    held any more it writes the empty view and lets go, so `board node-release` refuses rather than leave a request
+    nothing will read."""
+    monkeypatch.setattr(node_release, "processes_in", lambda checkout: [])
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    assert node_release.consuming(log_dir), "a node reads requests while it holds a launch"
+    cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+    assert step(env, node, lambda: r.launch_id in node.restored.released and not node_release.consuming(log_dir))
+    assert node_release.held(log_dir) == []
+    with pytest.raises(SystemExit, match="no running node on this machine reads release requests"):
+        cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+
+
+def test_review_s1_when_the_liveness_hint_cannot_be_told_the_cli_says_so_and_asks(tmp_path, capsys, monkeypatch):
+    """(Independent review, S1) The liveness hint is a hint: when lsof gives no answer the CLI says it could not check
+    and asks (the person's word and the node's checks stand); when it finds processes, it refuses (the real-supervisor
+    pin in tests/test_shim_restart.py)."""
+    monkeypatch.setattr(node_release, "processes_in", lambda checkout: None)
+    env, node, sid, r, log_dir = held_node(tmp_path)
+    assert step(env, node, lambda: node_release.held(log_dir))
+    cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+    out = capsys.readouterr().out
+    assert "could not check for processes" in out and "asked:" in out
+    monkeypatch.setattr(node_release, "processes_in", lambda checkout: [4242])
+    with pytest.raises(SystemExit, match=r"processes still run in this checkout \(pids 4242\)"):
+        cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
+
+
 def test_a_node_with_an_empty_journal_sends_the_hello_it_sent_before(tmp_path):
     env = session_env(tmp_path)
     bodies, real = [], env.node.client.request

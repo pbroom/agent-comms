@@ -112,6 +112,112 @@ def test_review_s1_a_release_asked_while_the_launch_is_still_being_proved_is_ref
     assert launch.handle.shim_poll() is None, "the supervisor (and so its group) runs on, untouched"
 
 
+def test_review_s1_once_final_a_cli_still_running_in_the_checkout_refuses_the_persons_release(env, monkeypatch):
+    """(Independent review, S1, its second case) The watch expired while the old supervisor was still in its grace: the
+    launch is final (handed to a person), but its CLI still runs in the checkout. `board node-release` REFUSES, naming
+    the pids it found there (a read-only lsof listing, never a signal); nothing is asked, the fence kept."""
+    from types import SimpleNamespace
+    from agent_comms import cli, node_release
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.3)
+    up = env.kit.path("final-up")
+    launch = env.launch(env.kit.argv(ignore_term=True, started=up, wait_abort=True), grace=8.0)
+    assert wait_for(lambda: Path(up).exists(), WAIT)
+    launch.handle.close_commands()
+    groups, watch = restart(env)
+    logs = env.kit.tmp / "logs"
+    assert step_until(watch, lambda: (node_release.held(logs) or [{}])[0].get("final") is True)
+    assert launch.handle.shim_poll() is None, "the supervisor is still in its grace: the CLI lives"
+    ask = SimpleNamespace(cmd="node-release", launch=launch.launch_id, checkout=env.cwd, confirm_gone=True)
+    with pytest.raises(SystemExit, match="processes still run in this checkout"):
+        cli._node_held(ask, None, data_dir=logs)
+    assert not (logs / node_release.REQUESTS).exists() or os.listdir(logs / node_release.REQUESTS) == []
+    assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id]
+
+
+def test_review_s3_known_limit_a_same_user_writer_can_forge_a_release_without_the_key(env):
+    """KNOWN LIMIT, NOT A GUARANTEE (independent review, S3). The restart attestation protects against accidents and
+    against another launch's or another boot's marker, NOT against a hostile process of the same user that can write the
+    node's data directory: such a process rewrites the record's verifiers to a value of its choosing and writes a
+    version-3-shaped marker with the matching `restart` (and a junk MAC, which a restarted node cannot check without the
+    key), and the restarted node RELEASES the launch while its CLI still lives. This pins what happens today, so nobody
+    mistakes the attestation for more than it is (DESIGN_NOTES, the same-user limit)."""
+    import dataclasses
+    import json
+    up = env.kit.path("forge-up")
+    launch = env.launch(env.kit.argv(ignore_term=True, started=up, wait_abort=True), grace=8.0)
+    assert wait_for(lambda: Path(up).exists(), WAIT)
+    launch.handle._kill_shim()          # (no proof can ever come; the CLI lives on, until the test's cleanup)
+    [r] = env.journal.load()
+    x = "ab" * 32                       # (the forger's own "attestation": no key involved)
+    forged = dataclasses.replace(r, verifiers={o: shimjournal.verifier_of(r.launch_id, r.boot, o, x)
+                                               for o in shimjournal.RELEASING_OUTCOMES})
+    os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")
+    env.journal.commit(forged)
+    Path(r.marker).write_text(json.dumps({"v": groupshim.MARKER_VERSION, "outcome": "empty", "cli_pid": 4242,
+                                          "leader_exit": 0, "boot": r.boot, "restart": x, "mac": "0" * 64}) + "\n")
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: launch.launch_id in watch.released), watch.held()
+    assert not fenced(groups, env.cwd), "released, though the CLI still runs: the same-user limit"
+
+
+def test_codex_reads_are_fair_a_fifth_launch_with_a_proof_is_released_before_the_deadline(env, tmp_path, monkeypatch):
+    """(The Codex review's finding) Five restored launches, JOBS_MAX (4) read workers: the first four have no marker and
+    their reads come back between polls; the fifth (last in the scheduling order) has a valid proof. Every launch is
+    read before the deadline: the fifth is released, the four others are handed to a person at the deadline."""
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 2.5)
+    records = crafted(env, tmp_path, shimrestore.JOBS_MAX + 1)
+    groups, watch = restart(env)
+    target = list(watch.pending)[-1]
+    reads: dict[str, int] = {}
+
+    def proof(rec):
+        reads[rec.launch_id] = reads.get(rec.launch_id, 0) + 1
+        return ("empty", "") if rec.launch_id == target else (None, shimlaunch.RESTART_NO_PROOF)
+    monkeypatch.setattr(shimlaunch, "restart_proof", proof)
+    assert step_until(watch, lambda: target in watch.released)
+    assert time.monotonic() < watch.deadline, "released before the deadline"
+    assert step_until(watch, lambda: len(watch.held()) == len(records) - 1 and all(h["final"] for h in watch.held()))
+    assert all(reads.get(r.launch_id) for r in records), "every launch read"
+
+
+def test_review_nit_the_deadline_starts_at_the_first_step_not_at_the_watchs_construction(env, tmp_path, monkeypatch):
+    """(Independent review, nit) The node's start-up work (its recover, its first hello) takes longer than the watch's
+    window before its loop's first step: nothing is expired unread; the window starts at that first step."""
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.3)
+    monkeypatch.setattr(shimrestore, "KILL_ROUNDS", 0)
+    monkeypatch.setattr(shimlaunch, "restart_proof", lambda rec: (None, shimlaunch.RESTART_NO_PROOF))
+    crafted(env, tmp_path, 1)
+    groups, watch = restart(env)
+    time.sleep(0.6)                     # (start-up work, longer than the window)
+    watch.step()
+    [held] = watch.held()
+    assert held["reason"] == shimrestore.WAITING and not held["final"], "not expired before its first step"
+    assert step_until(watch, lambda: watch.held()[0]["final"])
+    assert watch.held()[0]["reason"] == shimrestore.EXPIRED.format(seconds=watch.watch_seconds)
+
+
+def test_review_nit_a_publish_stalled_on_disk_never_stops_the_persons_requests(env, tmp_path, monkeypatch):
+    """(Independent review, nit) The held view's write HANGS (a stalled disk); a person's request is still read and
+    applied (the inbox's take is its own job): released."""
+    from agent_comms import node_release
+    [r] = crafted(env, tmp_path, 1, verifiers=None)
+    groups, watch = restart(env)
+    assert step_until(watch, lambda: watch.held()[0]["final"] and not watch._publish_busy)
+    gate, real = threading.Event(), node_release.publish
+
+    def publish(data_dir, view):
+        assert gate.wait(WAIT * 2)
+        return real(data_dir, view)
+    monkeypatch.setattr(node_release, "publish", publish)
+    try:
+        watch._published = None         # (the view to be written again: that write hangs)
+        assert step_until(watch, lambda: watch._publish_busy)
+        node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd)
+        assert step_until(watch, lambda: r.launch_id in watch.released), "the request read while the publish hangs"
+    finally:
+        gate.set()
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
