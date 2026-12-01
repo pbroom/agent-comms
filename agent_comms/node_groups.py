@@ -22,6 +22,7 @@ import ctypes
 import os
 import sys
 import threading
+import unicodedata
 from typing import Any, Callable, Hashable
 
 from . import hostlog
@@ -52,6 +53,8 @@ POST_KILL_STEP = 0.05               # between two looks within that window
 # (Ownership C3-2b-1) The registry token kind of a supervised launch: (SUPERVISED, its launch id). Never a session's
 # ("session", ...) or a dispatched run's ("run", ...): those never touch a supervised one, nor the reverse.
 SUPERVISED = "supervised"
+# (Sol's review of 1d25b8e) `start`'s `resolved` when the caller gives none: resolved there, before the lock
+_RESOLVE = object()
 
 
 def _libproc():
@@ -149,6 +152,27 @@ def group_absent(pgid: int) -> bool:
     return members is not None and not members
 
 
+def fold(path: str) -> str:
+    """(Supervisor review fixes; Sol's third review, on 87a5b96) A path as the maintenance fence compares it: Unicode
+    decomposed (NFD) and case-folded. macOS volumes ignore case and Unicode normalization by default, and
+    `os.path.realpath` keeps the spelling it is given, so two spellings of one directory must compare equal. Folding on
+    every volume is a SUPERSET of what any volume treats as the same: it can only fence MORE (a directory differing only
+    in case from one under maintenance waits for that one git call), never less."""
+    return unicodedata.normalize("NFD", path).casefold()
+
+
+def resolve_dir(cwd: Any) -> str | None:
+    """(Before the registry lock: it reads the file system) An entry's directory resolved and folded, as
+    `reserve_maintenance` compares it; None when it is not a path or cannot be resolved (then only its recorded spelling
+    is compared, as before)."""
+    if not isinstance(cwd, str):
+        return None
+    try:
+        return fold(os.path.realpath(cwd))
+    except (OSError, ValueError):
+        return None
+
+
 def key(cwd: Any) -> Hashable:
     """A directory's identity: (device, inode); its real path if it cannot be stat'ed."""
     try:
@@ -194,23 +218,75 @@ class Groups:
         # not be read at the node's start: shimjournal.restore): every start is refused, `blocked` answers True for
         # every directory, for the life of the process. Written under the lock; nothing reopens it.
         self.closed: str | None = None
+        # (Supervisor review fixes, R1; Sol's review of 3ef583c, finding 1) maintenance reservations by PATH as well:
+        # token -> the reserved directory, normalized. A directory git is creating or removing changes identity
+        # (`key`: a path key while absent, an inode key once it exists), so every admission also honours these by path.
+        # (Sol's review of 65ffc8a, finding 1) Both sides RESOLVED (`os.path.realpath`, before the lock), so another
+        # spelling of the same directory (a symlinked parent) matches too
+        self.maintaining: dict[Hashable, str] = {}
+        # (The independent reviewer's nit 5; Sol's review of 07fb81c, finding 2) EVERY entry's recorded directory as
+        # RESOLVED when it was installed (folded; `resolve_dir`, before the lock): a restored launch's, and a live
+        # node's (a start, a supervised admission, a barrier or a fence for a registry miss). An entry recorded through
+        # a symlink (whose directory may since have been deleted) is then compared by its canonical path too: an
+        # ancestor reached through an alias still blocks maintenance of a worktree named canonically. Token -> path
+        self.resolved_dirs: dict[Hashable, str] = {}
 
-    def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
+    def _resolved(self, cwd: Any) -> str | None:
+        """(Before the registry lock: it reads the file system) `cwd` resolved as the kernel resolves it, only while a
+        maintenance is under way (None otherwise: no I/O for a node that maintains nothing); "" when it cannot be."""
+        if not self.maintaining or not isinstance(cwd, str):
+            return None
+        try:
+            return os.path.realpath(cwd)
+        except (OSError, ValueError):
+            return ""
+
+    def _maintained(self, cwd: Any, real: str | None) -> bool:
+        """(Under the lock; no I/O) `cwd` (resolved before the lock: `real`, from `_resolved`) is a directory under
+        maintenance, or inside or around one. A maintenance begun after `real` was taken (None), or a path that could
+        not be resolved (""), is refused this once: the start is asked again (never let past a maintenance unseen)."""
+        if not self.maintaining or not isinstance(cwd, str):
+            return False
+        if not real:
+            return True
+        mine = fold(real)       # (Sol's third review: folded, as the reservation is)
+        # (Ruling B1) only an admission AT or INSIDE a directory under maintenance: one in a directory AROUND it (the
+        # parent session's checkout that holds the worktree directory) is not held up by it, as on main
+        return any(m == mine or mine.startswith(m.rstrip("/") + "/") for m in self.maintaining.values())
+
+    def _keep_resolved(self, token: Hashable, resolved: str | None) -> None:
+        """(Under the lock; no I/O) The entry just installed for `token` keeps its directory as resolved before the lock
+        (`resolve_dir`): `reserve_maintenance` compares it beside the recorded spelling. It goes with the token's last
+        entry (`_gone`, `try_lift`, a failed spawn)."""
+        if resolved is not None:
+            self.resolved_dirs[token] = resolved
+
+    def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None,
+              resolved: Any = _RESOLVE) -> tuple[bool, Any]:
         """Start a process group in `cwd` unless one being stopped is there (or admission is closed: C3-2b-1): (False,
         None) and nothing is spawned; else the group is recorded live and `spawn()` runs under the lock: (True, what it
         returned). A spawn that raises records nothing. `k`: the directory's key, computed once by the caller (who
-        keeps it with the process: session_host `_spawn`, review round 1 of the enabling PR, A3); else computed here."""
+        keeps it with the process: session_host `_spawn`, review round 1 of the enabling PR, A3); else computed here.
+        `resolved`: (Sol's review of 1d25b8e) likewise the directory as `resolve_dir` gives it, computed once by the
+        caller who keeps it (for a later `try_stopping` barrier, which makes no filesystem call); else computed here."""
         k = key(cwd) if k is None else k
+        real = self._resolved(cwd)
+        if resolved is _RESOLVE:
+            resolved = resolve_dir(cwd)     # (Sol's review of 07fb81c, finding 2: kept with the entry)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)
                 return False, None
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
                 return False, None
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
+                return False, None
             self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]
+            self._keep_resolved(token, resolved)
             try:
                 return True, spawn()
             except BaseException:
                 self._drop(k, token)
+                self.resolved_dirs.pop(token, None)
                 raise
 
     def admit_provisional(self, cwd: Any, token: Hashable, k: Hashable | None = None) -> bool:
@@ -223,12 +299,17 @@ class Groups:
         if not (isinstance(token, tuple) and len(token) == 2 and token[0] == SUPERVISED and isinstance(token[1], str)):
             raise ValueError("a provisional admission takes a supervised token")
         k = key(cwd) if k is None else k
+        real = self._resolved(cwd)
+        resolved = resolve_dir(cwd)         # (Sol's review of 07fb81c, finding 2: kept with the entry)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:
                 return False
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
                 return False
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
+                return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]
+            self._keep_resolved(token, resolved)
             return True
 
     def confirm_live(self, token: Hashable) -> bool:
@@ -265,7 +346,8 @@ class Groups:
 
     RESERVED, ALREADY, BUSY, MISSING = "reserved", "already", "busy", "missing"
 
-    def try_stopping(self, token: Hashable, barrier: tuple[Hashable, Any] | None = None) -> str:
+    def try_stopping(self, token: Hashable, barrier: tuple[Hashable, Any] | None = None,
+                     resolved: str | None = None) -> str:
         """`stopping`, only if the registry is free at once (review rounds 8 and 9, rulings C1, D3 and E1: a steering-
         only stop never waits behind a spawn that holds the registry across process creation). What happened:
         RESERVED (this call marked the group STOPPING), ALREADY (it was STOPPING before: a barrier this call did not
@@ -274,7 +356,12 @@ class Groups:
         checkout's key, its directory), given by a caller whose probe found the group alive: on a miss the normal
         STOPPING entry is inserted for `token` under that key (RESERVED: this call made it), so nothing is admitted on
         that checkout until the verified reap removes it (`gone`). Nothing is ever undone here: once reserved, the
-        caller arms the stop's escalation before anything else (session_host `_reserved_stop`)."""
+        caller arms the stop's escalation before anything else (session_host `_reserved_stop`).
+
+        (Sol's review of 1d25b8e) NO FILESYSTEM CALL here: the steering watchdog reaches this under the runner lock and
+        the steering-stop lock. `resolved`: the barrier's directory as `resolve_dir` gave it when the process started
+        (the caller's cached value, as its key is), kept with an inserted barrier; None keeps only its recorded
+        spelling."""
         with hostlog.BOUNDARY:      # (R18.2: the native acquire and release, in main's own shape, inside a boundary)
             if not self.lock.acquire(blocking=False):
                 return self.BUSY
@@ -288,6 +375,7 @@ class Groups:
                 if barrier is not None:
                     k, cwd = barrier
                     self.entries.setdefault(k, {})[token] = [self.STOPPING, cwd]
+                    self._keep_resolved(token, resolved)
                     return self.RESERVED
                 return self.MISSING
             finally:
@@ -302,10 +390,11 @@ class Groups:
         at the release rule, where the registry is taken anyway."""
         self.held.add(token)
 
-    def _admit_fence(self, token: Hashable, fence: tuple[Hashable, Any] | None) -> None:
+    def _admit_fence(self, token: Hashable, fence: tuple[Hashable, Any] | None, resolved: str | None = None) -> None:
         """(The registry's lock held; review round 4, R10 and A3) The release rule's temporary admission fence: a
-        LIVE entry becomes FENCED; a STOPPING or HELD one is kept as it is; with no entry, a FENCED one under `fence`.
-        The HELD index is not touched: an existing veto stays, and no new one is made."""
+        LIVE entry becomes FENCED; a STOPPING or HELD one is kept as it is; with no entry, a FENCED one under `fence`
+        (with `resolved`, its directory resolved before the lock). The HELD index is not touched: an existing veto
+        stays, and no new one is made."""
         found = False
         for groups in self.entries.values():
             if token in groups:
@@ -315,10 +404,11 @@ class Groups:
         if not found and fence is not None:
             k, cwd = fence
             self.entries.setdefault(k, {})[token] = [self.FENCED, cwd]
+            self._keep_resolved(token, resolved)
 
-    def _fence(self, token: Hashable, fence: tuple[Hashable, Any] | None) -> None:
-        """(The registry's lock held.) The token's entry made HELD (with no entry, one under `fence`: A3), and the
-        HELD index with it."""
+    def _fence(self, token: Hashable, fence: tuple[Hashable, Any] | None, resolved: str | None = None) -> None:
+        """(The registry's lock held.) The token's entry made HELD (with no entry, one under `fence`: A3, with
+        `resolved`), and the HELD index with it."""
         found = False
         for groups in self.entries.values():
             if token in groups:
@@ -326,6 +416,7 @@ class Groups:
         if not found and fence is not None:
             k, cwd = fence
             self.entries.setdefault(k, {})[token] = [self.HELD, cwd]
+            self._keep_resolved(token, resolved)
             found = True
         if found:
             self.held.add(token)
@@ -367,10 +458,13 @@ class Groups:
         rest of this node process. The only interrupt source on a releasing thread is the node's own SIGTERM or
         Ctrl-C handler (Python delivers signals to the main thread only; the hosted sessions' loop thread gets none),
         so the process is then on its way out and the entry goes with it."""
+        # (Sol's review of 07fb81c, finding 2) a fence installed for a registry miss keeps its resolved directory too;
+        # resolved before anything is installed (an interrupt here leaves the token exactly as it was)
+        resolved = resolve_dir(fence[1]) if fence is not None else None
         proved = begun = False
         try:
             with hostlog.BOUNDARY, self.lock:
-                self._admit_fence(token, fence)
+                self._admit_fence(token, fence, resolved)
             begun = True
             if prepare is not None:
                 prepare()
@@ -386,7 +480,7 @@ class Groups:
             else:
                 with hostlog.BOUNDARY, self.lock:
                     if begun:
-                        self._fence(token, fence)   # (refused, or the final reads or the proof raised: HELD)
+                        self._fence(token, fence, resolved)     # (refused, or the final reads or the proof raised: HELD)
                     else:
                         self._held_if_fenced(token)     # (cut at the installation: only a FENCED entry changes)
         return proved
@@ -398,10 +492,11 @@ class Groups:
         entry IN PLACE, fenced (a temporary FENCED one becomes STOPPING): its checkout keeps refusing admission until
         the receiver lifts it (`try_lift`) in the same critical section in which it detaches the launch, one admission
         transition. Never removes an entry."""
+        resolved = resolve_dir(fence[1]) if fence is not None else None     # (as `release`)
         begun = proved = False
         try:
             with hostlog.BOUNDARY, self.lock:
-                self._admit_fence(token, fence)     # (as `release`: admission fenced first)
+                self._admit_fence(token, fence, resolved)   # (as `release`: admission fenced first)
             begun = True
             try:
                 proved = (proof() is True)
@@ -414,7 +509,7 @@ class Groups:
                         if token in groups and groups[token][0] == self.FENCED:
                             groups[token][0] = self.STOPPING     # (still fenced: the receiver lifts it)
                 elif begun:
-                    self._fence(token, fence)
+                    self._fence(token, fence, resolved)
                 else:
                     self._held_if_fenced(token)
         return proved
@@ -434,6 +529,7 @@ class Groups:
                     self._drop(k, token)
                 self.held.discard(token)
                 self.refused.pop(token, None)
+                self.resolved_dirs.pop(token, None)
                 if during is not None:
                     during()
                 return self.RESERVED
@@ -458,6 +554,7 @@ class Groups:
                 self._drop(k, token)
             self.held.discard(token)
             self.refused.pop(token, None)
+            self.resolved_dirs.pop(token, None)
 
     def unproved_line(self, token: Hashable, now: float, after: float, final: bool = False) -> bool:
         """(Review round 4, R11 and A4) Asked by an owner after `release` refused `token`: whether to write its
@@ -499,8 +596,11 @@ class Groups:
     def blocked(self, cwd: Any) -> bool:
         """A group being stopped, HELD, FENCED (a release under way) or PROVISIONAL (a supervised launch before its
         GO is confirmed) is in this directory, or admission is closed (C3-2b-1: then every directory is blocked)."""
+        real = self._resolved(cwd)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed: every directory)
+                return True
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
                 return True
             return any(state in self._FENCE for state, _ in self.entries.get(key(cwd), {}).values())
 
@@ -514,10 +614,14 @@ class Groups:
         one in this PR). The keys are computed by the caller: no I/O under the lock."""
         if not (isinstance(token, tuple) and len(token) == 2 and token[0] == SUPERVISED and isinstance(token[1], str)):
             raise ValueError("a restored reservation takes a supervised token")
+        # (The independent reviewer's nit 5) its directory as resolved now, before the lock; consulted by
+        # `reserve_maintenance` beside the recorded spelling
+        resolved = resolve_dir(cwd)
         with hostlog.BOUNDARY, self.lock:
             for k in keys:
                 self.entries.setdefault(k, {})[token] = [self.HELD, cwd]
             self.held.add(token)
+            self._keep_resolved(token, resolved)
 
     def try_hold(self, token: Hashable) -> str:
         """(Ownership C3-2b-4a, review round 1, R1; C3-2b-4b-1, P3(b)) PROMOTE an EXISTING reservation of `token` to
@@ -542,12 +646,88 @@ class Groups:
             finally:
                 self.lock.release()
 
-    def close_admission(self, reason: str) -> None:
+    def fenced(self) -> list[tuple[Hashable, str, Hashable, Any]]:
+        """(Supervisor review fixes, R2) Every entry that fences its directory, for the node's status: (the directory's
+        identity, its state, its token, its directory as recorded). A copy, taken under the lock; no I/O."""
+        with hostlog.BOUNDARY, self.lock:
+            return [(k, state, token, cwd) for k, groups in self.entries.items()
+                    for token, (state, cwd) in groups.items() if state in self._FENCE]
+
+    # (Ruling B1) why a maintenance reservation was refused, said as what was found (`reserve_maintenance`'s `why`)
+    MAINTENANCE_CLOSED = "closed"       # admission is closed for the whole node
+    MAINTENANCE_BLOCKED = "blocked"     # a group held, being stopped, fenced or provisional at, in or above the path
+    MAINTENANCE_PROCESS = "process"     # a live process at or inside the path (or a maintenance there already)
+
+    def reserve_maintenance(self, path: str, token: Hashable, why: list | None = None) -> bool:
+        """(Supervisor review fixes, R1; Sol's plan check, point 1) Reserve a directory for maintenance (a session
+        worktree's removal or creation) under the registry's lock, in one step with admission: refused (False, nothing
+        changed) while admission is closed, while ANY entry is at the directory's identity (live, stopping, held,
+        fenced or provisional: a restored supervised launch's HELD one included), or while any entry's recorded
+        directory is the path or inside it, or (ruling B1) while an entry in a BLOCKING state (held, stopping, fenced,
+        provisional) is recorded around it; a LIVE entry around it never refuses (so another spelling, or a directory
+        since replaced, is caught too). `why`, given: the refusal's kind is appended (MAINTENANCE_*: what was found).
+        Else a PROVISIONAL entry under `token` fences the directory: nothing is admitted there until
+        `end_maintenance`. The caller runs git OUTSIDE this lock and ends the reservation in `finally`. The directory's
+        identity is read before the lock (no I/O under it); the recorded directories are compared as normalized
+        absolute paths, and (Sol's review of 07fb81c, finding 2) as each entry's directory resolved when it was
+        installed (`resolved_dirs`), so an entry recorded through a symlink is compared by its canonical path too."""
+        k = key(path)
+        # (Sol's review of 65ffc8a, finding 1) resolved before the lock, as every admission resolves its own path
+        real = os.path.realpath(path)
+        # (Sol's third review) folded: another casing or normalization of a recorded directory matches too
+        spellings = {fold(os.path.normpath(os.path.abspath(path))), fold(real)}
+
+        def refused(reason: str) -> bool:
+            if why is not None:
+                why.append(reason)
+            return False
+        with hostlog.BOUNDARY, self.lock:
+            if self.closed is not None:
+                return refused(self.MAINTENANCE_CLOSED)
+            if self._maintained(path, real):
+                return refused(self.MAINTENANCE_PROCESS)
+            if self.entries.get(k):
+                # an entry AT the directory's identity, in any state (a process there, or a group held there)
+                return refused(self.MAINTENANCE_BLOCKED if any(
+                    state in self._FENCE for state, _ in self.entries[k].values()) else self.MAINTENANCE_PROCESS)
+            # (The independent reviewer's blocker 1; the orchestrator's ruling B1) by recorded directory: an entry AT
+            # or INSIDE the path counts in ANY state; an ANCESTOR of it only in a blocking state. A LIVE ancestor (the
+            # parent session in a checkout that holds `[dispatch] worktree_dir`, a session in the home folder above
+            # it) never refuses: main made and removed such worktrees, and so does this
+            for groups in self.entries.values():
+                for token_, (state, cwd) in groups.items():
+                    if not isinstance(cwd, str):
+                        continue
+                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_dirs.get(token_)}:
+                        if theirs is None:
+                            continue
+                        if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/") for mine in spellings):
+                            return refused(self.MAINTENANCE_BLOCKED if state in self._FENCE
+                                           else self.MAINTENANCE_PROCESS)
+                        if state in self._FENCE and any(mine.startswith(theirs.rstrip("/") + "/")
+                                                        for mine in spellings):
+                            return refused(self.MAINTENANCE_BLOCKED)
+            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
+            # (Sol's review of 3ef583c, finding 1) and by resolved path: honoured by every admission whatever the
+            # directory's identity becomes while git makes or removes it, through any spelling of it
+            self.maintaining[token] = fold(real)
+            return True
+
+    def end_maintenance(self, token: Hashable) -> None:
+        """(R1) End a reservation `reserve_maintenance` made: its PROVISIONAL entry and its path reservation go (an
+        entry of the token in any other state is left as it is)."""
+        with hostlog.BOUNDARY, self.lock:
+            for k in [k for k, groups in self.entries.items() if groups.get(token, [None])[0] == self.PROVISIONAL]:
+                self._drop(k, token)
+            self.maintaining.pop(token, None)
+
+    def close_admission(self, reason: str, prefer: bool = False) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`
         answers True, for the life of the process (the supervised-launch journal could not be read: which checkouts
-        a launch of an earlier node process may hold is unknown). The first reason is kept."""
+        a launch of an earlier node process may hold is unknown). The first reason is kept, unless (ruling S2)
+        `prefer`: the node's unusable state location says why it is closed, whatever the journal there said."""
         with hostlog.BOUNDARY, self.lock:
-            if self.closed is None:
+            if self.closed is None or prefer:
                 self.closed = reason
 
     def stopping_dirs(self) -> set[str]:

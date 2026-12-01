@@ -4648,7 +4648,9 @@ def test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_wat
     fake = SimpleNamespace(
         sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
         sleep=sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
-        running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None)
+        running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None,
+        # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
+        request_status_stop=lambda: None, join_status=lambda timeout: None)
     fake.await_kills = lambda others=None, supervised=None: node_mod.Node.await_kills(fake, others, supervised)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
@@ -4713,7 +4715,9 @@ def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_ru
         sleep=time.sleep, signal_runs=lambda: None, runs_alive=runs_alive,
         kill_runs=lambda: seen.setdefault("at_kill", (w.s.sup_cmd, w.s.stopping_since is not None)),
         await_kills=lambda others, supervised=None: time.monotonic(), report_stopped=lambda: None,
-        stop_all=lambda: None)
+        stop_all=lambda: None,
+        # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
+        request_status_stop=lambda: None, join_status=lambda timeout: None)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
         threading.Thread(target=lock, daemon=True).start()

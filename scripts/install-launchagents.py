@@ -14,10 +14,28 @@ import subprocess
 import tempfile
 import re
 import tomllib
+import unicodedata
+
+
+SUPERVISOR_STATE_ENV = "AGENT_COMMS_SUPERVISOR_STATE"     # (agent_comms.supervisor_state.ENV)
+
+
+def supervisor_state_dir() -> Path:
+    """(Supervisor review fixes, R3) The node's supervision state (its supervised-launch journal and its supervisors'
+    proofs), outside every checkout: beside the runtimes, never inside the board home (which may itself be a checkout
+    sessions work in)."""
+    return Path.home() / "Library/Application Support/Agent Comms/supervisor-state"
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    """(Sol's third review, on 87a5b96) Whether one path is the other or inside it, compared as macOS volumes compare
+    names by default: case-folded and Unicode-decomposed (a superset: it can only refuse more)."""
+    fa, fb = (unicodedata.normalize("NFD", str(p)).casefold().rstrip("/") for p in (a, b))
+    return fa == fb or fa.startswith(fb + "/") or fb.startswith(fa + "/")
 
 
 def job(label: str, command: list[str], board_home: Path, runtime: Path,
-        runner_path: str, log: Path) -> dict:
+        runner_path: str, log: Path, extra_env: dict[str, str] | None = None) -> dict:
     return {
         "Label": label,
         "ProgramArguments": [str(runtime / ".venv/bin/python"),
@@ -28,6 +46,7 @@ def job(label: str, command: list[str], board_home: Path, runtime: Path,
             "HOME": str(Path.home()),
             "PATH": runner_path,
             "PYTHONUNBUFFERED": "1",
+            **(extra_env or {}),
         },
         "RunAtLoad": True,
         # A deliberate board stop exits successfully and must stay stopped.
@@ -224,11 +243,16 @@ def main() -> None:
         updated_codex_config(codex_config.read_text(), script)
     launchagents = args.launchagents_dir.expanduser().resolve()
     log_dir = Path.home() / "Library/Logs/Agent Comms"
+    state_dir = None
     if args.node:
         if not args.hub:
             parser.error("--node needs --hub")
+        # (Supervisor review fixes, R3) the node's supervision state outside every checkout, the board home included
+        state_dir = supervisor_state_dir()
+        if overlaps(state_dir, board_home):
+            parser.error(f"The supervisor state directory {state_dir} must be outside the board home")
         jobs = [job("dev.agentcomms.node", ["node", "--hub", args.hub, "--name", args.node], board_home, runtime,
-                    runner_path, log_dir / "node.log")]
+                    runner_path, log_dir / "node.log", extra_env={SUPERVISOR_STATE_ENV: str(state_dir)})]
         if args.hub_ssh:
             try:
                 jobs.append(tunnel_job(args.hub_ssh, 8787, log_dir / "tunnel.log"))
@@ -245,6 +269,8 @@ def main() -> None:
         ]
     if args.dry_run:
         print(f"Planned current runtime: {runtime.parent / 'current'} -> {runtime}")
+        if state_dir is not None:
+            print(f"Planned supervisor state directory (private): {state_dir}")
         if args.configure_codex:
             print(f"Planned Codex launcher update (private backup): {codex_config}")
         for spec in jobs:
@@ -275,6 +301,13 @@ def main() -> None:
         backup = configure_codex(codex_config, script)
         print(f"Codex launcher configured; backup: {backup}" if backup else "Codex launcher already configured")
     log_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if state_dir is not None:
+        if state_dir.is_symlink():
+            parser.error(f"Refusing a symlink supervisor state directory: {state_dir}")
+        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        st = state_dir.stat()
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            parser.error(f"The supervisor state directory {state_dir} must be private to this user (0700)")
     launchagents.mkdir(parents=True, exist_ok=True)
     for spec in jobs:
         log = Path(spec["StandardOutPath"])

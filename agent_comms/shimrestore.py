@@ -64,6 +64,13 @@ EXPIRED = "its supervisor left no proof within {seconds:g} s of this node's star
 UNREAD = ("its supervisor's proof could not be read within {seconds:g} s of this node's start (its readers were busy "
           "or stalled)")
 REBOOTED = "the machine restarted since this launch: a restart is not proof, so it waits for a person"
+# (Supervisor review fixes, R8; area C N8) an unreadable boot identity is not a restart: said as what it is
+BOOT_UNKNOWN = ("this machine's boot identity could not be read, so a restart since this launch cannot be ruled out: "
+                "it waits for a person")
+# (R8; area C N1) why a person's request was not acted on, shown in the held view and logged by the node
+NOT_HELD_HERE = "the request named a launch this node does not hold"
+STILL_PROVED = "the request came while the launch was still being proved: ask again once it is listed 'for a person'"
+STALE_TOKEN = "the request's release token is not the launch's current one (made against an older view): ask again"
 REMOVING = "its release is authorized; its record's removal is not durable yet (asked again)"
 LIFTING = "its record is removed; its checkout is freed on the next pass"
 ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
@@ -71,9 +78,12 @@ REPLACED = "the journal's record for this launch is not the one this node restor
 GONE = "this launch's record is no longer in the journal: nothing was released"
 REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
               "nothing was released")
+# (Sol's review of 07fb81c, finding 1) the external state root could be read but not locked: its records are held
+NOT_OWNED = ("this node does not own its supervision state's location (it cannot use its lock), so no proof is applied "
+             "and no person's release is taken until that is fixed and the node restarted")
 
 # Worker answers
-_PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
+_PROVED, _NO_PROOF, _BAD, _LEGACY = "proved", "no proof", "bad", "legacy"     # a read
 _REMOVED, _ALLOWED, _REFUSED = "removed", "allowed", "refused"      # an action
 _UNLINKED, _VOID = "unlinked", "void"   # a removal: unlinked but not synced yet; its authorization void (record changed)
 _RETRY, _ASKED, _PUBLISHED = "retry", "asked", "published"
@@ -86,8 +96,14 @@ class Restored:
     for a person. `step()` is the node loop's; everything that reads or writes a file is a worker's."""
 
     def __init__(self, groups: node_groups.Groups, journal: Journal, records: list[Record], boot: str | None,
-                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None):
+                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None,
+                 owned: bool = True):
         self.groups, self.journal, self.clock, self.boot = groups, journal, clock, boot
+        # (Sol's review of 07fb81c, finding 1) False: the journal's root is not this node's (its lock could not be
+        # taken). Every record is then a person's at once (NOT_OWNED), so none is ever watched and no proof is read;
+        # but no release token is ever minted for one and no request is taken, so no removal is ever authorized: only
+        # the view is published. (No consumer lock either: `watch_from_start`)
+        self.owned = owned
         self.data_dir = data_dir                # the node's log directory (None: no person's files, as in some tests)
         # (Independent review, nit) the INBOX is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the
         # person's requests), so a publish stalled on disk never stops the requests being read
@@ -116,8 +132,22 @@ class Restored:
         # (Sol's fifth review) launch id -> the RELEASE TOKEN of its current final entry: fresh each time it becomes
         # final, published in the held view, required in a person's request (`release_by_person`)
         self._tokens: dict[str, str] = {}
+        # (Supervisor review fixes, R5 S2) launch id -> the last diagnostic of a proof that did not verify (a marker
+        # half-written, or damaged): it stays WATCHED, read again, until the deadline, where it is handed to a person
+        # with this diagnostic
+        self._last_bad: dict[str, str] = {}
+        # (R8; area C N1) requests not acted on: (launch id, why), for the node to log (drained by it), and the last
+        # one per held launch, shown in the held view
+        self.refusals: list[tuple[str, str]] = []
+        self._refusal: dict[str, str] = {}
+        # (R2, R5 S1) what the node's status adds to the person's view: its live held checkouts and a closed admission
+        self.extra: dict = {"checkouts": [], "closed": None}
         for lid, r in self.pending.items():
-            if boot is None or r.boot != boot:
+            if not owned:
+                self._finalize(lid, NOT_OWNED)
+            elif boot is None:
+                self._finalize(lid, BOOT_UNKNOWN)   # (R8: never watched, as a restart could not be ruled out)
+            elif r.boot != boot:
                 self._finalize(lid, REBOOTED)   # (R5: decided here, before any read; never watched)
             else:
                 self.waiting.add(lid)
@@ -130,8 +160,9 @@ class Restored:
         self._tokens[lid] = secrets.token_hex(16)
 
     def token_of(self, launch_id: str) -> str | None:
-        """The release token of the launch's current final entry (None: not final, or not held here)."""
-        if launch_id in self.final and launch_id not in self.removing and launch_id not in self.lift_owed:
+        """The release token of the launch's current final entry (None: not final, or not held here, or not owned)."""
+        if (self.owned and launch_id in self.final and launch_id not in self.removing
+                and launch_id not in self.lift_owed):
             return self._tokens.get(launch_id)
         return None
 
@@ -154,9 +185,19 @@ class Restored:
                 continue
             if lid == _TAKE:
                 self._take_busy = False
-                for launch, checkout, token in (why if kind == _ASKED else ()):
-                    if not self.release_by_person(launch, checkout, token):
+                requests, fd = why if kind == _ASKED else ((), None)
+                if fd is not None:
+                    self._consumer = fd     # (R8; area C N4: the consumer lock, taken on a retry)
+                for launch, checkout, token in requests:
+                    refused = self._refused(launch, token)
+                    if refused is not None or not self.release_by_person(launch, checkout, token):
                         self.ignored.append(launch)
+                        refused = refused or STALE_TOKEN
+                        self.refusals.append((launch, refused))
+                        if launch in self.pending:
+                            self._refusal[launch] = refused
+                    else:
+                        self._refusal.pop(launch, None)
                 continue
             self._jobs.discard((lid, pool))
             if lid not in self.pending:
@@ -164,8 +205,10 @@ class Restored:
             self._apply(lid, kind, why)
         if self.clock() >= self.deadline:
             for lid in list(self.waiting):      # (the loop's own deadline: no read needs to have come back)
-                # (Sol's fifth review) one never read (its readers busy or stalled) says so; HELD either way
-                self._finalize(lid, (EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))
+                # (Sol's fifth review) one never read (its readers busy or stalled) says so; HELD either way.
+                # (Review fixes, R5 S2) one whose proof never verified keeps its last diagnostic
+                self._finalize(lid, self._last_bad.get(lid) or (
+                    EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))
         for lid in list(self.lift_owed):
             r = self.pending[lid]
             if self.groups.try_lift(r.token) == node_groups.Groups.BUSY:
@@ -201,14 +244,19 @@ class Restored:
                 self._last_read[lid] = now
         if self.data_dir is None:
             return
-        view = self.held()
+        view = {"held": self.held(), "checkouts": list(self.extra.get("checkouts") or []),
+                "closed": self.extra.get("closed")}
         if not self._publish_busy and view != self._published:
             self._published, self._publish_busy = view, True
             self._start(_PUBLISH, None, lambda: self._publish(view))
-        if not self._take_busy and self.pending:
+        if self.owned and not self._take_busy and self.pending:
+            # (R8; area C N4; Sol 4) without the consumer lock the job only tries to take it again: a watch without it
+            # never takes requests
             self._take_busy = True
-            self._start(_TAKE, None, self._take)
-        if not self.pending and not self._publish_busy and self._published == [] and self._consumer is not None:
+            need = self._consumer is None
+            self._start(_TAKE, None, lambda: self._take(need))
+        if (not self.pending and not self._publish_busy and self._published is not None
+                and self._published["held"] == [] and self._consumer is not None):
             # (S5) nothing is held any more and the empty view is written: this node reads no more requests, and says
             # so (`board node-release` refuses to leave a request nothing would read)
             node_release.let_go(self._consumer)
@@ -222,6 +270,11 @@ class Restored:
                 self.waiting.discard(lid)
                 self.removing.add(lid)
         elif kind == _BAD:
+            # (Supervisor review fixes, R5 S2) a proof that does not verify (half-written while the supervisor writes
+            # it, or damaged) is NO PROOF YET: read again until the deadline, its last diagnostic kept for then
+            if lid in self.waiting:
+                self._last_bad[lid] = why
+        elif kind == _LEGACY:
             if lid in self.waiting:
                 self._finalize(lid, why)
         elif kind == _ALLOWED:
@@ -255,11 +308,21 @@ class Restored:
                 return LIFTING
             if lid in self.removing:
                 return REMOVING
+            if lid in self.waiting and lid in self._last_bad:
+                return f"{WAITING} (its last read: {self._last_bad[lid]})"
             return self.final.get(lid, WAITING)
         return [{"launch": lid, "checkout": r.cwd, "session": r.session, "reason": reason(lid),
                  "final": lid in self.final and lid not in self.removing and lid not in self.lift_owed,
-                 "shim_pid": r.shim_pid, "release_token": self.token_of(lid)}
+                 "shim_pid": r.shim_pid, "release_token": self.token_of(lid), "request": self._refusal.get(lid)}
                 for lid, r in sorted(self.pending.items())]
+
+    def _refused(self, launch_id: str, token: Any) -> str | None:
+        """(R8; area C N1) Why a person's request will not be acted on, or None (then `release_by_person` decides)."""
+        if launch_id not in self.pending:
+            return NOT_HELD_HERE
+        if launch_id not in self.final:
+            return STILL_PROVED
+        return None
 
     def release_by_person(self, launch_id: str, checkout: str, token: Any = None) -> bool:
         """(R4) A person's explicit release of ONE restored launch, for the checkout they name, after they verified
@@ -318,6 +381,8 @@ class Restored:
         outcome, why = shimlaunch.restart_proof(r)
         if outcome is not None:
             return _PROVED, outcome
+        if why == shimlaunch.RESTART_LEGACY:
+            return _LEGACY, why     # (the RECORD has no verifier: no marker can ever prove it; a person's at once)
         return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
 
     def _remove(self, r: Record, unlinked: bool) -> tuple[str, Any]:
@@ -329,7 +394,7 @@ class Restored:
         review) `unlinked` is recorded only from THIS worker's own unlink (`SyncFailed.unlinked`), and the sync-only
         retry never unlinks: a record that reappeared is refused. (Sol's fourth review) Both paths check again for a
         reappeared record after their sync (`_durable`) before they report the removal."""
-        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
+        current = self.journal.get(r.launch_id)     # (review fixes, R8: this launch's record alone)
         if unlinked:
             # (Sol's third review) The sync-only retry: this removal's own unlink succeeded earlier. A record there now
             # REAPPEARED (an offline repair put it back): refused, never unlinked again, a person's
@@ -361,7 +426,7 @@ class Restored:
         return _REMOVED, None
 
     def _person(self, r: Record, checkout: str) -> tuple[str, Any]:
-        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
+        current = self.journal.get(r.launch_id)     # (review fixes, R8: this launch's record alone)
         if current is None:
             return _REFUSED, GONE
         if current != r:
@@ -370,16 +435,23 @@ class Restored:
             return _REFUSED, ANOTHER_CHECKOUT
         return _ALLOWED, None
 
-    def _publish(self, view: list[dict]) -> tuple[str, Any]:
-        node_release.publish(self.data_dir, view)
+    def _publish(self, view: dict) -> tuple[str, Any]:
+        node_release.publish(self.data_dir, view["held"], checkouts=view["checkouts"], closed=view["closed"])
         return _PUBLISHED, None
 
-    def _take(self) -> tuple[str, Any]:
-        return _ASKED, node_release.take(self.data_dir)
+    def _take(self, need_consumer: bool = False) -> tuple[str, Any]:
+        """The person's requests, and (R8; area C N4) the consumer lock first when the watch has none: without it,
+        nothing is taken."""
+        fd = None
+        if need_consumer:
+            fd = node_release.hold(self.data_dir)
+            if fd is None:
+                return _ASKED, ((), None)
+        return _ASKED, (node_release.take(self.data_dir), fd)
 
 
 def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Record], clock: Callable[[], float],
-                     kill_grace: float) -> Restored | None:
+                     kill_grace: float, journal_dir: Any = None, owned: bool = True) -> Restored | None:
     """The node's restore watch for the records `shimjournal.restore` installed HELD; None when there are none (a node
     with an empty journal reads nothing more, not even this boot's identity).
 
@@ -387,10 +459,16 @@ def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Re
     view (which no longer says anything true) and its unread requests (made against that view). Nothing is created
     when there was nothing. Then, with records, the node takes the CONSUMER lock that tells `board node-release` a node
     reads requests here (held until nothing is held any more), and the watch publishes the fresh view on its first
-    pass."""
+    pass. (Supervisor review fixes, R3) `journal_dir`: the root the journal was restored from (supervisor_state's one
+    location); the person's files stay in the data directory, where `board node-held` reads them.
+
+    (Sol's review of 07fb81c, finding 1) `owned` False: that root's lock could not be taken (supervisor_state's
+    `root_owned`). The records stay reserved and the view is published, but nothing proves or releases them here: no
+    consumer lock is taken (so `board node-release` refuses), no proof is read, no request taken."""
     node_release.reset(data_dir)
     if not records:
         return None
     from . import groupshim
-    return Restored(groups, shimjournal.journal_for(data_dir), records, groupshim.boot_id(), clock, kill_grace,
-                    data_dir=data_dir, consumer=node_release.hold(data_dir))
+    return Restored(groups, shimjournal.journal_for(data_dir if journal_dir is None else journal_dir), records,
+                    groupshim.boot_id() if owned else None, clock, kill_grace, data_dir=data_dir,
+                    consumer=node_release.hold(data_dir) if owned else None, owned=owned)

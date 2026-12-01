@@ -53,7 +53,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from . import groupshim, hostlog, shimtrust
@@ -235,7 +235,7 @@ class ProofSnapshot:
     secret and boot (to authenticate it) and that observed exit status. Immutable; it holds no handle, so a reader
     can reach no stateful API, no pipe and no lock of the handle's."""
     marker: str
-    key: bytes
+    key: bytes = field(repr=False)      # (Supervisor review fixes, R8; area A N1: the secret is never in a repr)
     boot: str
     status: int
 

@@ -1,0 +1,226 @@
+"""(Supervisor review fixes, R3 (ii) and R5 S3; Sol's plan check, point 2) Where a node keeps its supervision state, and
+which node process owns it. DESIGN_NOTES "Supervisor review fixes (before the switch)".
+
+WHERE. ONE function decides it (`resolve`), once, at the node's start, before the restore: the supervised-launch journal
+(`<root>/shim-journal`) and the supervisors' marker directory (`<root>/supervisor-markers`). The root is
+`AGENT_COMMS_SUPERVISOR_STATE` (ENV) when it is set: an absolute path, resolved, which a LaunchAgent sets to a directory
+outside every checkout (scripts/install-launchagents.py). Unset, it is the node's data directory (its log directory),
+today's location, so tests and existing layouts are unchanged. The restore reads the journal there, and every launch
+writes its record and its marker there (the production construction point takes them from here).
+
+NEVER SILENTLY ABANDONED. A change of location must not leave records behind unseen: a node whose root is elsewhere
+than records already journalled (at the data directory's own journal, or at the external root a pointer file says the
+last such node used) closes admission for the whole node, naming both places. A person moves the records (no CLI of
+theirs running) or points the variable back. An unusable value (relative, empty) closes admission too; it is never
+replaced by the default.
+
+WHO. `take` takes an exclusive `flock` on `<data dir>/node.lock` and, for an external root, on `<root>/node.lock` too,
+so neither two node processes on one data directory nor two data directories on one external root can run. The data
+directory's lock comes FIRST, before any of the migration state is read (Sol's review of 3ef583c, finding 2). Taken
+before the restore, the status reset and any worker (`node._run`, before `Node(...)`); a second process is refused with
+one clear line and does not start. The descriptors are close-on-exec (never inherited by a CLI or a supervisor) and are held
+for the process's life: the kernel lets go of an flock when its last descriptor closes, so a node that crashes (even
+SIGKILL) or exits releases them at once, and a stale lock file is harmless (its contents are only a diagnostic).
+"""
+from __future__ import annotations
+
+import dataclasses
+import errno
+import fcntl
+import json
+import os
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from . import shimjournal
+
+ENV = "AGENT_COMMS_SUPERVISOR_STATE"
+MARKER_DIR = "supervisor-markers"
+LOCK_FILE = "node.lock"
+POINTER_FILE = "supervisor-state.json"   # in the data directory, only while the root is external
+
+
+@dataclass(frozen=True)
+class State:
+    """Where this node's supervision state is. `refusal`: why admission is closed for the whole node (an unusable
+    location, or records left at another one), else None. `root_owned`: (Sol's review of 07fb81c, finding 1) False only
+    when `take` could not lock an EXTERNAL root: its records may still be read, but this node does not own them, so it
+    applies no proof to them and takes no person's release of them."""
+    data_dir: str
+    root: str
+    journal: str
+    markers: str
+    external: bool
+    refusal: str | None = None
+    root_owned: bool = True
+
+
+def _has_records(journal_dir: str) -> bool:
+    """Whether anything but Finder's file is in that journal directory (any entry could be a launch's record)."""
+    try:
+        names = os.listdir(journal_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True         # cannot look: the conservative answer
+    return any(n != shimjournal.FINDER_FILE for n in names)
+
+
+def _same_dir(a: str, b: str) -> bool:
+    """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
+    matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
+    Any failure to read either identity is "not the same": names are never compared here, because "the same" SKIPS a
+    check (the old journal's records, the external root's lock), and on a case-sensitive volume two distinct roots can
+    fold to one string. Not the same, the old location is looked at, and one that cannot be read keeps admission
+    closed (`_has_records` answers True)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _pointer(data_dir: str) -> str | None:
+    try:
+        with open(os.path.join(data_dir, POINTER_FILE), encoding="utf-8") as f:
+            root = json.load(f).get("root")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        return ""           # unreadable: judged as a root that may hold records
+    return root if isinstance(root, str) else ""
+
+
+def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
+    """THE location of this node's supervision state (see the module's docstring). Pure apart from looking."""
+    env = os.environ if environ is None else environ
+    data = os.path.realpath(os.fspath(data_dir))
+    raw = env.get(ENV)
+    refusal = None
+    if raw is None:
+        root = data
+    elif not raw or not os.path.isabs(raw):
+        root = data
+        refusal = (f"{ENV} must be an absolute path (it is {raw!r}): the node's supervision state has no usable "
+                   f"location")
+    else:
+        root = os.path.realpath(raw)
+    if root != data and _same_dir(root, data):
+        root = data     # (Sol's third review: another spelling of the data directory itself is today's location)
+    external = root != data
+    if refusal is None:
+        here = shimjournal.journal_for(data).directory
+        if external and _has_records(here):
+            refusal = (f"supervised launches are journalled at {here!r}, but {ENV} places the journal at "
+                       f"{shimjournal.journal_for(root).directory!r}: move the records there (no CLI of theirs "
+                       f"running) or unset the variable")
+        last = _pointer(data)
+        if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
+            old = shimjournal.journal_for(last).directory if last else "an unreadable location"
+            if not last or _has_records(old):
+                refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "
+                           f"this node's journal is at {shimjournal.journal_for(root).directory!r}: move the records "
+                           f"here (no CLI of theirs running) or set {ENV} back")
+    return State(data_dir=data, root=root, journal=shimjournal.journal_for(root).directory,
+                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal)
+
+
+class NodeLocked(RuntimeError):
+    """Another node process owns this data directory (or this external state root); or (ruling S2 (ii)) the data
+    directory cannot be locked at all. Either way the start ends with this one line."""
+
+
+class LockUnusable(Exception):
+    """(Ruling S2) A directory that cannot be made, opened or locked for a reason other than another process holding
+    its lock: its text is the error's type and errno name only (never its message, never what the path holds)."""
+
+
+def _facts(e: OSError) -> str:
+    name = errno.errorcode.get(e.errno, str(e.errno)) if isinstance(e.errno, int) else "no errno"
+    return f"{type(e).__name__} {name}"
+
+
+def _lock(directory: str, what: str) -> int:
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(directory, LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        raise LockUnusable(_facts(e)) from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        try:
+            holder = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+        except OSError:
+            holder = ""
+        os.close(fd)
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            raise NodeLocked(f"another node process already runs on this {what} ({directory}"
+                             + (f", pid {holder}" if holder.isdigit() else "")
+                             + "): this one does not start. Stop that one first") from None
+        raise LockUnusable(_facts(e)) from None
+    try:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode("ascii"), 0)
+    except OSError:
+        pass        # (the pid is a diagnostic only: the lock is held)
+    return fd
+
+
+@dataclass
+class Ownership:
+    """The locks this node process holds for its life (descriptors, close-on-exec)."""
+    fds: tuple[int, ...]
+
+
+def _sync_dir(directory: str) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State, Ownership]:
+    """(Sol's review of 3ef583c, finding 2) THE node's start, in this order, or NodeLocked having kept no lock:
+    1. the DATA DIRECTORY's lock, first: nothing of the migration state is read before this process owns it, so no
+       other node process can change the pointer or commit a launch between what is read and what is acted on;
+    2. `resolve`, under that lock (the pointer, the records at the old location);
+    3. an external root's lock;
+    4. for an external root with nothing refused, the pointer written (the file synced, then its directory synced)
+       BEFORE this returns, so before any launch can be admitted at the new root: a crash after a launch there always
+       leaves a pointer that names it."""
+    data = os.path.realpath(os.fspath(data_dir))
+    try:
+        fds = [_lock(data, "data directory")]
+    except LockUnusable as e:
+        # (Ruling S2 (ii)) one line and exit 2, like the second-node refusal: never a traceback
+        raise NodeLocked(f"the node's data directory {data} cannot be used ({e}): this one does not start") from None
+    try:
+        state = resolve(data_dir, environ)
+        if state.external:
+            try:
+                fds.append(_lock(state.root, "supervisor state directory"))
+            except LockUnusable as e:
+                # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
+                # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno
+                # name only), and the default location is never used instead. (Sol's review of 07fb81c) Nor is the
+                # root OWNED: any records readable there are held, never acted on
+                state = dataclasses.replace(state, root_owned=False, refusal=state.refusal or (
+                    f"{ENV} names a directory this node cannot use ({e}): the node's supervision state has no usable "
+                    f"location, so this node admits no work until it is fixed (the default location is never used "
+                    f"instead)"))
+        if state.external and state.refusal is None:
+            tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, os.path.join(state.data_dir, POINTER_FILE))
+            _sync_dir(state.data_dir)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return state, Ownership(tuple(fds))

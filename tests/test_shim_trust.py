@@ -960,8 +960,11 @@ def test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step():
     tree = ast.parse((Path(shimlaunch.__file__)).read_text())
     [fn] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "launch"]
     first = fn.body[1]
+    # (Supervisor review fixes, R3 (i): restated deliberately) the launch's own journal and marker directory are
+    # judged with B1 in the same one call
     assert isinstance(first, ast.Expr) and ast.unparse(first.value) == \
-        "shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)", ast.unparse(first)
+        "shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory, " \
+        "marker_dir=marker_dir)", ast.unparse(first)
 
 
 def test_evidence_6_the_static_pins_still_hold():

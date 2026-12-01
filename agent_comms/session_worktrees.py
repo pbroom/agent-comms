@@ -110,6 +110,21 @@ def ensure(config: DispatchConfig, checkout: str, session_id: str) -> str:
     return made
 
 
+def reuse(config: DispatchConfig, checkout: str, session_id: str) -> str | None:
+    """(Supervisor review fixes; Sol's review of 65ffc8a, finding 2) VALIDATION ONLY: the session's own registered
+    worktree, or None when nothing is at its path (the caller then makes it, under its maintenance reservation). It
+    never creates anything: a path taken by anything else (or gone between the look and the check) is a Conflict."""
+    path = path_for(config, checkout, session_id)
+    if config.home_overlap(path) is not None:
+        raise Conflict(f"a child session's worktree {path} would be in or around an account folder "
+                       "([dispatch.runner_homes]); move [dispatch] worktree_dir")
+    if not os.path.lexists(path):
+        return None
+    if not registered(checkout, path):
+        raise Conflict(NOT_OURS)
+    return path
+
+
 def holds_nothing(path: str) -> bool:
     """Nothing of anybody's is in this worktree: nothing modified, staged, untracked or IGNORED, and its HEAD is on a
     branch or remote-tracking ref (dispatch.removable_run_worktree). Every untracked and ignored file is listed, one

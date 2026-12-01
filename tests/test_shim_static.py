@@ -27,7 +27,9 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent / "agent_comms"
 GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py", "shimrestore.py"},
            "groupshim": {"shimchild.py", "shimrestore.py"},
-           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py"}}
+           # (Supervisor review fixes, R3) supervisor_state names the journal's location only
+           # (`test_the_state_resolver_uses_nothing_of_the_journal_but_its_location`)
+           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py"}}
 
 
 def _modules():
@@ -139,7 +141,17 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
     assert importers == {"shimchild": {"shimlaunch.py", "session_host.py"},
                          "shimlaunch": {"session_host.py", "shimrestore.py"},
                          "groupshim": {"shimchild.py", "shimrestore.py"},
-                         "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py"}}, importers
+                         "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py"}}, importers
+
+
+def test_the_state_resolver_uses_nothing_of_the_journal_but_its_location():
+    """(Supervisor review fixes, R3) supervisor_state imports shimjournal for its location and names alone: it never
+    commits, loads, removes or restores a record."""
+    tree = ast.parse((PACKAGE / "supervisor_state.py").read_text())
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "shimjournal"}
+    assert used <= {"journal_for", "JOURNAL_DIR", "FINDER_FILE"}, used
+    assert "directory" in (PACKAGE / "supervisor_state.py").read_text()     # (journal_for(...).directory: a path only)
 
 
 def test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_proof():
@@ -149,7 +161,8 @@ def test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_pr
     tree = ast.parse((PACKAGE / "shimrestore.py").read_text())
     used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
             and n.value.id == "shimlaunch"}
-    assert used == {"restart_proof", "RESTART_NO_PROOF"}, used
+    # (review fixes, R5 S2: a record without a verifier is told apart from a marker that does not verify)
+    assert used == {"restart_proof", "RESTART_NO_PROOF", "RESTART_LEGACY"}, used
     shim = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
             and n.value.id == "groupshim"}
     assert shim == {"boot_id"}, shim

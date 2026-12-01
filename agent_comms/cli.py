@@ -519,16 +519,33 @@ def _node_held(a, out, data_dir=None) -> None:
     held = node_release.held(d)
     reading = node_release.consuming(d)
     if a.cmd == "node-held":
-        if not held:
-            print("no supervised launch is held on this machine"
-                  + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+        # (Supervisor review fixes, R5 S1 and R2) a closed admission first, then the restored launches, then the
+        # checkouts the LIVE node holds or is stopping
+        status = node_release.status(d) or {"held": [], "checkouts": [], "closed": None}
+        if status["closed"] is not None:
+            print(f"admission closed: this node starts no session and no run: {status['closed']}")
+        if not held and not status["checkouts"]:
+            if status["closed"] is None:
+                print("no supervised launch is held on this machine"
+                      + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+            elif not node_release.node_running(d) and not reading:      # (nit 6: a stale closed-only view too)
+                print("(no running node reads release requests here now: this view is from a node that has "
+                      "stopped)")
             return
-        for h in held:
+        for h in held or []:
             print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
                   f"{h.get('reason')}" + (f"  (session {h['session']})" if h.get("session") else "")
                   + (f"  (supervisor pid was {h['shim_pid']}: diagnostic only, it may be reused)"
                      if h.get("shim_pid") else ""))
-        if not reading:
+            if h.get("request"):
+                print(f"    the last release request was not acted on: {h['request']}")
+        for c in status["checkouts"]:
+            waiting = list(c.get("waiting_sessions") or []) + [f"run {r}" for r in c.get("waiting_runs") or []]
+            print(f"held in the live node: {c['checkout']}: {c.get('reason')}"
+                  + (f"  (session {c['session']})" if c.get("session") else "")
+                  + (f"  (waiting: {', '.join(waiting)})" if waiting else ""))
+        # (The independent reviewer's nit 6) whenever the view is stale, whatever it shows: its node no longer runs
+        if not node_release.node_running(d) and not reading:
             print("(no running node reads release requests here now: this view is from a node that has stopped)")
         return
     if not a.confirm_gone:
@@ -549,7 +566,8 @@ def _node_held(a, out, data_dir=None) -> None:
     pids = node_release.processes_in(checkout)
     if pids:
         raise SystemExit(f"not asked: processes still run in this checkout (pids {', '.join(map(str, pids))}). "
-                         "Check whether they are this launch's, stop them yourself if so, then ask again")
+                         "Check whether they are this launch's, stop them yourself if so, then ask again. A shell "
+                         "or an editor of yours open in the checkout counts too: leave it first")
     if pids is None:
         print("(could not check for processes running in the checkout: lsof gave no answer)")
     try:
@@ -1138,6 +1156,10 @@ def _fmt_hosted_detail(s: dict) -> str:
         lines.append(f"  access {_fmt_access(s)}")
     if s.get("pool"):
         lines.append("  " + _fmt_pool(s["pool"]))
+    if isinstance(s.get("waiting_on_node"), dict):      # (review fixes, R2 and R5 S1)
+        w = s["waiting_on_node"]
+        lines.append(f"  waiting on node {s.get('node')}: {w.get('reason')}"
+                     + (f" ({w['checkout']})" if w.get("checkout") else ""))
     if s.get("children"):
         lines.append("  children:")
         lines += ["    " + _fmt_child(k) for k in s["children"]]

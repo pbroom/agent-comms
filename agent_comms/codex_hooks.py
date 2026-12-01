@@ -192,7 +192,12 @@ REFUSED = frozenset({"AGENT_COMMS_TOKEN", "AGENT_COMMS_CODEX_TOKEN", "AGENT_COMM
                      # a hosted session's binding (hosted_spawn: the node sets it for a hosted Codex session through
                      # `-c mcp_servers.agent-comms.env_vars=[...]`, never a user's configuration): an interactive
                      # thread's board tools must not carry one
-                     "AGENT_COMMS_HOSTED_SESSION", "AGENT_COMMS_HOSTED_KEY"})
+                     "AGENT_COMMS_HOSTED_SESSION", "AGENT_COMMS_HOSTED_KEY",
+                     # (Supervisor review fixes, R3) the NODE's own setting: where its supervision state lives. Never
+                     # in a CLI's environment, hosted or interactive (child_env forwards no AGENT_COMMS_* name; the
+                     # supervisor's own process gets a fixed environment): a CLI that could name it could point a
+                     # node it starts at another journal
+                     "AGENT_COMMS_SUPERVISOR_STATE"})
 # Names outside agent-comms the server's `env` or `env_vars` may name (PR review F2: refused until classified, as for
 # AGENT_COMMS_*). Anything else is refused: BASH_ENV (bash sources it before stdio.sh, and it can export any
 # AGENT_COMMS_* value), PYTHONPATH (another agent_comms package), UV_PROJECT_ENVIRONMENT, and the rest.

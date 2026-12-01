@@ -181,7 +181,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('NS', 'A2 the runner lock is a host lock (R18: a native Lock)', '        self.lock = threading.Lock()', '        self.lock = threading.Condition(threading.Lock())'),
     ('G', 'A2 the registry lock is a host lock (R18: a native RLock)', '        self.lock = threading.RLock()', '        self.lock = threading.Condition(threading.RLock())'),
     ('H', "A2 the host's public methods are entry points (successor)", '@hostlog.entries       # (host-side logging)', '#hostlog.entries       # (host-side logging)'),
-    ('H', 'A3 the key cached at spawn', '            s.group_token, s.group_key = token, k', '            s.group_token = token'),
+    ('H', 'A3 the key cached at spawn',     # (re-anchored: Sol's review of 1d25b8e cached the resolved checkout beside it)
+     '            s.group_token, s.group_key, s.group_dir = token, k, real',
+     '            s.group_token, s.group_dir = token, real'),
     ('H', "A3 a live child with no key is main's", '        if s.group_key is None:\n            # (Review round 1, A3)', '        if False:\n            # (Review round 1, A3)'),
     ('H', 'R2 the barrier is under the cached key', '        barrier = (s.group_key, s.cwd) if alive else None', '        barrier = (node_groups.key(s.cwd), s.cwd) if alive else None'),
     ('H', 'S3 a verified exit needs no entry (re-anchored)', '        barrier = (s.group_key, s.cwd) if alive else None', '        barrier = (s.group_key, s.cwd)'),
@@ -330,13 +332,14 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('NS', 'C1R6 R14 no budget left: one non-blocking attempt', '        got = self.lock.acquire(timeout=budget) if budget > 0 else self.lock.acquire(blocking=False)', '        got = self.lock.acquire(timeout=budget) if budget > 0 else self.lock.acquire(timeout=0.5)'),
     ('NS', 'C1R6 R14 contention counts as still unproved (re-anchored: R18)', '            if not got:\n                return True', '            if not got:\n                return False'),
     ('N', 'C1R6 R14 the sessions are given what is left of the window', '            if not waiting and not (others is not None and others(max(left, 0.0))):', '            if not waiting and not (others is not None and others(POST_KILL_SECONDS)):'),
-    ('G', 'C1R6 R15 the installation is inside the protected region (re-anchored: R18)', '        proved = begun = False\n        try:\n            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence)\n            begun = True', '        proved = begun = False\n        with hostlog.BOUNDARY, self.lock:\n            self._admit_fence(token, fence)\n        try:\n            begun = True'),
+    # (The five C1R6 rows below re-anchored again: Sol's review of 07fb81c gave the fence its resolved directory)
+    ('G', 'C1R6 R15 the installation is inside the protected region (re-anchored: R18)', '        proved = begun = False\n        try:\n            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence, resolved)\n            begun = True', '        proved = begun = False\n        with hostlog.BOUNDARY, self.lock:\n            self._admit_fence(token, fence, resolved)\n        try:\n            begun = True'),
     ('G', 'C1R6 R15 a cut installation leaves no FENCED entry', '                    else:\n                        self._held_if_fenced(token)', '                    else:\n                        pass'),
-    ('G', 'C1R6 R15 an interrupt before the installation leaves the token as it was', '                    if begun:\n                        self._fence(token, fence)', '                    if True:\n                        self._fence(token, fence)'),
+    ('G', 'C1R6 R15 an interrupt before the installation leaves the token as it was', '                    if begun:\n                        self._fence(token, fence, resolved)', '                    if True:\n                        self._fence(token, fence, resolved)'),
     ('G', 'C1R6 R15 a proved release completes its cleanup', '                forget()\n        finally:', '                forget()\n        except BaseException:\n            proved = False\n            raise\n        finally:'),
-    ('G', 'C1R6 the release fence is not HELD (re-anchored: R18)', '            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence)\n            begun = True', '            with hostlog.BOUNDARY, self.lock:\n                self._fence(token, fence)\n            begun = True'),
-    ('G', 'C1R6 the rule fences admission before the final reads (re-anchored: R18)', '            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence)\n            begun = True', '            begun = True'),
-    ('G', 'C1R6 a refused proof makes it HELD (re-anchored)', '                    if begun:\n                        self._fence(token, fence)', '                    if begun:\n                        pass'),
+    ('G', 'C1R6 the release fence is not HELD (re-anchored: R18)', '            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence, resolved)\n            begun = True', '            with hostlog.BOUNDARY, self.lock:\n                self._fence(token, fence, resolved)\n            begun = True'),
+    ('G', 'C1R6 the rule fences admission before the final reads (re-anchored: R18)', '            with hostlog.BOUNDARY, self.lock:\n                self._admit_fence(token, fence, resolved)\n            begun = True', '            begun = True'),
+    ('G', 'C1R6 a refused proof makes it HELD (re-anchored)', '                    if begun:\n                        self._fence(token, fence, resolved)', '                    if begun:\n                        pass'),
     ('G', 'C1R6 the rule releases only on proof (re-anchored)', '                proved = proof() is True', '                proved = True'),
     ('N', 'C1R6 the deadline ends the watch (re-anchored)', '            left = deadline - self.clock()\n            if left <= 0:\n                break\n            self.sleep(min(POST_KILL_STEP, left))', '            left = deadline - self.clock()\n            self.sleep(min(POST_KILL_STEP, max(left, POST_KILL_STEP)))'),
     ('N', "C1R6 the node's watch covers the sessions (re-anchored)", '            if not waiting and not (others is not None and others(max(left, 0.0))):', '            if not waiting:'),
@@ -428,7 +431,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('GR', 'C3-2b-1 closed admission refuses every start', '            if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)\n                return False, None', '            if False:     # (C3-2b-1: admission closed for the whole node)\n                return False, None'),
     ('GR', 'C3-2b-1 closed admission blocks every directory', '            if self.closed is not None:     # (C3-2b-1: admission closed: every directory)\n                return True', '            if False:     # (C3-2b-1: admission closed: every directory)\n                return True'),
     ('GR', 'C3-2b-1 a restored reservation is HELD', '                self.entries.setdefault(k, {})[token] = [self.HELD, cwd]\n            self.held.add(token)', '                self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]'),
-    ('NR', 'C3-2b-1 restore precedes admission (the restore at node start)', '        closed = shimjournal.restore(self.groups, log_dir, restored)\n', '        closed = None\n'),   # (re-anchored: C3-3 passes the restored records out for the restore watch)
+    ('NR', 'C3-2b-1 restore precedes admission (the restore at node start)', '        closed = shimjournal.restore(self.groups, self.state.root, restored)\n', '        closed = None\n'),   # (re-anchored: C3-3 passes the restored records out for the restore watch; the review fixes' R3 restores from the resolved root)
     ('SL', 'C3-2b-1 the record is committed before GO (re-anchored: C3-2b-1 r1, C3-2b-2)', '        journal.commit(out.record)\n        out.committed = True', '        pass\n        out.committed = True'),
     ('SL', 'C3-2b-1 no registry entry before the commit (re-anchored: C3-2b-1 r2)', '    if groups.blocked(cwd):\n        out.outcome = NOT_ADMITTED\n', '    if not groups.start(cwd, out.token, lambda: None, k=k)[0]:\n        out.outcome = NOT_ADMITTED\n'),
     ('SL', 'C3-2b-1 a failure before the commit reaps the shim (re-anchored: C3-2b-1 r1)', '        if handle is None or handle.abandon_before_go(ABANDON_SECONDS) is not None:\n            owners.unpark(out)', '        if True:\n            owners.unpark(out)'),
@@ -465,7 +468,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SL', 'C3-2b-1 r3 R8 the sweep takes ABANDONED launches only', '        if launch.lifecycle == Launch.ABANDONED:\n            return release(', '        if True:\n            return release('),
     ('N', 'LATCH the first signal latches before it raises', '        self.latched = True\n        raise KeyboardInterrupt', '        raise KeyboardInterrupt\n        self.latched = True'),
     ('N', 'LATCH a later signal only counts: it does not raise', '            self.further += 1\n            return\n', '            self.further += 1\n'),
-    ('N', 'LATCH the exception route out of the loop latches', '        except BaseException:\n            latch.latch()', '        except BaseException:\n            pass'),
+    # (re-anchored, supervisor review fixes: the start's own cleanup boundary repeats the bare two lines)
+    ('N', 'LATCH the exception route out of the loop latches', '        except BaseException:\n            latch.latch()       # (an ordinary exception out of the loop', '        except BaseException:\n            pass       # (an ordinary exception out of the loop'),
     ('N', 'LATCH an interrupt raised directly latches', '        except KeyboardInterrupt:\n            latch.latch()', '        except KeyboardInterrupt:\n            pass'),
     ('N', "LATCH run's exception exit latches", '        except BaseException as e:\n            latch.latch()', '        except BaseException as e:\n            pass'),
     ('N', 'LATCH the latch is not cleared before the final wait', '        latch.latch()\n        latch.say()\n        _exit_if_stalled(0)', '        latch.latched = False\n        latch.say()\n        _exit_if_stalled(0)'),
@@ -573,7 +577,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-4b-1 S1 a closed channel starts the proof deadline', '            s.sup_over_since = now if s.sup_over_since is None else s.sup_over_since   # (L4 runs from here)', '            pass'),
     ('HSF', "C3-2b-4b-1 S3 KILL is owed once the grace after the stop intent is over", '            if now - s.stopping_since >= self.kill_grace:\n                s.sup_cmd = "KILL"', '            if False:\n                s.sup_cmd = "KILL"'),
     ('HSF', 'C3-2b-4b-1 S4 a supervised KILL never takes the numeric path', '        if self._supervised(s):\n            # (C3-2b-4b-1, S1, S3, S4)', '        if False:\n            # (C3-2b-4b-1, S1, S3, S4)'),
-    ('HSF', "C3-2b-4b-1 S2 a broken pipe commits the stop at once (re-anchored: reviews 1 and 3)", '                self._sup_keep_reason(s, detail)\n                self._sup_stop(s, now)\n                return', '                self._sup_keep_reason(s, detail)\n                return'),
+    # (re-anchored again, Supervisor review fixes R6: the broken pipe's kept reason carries its kind)
+    ('HSF', "C3-2b-4b-1 S2 a broken pipe commits the stop at once (re-anchored: reviews 1 and 3)", '                self._sup_keep_reason(s, detail, retry=True)    # (R6: a broken pipe\'s kind: retried if refused)\n                self._sup_stop(s, now)\n                return', '                self._sup_keep_reason(s, detail, retry=True)    # (R6: a broken pipe\'s kind: retried if refused)\n                return'),
     ('HSF', "C3-2b-4b-1 S5 a broken pipe's turn fails with its route's reason (re-anchored: reviews 1 and 3)", '            if s.sup_stop_reason is not None and target is not None and target.id == s.sup_stop_for:', '            if False:'),
     ('HSF', 'C3-2b-4b-1 rv3 a kept stop is retried whatever the hub contact', '                self._sup_stop(s, now)      # (review, findings 2 and 3: a stop kept on a busy registry, retried)', '                pass'),
     ('HSF', "C3-2b-4b-1 rv3 a busy self-stop keeps its turn's reason (re-anchored: review 3)", '                                    self._sup_keep_reason(s, detail)', '                                    pass'),
@@ -747,8 +752,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SLV', 'C3-2b-3 B.3 a launch given up is fenced', '            groups.stopping(launch.token)\n        finally:\n            launch.lifecycle = Launch.ABANDONED', '            pass\n        finally:\n            launch.lifecycle = Launch.ABANDONED'),
     ('SLV', "C3-2b-3 B.3 a launch given up has its writer closed", '            launch.handle.close_commands()\n    except Exception:\n        pass        # (the pipe is gone already', '            pass\n    except Exception:\n        pass        # (the pipe is gone already'),
     ('SLV', 'C3-2b-3 B.3 an accepted launch is never given up', '        if launch.lifecycle != Launch.HANDED_OFF or groups.state(launch.token) == node_groups.Groups.LIVE:', '        if launch.lifecycle != Launch.HANDED_OFF:'),
-    ('HSV', 'C3-2b-3 B.4 stored first, then accepted (re-anchored: C3-2b-3b, review round 1)', '        s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key\n        s.sup_seen, s.sup_read, s.sup_settled = None, False, False\n        try:\n            ok = la.accept(self.groups)\n', '        s.sup_seen, s.sup_read, s.sup_settled = None, False, False\n        try:\n            ok = la.accept(self.groups)\n            s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key\n'),
-    ('HSV', 'C3-2b-3 B.4 a refused accept is stopping, never kept', '        if not ok:\n            s.launch = s.child = s.group_token = s.group_key = None', '        if False:\n            s.launch = s.child = s.group_token = s.group_key = None'),
+    # (The next two re-anchored: Sol's review of 1d25b8e clears the session's cached resolved checkout with its key)
+    ('HSV', 'C3-2b-3 B.4 stored first, then accepted (re-anchored: C3-2b-3b, review round 1)', '        s.launch, s.child, s.group_token, s.group_key, s.group_dir = la, view, la.token, la.key, None\n        s.sup_seen, s.sup_read, s.sup_settled = None, False, False\n        try:\n            ok = la.accept(self.groups)\n', '        s.sup_seen, s.sup_read, s.sup_settled = None, False, False\n        try:\n            ok = la.accept(self.groups)\n            s.launch, s.child, s.group_token, s.group_key, s.group_dir = la, view, la.token, la.key, None\n'),
+    ('HSV', 'C3-2b-3 B.4 a refused accept is stopping, never kept', '        if not ok:\n            s.launch = s.child = s.group_token = s.group_key = s.group_dir = None', '        if False:\n            s.launch = s.child = s.group_token = s.group_key = s.group_dir = None'),
     ('HSV', 'C3-2b-3 B.4 an accept that raised asks is_live', '            ok = la.is_live(self.groups)', '            ok = True'),
     ('HSV', "C3-2b-3 B.4 the start time is the shim's, from its record (re-anchored: C3-2b-3b)", 'self._started(s, view, getattr(la.record, "shim_start", None), now, bind)', 'self._started(s, view, None, now, bind)'),
     # (C3-2b-4b-2: "C3-2b-3 fail closed: the shutdown TERM never reaches a supervised process" and "... the shutdown KILL
@@ -790,8 +796,9 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('TR', 'TRUST B2 the fixed set holds the package directory', '            (PACKAGE_DIR, resolved(os.path.join(package_root, PACKAGE)), stat_mod.S_ISDIR),\n', ''),
     ('TR', 'TRUST B2 a missing runtime path is refused', '        except OSError:\n            return UNRESOLVABLE, what', '        except OSError:\n            continue'),
     ('TR', 'TRUST B2 a runtime path of the wrong kind is refused', '        if not kind(st.st_mode):', '        if False:'),
-    ('SLT', 'TRUST the launch runs the checks first', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    pass\n'),
-    ('SLT', 'TRUST the launch checks the interpreter the shim will run', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)\n', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, sys.executable)\n'),
+    # (re-anchored, Supervisor review fixes R3 (i): the call also passes the launch's journal and marker directory)
+    ('SLT', 'TRUST the launch runs the checks first', '    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,\n                      marker_dir=marker_dir)\n', '    pass\n'),
+    ('SLT', 'TRUST the launch checks the interpreter the shim will run', 'shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,', 'shimchild._PACKAGE_ROOT, sys.executable, journal_dir=journal.directory,'),
     ('SCT', 'TRUST B5 the bootstrap refuses a module of another origin before it runs', '"if not ok:\\n"', '"if False:\\n"'),
     # (Review round 3, R5: "the shim module's own origin is compared" is replaced by the two R5 rows below, its anchor
     # gone with the check it mutated)
@@ -859,6 +866,10 @@ def main() -> int:
     FILES.update(c3_3.FILES)
     ONLY.update(c3_3.ONLY)
     ROWS.extend(c3_3.ROWS)
+    import mutation_rows_review_fixes as review_fixes     # (Supervisor review fixes, before the switch)
+    FILES.update(review_fixes.FILES)
+    ONLY.update(review_fixes.ONLY)
+    ROWS.extend(review_fixes.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

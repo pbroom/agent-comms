@@ -47,6 +47,19 @@ def cmd(log_dir, name, **kw):
     return cli._node_held(SimpleNamespace(cmd=name, **kw), None, data_dir=log_dir)
 
 
+def test_review_s5_from_the_nodes_construction_it_reads_release_requests(tmp_path):
+    """(Independent review S5; the supervisor review fixes' check of its row) A node that restored launches holds the
+    CONSUMER lock from its construction: before its first step, before any of its threads and before its first hello,
+    `board node-release` already sees a node that reads requests (the retry of R8 N4 only covers a lock that could not
+    be taken then). Without it, a person who asks at once would be told no node reads requests."""
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "laptop-logs"
+    journal_of(log_dir).commit(record_for(env.work))
+    env.node = node = make_node(env, log_dir=log_dir)
+    assert node.restored is not None and node.restored.deadline is None, "not one step taken yet"
+    assert node_release.consuming(log_dir), "a node reads requests from its construction"
+
+
 def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_release_starts_a_process(
         tmp_path, capsys):
     env, node, sid, r, log_dir = held_node(tmp_path)
@@ -195,13 +208,14 @@ def test_sol_r5_a_private_file_is_written_whole_or_not_at_all(tmp_path, monkeypa
     node_release.publish(tmp_path, view)
     node_release.ask(tmp_path, "a" * 32, str(tmp_path), "b" * 32)
     monkeypatch.setattr(node_release.os, "write", real_write)
-    assert node_release.held(tmp_path) == view, "every byte written"
+    # (review fixes, R8: a held launch also carries its last refused request, none here)
+    assert node_release.held(tmp_path) == [dict(h, request=None) for h in view], "every byte written"
     assert node_release.take(tmp_path) == [("a" * 32, str(tmp_path), "b" * 32)]
     monkeypatch.setattr(node_release.os, "write", lambda fd, data: 0)
     with pytest.raises(OSError):
         node_release.publish(tmp_path, [])
     monkeypatch.setattr(node_release.os, "write", real_write)
-    assert node_release.held(tmp_path) == view, "the destination as it was"
+    assert node_release.held(tmp_path) == [dict(h, request=None) for h in view], "the destination as it was"
     assert [n for n in os.listdir(tmp_path) if n.endswith(".tmp")] == [], "no temporary file left"
 
 
@@ -241,12 +255,14 @@ def test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_and_not
         body = kw.get("json") or {}
         if path == "/api/nodes/hello":
             bodies.append("held_launches" in body)
-            if "held_launches" in body:
+            # (restated by the supervisor review fixes, Sol's finding 3: a restored launch's checkout is also in the
+            # newer `held_checkouts`, which a hub from before C3-3 refuses too; it is dropped first, then this one)
+            if "held_launches" in body or "held_checkouts" in body:
                 return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
         return real(method, path, **kw)
     node.client = SimpleNamespace(request=request)
     assert node.hello()["node"] == "laptop"
     node.hello()
-    assert bodies == [True, False, False]
+    assert bodies == [True, True, False, False]
     assert "refused this node's held supervised launches" in caplog.text
     assert node.groups.blocked(str(env.work)), "still held here"

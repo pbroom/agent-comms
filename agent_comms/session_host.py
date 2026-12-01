@@ -1117,6 +1117,10 @@ class Session:
     # (Enabling PR, review round 1, A3) The registry key (its checkout's identity) that entry was made under, computed
     # once by `_spawn` and given to `Groups.start`; set and cleared with the live process, as `group_token` is
     group_key: Any = None
+    # (Sol's review of 1d25b8e) That checkout resolved and folded (node_groups.resolve_dir), computed once by `_spawn`
+    # beside the key and given to `Groups.start`; the reserved stop's barrier keeps it with no filesystem call. Set and
+    # cleared with the key
+    group_dir: str | None = None
     # Restart (the module text). `restart_by`: the message the caller asked to interrupt the turn `restart_into` for.
     # `restart_mark`: where the interrupt's bytes sit in `outbuf` (start, length) until all of them reached the
     # process (`restart_written`).
@@ -1171,6 +1175,9 @@ class Session:
     # (Review 3, finding 1) the id of the message that reason belongs to (the turn in flight or being written, else
     # the starting message at the head of the inbox, when it was kept): it fails THAT message only, never a later one
     sup_stop_for: str | None = None
+    # (Supervisor review fixes, R6) whether that reason is a broken pipe's (retried after a refused launch) rather than
+    # a route's decision (failed once, a refused launch included)
+    sup_stop_retry: bool = False
     # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
     # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
     sup_stop_wanted: bool = False
@@ -3057,7 +3064,7 @@ class SessionHost:
 
         def forget() -> None:
             s.child, s.proc_start, s.ready = None, None, False
-            s.group_token = s.group_key = None
+            s.group_token = s.group_key = s.group_dir = None
         fence = (s.group_key if s.group_key is not None else node_groups.key(s.cwd), s.cwd)
         # (PS1, third review) a child whose final reads left a retained tail (a recoverable fault in them, the drain's
         # included) is not released this pass: it stays attached and HELD (fenced), and the next pass's read handles
@@ -3624,14 +3631,18 @@ class SessionHost:
         return False
 
     @staticmethod
-    def _sup_keep_reason(s: Session, reason: str) -> None:
+    def _sup_keep_reason(s: Session, reason: str, retry: bool = False) -> None:
         """(C3-2b-4b-1, review 3, finding 1) Keep the reason a stop's route did not settle with, BOUND to its message:
         the turn in flight or being written, else the starting message at the head of the inbox. The first kept reason
         stands. The settlement applies it to that message only, so a turn that ended natively meanwhile, or a later
-        message, is never failed with it."""
+        message, is never failed with it. (Supervisor review fixes, R6; area B S2) Its KIND is kept with it: `retry`
+        only for a broken pipe (a refused launch's CLI never started, which is why it broke: the turn is put back and
+        retried, L5); a route's decision (a cancel, a timeout, a withdrawn turn, a shutdown) fails its message once,
+        a refused launch included."""
         if s.sup_stop_reason is None:
             m = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
             s.sup_stop_reason, s.sup_stop_for = reason[:300], (m.id if m is not None else None)
+            s.sup_stop_retry = retry
 
     def _sup_deliver(self, s: Session, now: float) -> None:
         """(C3-2b-4b-1, S1 and S3) ONE attempt to deliver the command still owed (`sup_cmd`) through the capability,
@@ -4356,7 +4367,7 @@ class SessionHost:
         with hostlog.BOUNDARY, self._steer_stop_lock:
             if self.steer_stopped or (s.steer is not None and s.steer.stopping):
                 return False
-            got = self.groups.try_stopping(token, barrier)
+            got = self.groups.try_stopping(token, barrier, resolved=s.group_dir)     # (cached: no filesystem call)
             if got == self.groups.BUSY:
                 return False
             if fresh and got == self.groups.RESERVED:
@@ -4394,13 +4405,15 @@ class SessionHost:
                 return
             token = ("session", s.session_id, next(self._group_seq))
             k = node_groups.key(s.cwd)      # (A3: once, here; the very key the entry is made under)
+            real = node_groups.resolve_dir(s.cwd)   # (Sol's review of 1d25b8e: once, here, as the key is)
             started, child = self.groups.start(s.cwd, token, lambda: self.spawner(
-                argv, cwd=s.cwd, env=self._env(s), log_path=self.sessions_dir / f"{s.session_id}.stderr.log"), k=k)
+                argv, cwd=s.cwd, env=self._env(s), log_path=self.sessions_dir / f"{s.session_id}.stderr.log"), k=k,
+                resolved=real)
             if not started:
                 # A process group of this node is being stopped in that directory (a session's, or a dispatched
                 # run's): nothing starts beside it. The message waits in the inbox.
                 return
-            s.group_token, s.group_key = token, k
+            s.group_token, s.group_key, s.group_dir = token, k, real
         except Exception as e:
             log.warning("could not start session %s: %s", s.session_id, hostlog.facts(e))
             self._end(s, f"could not start: {type(e).__name__}: {e}", now, out)
@@ -4448,8 +4461,10 @@ class SessionHost:
         each refuses ANY supervised session; the "only while its CLI runs" clause was removed as dead (an over CLI never
         reaches these routes), so none of them can ever pass a supervised session on to its numeric preparation."""
         if self._supervised(s):
-            raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} of a supervised process is not built "
-                                            f"yet (C3-2b-4)")
+            # (Supervisor review fixes, R8: the text no longer says supervised stops are unbuilt; these routes stay
+            # refused by design)
+            raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} is never taken for a supervised process "
+                                            f"(steering's and the shutdown's stops refuse it)")
 
     def _over(self, s: Session) -> bool:
         """(C3-2b-3b, C) A supervised process whose CLI is over (its exit, or a proof result, applied to its view): it
@@ -4575,7 +4590,7 @@ class SessionHost:
                 if started and not (s is not None and s.launch is la
                                     and self.groups.state(la.token) == node_groups.Groups.LIVE):
                     if s is not None and s.launch is la:
-                        s.launch = s.child = s.group_token = s.group_key = None
+                        s.launch = s.child = s.group_token = s.group_key = s.group_dir = None
                     shimlaunch.abandon(self.groups, la)
                     give_up.append(la)
         return give_up
@@ -4594,7 +4609,7 @@ class SessionHost:
         s.sup_commands, s.sup_cmd = la.handle.commands, None    # (C3-2b-4b-1, S1: its stop, by command only)
         s.sup_stop_reason, s.sup_stop_wanted, s.sup_end_wanted = None, False, None
         s.sup_stop_for, s.sup_cleanup = None, False                 # (C3-2b-4c, Q1: per launch)
-        s.launch, s.child, s.group_token, s.group_key = la, view, la.token, la.key
+        s.launch, s.child, s.group_token, s.group_key, s.group_dir = la, view, la.token, la.key, None
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         try:
             ok = la.accept(self.groups)
@@ -4602,7 +4617,7 @@ class SessionHost:
             log.exception("session %s: accepting its supervised start raised", s.session_id)
             ok = la.is_live(self.groups)
         if not ok:
-            s.launch = s.child = s.group_token = s.group_key = None
+            s.launch = s.child = s.group_token = s.group_key = s.group_dir = None
             log.warning("session %s: its supervised start was refused at acceptance: it is stopped", s.session_id)
             return False
         self._started(s, view, getattr(la.record, "shim_start", None), now, bind)    # (S1: the reserve's binding)
@@ -5162,6 +5177,16 @@ class SessionHost:
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
+            if s.sup_stop_reason is not None and not s.sup_stop_retry:
+                # (Supervisor review fixes, R6; area B S2) a ROUTE's kept decision (a cancel, a timeout, a withdrawn
+                # turn) for one of these messages: it fails once, as never delivered (its CLI never started), and is
+                # never put back to run; only a broken pipe's reason is retried (L5)
+                kept = next((m for m in s.inbox if m.id == s.sup_stop_for), None)
+                if kept is not None:
+                    s.inbox.remove(kept)
+                    s.writing = kept
+                    self._fail(s, s.sup_stop_reason, out)
+                s.sup_stop_reason = None
             if s.sup_end_wanted is not None and not s.ended:
                 # (C3-2b-4b-1, PR review) a session END kept while its stop met a busy registry, the refusal come
                 # first: made now (its CLI never started, so its stop is a no-op), answering every message once; nothing
@@ -5291,7 +5316,7 @@ class SessionHost:
         if s.steer is not None and s.steer.outcome is not None:
             s.steer = None
         s.child, s.launch, s.proc_start, s.ready = None, None, None, False
-        s.group_token = s.group_key = None
+        s.group_token = s.group_key = s.group_dir = None
         s.sup_seen, s.sup_read, s.sup_settled = None, False, False
         s.sup_start_failed, s.sup_over_since, s.sup_expired = False, None, None
         s.sup_cleanup = False
@@ -5397,6 +5422,11 @@ class SessionHost:
             if s.turn_at is not None:
                 s.turn_len = len(s.outbuf) - s.turn_at
             self._save_state()      # the turn is on record before its first byte is written
+        if s.writing is not None and s.busy_since is None:
+            # (Supervisor review fixes, R6; area B S1) a message a KEPT stop popped (`_held`, the no-progress budget:
+            # the registry was BUSY), none of it staged: it is never written and never `delivered`; the stop's
+            # settlement fails it as not written
+            return
         if s.writing is not None and s.unbound:
             # The binding changed between two writes of one turn (a pipe can take a turn in pieces, over several
             # passes): the rest never goes to the process started with the old one. As for the turn gate below: the
@@ -5446,7 +5476,7 @@ class SessionHost:
                 # end is applied: with this route's reason for an exit or a loss (`sup_stop_reason`), while a launch
                 # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
                 # and retried (L5), never failed here
-                self._sup_keep_reason(s, detail)
+                self._sup_keep_reason(s, detail, retry=True)    # (R6: a broken pipe's kind: retried if refused)
                 self._sup_stop(s, now)
                 return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):

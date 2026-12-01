@@ -92,6 +92,7 @@ from typing import Any, NamedTuple, Callable
 import httpx
 
 from . import hostlog, session_access, session_worktrees
+from .core import Conflict
 from .dispatch import DispatchConfig
 from .session_host import STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, SessionHost, SupervisedRouteUnfinished
 
@@ -162,6 +163,15 @@ PARENT_ENDED = "its parent session ended"
 PARENT_GONE = ("its parent session is not open on this node (it could not be opened here, or has ended): a child "
                "session runs only under its parent")
 PARENT_UNKNOWN = "its parent session's access is not known on this node"
+WORKTREE_TOKEN = "worktree"     # (Supervisor review fixes, R1) a session worktree's maintenance reservation's kind
+# (The independent reviewer's blocker 1; ruling B1) why a worktree is not made, said as what was found
+WORKTREE_BLOCKED = ("the session's worktree path is held by this node: a process group at, in or above it is being "
+                    "stopped, or was not proved gone; nothing is made there until it is released")
+WORKTREE_PROCESS = ("the session's worktree path is in use: a process of this node runs at or inside it; nothing is "
+                    "made there while it does")
+WORKTREE_CLOSED = "this node admits no work (its admission is closed): nothing is made"
+WORKTREE_REFUSALS = {"blocked": WORKTREE_BLOCKED, "process": WORKTREE_PROCESS, "closed": WORKTREE_CLOSED}
+WORKTREE_HELD = WORKTREE_BLOCKED    # (the name earlier pins import)
 ROOT_ACCESS = ("the hub named an access level for a session that has no parent. A session of its own runs as this "
                "node's runner for its agent says; an access word is only taken for a child, which is held to its "
                "parent's")
@@ -265,6 +275,7 @@ class SessionRunner:
         self.subtree_open: set[str] = set()
         self.worktrees: dict[str, dict] = self._load_worktrees()
         self.swept = float("-inf")
+        self._worktree_held_said: set[str] = set()   # (R1) sessions whose held worktree the log has said (once each)
         self.max_live, self.idle_seconds = config.sessions.max_live, config.sessions.idle_hours * 3600
         self.self_stop_seconds, self.long_poll, self.sync_seconds = self_stop_seconds, long_poll, sync_seconds
         self.watch_seconds = WATCH_SECONDS if watch_seconds is None else watch_seconds
@@ -1399,7 +1410,7 @@ class SessionRunner:
             self.worktrees[sid] = {"path": path, "checkout": checkout}
             self._save_worktrees()      # on record before it exists: a crash in between leaves nothing unknown
             try:
-                kw["cwd"] = session_worktrees.ensure(self.config, checkout, sid)
+                kw["cwd"] = self._ensure_worktree(checkout, sid, path)
             except Exception:
                 if not known:
                     del self.worktrees[sid]
@@ -1470,17 +1481,56 @@ class SessionRunner:
             self.tree[sid] = tree
             self.reported.pop(sid, None)        # say how it stands again, with these
 
+    def _ensure_worktree(self, checkout: str, sid: str, path: str) -> str:
+        """(Supervisor review fixes, R1) The session's worktree, made or reused. REUSING the session's own registered
+        worktree changes nothing on disk, and a process is admitted there only by the registry (a held one waits).
+        MAKING one is maintenance: the path is reserved first, so nothing is made where the registry holds anything,
+        a launch's checkout since deleted included (refused, said as a Conflict); git runs outside the registry lock.
+        (Sol's review of 65ffc8a, finding 2) Reuse is VALIDATION ONLY (`session_worktrees.reuse`, which never creates):
+        every path that can create the worktree (`ensure`) runs under the reservation."""
+        reused = session_worktrees.reuse(self.config, checkout, sid)
+        if reused is not None:
+            return reused
+        token = (WORKTREE_TOKEN, sid)
+        why: list = []
+        if not self.host.groups.reserve_maintenance(path, token, why):
+            raise Conflict(WORKTREE_REFUSALS.get(why[0] if why else "blocked", WORKTREE_BLOCKED))
+        try:
+            return session_worktrees.ensure(self.config, checkout, sid)
+        finally:
+            self.host.groups.end_maintenance(token)
+
     def _drop_worktree(self, sid: str) -> None:
         """The session is over here: remove its own worktree if nothing unique is in it, and tell the hub. One that
         holds uncommitted work, or commits on no branch, stays where it is and is looked at again later."""
         w = self.worktrees.get(sid)
         if w is None:
             return
+        # (Supervisor review fixes, R1) BOTH drop sites (the sweep and a session's end) come here. The directory is
+        # reserved in the shared registry first, in one step with admission: one a restored supervised launch holds
+        # (or any process group, or a start under way) is never removed. It is kept, and asked again by the next sweep.
+        token = (WORKTREE_TOKEN, sid)
+        why: list = []
+        if not self.host.groups.reserve_maintenance(w["path"], token, why):
+            if sid not in self._worktree_held_said:
+                self._worktree_held_said.add(sid)
+                # (Ruling B1) said as what was found: never "a supervised launch" when none is involved
+                if why and why[0] == "process":
+                    log.info("session %s: its worktree %s is kept for now: a process of this node runs at or inside "
+                             "it; it is looked at again later", sid, w["path"])
+                else:
+                    log.info("session %s: its worktree %s is kept for now: a process group at, in or above it is "
+                             "being stopped or was not proved gone (or admission is closed); it is looked at again "
+                             "later", sid, w["path"])
+            return
+        self._worktree_held_said.discard(sid)
         try:
-            outcome = session_worktrees.remove_if_safe(w["checkout"], w["path"])
+            outcome = session_worktrees.remove_if_safe(w["checkout"], w["path"])     # (git: outside the registry lock)
         except Exception:
             log.exception("session %s: could not look at its worktree", sid)
             outcome = "kept"
+        finally:
+            self.host.groups.end_maintenance(token)
         if outcome == "kept":
             log.info("session %s: its worktree %s is kept (uncommitted work, or commits on no branch)", sid, w["path"])
             return
@@ -1580,9 +1630,10 @@ class SessionRunner:
             # results are that child's turns, which need that parent's live process).
             top = self._full_above(s.session_id)
             own = self.parent_of.get(top) if top is not None else None
-            # (C3-2b-3, R2: never a supervised process: its stop is C3-2b-4's, and picking it would starve the asker)
+            # (Supervisor review fixes, R6; area B S3) a supervised process too: `park` stops it by command, and its
+            # slot stays counted (its child attached, stopping) until its release, so the asker waits for the proof
             idle = [x for x in live if x.child is not None and not x.busy and not x.inbox and not x.ended
-                    and not self.host._supervised(x) and not self.host.holding(x) and x.session_id != own
+                    and not self.host.holding(x) and x.session_id != own
                     and not self._lends_full(x.session_id, waiting=False)]
             spared = [x for x in idle if not self._lends_full(x.session_id)]
             if spared or idle:
@@ -1619,8 +1670,9 @@ class SessionRunner:
             self.last_busy[sid] = now
 
     def _park(self, sid: str) -> bool:
-        """`SessionHost.park`; (C3-2b-3, R2) a supervised process refuses (its stop is C3-2b-4's): kept for the end of
-        the pass, loudly, after every other session was served."""
+        """`SessionHost.park` (a supervised process is stopped by command, C3-2b-4b-1). A route that still refuses a
+        supervised session (`SupervisedRouteUnfinished`) is kept for the end of the pass, loudly, after every other
+        session was served."""
         try:
             return self.host.park(sid)
         except SupervisedRouteUnfinished as e:

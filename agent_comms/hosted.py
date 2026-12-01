@@ -261,6 +261,12 @@ def _human_view(board: Board, r: dict) -> dict:
     held = nodes.held_for_session(board.conn, r.get("node"), r.get("session_id"), info=info)
     if held is not None:    # (C3-3) its node restored a supervised launch of it and holds it: no process starts there
         out["held_by_node"] = held      # until it is proved gone or a person releases it (board node-release there)
+    # (Supervisor review fixes, R2 and R5 S1) its node says this session waits on a checkout held in the live node, or
+    # admits no work at all: why, from the node's latest hello
+    waiting = nodes.waiting_on_node(info, session_id=r.get("session_id"),
+                                    waiting=r.get("pid") is None and r.get("state") != "ended")
+    if waiting is not None:
+        out["waiting_on_node"] = waiting
     from . import hosted_tree
     return out | hosted_tree.view(r)        # parent, access and the rest; nothing for a session from before trees
 

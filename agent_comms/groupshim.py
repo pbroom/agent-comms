@@ -113,6 +113,7 @@ EXIT_UNSYNCED = 6       # the marker is published and visible, but its directory
 EXIT_NOSECRET = 7       # (C3-2a) no single valid NONCE frame: nothing started, and no marker (none could be authenticated)
 
 SIGNAMES = {signal.SIGTERM: "TERM", signal.SIGKILL: "KILL"}
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)      # (review fixes, R4) to the shim itself: a stop, as at EOF
 
 
 # ---------------------------------------------------------------- small system helpers (no logging, no side effects)
@@ -557,6 +558,49 @@ class Shim:
         self.watching = False           # the child's exit (and exec) are registered with the kqueue
         self.rel_w: int | None = None   # RELEASE's write end, from the fork until it is written (or not) and closed
         self.crash: BaseException | None = None     # (the degraded stop's exception, described once, after its TERM)
+        # (Supervisor review fixes, R4; Sol's plan check, point 3) a SIGTERM or SIGHUP to the shim itself: its handler
+        # only RECORDS the stop (`stop_signal`, never raising, so it cannot land between the fork and the anchor, nor
+        # interrupt an escalation); the waits are woken by `wake_r` (the wakeup fd), and the loops consume it: before
+        # GO nothing is launched, after the fork it is EOF's stop (TERM now, KILL after the grace, then the proof)
+        self.stop_signal: int | None = None
+        self.stop_taken = False
+        self.wake_r: int | None = None
+        self.wake_w: int | None = None
+
+    def install_stop_signals(self) -> None:
+        """(R4) SIGTERM and SIGHUP record a stop; the wakeup fd wakes the kqueue waits. Contained: if any of it cannot
+        be set up, the shim goes on as before (said once)."""
+        def on_stop(signo, frame):      # (records only; never raises)
+            if self.stop_signal is None:
+                self.stop_signal = signo
+        try:
+            r, w = os.pipe()
+            os.set_blocking(r, False)
+            os.set_blocking(w, False)
+            self.wake_r, self.wake_w = r, w
+            signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+            for s in STOP_SIGNALS:
+                signal.signal(s, on_stop)
+        except (OSError, ValueError) as e:
+            self.diag(f"the stop signals could not be handled ({type(e).__name__}): they end the shim as before")
+
+    def _drain_wake(self) -> None:
+        try:
+            while self.wake_r is not None and os.read(self.wake_r, 256):
+                pass
+        except OSError:
+            pass
+
+    def _take_stop_signal(self) -> None:
+        """(R4) After the fork: a recorded stop signal, taken ONCE, is EOF's stop (a repeated signal changes nothing:
+        the escalation already under way goes on)."""
+        if self.stop_signal is None or self.stop_taken:
+            return
+        self.stop_taken = True
+        name = SIGNAMES.get(self.stop_signal, "HUP" if self.stop_signal == signal.SIGHUP else str(self.stop_signal))
+        self.diag(f"SIG{name} to the shim itself: stopping the group as at EOF")
+        if not self.eof:
+            self._on_eof()
 
     # -------- diagnostics and events
 
@@ -699,7 +743,11 @@ class Shim:
         kq = select.kqueue()
         try:
             kq.control([select.kevent(self.cmd_fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
+            if self.wake_r is not None:     # (R4: a stop signal wakes this wait)
+                kq.control([select.kevent(self.wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
             while True:
+                if self.stop_signal is not None:
+                    raise fail("signal")    # (R4: before GO a stop signal launches nothing)
                 nl = self.buf.find(b"\n")
                 if nl >= 0:
                     if nl + 1 > limit:
@@ -711,6 +759,7 @@ class Shim:
                 chunk = self._read_cmd()
                 if chunk is None:
                     kq.control(None, 1, None)
+                    self._drain_wake()
                     continue
                 if not chunk:
                     self.eof = True
@@ -764,6 +813,8 @@ class Shim:
             self.kq = select.kqueue()
             if not self.eof:
                 self.kq.control([select.kevent(self.cmd_fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
+            if self.wake_r is not None:     # (R4: a stop signal wakes the loop's wait)
+                self.kq.control([select.kevent(self.wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
         except OSError as e:
             for fd in (*made, *stdio):
                 _close(fd)
@@ -780,7 +831,8 @@ class Shim:
             return self.never_started("fork")
         if pid == 0:
             try:                        # (F5: the child's every statement inside its boundary, out by os._exit only)
-                _child(spec, stdio, hs_w, rel_r, ignored, self.gate_dir, (hs_r, rel_w))      # never returns
+                _child(spec, stdio, hs_w, rel_r, ignored, self.gate_dir,       # never returns
+                       tuple(fd for fd in (hs_r, rel_w, self.wake_r, self.wake_w) if fd is not None))
             finally:
                 os._exit(127)
         # ---- from here the shim holds an unreaped child: nothing below may end it (R5); a crash is stopped (F2)
@@ -801,7 +853,7 @@ class Shim:
             # ESRCH: it is already a zombie (nothing reaped it); without RELEASE it never exec'd. Otherwise its exit is
             # polled (waitid) in the loop, and it gets no RELEASE: it never execs.
             self.diag(f"exit registration refused (errno {e.errno}): the child is not released")
-        if self.watching:
+        if self.watching and self.stop_signal is None:     # (R4: a stop recorded by now: never released)
             # RELEASE (review round 2, R6): written only AFTER the exit-and-exec watch is INSTALLED, so no exec can
             # happen unwatched. It cannot keep the watcher alive: a shim killed after this write can still let the
             # child exec, and that CLI then runs unsupervised. That launch is LOST (`ShimChild.lost()`), and its
@@ -856,6 +908,7 @@ class Shim:
         assert self.kq is not None and self.pgid is not None
         self._take_commands()           # (anything sent behind GO)
         while True:
+            self._take_stop_signal()    # (R4: a SIGTERM or SIGHUP to the shim, recorded by its handler)
             if self.gate_dir is not None:
                 self._test_crash()
             if self.hs_deferred and self._gate_file("defer-handshake.go"):
@@ -893,6 +946,8 @@ class Shim:
                     self._pump_commands()
                 elif ev.filter == select.KQ_FILTER_READ and ev.ident == self.hs_fd:
                     self._pump_handshake()
+                elif ev.filter == select.KQ_FILTER_READ and ev.ident == self.wake_r:
+                    self._drain_wake()          # (R4: taken at the top of the next turn)
             if self.degraded and not self.eof:
                 self._pump_commands()
             if (self.degraded or self.hs_polled) and not self.hs_deferred:
@@ -1292,6 +1347,12 @@ def _child(spec: dict, stdio: tuple[int, int, int], hs_w: int, rel_r: int, ignor
     `finally`, never a Python exit handler (tests pin it by AST)."""
     try:
         stage = "close"
+        # (Supervisor review fixes, R4) the CLI's own dispositions for the shim's stop signals, before anything else:
+        # ignored if they were ignored when the node started the shim, else the default (never the shim's handler,
+        # and no wakeup fd: the shim's stop is not the CLI's)
+        signal.set_wakeup_fd(-1)
+        for s in STOP_SIGNALS:
+            signal.signal(s, signal.SIG_IGN if s in ignored else signal.SIG_DFL)
         for fd in shims_ends:
             _close(fd)
         stage = "setsid"
@@ -1421,6 +1482,14 @@ def _main(args: dict, sink: Diag) -> int:
                         and signal.getsignal(s) == signal.SIG_IGN)
     if signal.SIGCHLD in ignored:
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    # (Supervisor review fixes, R4) from here a SIGTERM or SIGHUP to the shim is a recorded stop (after `ignored` is
+    # read, so the CLI still gets the dispositions the node gave the shim)
+    shim.install_stop_signals()
+    if shim._gate_file("announce-ready"):      # (TEST-ONLY: the stop signals are handled from here)
+        try:
+            open(os.path.join(shim.gate_dir, "ready.at"), "w").close()
+        except OSError:
+            pass
     shim.diag(f"ready (protocol {PROTOCOL}, boot {shim.boot})")     # (C3-2a: no secret in any diagnostic)
     try:
         try:
@@ -1435,6 +1504,11 @@ def _main(args: dict, sink: Diag) -> int:
             if isinstance(e, NoSecret):
                 return shim.no_secret(e.reason)
             return shim.never_started(e.reason)
+        if shim.stop_signal is not None:
+            # (R4) a stop signal after GO was read but before the fork: nothing is launched (the never-started proof)
+            for fd in stdio:
+                os.close(fd)
+            return shim.never_started("signal")
         shim.diag(f"GO: argv[0] {spec['argv'][0]!r}, cwd {spec['cwd']!r}, grace {spec['kill_grace']}")
         done = shim.spawn(spec, stdio, ignored)
         if done is not None:

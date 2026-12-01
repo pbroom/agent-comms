@@ -47,7 +47,8 @@ MAX_STATUS_BYTES = 1 << 20
 MAX_REQUESTS = 64           # read per pass (the rest wait for the next)
 _LAUNCH = re.compile(r"[0-9a-f]{32}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")       # a final entry's release token (shimrestore `_finalize`)
-_HELD_KEYS = ("launch", "checkout", "session", "reason", "final", "shim_pid", "release_token")
+_HELD_KEYS = ("launch", "checkout", "session", "reason", "final", "shim_pid", "release_token", "request")
+_CHECKOUT_KEYS = ("checkout", "reason", "session", "waiting_sessions", "waiting_runs")     # (review fixes, R2)
 
 
 def log_dir() -> Path:
@@ -100,17 +101,21 @@ def _write_private(path: Path, data: bytes) -> None:
 
 # ---------------------------------------------------------------- the status (the node writes, the person reads)
 
-def publish(data_dir: Any, held: list[dict]) -> None:
-    """(The restore watch's worker) The held launches, for `board node-held`."""
+def publish(data_dir: Any, held: list[dict], checkouts: list[dict] | None = None, closed: str | None = None) -> None:
+    """(The node's status worker) The held launches, for `board node-held`. (Supervisor review fixes, R2 and R5 S1)
+    With the checkouts held or being stopped in the LIVE node (`checkouts`) and a closed admission's reason (`closed`),
+    each only when there is one (a reader from before them reads the held launches as ever)."""
     d = Path(data_dir)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    body = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS} for h in held]}
+    body: dict = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS} for h in held]}
+    if checkouts:
+        body["checkouts"] = [{k: c.get(k) for k in _CHECKOUT_KEYS} for c in checkouts]
+    if closed is not None:
+        body["closed"] = closed
     _write_private(d / STATUS, (json.dumps(body, sort_keys=True) + "\n").encode())
 
 
-def held(data_dir: Any) -> list[dict] | None:
-    """The held launches the node last published; None when it never published any (no supervised launch was ever
-    restored here) or the file is not one it wrote."""
+def _status_body(data_dir: Any) -> dict | None:
     data = _read_private(Path(data_dir) / STATUS, MAX_STATUS_BYTES)
     if data is None:
         return None
@@ -120,8 +125,30 @@ def held(data_dir: Any) -> list[dict] | None:
         return None
     if type(body) is not dict or body.get("v") != STATUS_VERSION or type(body.get("held")) is not list:
         return None
+    return body
+
+
+def held(data_dir: Any) -> list[dict] | None:
+    """The held launches the node last published; None when it never published any (no supervised launch was ever
+    restored here) or the file is not one it wrote."""
+    body = _status_body(data_dir)
+    if body is None:
+        return None
     return [h for h in body["held"] if type(h) is dict and type(h.get("launch")) is str
             and type(h.get("checkout")) is str]
+
+
+def status(data_dir: Any) -> dict | None:
+    """(R2, R5 S1) Everything the node last published: {held, checkouts, closed}; None as `held`."""
+    body = _status_body(data_dir)
+    if body is None:
+        return None
+    checkouts = body.get("checkouts")
+    closed = body.get("closed")
+    return {"held": held(data_dir) or [],
+            "checkouts": [c for c in checkouts if type(c) is dict and type(c.get("checkout")) is str]
+            if type(checkouts) is list else [],
+            "closed": closed if type(closed) is str else None}
 
 
 # ---------------------------------------------------------------- the requests (the person writes, the node reads)
@@ -221,6 +248,25 @@ def let_go(fd: int) -> None:
         os.close(fd)
     except OSError:
         pass
+
+
+def node_running(data_dir: Any) -> bool:
+    """(The independent reviewer's nit 6) Whether a node process runs on this data directory: its data-directory lock
+    (`supervisor_state.LOCK_FILE`, held for that process's life) is held. Unlike `consuming`, which a node holds only
+    while launches it restored are pending, this says whether the view's writer is alive at all."""
+    try:
+        fd = os.open(Path(data_dir) / "node.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 def consuming(data_dir: Any) -> bool:
