@@ -355,6 +355,36 @@ def test_r5_s3_a_second_node_process_on_one_data_directory_is_refused_and_a_cras
         os.close(fd)
 
 
+def test_p3_a_node_starting_while_a_reader_looks_at_its_lock_starts(tmp_path):
+    """(Supervised steering, Part 0, P3) `node_release.node_running` (and `consuming`) can only look at an flock by
+    taking it shared for an instant. A node that starts in that instant is not refused naming the previous, dead node's
+    pid: its lock is asked for again for a moment, and it starts. A node that really runs is still refused."""
+    import fcntl
+    import threading
+    from agent_comms import node_release
+    data = tmp_path / "data"
+    data.mkdir()
+    lock = data / supervisor_state.LOCK_FILE
+    lock.write_text("99999\n")                          # (the previous node's pid, left in the file: it is dead)
+    reader = os.open(lock, os.O_RDONLY)
+    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)  # (a reader's look, caught at its instant)
+    threading.Timer(0.1, lambda: os.close(reader)).start()
+    state, own = take(data, environ={})
+    try:
+        assert node_release.node_running(data), "it started: its lock is held"
+    finally:
+        for fd in own.fds:
+            os.close(fd)
+    p = _holder(data)
+    try:
+        with pytest.raises(NodeLocked) as e:
+            take(data, environ={})
+        assert f"pid {p.pid}" in str(e.value), "a running node is still refused"
+    finally:
+        p.send_signal(signal.SIGKILL)       # (the test's own child, through its handle)
+        p.wait(10)
+
+
 def test_r5_s3_two_data_directories_never_share_one_external_root(tmp_path):
     ext = tmp_path / "state"
     p = _holder(tmp_path / "a", ext)
