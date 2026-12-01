@@ -24534,9 +24534,15 @@ PR and must use the shared resolver below.
   or is inside, the launch's journal or marker directory (`checkout-holds-journal`, `checkout-inside-journal`,
   `checkout-holds-markers`, `checkout-inside-markers`). Containment is judged as for the runtime: resolved paths, by
   components and by identity.
-- **One node process per data directory, one data directory per external root.** `supervisor_state.own` takes an
-  exclusive `flock` on `<data dir>/node.lock`, and for an external root on `<root>/node.lock` too. `_run` takes them
+- **One node process per data directory, one data directory per external root.** `supervisor_state.take` takes an
+  exclusive `flock` on `<data dir>/node.lock`, and for an external root on `<root>/node.lock` too. `_run` calls it
   before the signal handlers, the restore, the release status reset and any worker.
+  - (Sol's review of 3ef583c, finding 2) The order inside `take`: the data directory's lock FIRST; then `resolve`,
+    under it, so the pointer and the old location's records are read only by the process that owns them; then an
+    external root's lock; then the pointer, written and synced, then its directory synced, before `take` returns and
+    so before any launch can be admitted at the new root. Before this fix the pointer was read before the lock: a
+    second node could sample it, pause, and take the lock after the first had moved the root, committed a launch and
+    crashed, then restore from the stale location.
   - A second `board node` prints one line ("another node process already runs on this data directory (<path>, pid N):
     this one does not start"), exits 2 and changes nothing.
   - The descriptors are close-on-exec and held for the process's life. The kernel lets go of an flock when its last

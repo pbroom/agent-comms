@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from agent_comms import node as node_mod, shimjournal, shimtrust, supervisor_state
-from agent_comms.supervisor_state import ENV, NodeLocked, own, resolve
+from agent_comms.supervisor_state import ENV, NodeLocked, resolve, take
 
 from test_nodes import nenv  # noqa: F401 (the node with its fake processes)
 from test_shim_restore import fresh_node, journal_of, record_for
@@ -57,8 +57,7 @@ def test_r3_records_at_the_data_directory_are_not_abandoned_by_setting_the_varia
 
 def test_r3_records_at_an_external_root_are_not_abandoned_by_unsetting_or_changing_it(tmp_path):
     data, ext, other = tmp_path / "data", tmp_path / "state", tmp_path / "other"
-    s = resolve(data, environ={ENV: str(ext)})
-    for fd in own(s).fds:       # (records the root in the data directory's pointer file)
+    for fd in take(data, environ={ENV: str(ext)})[1].fds:     # (records the root in the data directory's pointer file)
         os.close(fd)
     assert resolve(data, environ={}).refusal is None, "nothing journalled there: nothing to abandon"
     journal_of(ext).commit(record_for(tmp_path))
@@ -117,8 +116,7 @@ def test_r3_the_launch_judges_its_own_journal_and_marker_directory(tmp_path):
 _HOLDER = textwrap.dedent("""
     import sys, time
     from agent_comms import supervisor_state
-    s = supervisor_state.resolve(sys.argv[1], environ={} if len(sys.argv) < 3 else {supervisor_state.ENV: sys.argv[2]})
-    supervisor_state.own(s)
+    supervisor_state.take(sys.argv[1], environ={} if len(sys.argv) < 3 else {supervisor_state.ENV: sys.argv[2]})
     print("owned", flush=True)
     time.sleep(120)
 """)
@@ -136,13 +134,13 @@ def test_r5_s3_a_second_node_process_on_one_data_directory_is_refused_and_a_cras
     p = _holder(data)
     try:
         with pytest.raises(NodeLocked) as e:
-            own(resolve(data, environ={}))
+            take(data, environ={})
         assert "another node process already runs on this data directory" in str(e.value)
         assert f"pid {p.pid}" in str(e.value)
     finally:
         p.send_signal(signal.SIGKILL)       # (a crash: the test's own child, through its handle)
         p.wait(10)
-    for fd in own(resolve(data, environ={})).fds:
+    for fd in take(data, environ={})[1].fds:
         os.close(fd)
 
 
@@ -151,10 +149,10 @@ def test_r5_s3_two_data_directories_never_share_one_external_root(tmp_path):
     p = _holder(tmp_path / "a", ext)
     try:
         with pytest.raises(NodeLocked) as e:
-            own(resolve(tmp_path / "b", environ={ENV: str(ext)}))
+            take(tmp_path / "b", environ={ENV: str(ext)})
         assert "supervisor state directory" in str(e.value)
         assert not (tmp_path / "b" / supervisor_state.POINTER_FILE).exists()
-        held = own(resolve(tmp_path / "b", environ={}))     # its own data directory alone is free
+        held = take(tmp_path / "b", environ={})[1]     # its own data directory alone is free (the lock let go)
         for fd in held.fds:
             os.close(fd)
     finally:
@@ -164,12 +162,12 @@ def test_r5_s3_two_data_directories_never_share_one_external_root(tmp_path):
 
 def test_r5_s3_the_locks_are_never_inherited_by_a_child(tmp_path):
     data = tmp_path / "data"
-    held = own(resolve(data, environ={}))
+    held = take(data, environ={})[1]
     child = subprocess.Popen(["sleep", "30"], close_fds=False)
     try:
         for fd in held.fds:
             os.close(fd)
-        again = own(resolve(data, environ={}))      # the child kept nothing of it
+        again = take(data, environ={})[1]      # the child kept nothing of it
         for fd in again.fds:
             os.close(fd)
     finally:
@@ -185,12 +183,47 @@ def test_r5_s3_run_takes_ownership_before_it_builds_the_node_and_refuses_with_on
     monkeypatch.setattr(node_mod.DispatchConfig, "from_dict", staticmethod(lambda d, settings=None: object()))
     monkeypatch.setattr(node_mod, "log_to_stderr", lambda: None)
 
-    def locked(state):
+    def locked(data_dir, environ=None):
         order.append("own")
         raise NodeLocked("another node process already runs on this data directory (x): this one does not start")
-    monkeypatch.setattr(supervisor_state, "own", locked)
+    monkeypatch.setattr(supervisor_state, "take", locked)
     monkeypatch.setattr(node_mod, "Node", lambda *a, **k: order.append("node"))
     with pytest.raises(SystemExit) as e:
         node_mod._run("http://hub", "t", latch=node_mod.ShutdownLatch())
     assert e.value.code == 2 and order == ["own"], "refused before anything is built"
     assert "board node: another node process already runs" in capsys.readouterr().err
+
+
+def test_sol_f2_the_data_directory_is_locked_before_any_migration_state_is_read(tmp_path, monkeypatch):
+    """(Sol's review of 3ef583c, finding 2) `take` reads the pointer and the old location's records only while it holds
+    the data directory's lock (another descriptor is refused the lock at that very moment), and syncs the pointer's
+    directory before it returns (before any launch can be admitted at the new root)."""
+    import errno
+    import fcntl
+    data, ext = tmp_path / "data", tmp_path / "state"
+    seen, synced = [], []
+    real_pointer, real_records, real_sync = (supervisor_state._pointer, supervisor_state._has_records,
+                                             supervisor_state._sync_dir)
+
+    def held() -> bool:
+        fd = os.open(data / supervisor_state.LOCK_FILE, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError as e:
+            return e.errno in (errno.EWOULDBLOCK, errno.EAGAIN)
+        finally:
+            os.close(fd)
+    monkeypatch.setattr(supervisor_state, "_pointer", lambda d: (seen.append(("pointer", held())), real_pointer(d))[1])
+    monkeypatch.setattr(supervisor_state, "_has_records",
+                        lambda d: (seen.append(("records", held())), real_records(d))[1])
+    monkeypatch.setattr(supervisor_state, "_sync_dir", lambda d: (synced.append(d), real_sync(d))[1])
+    state, own = take(data, environ={ENV: str(ext)})
+    try:
+        assert seen and all(locked for _, locked in seen), seen
+        assert ("pointer", True) in seen and ("records", True) in seen
+        assert synced == [os.path.realpath(data)], "the pointer's directory synced before take returned"
+        assert (data / supervisor_state.POINTER_FILE).exists() and state.external
+    finally:
+        for fd in own.fds:
+            os.close(fd)

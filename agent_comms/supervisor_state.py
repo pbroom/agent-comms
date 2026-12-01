@@ -14,10 +14,11 @@ last such node used) closes admission for the whole node, naming both places. A 
 theirs running) or points the variable back. An unusable value (relative, empty) closes admission too; it is never
 replaced by the default.
 
-WHO. `own` takes an exclusive `flock` on `<data dir>/node.lock` and, for an external root, on `<root>/node.lock` too, so
-neither two node processes on one data directory nor two data directories on one external root can run. Taken before
-the restore, the status reset and any worker (`node._run`, before `Node(...)`); a second process is refused with one
-clear line and does not start. The descriptors are close-on-exec (never inherited by a CLI or a supervisor) and are held
+WHO. `take` takes an exclusive `flock` on `<data dir>/node.lock` and, for an external root, on `<root>/node.lock` too,
+so neither two node processes on one data directory nor two data directories on one external root can run. The data
+directory's lock comes FIRST, before any of the migration state is read (Sol's review of 3ef583c, finding 2). Taken
+before the restore, the status reset and any worker (`node._run`, before `Node(...)`); a second process is refused with
+one clear line and does not start. The descriptors are close-on-exec (never inherited by a CLI or a supervisor) and are held
 for the process's life: the kernel lets go of an flock when its last descriptor closes, so a node that crashes (even
 SIGKILL) or exits releases them at once, and a stale lock file is harmless (its contents are only a diagnostic).
 """
@@ -136,25 +137,41 @@ class Ownership:
     fds: tuple[int, ...]
 
 
-def own(state: State) -> Ownership:
-    """Take this node's locks (the data directory's; an external root's too), or raise NodeLocked having taken none.
-    Then, for an external root with nothing refused, record it in the data directory's pointer file, so a later change
-    of location cannot abandon its records unseen."""
-    fds = [_lock(state.data_dir, "data directory")]
+def _sync_dir(directory: str) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
     try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State, Ownership]:
+    """(Sol's review of 3ef583c, finding 2) THE node's start, in this order, or NodeLocked having kept no lock:
+    1. the DATA DIRECTORY's lock, first: nothing of the migration state is read before this process owns it, so no
+       other node process can change the pointer or commit a launch between what is read and what is acted on;
+    2. `resolve`, under that lock (the pointer, the records at the old location);
+    3. an external root's lock;
+    4. for an external root with nothing refused, the pointer written (the file synced, then its directory synced)
+       BEFORE this returns, so before any launch can be admitted at the new root: a crash after a launch there always
+       leaves a pointer that names it."""
+    data = os.path.realpath(os.fspath(data_dir))
+    fds = [_lock(data, "data directory")]
+    try:
+        state = resolve(data_dir, environ)
         if state.external:
             fds.append(_lock(state.root, "supervisor state directory"))
+        if state.external and state.refusal is None:
+            tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, os.path.join(state.data_dir, POINTER_FILE))
+            _sync_dir(state.data_dir)
     except BaseException:
         for fd in fds:
             os.close(fd)
         raise
-    if state.external and state.refusal is None:
-        tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, os.path.join(state.data_dir, POINTER_FILE))
-    return Ownership(tuple(fds))
+    return state, Ownership(tuple(fds))

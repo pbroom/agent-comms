@@ -1033,10 +1033,10 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
     # (Supervisor review fixes, R5 S3 and R3) THIS process owns the data directory (and an external supervisor state
     # root) before the restore, the release status reset and any worker: a second node process on either is refused
     # here, with one line, and starts nothing (not even its signal handlers). Held for the process's life
-    # (`ownership`, never closed: the kernel lets go at the process's end, a crash included).
-    state = supervisor_state.resolve(log_dir)
+    # (`ownership`, never closed: the kernel lets go at the process's end, a crash included). (Sol's review of 3ef583c,
+    # finding 2) The data directory's lock comes before the supervision state is resolved: `take` does both, in order.
     try:
-        ownership = supervisor_state.own(state)     # noqa: F841 (held, not used)
+        state, ownership = supervisor_state.take(log_dir)     # noqa: F841 (held, not used)
     except supervisor_state.NodeLocked as e:
         print(f"board node: {e}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
