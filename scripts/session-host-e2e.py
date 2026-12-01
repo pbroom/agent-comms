@@ -4289,6 +4289,21 @@ max_live = 8
             time.sleep(0.1)
         return process_start(ident[0]) != ident[1]
 
+    @classmethod
+    def exited(cls, ident: tuple[int, object], seconds: float = 30.0) -> bool:
+        """That very process has EXITED (gone, or a zombie its parent has not reaped yet), within `seconds`: read from
+        the OS (`ps`)."""
+        from agent_comms.dispatch import process_start
+        deadline = time.monotonic() + seconds
+        while True:
+            if process_start(ident[0]) != ident[1]:
+                return True
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(ident[0])], capture_output=True,
+                                   text=True).stdout.strip()
+            if state.startswith("Z") or time.monotonic() >= deadline:
+                return state.startswith("Z")
+            time.sleep(0.05)
+
     @staticmethod
     def supervised_by_shim(pid: int) -> bool:
         """Independently of every report: the process's parent is a per-group supervisor (its command runs
@@ -4326,11 +4341,189 @@ max_live = 8
         self.board("session", "close", sid)
         self.wait_ended(sid, 40)
 
+    def node_board(self, *argv: str, ok: bool = True) -> tuple[int, str, str]:
+        """A `board` command run on the NODE's machine (its home: `board node-held`, `board node-release`)."""
+        r = subprocess.run([sys.executable, "-m", "agent_comms.cli", *argv], cwd=str(self.tmp), capture_output=True,
+                           text=True, timeout=120, env=self.env | {"AGENT_COMMS_HOME": str(self.node_home)})
+        if ok and r.returncode != 0:
+            raise SystemExit(f"`board {' '.join(argv)}` (node) exited {r.returncode}:\n{r.stdout}{r.stderr}")
+        return r.returncode, r.stdout, r.stderr
+
+    def kill_node(self) -> None:
+        """SIGKILL the node (its own child, through its handle) and prove it exited; no new one is started here."""
+        proc = next(p for n, p in self.procs if n == "node")
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(40)
+        self.procs = [(n, p) for n, p in self.procs if p is not proc]
+        self.check(proc.returncode == -signal.SIGKILL, f"the old node (pid {proc.pid}) exited, killed")
+
+    def start_node(self) -> None:
+        self.node_runs += 1
+        self.spawn("node", self.node_home, "node", "--hub", f"http://127.0.0.1:{self.node_port}", "--name", NODE,
+                   AGENT_COMMS_TOKEN=self.node_token)
+        self.wait_for("the node to connect again", lambda: self.log_text("node").count("connected to") >= self.node_runs)
+
+    def running_session(self, text: str, agent: str = AGENT) -> tuple[str, tuple[int, object]]:
+        """A session whose first turn is in flight, and its process's identity (taken now, from the OS)."""
+        out, _, _ = self.board("session", "start", str(self.project), text, "--agent", agent, "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self.message(sid, 1, lambda m: m["state"] == "delivered", 30)
+        ident = self.identity(self.live_pid(sid))
+        self.check(self.supervised_by_shim(ident[0]), f"its process (pid {ident[0]}) runs under a per-group "
+                                                      "supervisor (ps)")
+        return sid, ident
+
     def supervised_scenario(self) -> None:
         print("\n[V0] the node runs with [dispatch.sessions] supervisor = true")
         self.check("cannot supervise" not in self.log_text("node"), "the node can supervise (said nothing at its start)")
         self._v1_turns()
         self._v2_close_with_a_tool_child()
+        self._v3_turn_timeout()
+        self._v4_restart_mode()
+        self._v5_steer_refused()
+        self._v6_member_left_behind()
+        self._v7_node_shutdown()
+        self._v8_node_killed()
+        self._v9_held_and_released_by_a_person()
+
+    def _v3_turn_timeout(self) -> None:
+        print(f"\n[V3] a turn that runs past the node's turn limit ({SUP_TIMEOUT} s)")
+        child = self.tmp / "v3-child"
+        sid, cli = self.running_session(f"sleep {SUP_TIMEOUT * 3} tool-child {child}")
+        kid = self.member_identity(child)
+        m = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), SUP_TIMEOUT + 40)
+        print(f"  message 1: {m and m['state']} {m and m.get('detail')!r}")
+        self.check(m is not None and m["state"] == "failed", "the turn failed at its time limit")
+        self.check(self.identity_gone(cli) and self.identity_gone(kid),
+                   "its process and its tool's child are gone (stopped by command)")
+        out, _, _ = self.board("session", "send", sid, "after the timeout", "--wait")
+        pid = self.live_pid(sid)
+        self.check("AFTER THE TIMEOUT" in out and pid != cli[0] and self.supervised_by_shim(pid),
+                   "the next message runs in a new supervised process")
+        self.close_gone(sid)
+
+    def _v4_restart_mode(self) -> None:
+        print("\n[V4] the restart send mode on a supervised turn")
+        hold = self.tmp / "v4-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        self.board("session", "send", sid, "instead", "--mode", "restart")
+        m2 = self.message(sid, 2, lambda m: m["state"] in ("done", "failed"), 40)
+        m1 = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), 5)
+        print(f"  message 1: {m1 and m1['state']} {m1 and m1.get('detail')!r}; message 2: {m2 and m2['state']}")
+        self.check(m2 is not None and m2["state"] == "done" and m1 is not None and m1["state"] == "failed",
+                   "the turn in flight was replaced: it failed, the new one ran")
+        hold.write_text("")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+
+    def _v5_steer_refused(self) -> None:
+        print("\n[V5] a steer into a supervised turn is refused cleanly")
+        from agent_comms.hosted_steer import REFUSED
+        hold = self.tmp / "v5-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        out, err, _ = self.board("session", "send", sid, "change of plan", "--mode", "steer", ok=False)
+        self.check(REFUSED["cli"] in out + err, "refused up front: the session does not say it can steer")
+        self.check("CHANGE OF PLAN" not in json.dumps(self.transcript(sid)), "nothing of it reached the process")
+        hold.write_text("")
+        self.message(sid, 1, lambda m: m["state"] == "done", 20)
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+
+    def _v6_member_left_behind(self) -> None:
+        print(f"\n[V6] a CLI whose group keeps a member that ignores TERM: stopped by command, the member gone only "
+              f"after the supervisor's grace ({SUP_GRACE} s)")
+        member = self.tmp / "v6-member"
+        out, _, _ = self.board("session", "start", str(self.project), f"ready stubborn-member {member}", "--agent",
+                               AGENT, "--wait", "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        cli = self.identity(self.live_pid(sid))
+        kept = self.member_identity(member)
+        from agent_comms.dispatch import process_start
+        t0 = time.monotonic()
+        self.board("session", "close", sid)
+        # The CLI (the group's leader) EXITS at the TERM; its supervisor keeps it unreaped (a zombie) until the whole
+        # group is gone, so its pid stays until the KILL: its exit is read from the OS as "exited or gone"
+        self.check(self.exited(cli), "the CLI exited (TERM)")
+        t_term = time.monotonic()           # (the grace runs from about here)
+        print(f"  the CLI exited {t_term - t0:.2f} s after the close")
+        self.check(process_start(kept[0]) == kept[1], "the member outlived the TERM (it ignores it)")
+        self.check(self.identity_gone(kept, seconds=SUP_GRACE + 20), "the member is gone after the grace (KILL)")
+        after = time.monotonic() - t_term
+        print(f"  the member was gone {after:.1f} s after the CLI")
+        self.check(after >= SUP_GRACE / 2, f"... not before most of the supervisor's grace ({SUP_GRACE} s) had passed")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
+        self.close_gone(self.admits("the member's end"))
+
+    def _v7_node_shutdown(self) -> None:
+        print("\n[V7] the node is stopped (SIGTERM) with a supervised session running, then started again")
+        hold = self.tmp / "v7-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        took = self.restart_node()
+        print(f"  the node stopped in {took:.1f} s")
+        self.check(self.identity_gone(cli), "its process is gone with the node's shutdown (stopped by command)")
+        self.wait_for("no launch record left (released, or restored and proved)", lambda: self.journal_ids() == [], 60)
+        out, _, _ = self.board("session", "send", sid, "after the restart", "--wait")
+        self.check("AFTER THE RESTART" in out and self.supervised_by_shim(self.live_pid(sid)),
+                   "the session goes on in a new supervised process")
+        self.close_gone(sid)
+
+    def _v8_node_killed(self) -> None:
+        print("\n[V8] the node is KILLED with a supervised session running; a new node releases its launch on the "
+              "supervisor's proof, and a queued message runs only after that")
+        hold = self.tmp / "v8-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        [launch] = self.journal_ids()
+        self.kill_node()
+        self.check(self.identity_gone(cli), "its process is gone: its supervisor stopped the group when the node died")
+        self.check(self.journal_ids() == [launch], "its launch record outlived the node")
+        self.board("session", "send", sid, "queued while the node was down")
+        mark = len(self.log_text("node"))
+        self.start_node()
+        self.wait_for("the queued message to run", lambda: any(
+            m["n"] == 2 and m["state"] == "done" for m in self.show(sid)["messages"]), 60)
+        after = self.log_text("node")[mark:]
+        released = after.find(f"({launch}) is released on its supervisor's proof")
+        started = after.find(f"started session {sid}")
+        print(f"  in the new node's log: released at {released}, the session's new process started at {started}")
+        self.check(released >= 0 and started > released,
+                   "the new node released the launch on its proof BEFORE it started the session's new process")
+        self.check(launch not in self.journal_ids() and self.supervised_by_shim(self.live_pid(sid)),
+                   "the old launch's record is gone, and the session runs supervised again (its new launch recorded)")
+        self.close_gone(sid)
+
+    def _v9_held_and_released_by_a_person(self) -> None:
+        print("\n[V9] a launch made unprovable on purpose (its supervisor cannot write its proof): `board node-held`, "
+              "`board node-release` refused while it is being proved, released once it is handed to a person")
+        markers = self.node_home / "data" / "node-logs" / "supervisor-markers"
+        hold = self.tmp / "v9-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        [launch] = self.journal_ids()
+        markers.chmod(0o500)        # (the fixture: no proof can be written there)
+        try:
+            self.kill_node()
+            self.check(self.identity_gone(cli), "its process is gone (its supervisor stopped the group)")
+        finally:
+            markers.chmod(0o700)
+        record = json.loads((self.node_home / "data" / "node-logs" / "shim-journal" / f"{launch}.json").read_text())
+        self.check(not os.path.exists(record["marker"]), "no proof was written for it (its record's marker path)")
+        self.start_node()
+        rc, out, _ = self.node_board("node-held")
+        print("  " + out.strip())
+        self.check(launch in out and "being proved" in out, "board node-held lists it, being proved")
+        rc, out, err = self.node_board("node-release", launch, "--checkout", str(self.project), "--confirm-gone", ok=False)
+        self.check(rc != 0 and "still being proved" in out + err, "board node-release is refused while it is proved")
+        watch = 3 * SUP_GRACE + 30
+        self.wait_for("it to be handed to a person",
+                      lambda: "for a person" in self.node_board("node-held")[1], watch + 20)
+        rc, out, err = self.node_board("node-release", launch, "--checkout", str(self.project), "--confirm-gone")
+        print("  " + out.strip())
+        self.wait_for("the person's release", lambda: self.journal_ids() == [], 30)
+        self.wait_for("the node's log of it (its writer is asynchronous)",
+                      lambda: f"released by a person's request: launch {launch}" in self.log_text("node"), 15)
+        self.check(True, "the node logs it as a person's release, with its launch")
+        out, _, _ = self.board("session", "send", sid, "after the release", "--wait")
+        self.check("AFTER THE RELEASE" in out, "the session runs again once released")
+        self.close_gone(sid)
 
     def _v1_turns(self) -> None:
         print("\n[V1] a supervised session: a turn and a second turn")
