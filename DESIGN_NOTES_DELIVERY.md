@@ -1199,7 +1199,8 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   the older row module scripts/mutation_rows_c3_3.py anchors on: its CL3 row matched twice, and the full gate's
   tests/test_c3_3_rows.py failed). This PR was the first to add text that an OLDER row module anchors on: a new string
   in agent_comms/ must be checked against EVERY row module's anchors (tests/test_c3_3_rows.py,
-  tests/test_shim_mutation_rows.py, tests/test_delivery_d1_rows.py), not only its own.
+  tests/test_shim_mutation_rows.py, tests/test_delivery_d1_rows.py and tests/test_final_reads_rows.py, the last added
+  in round 2 for scripts/mutation_rows_final_reads.py, which had no such check), not only its own.
 - **The files** (the node's log directory, 0700; each 0600, never a link): `report-held.json` (the view the running
   node publishes), `report-discard/<report id>.json` (one per request, consumed when read; one under another name, or
   malformed, is removed and never applied), `report-discard.lock` (the consumer lock). A node's start removes what an
@@ -1253,7 +1254,11 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   (report_journal `_in_place_of`), sent as a NEW report under a new id by the ordinary path; the runner's mirror takes
   the same, so the reconciliation sees each end on its way and makes no LOST. Kind by kind:
   - `turn_ended` (each one): a FAILED end for that message, detail "its result was discarded on the node by a person
-    (the report was held: <reason>)", fixed wording; no reply, denials, meta or steer; `delivered` as the node had it.
+    (the report was held: <reason>)", fixed wording, the reason cut to HELD_REASON_MAX (200 characters); no reply,
+    denials, meta, steer or `answered`; `delivered` as the node had it; `restarted_by` as the node had it (round 2:
+    the link between an interrupted turn and the restart that replaced it is not result content, and the hub applies
+    it on any turn's end before it looks at `ok`, so on this failed end exactly as on the original; pinned through the
+    hub's own report route: message 1 `restarted_by` 2, message 2 `replaced` 1).
     The turn's result never reaches the hub (this is not the ruled-out "resend as new": nothing of the result is sent).
     The hub settles the message `failed` for that reason, in order: before any later turn's end. If the hub HAD
     applied the first send (what a real 409's receipt may mean), the message is settled already: the hub answers this
@@ -1270,6 +1275,21 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   and reply turn 2's; no LOST); a hub that had applied the first send (the end ignored as settled, the real result
   kept, turn 2 done); the close path (turn 1 `failed` for that reason, not "session ended"); each kind; E6 end to
   end on a real hub 409.
+- **A discard and the byte budgets** (Sol's review of 1e1e7ac: a replacement end can be larger than the end it
+  replaces, and `give_up` installs it without `commit`'s budgets). A discard is never refused for size: a person is
+  clearing a blocked session. Its replacement is bounded instead: DISCARD_END_MAX_BYTES (2595 bytes) is the most a
+  replacement turn end can take, its message and `restarted_by` numbers aside (the end it replaces carried those too),
+  with every character of its cut reason escaped at its longest. So a discard may leave a session's events above
+  SESSION_EVENT_BYTES_MAX (4 MiB), and the node's above TOTAL_EVENT_BYTES_MAX (32 MiB), by at most 2595 bytes per
+  discarded turn end (a report carries at most 100: 259.5 KB at most). Nothing else in a replacement is larger than
+  what it replaces. The next ordinary `commit` is judged against the real limits, so nothing more is admitted until
+  the hub takes enough. Pinned at both limits: the discard succeeds, the stored record is above the limit by no more
+  than that allowance, it restores whole, and the next commit is refused (JournalFull).
+- **give_up's own check is reached** (round 2: the mutation script found the row 'F1 give_up re-checks the report is
+  the sessions own' uncaught: the node's first look, `Journal.holds`, refuses a wrong id before give_up). The check is
+  kept, not dead: the look is from memory and without the session's guard, and the held report can change between
+  it and give_up (another request's discard, a newer report held). Pinned with a look that is out of date (it says
+  yes): give_up's own check refuses the wrong id under the session's write lock, and the held report stays.
 - **Pins** (tests/test_report_held.py; a real hub app and a real node driven pass by pass): the whole path (seen,
   private, no payload; the close waiting with `ended` behind; the root still taken; the CLI's refusals; discarded; the
   session ended; the queue's mirror emptied; the diagnostic; one log line; a new session); the node's re-check
@@ -1277,23 +1297,30 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   give_up refuses a second time; a restart removes the old view and requests and lists the held report again; no
   reading node: the CLI asks nothing and a request written anyway is never applied; a report only being retried is
   not held; the switch off: nothing imported or created (fresh interpreter); only the delivery and the CLI import it.
-- **Mutation rows** (scripts/mutation_rows_delivery.py, keys RJH, DLH, DLT, RH, CLH; D2a J5 retargeted to
-  `give_up`): 'F1 give_up re-checks the report is the sessions own', 'F1 the discard diagnostic names what was given
-  up', 'F1 the held view lists only held reports', 'F1 the held view carries no payload', 'F1 the held view shows what
-  waits behind', 'F1 an earlier processes view and requests are removed at start', 'F1 requests are read only while
-  this process reads them', 'F1 the held view is published', 'F1 the mirror loses what was given up', 'F1 a discard is
-  logged as a persons' (the independent review of 3585ba6 added: 'S1 a discarded turn end becomes a failed end with
-  why', 'S1 the result-free facts come again', 'S1 the session end comes again', 'S1 the replacement takes the
-  discarded reports place', 'S1 the mirror takes the replacement' (replacing 'F1 the mirror loses what was given
-  up'), 'N1 a request is first looked at without the sessions guard', 'S2 the held view carries when it was first
-  sent, not an age', 'N2 a request not written is said by its type, never its path'; each hand-checked), 'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread
-  applies requests when the threads run' (against the end-to-end group), 'F1 a request is named by its report', 'F1
-  discard asks only with --confirm-loss', 'F1 discard asks only for a listed held report', 'F1 discard asks only while
-  a node reads requests'. After Sol's review of dcffa87: 'F1b the held view samples what waits behind', 'F1b a kind
-  is cut to its bound', 'F1b the view is never written past its bound', 'F1b one requests failure never keeps another
-  from being applied', 'F1b a discard installed despite its failed sync is done' (and two F1 rows retargeted to the
-  bounded lists). Each hand-checked: applied on disk, its test files run with parallel workers, caught, then
-  restored; the mutation script itself was not run.
+- **Mutation rows** (scripts/mutation_rows_delivery.py; keys RJH (the journal), DLH and DLT (the delivery; DLT runs
+  the end-to-end group), RH (report_held.py), CLH (the CLI); D2a J5 retargeted to `give_up`). Each was hand-checked:
+  applied on disk, its key's test files run with parallel workers, caught, restored; the mutation script itself was
+  not run by this work (the orchestrator's run found the one uncaught row, re-pinned in round 2).
+  - The first build: 'F1 give_up re-checks the report is the sessions own', 'F1 the discard diagnostic names what
+    was given up', 'F1 the held view lists only held reports', 'F1 the held view carries no payload', 'F1 the held
+    view shows what waits behind', 'F1 an earlier processes view and requests are removed at start', 'F1 requests are
+    read only while this process reads them', 'F1 the held view is published', 'F1 a discard is logged as a persons',
+    'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread applies requests when
+    the threads run', 'F1 a request is named by its report', 'F1 discard asks only with --confirm-loss', 'F1 discard
+    asks only for a listed held report', 'F1 discard asks only while a node reads requests'.
+  - Sol's review of dcffa87: 'F1b the held view samples what waits behind', 'F1b a kind is cut to its bound', 'F1b
+    the view is never written past its bound', 'F1b one requests failure never keeps another from being applied'; two
+    F1 rows retargeted to the bounded lists.
+  - Sol's review of e41a2a6: 'F1b a discard installed despite its failed sync is done' (retargeted to the journal),
+    'F1c a discard is done only when its state was installed'.
+  - The independent review of 3585ba6: 'S1 a discarded turn end becomes a failed end with why', 'S1 the result-free
+    facts come again', 'S1 the session end comes again', 'S1 the replacement takes the discarded reports place', 'S1
+    the mirror takes the replacement' (replacing 'F1 the mirror loses what was given up'), 'N1 a request is first
+    looked at without the sessions guard', 'S2 the held view carries when it was first sent, not an age', 'N2 a
+    request not written is said by its type, never its path'.
+  - Round 2: 'R2 a replacement end carries restarted_by', 'R2 a replacement ends reason is cut to its bound', 'R2 the
+    discard allowance is a replacement end at its longest'; 'S1 a discarded turn end becomes a failed end with why'
+    retargeted; 'F1 give_up re-checks the report is the sessions own' re-pinned (above).
 
 ### E7: more than 24 hours
 
