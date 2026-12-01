@@ -90,9 +90,10 @@ DISCARDED_DETAIL = "its result was discarded on the node by a person"     # (`_i
 def _in_place_of(event: dict, reason: str) -> dict | None:
     """(Independent review S1) What a discarded report's event becomes, so that the hub is told the truth without
     the discarded result (never a resend of it):
-    - `turn_ended`: a FAILED end for that message, its detail DISCARDED_DETAIL and why the report was held; no reply,
-      no denials, no meta, no steer, nothing the provider said; `delivered` as the node had it (whether the turn
-      reached its process). If the hub had applied the first send after all, it settles nothing twice: it answers
+    - `turn_ended`: a FAILED end for that message, its detail DISCARDED_DETAIL and why the report was held (cut to
+      HELD_REASON_MAX); no reply, no denials, no meta, no steer, no `answered`, nothing the provider said; `delivered`
+      as the node had it (whether the turn reached its process); `restarted_by` as the node had it (a link between
+      messages). Its size, its numbers aside, is at most DISCARD_END_MAX_BYTES. If the hub had applied the first send after all, it settles nothing twice: it answers
       this end as ignored (already settled), and the real result stays.
     - `delivered`, `turn_started`: the same fact again, its kind and message only (they carry no result). The hub
       moves a message forward only, so a repeat changes nothing; without it, a message whose end is later would stay
@@ -104,9 +105,15 @@ def _in_place_of(event: dict, reason: str) -> dict | None:
     - anything else: nothing (no kind the node sends; never guessed at)."""
     kind, n = event.get("kind"), event.get("message")
     if kind == "turn_ended" and type(n) is int:
-        return {"kind": "turn_ended", "message": n, "ok": False, "delivered": event.get("delivered") is not False,
-                "detail": f"{DISCARDED_DETAIL} (the report was held: {reason})"[:300], "denials": [], "meta": {},
-                "text": ""}
+        out = {"kind": "turn_ended", "message": n, "ok": False, "delivered": event.get("delivered") is not False,
+               # (Sol's review of 1e1e7ac) a bounded reason: the replacement's size has a known maximum
+               "detail": f"{DISCARDED_DETAIL} (the report was held: {reason[:HELD_REASON_MAX]})", "denials": [],
+               "meta": {}, "text": ""}
+        if type(event.get("restarted_by")) is int:
+            # (Round 2, nit a) the link between two messages, not result content: the hub applies it on any turn's
+            # end, failed or not, before it looks at `ok` (hosted._apply)
+            out["restarted_by"] = event["restarted_by"]
+        return out
     if kind in ("delivered", "turn_started") and type(n) is int:
         return {"kind": kind, "message": n}
     if kind == "ended":
@@ -115,6 +122,9 @@ def _in_place_of(event: dict, reason: str) -> dict | None:
     if kind == "worktree_removed":
         return {"kind": "worktree_removed"}
     return None
+
+
+HELD_REASON_MAX = 200       # a hold's reason, as a person's view and a discard's replacement carry it (cut)
 
 
 HELD_BEHIND_SHOWN = 20    # (`held`) the events waiting behind a held report shown by kind; the rest counted
@@ -205,6 +215,15 @@ def _check_private(path: str) -> None:
 def _dumps(obj: Any) -> str:
     """Canonical-enough, ASCII, no NaN: what is stored and what is sent (a lone surrogate as its escape)."""
     return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+# (Sol's review of 1e1e7ac) The most a discard's replacement turn end can take, its message and restarted_by numbers
+# aside (the end it replaces carried those too): every character of a cut reason escaped at its longest (12 bytes,
+# a surrogate pair). A discard is never refused for size (a person is clearing a blocked session); it may leave the
+# session's events, and the node's, above SESSION_EVENT_BYTES_MAX and TOTAL_EVENT_BYTES_MAX by at most this much per
+# discarded turn end; the next `commit` is judged against the real limits.
+DISCARD_END_MAX_BYTES = len(_dumps(_in_place_of({"kind": "turn_ended", "message": 0, "restarted_by": 0},
+                                                "\U0001F600" * HELD_REASON_MAX)))
 
 
 def _name(sid: str) -> str:
@@ -1208,7 +1227,7 @@ class Journal:
                     if reason is None:
                         continue
                 n = len(a["keys"])
-                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason[:200],
+                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason[:HELD_REASON_MAX],
                             "expiry": a["quarantine"] is None or a["quarantine"].get("expiry") is True,
                             # (Independent review S2) no age: the view changes only when what it says changes; the
                             # command computes how long it has waited from `first_at`

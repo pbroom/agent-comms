@@ -23,6 +23,7 @@ from conftest import PROJECT
 from test_delivery_d2b import jconfig, jtick, restarted, two_sessions, wire  # noqa: F401  (jenv below)
 from test_delivery_d2b import jenv  # noqa: F401  (the fixture)
 from test_hosted_sessions import children, init, msg, result, show
+from test_hosted_tree import senv  # noqa: F401  (the fixture: test_session_restart_hub's world)
 
 pytestmark = pytest.mark.filterwarnings("ignore:You should not use the 'timeout' argument")
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,6 +196,93 @@ def test_a_discard_after_a_hub_that_had_applied_the_first_send_settles_nothing_t
     assert [(i["kind"], i["message"], i["why"]) for i in ignored] == [("turn_ended", 1, "settled")]
 
 
+# ------------------------------------------------------------ (Sol's review of 1e1e7ac) a discard and the byte budgets
+
+
+def _filler(j, sid, start: int, want: int) -> int:
+    """Commit events to `sid` (keys from `start`) adding exactly `want` bytes, each at most 700 000. Returns the next
+    key."""
+    from agent_comms import report_journal as rj
+    while want > 0:
+        base = len(rj._dumps({"kind": "turn_started", "message": start, "text": ""}))
+        size = min(want, 700_000)
+        if want - size and want - size < base + 1:
+            size -= base + 1        # (leave room for one more whole event)
+        ev = {"kind": "turn_started", "message": start, "text": "x" * (size - base)}
+        assert len(rj._dumps(ev)) == size
+        j.commit(sid, [(1, start, ev)])
+        start, want = start + 1, want - size
+    return start
+
+
+def _held_with_small_ends(j, sid, ends: int = 100):
+    """`ends` tiny turn ends committed to `sid` (its report, once taken)."""
+    j.commit(sid, [(1, n, {"kind": "turn_ended", "message": n}) for n in range(1, ends + 1)])
+
+
+def _quarantine(j, sid):
+    from test_report_journal import take
+    a = take(j, sid)
+    assert j.record(a, 409, {"error": "report_conflict"}).kind == "quarantined"
+    return a
+
+
+def _bytes_on_disk(root, sid) -> int:
+    from agent_comms import report_journal as rj
+    rec = json.loads((root / f"{rj._name(sid)}.json").read_text())
+    return sum(e["size"] for e in rec["events"])
+
+
+def test_a_discard_at_the_sessions_byte_limit_succeeds_within_the_stated_allowance(tmp_path):
+    """A session at exactly SESSION_EVENT_BYTES_MAX whose held report is 100 tiny turn ends: the discard succeeds (never
+    refused for size); the stored record is above the limit by at most 100 x DISCARD_END_MAX_BYTES; the next ordinary
+    commit is judged against the real limit (refused)."""
+    from agent_comms import report_journal as rj
+    from test_report_journal import Clock, opened
+    root = tmp_path / "data" / rj.JOURNAL_DIR
+    j = opened(root, Clock())
+    sid = str(uuid.uuid4())
+    _held_with_small_ends(j, sid)
+    _filler(j, sid, 1000, rj.SESSION_EVENT_BYTES_MAX - _bytes_on_disk(root, sid))
+    assert _bytes_on_disk(root, sid) == rj.SESSION_EVENT_BYTES_MAX
+    a = _quarantine(j, sid)
+    assert len(json.loads(a.data)["events"]) == 100
+    done = j.give_up(sid, a.report_id)
+    assert done is not None and done["synced"] and len(done["replacement"]) == 100
+    stored = _bytes_on_disk(root, sid)
+    assert rj.SESSION_EVENT_BYTES_MAX < stored <= rj.SESSION_EVENT_BYTES_MAX + 100 * rj.DISCARD_END_MAX_BYTES
+    with pytest.raises(rj.JournalFull, match="session"):
+        j.commit(sid, [(1, 99_999, {"kind": "delivered", "message": 5})])
+    again = opened(root, Clock())       # (and the record restores whole: no damage for being over)
+    assert not again.view()["damaged"] and again.pending()[0][1][0]["detail"].startswith(rj.DISCARDED_DETAIL)
+
+
+def test_a_discard_at_the_nodes_byte_limit_succeeds_within_the_stated_allowance(tmp_path):
+    """The node at exactly TOTAL_EVENT_BYTES_MAX (other sessions filled), the held session small: the discard succeeds;
+    the node's total is above the limit by at most 100 x DISCARD_END_MAX_BYTES; the next ordinary commit, to any
+    session, is judged against the real limit (refused)."""
+    from agent_comms import report_journal as rj
+    from test_report_journal import Clock, opened
+    root = tmp_path / "data" / rj.JOURNAL_DIR
+    j = opened(root, Clock())
+    sid = str(uuid.uuid4())
+    _held_with_small_ends(j, sid)
+    left = rj.TOTAL_EVENT_BYTES_MAX - j._total_event_bytes()
+    while left > 0:
+        other = str(uuid.uuid4())
+        part = min(left, rj.SESSION_EVENT_BYTES_MAX - 1_000_000)
+        _filler(j, other, 1, part)
+        left -= part
+    assert j._total_event_bytes() == rj.TOTAL_EVENT_BYTES_MAX
+    a = _quarantine(j, sid)
+    done = j.give_up(sid, a.report_id)
+    assert done is not None and len(done["replacement"]) == 100
+    total = j._total_event_bytes()
+    assert rj.TOTAL_EVENT_BYTES_MAX < total <= rj.TOTAL_EVENT_BYTES_MAX + 100 * rj.DISCARD_END_MAX_BYTES
+    with pytest.raises(rj.JournalFull, match="node"):
+        j.commit(str(uuid.uuid4()), [(1, 1, {"kind": "delivered", "message": 1})])
+
+
 def test_what_a_discarded_report_becomes_for_each_kind():
     """(Independent review S1) `_in_place_of`, kind by kind: a turn's end becomes a failed end with the fixed wording
     and why; the result-free facts come again, their kind and message (or node-made detail) only; an approval
@@ -205,7 +293,13 @@ def test_what_a_discarded_report_becomes_for_each_kind():
             "restarted_by": 4}
     assert rj._in_place_of(full, "409") == {
         "kind": "turn_ended", "message": 3, "ok": False, "delivered": True, "denials": [], "meta": {}, "text": "",
-        "detail": "its result was discarded on the node by a person (the report was held: 409)"}
+        "detail": "its result was discarded on the node by a person (the report was held: 409)",
+        "restarted_by": 4}, "restarted_by is carried (a link between messages); steer and answered are not"
+    assert "restarted_by" not in rj._in_place_of({k: v for k, v in full.items() if k != "restarted_by"}, "409")
+    # (Sol's review of 1e1e7ac) bounded: the reason is cut, so the replacement (its numbers aside) is within
+    # DISCARD_END_MAX_BYTES, whatever the reason
+    worst = rj._in_place_of({"kind": "turn_ended", "message": 0, "restarted_by": 0}, "\U0001F600" * 5000)
+    assert len(rj._dumps(worst)) == rj.DISCARD_END_MAX_BYTES and len(rj._dumps(worst)) < 3000
     assert rj._in_place_of(full | {"delivered": False}, "409")["delivered"] is False
     assert rj._in_place_of({"kind": "delivered", "message": 3, "x": SECRET}, "409") == {"kind": "delivered",
                                                                                          "message": 3}
@@ -402,6 +496,42 @@ def test_a_request_for_a_session_holding_nothing_never_waits_behind_its_send(jen
     finally:
         let_go.set()
         t.join(5)
+
+
+def test_give_up_rechecks_the_report_id_itself_when_the_first_look_is_out_of_date(jenv, monkeypatch, caplog):
+    """(Round 2, the missed row) The node's first look (`Journal.holds`, from memory, without the session's guard) and
+    `give_up` are not one step: what the look saw can change before `give_up` runs (here: the look stands for one
+    that said yes). A request naming a report that is NOT the session's held one is then refused by give_up's own
+    check, under the session's write lock: the held report is never given up in its place."""
+    a, b, by, refuse = held_a(jenv)
+    [h] = report_held.held(logs(jenv))
+    j = jenv.node.sessions.delivery.journal
+    monkeypatch.setattr(j, "holds", lambda sid, rid: True)      # (the look said yes; it no longer holds)
+    report_held.ask(logs(jenv), a, str(uuid.uuid4()))
+    caplog.set_level(logging.INFO)
+    jenv.node.sessions.delivery.persons()
+    assert j.blocked(a) and [x["report_id"] for x in j.held()] == [h["report_id"]], "the held report stays"
+    assert any("was refused" in r.getMessage() for r in caplog.records)
+    assert not any("was discarded" in r.getMessage() for r in caplog.records)
+
+
+def test_the_hub_takes_restarted_by_on_a_discards_failed_end_as_on_the_original(senv):
+    """(Round 2, nit a) A replacement end carries `restarted_by`: the hub links the two messages on a FAILED end
+    exactly as on the original (hosted._apply reads it before `ok`): message 1 `restarted_by` 2, message 2
+    `replaced` 1, message 1 failed for the discard's reason. Sent through the hub's own report route (the hub's
+    behaviour does not depend on the node's switch: test_session_restart_hub's world)."""
+    from agent_comms import report_journal as rj
+    from test_session_restart_hub import a_turn, post_send
+    sid, proc = a_turn(senv)
+    post_send(senv, sid, "start over", mode="restart")
+    original = {"kind": "turn_ended", "message": 1, "ok": False, "delivered": True, "detail": "interrupted",
+                "denials": [], "meta": {}, "text": SECRET, "answered": True, "restarted_by": 2}
+    end = rj._in_place_of(original, "409")
+    r = senv.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [end]})
+    assert r.status_code == 200, r.text
+    m1, m2 = msg(senv, sid, 1), msg(senv, sid, 2)
+    assert (m1["state"], m1["detail"], m1["restarted_by"]) == ("failed", DISCARDED_409, 2)
+    assert m2["replaced"] == 1
 
 
 def test_a_discard_that_raises_leaves_its_report_held_and_never_keeps_another_request_from_being_applied(

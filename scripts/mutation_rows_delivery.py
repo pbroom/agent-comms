@@ -980,8 +980,8 @@ ROWS = [
      '                    installed = True\n'),
     # (Independent review S1) a discard leaves the hub a truthful outcome, in order; (N1) a first look without the guard
     ('RJH', 'S1 a discarded turn end becomes a failed end with why',
-     '    if kind == "turn_ended" and type(n) is int:\n        return {"kind": "turn_ended", "message": n, "ok": False,',
-     '    if False:\n        return {"kind": "turn_ended", "message": n, "ok": False,'),
+     '    if kind == "turn_ended" and type(n) is int:\n        out = {"kind": "turn_ended", "message": n, "ok": False,',
+     '    if False:\n        out = {"kind": "turn_ended", "message": n, "ok": False,'),
     ('RJH', 'S1 the result-free facts come again',
      '    if kind in ("delivered", "turn_started") and type(n) is int:\n',
      '    if False:\n'),
@@ -997,6 +997,16 @@ ROWS = [
     ('DLH', 'N1 a request is first looked at without the sessions guard',
      '        if not self.journal.holds(sid, rid):\n',
      '        if False:\n'),
+    # (Round 2) a replacement end carries restarted_by; its reason is cut; the stated allowance is its longest
+    ('RJH', 'R2 a replacement end carries restarted_by',
+     '        if type(event.get("restarted_by")) is int:\n',
+     '        if False:\n'),
+    ('RJH', 'R2 a replacement ends reason is cut to its bound',
+     '(the report was held: {reason[:HELD_REASON_MAX]})"',
+     '(the report was held: {reason})"'),
+    ('RJH', 'R2 the discard allowance is a replacement end at its longest',
+     '                                                "\\U0001F600" * HELD_REASON_MAX)))',
+     '                                                "x" * HELD_REASON_MAX)))'),
     # (Independent review S2, N2) the view carries no age; an OSError is said by its type, never its path
     ('RJH', 'S2 the held view carries when it was first sent, not an age',
      '"since": since, "first_at": a["first_at"], "tries"',
