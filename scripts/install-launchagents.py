@@ -265,7 +265,13 @@ def main() -> None:
             archive = Path(tmp) / "source.tar"
             subprocess.run(["git", "-C", str(repo), "archive", "--format=tar",
                             f"--output={archive}", sha], check=True)
-            subprocess.run(["tar", "-xf", str(archive), "-C", str(runtime)], check=True)
+            # (C3-2b-5, K6) extracted under umask 022 whatever the installing shell's: git archive writes its entries
+            # 0664/0775 and tar applies the umask, and the supervisor's trust checks refuse a group-writable runtime
+            old_umask = os.umask(0o022)
+            try:
+                subprocess.run(["tar", "-xf", str(archive), "-C", str(runtime)], check=True)
+            finally:
+                os.umask(old_umask)
         subprocess.run([uv, "sync", "--frozen", "--no-dev", "--project", str(runtime)], check=True)
         marker.write_text(sha + "\n")
     if not (runtime / "integrations/codex/stdio.sh").is_file():

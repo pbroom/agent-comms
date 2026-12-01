@@ -43,8 +43,10 @@ def _run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, timeout=600, **kw)
 
 
-def build_runtime(tmp: Path, umask: int) -> Path:
-    """The installer's steps, in `tmp`, under `umask` (a child process's own: the installer inherits its user's)."""
+def build_runtime(tmp: Path, umask: int, extract_umask: int | None = None) -> Path:
+    """The installer's steps, in `tmp`, under the installing shell's `umask`. `extract_umask`: the umask the installer
+    itself sets around `tar -xf` (this installer: 022, the orchestrator's decision on K6; None: an older installer,
+    which inherited the shell's)."""
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is not installed")
@@ -55,7 +57,12 @@ def build_runtime(tmp: Path, umask: int) -> Path:
     assert _run(["git", "-C", str(ROOT), "archive", "--format=tar", f"--output={archive}", sha]).returncode == 0
     old = os.umask(umask)
     try:
-        assert _run(["tar", "-xf", str(archive), "-C", str(runtime)]).returncode == 0
+        inner = os.umask(extract_umask) if extract_umask is not None else None
+        try:
+            assert _run(["tar", "-xf", str(archive), "-C", str(runtime)]).returncode == 0
+        finally:
+            if inner is not None:
+                os.umask(inner)
         env = {**os.environ, "UV_OFFLINE": "1"}
         env.pop("VIRTUAL_ENV", None)
         r = _run([uv, "sync", "--frozen", "--no-dev", "--project", str(runtime)], env=env)
@@ -75,9 +82,27 @@ def probe(runtime: Path, cwd: Path) -> dict:
     return json.loads(r.stdout)
 
 
-@pytest.mark.parametrize("umask", [0o022, 0o002], ids=["umask-022", "umask-002"])
-def test_k6_the_installers_layout_under_the_supervisors_trust_checks(tmp_path, umask):
-    runtime = build_runtime(tmp_path, umask)
+def test_k6_the_installer_extracts_the_snapshot_under_umask_022():
+    """(The orchestrator's decision on K6) scripts/install-launchagents.py sets umask 022 around its `tar -xf` (and puts
+    the old one back), so the runtime's modes do not depend on the installing shell's umask."""
+    import ast
+    source = (ROOT / "scripts" / "install-launchagents.py").read_text()
+    tree = ast.parse(source)
+    tries = [n for n in ast.walk(tree) if isinstance(n, ast.Try)
+             and any("tar" in ast.unparse(s) and "-xf" in ast.unparse(s) for s in n.body)]
+    assert len(tries) == 1, "the one tar -xf, inside a try"
+    [t] = tries
+    lines = [x.strip() for x in source.splitlines()]
+    i = next(n for n, x in enumerate(lines) if '"tar", "-xf"' in x)
+    assert lines[i - 1] == "try:" and lines[i - 2] == "old_umask = os.umask(0o022)", \
+        "umask 022 set just before the tar's try"
+    assert any("os.umask(old_umask)" in ast.unparse(s) for s in t.finalbody), "the old umask put back after it"
+
+
+@pytest.mark.parametrize("umask,extract_umask", [(0o022, None), (0o002, None), (0o002, 0o022)],
+                         ids=["older-installer-umask-022", "older-installer-umask-002", "this-installer-umask-002"])
+def test_k6_the_installers_layout_under_the_supervisors_trust_checks(tmp_path, umask, extract_umask):
+    runtime = build_runtime(tmp_path, umask, extract_umask)
     home = tmp_path / "board-home"
     home.mkdir()
     facts = probe(runtime, home)
@@ -87,12 +112,13 @@ def test_k6_the_installers_layout_under_the_supervisors_trust_checks(tmp_path, u
     assert os.path.realpath(facts["package_root"]) == real, ("agent_comms is imported from the snapshot", facts)
     assert facts["executable"] == str(runtime / ".venv/bin/python"), facts
     shim = facts["paths"]["shim source"]
-    if umask == 0o022:
-        assert facts["preflight"] is None, ("the default umask's install is ready", facts)
+    if umask == 0o022 or extract_umask == 0o022:
+        assert facts["preflight"] is None, ("the install is ready", facts)
         assert shim["mode"] == "0o644" and shim["nlink"] == 1, facts
     else:
-        # A group-writable umask leaves the package files 0664: refused by B2 (group-or-world-writable), so a node
-        # with the key on there refuses every hosted start, and says so at its start
+        # An OLDER installer under a group-writable umask left the package files 0664: refused by B2
+        # (group-or-world-writable), so a node with the key on there refuses every hosted start and says so at its
+        # start; reinstalling with this installer fixes it
         assert shim["mode"] == "0o664", facts
         assert facts["preflight"] == ("the supervisor's runtime is refused by its trust checks: "
                                       "group-or-world-writable (shim source)"), facts
