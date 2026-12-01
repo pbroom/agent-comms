@@ -11,12 +11,13 @@ FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py"
          "SLRF": "agent_comms/shimlaunch.py", "ILRF": "scripts/install-launchagents.py",
          "NGRF": "agent_comms/node_groups.py", "NSRF": "agent_comms/node_sessions.py",
          "RSRF": "agent_comms/shimrestore.py", "NDRF": "agent_comms/nodes.py", "HSRF": "agent_comms/hosted.py",
-         "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py"}
+         "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py",
+         "GSRF": "agent_comms/groupshim.py"}
 
 ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
         "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS, "NSRF": _WORKTREES,
         "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
-        "NLRF": _STATUS, "CLRF": _STATUS}
+        "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"]}
 
 ROWS = [
     # R3 (ii): one location, never silently abandoned
@@ -149,4 +150,24 @@ ROWS = [
      '        current = self.journal.get(r.launch_id)',
      '    def _person(self, r: Record, checkout: str) -> tuple[str, Any]:\n'
      '        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)'),
+    # R4: a stop signal to the shim itself is EOF's stop, latched
+    ('GSRF', 'R4 SIGTERM and SIGHUP to the shim are handled',
+     '            for s in STOP_SIGNALS:\n                signal.signal(s, on_stop)',
+     '            for s in ():\n                signal.signal(s, on_stop)'),
+    ('GSRF', "R4 after the fork a stop signal is EOF's stop",
+     '        if not self.eof:\n            self._on_eof()', '        if False:\n            self._on_eof()'),
+    ('GSRF', 'R4 a stop signal is taken once',
+     '        if self.stop_signal is None or self.stop_taken:\n            return',
+     '        if self.stop_signal is None:\n            return'),
+    ('GSRF', 'R4 before GO a stop signal launches nothing',
+     '                if self.stop_signal is not None:\n                    raise fail("signal")',
+     '                if False:\n                    raise fail("signal")'),
+    ('GSRF', 'R4 a stop signal wakes the wait for GO',
+     '                kq.control([select.kevent(self.wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)\n'
+     '            while True:',
+     '                pass\n            while True:'),
+    ('GSRF', "R4 a stop signal wakes the loop's wait",
+     '            if self.wake_r is not None:     # (R4: a stop signal wakes the loop\'s wait)\n'
+     '                self.kq.control(',
+     '            if False:\n                self.kq.control('),
 ]
