@@ -337,6 +337,19 @@ def test_k4_a_stale_steer_offered_after_the_node_is_switched_on_installs_nothing
                 s.transcript_fd = None
 
 
+def test_k4_a_supervised_process_reports_its_clis_pid_while_its_view_carries_none():
+    """(K4; found by the end-to-end group) A supervised process's view carries NO pid (no numeric signal or probe can
+    reach its group on the node); the pid the hub is told, for the human's view only, is the CLI's as its supervisor
+    reported it (`cli_pid`). An ordinary process reports its own, as on main."""
+    from types import SimpleNamespace
+    from agent_comms.node_sessions import SessionRunner
+    view = SimpleNamespace()                        # (SupervisedView: no `pid` attribute)
+    s = SimpleNamespace(child=view, supervised=True, launch=SimpleNamespace(handle=SimpleNamespace(cli_pid=4242)))
+    assert getattr(s.child, "pid", None) is None and SessionRunner._reported_pid(s) == 4242
+    assert SessionRunner._reported_pid(SimpleNamespace(child=SimpleNamespace(pid=7), supervised=False)) == 7
+    assert SessionRunner._reported_pid(SimpleNamespace(child=None, supervised=False)) is None
+
+
 def test_k1_the_key_is_a_boolean_off_by_default():
     assert SessionsConfig().supervisor is False and SessionsConfig.from_dict({}).supervisor is False
     with pytest.raises(ValueError, match="supervisor must be true or false"):

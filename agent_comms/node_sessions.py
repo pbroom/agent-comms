@@ -672,6 +672,18 @@ class SessionRunner:
         return ok
 
     @staticmethod
+    def _reported_pid(s) -> int | None:
+        """The pid the hub is told (for the human's view only: the hub never signals). Main's: the process's. (C3-2b-5,
+        K4) A supervised process's view carries no pid at all, so that no numeric signal or probe can ever reach its
+        group on this node; the CLI's pid as its supervisor reported it (the handle's `cli_pid`) is REPORTED instead,
+        and is read nowhere else."""
+        pid = getattr(s.child, "pid", None)
+        if pid is None and getattr(s, "supervised", False):
+            handle = getattr(getattr(s, "launch", None), "handle", None)
+            pid = getattr(handle, "cli_pid", None)
+        return pid
+
+    @staticmethod
     def _pair(features) -> bool:
         """(Review round 4, ruling R) THE one predicate of Claude steering's capability: the hub names `steer` AND
         `held`. The report projection (`_modes_for`), the write gate (`_steer_capable`) and the checkpoint gates
@@ -1676,7 +1688,7 @@ class SessionRunner:
                 self._drop_worktree(sid)        # a child's own worktree, now that its process is gone
             elif not s.ended and sid not in self.dropped:
                 # (and what its adapter can do with a turn in flight NOW: Claude says it in each process's `init`)
-                self.status[sid] = (s.state, getattr(s.child, "pid", None), bool(s.resume), self._own_id(s),
+                self.status[sid] = (s.state, self._reported_pid(s), bool(s.resume), self._own_id(s),
                                     self.host.modes(sid))
                 self._tree_now(sid, s)      # a root's ceiling changes when its process confirms full access
                 if (self.host.steer_live(sid) is not None
