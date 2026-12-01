@@ -1180,8 +1180,16 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
 - **`board report-held`** (no arguments; on the node's machine, its `AGENT_COMMS_HOME`): per held report, the session,
   the report id, why it is held (`409`, ...; "refused by the hub" or "set aside past its limits"), how long it has
   waited from its first send and over how many tries, then `carries:` and `waiting behind it:` as event kinds with
-  message numbers (`turn_ended #1`, `ended`). NO payload: no text, detail, meta or bytes. Changes nothing. It says when
-  no node with the journal on publishes here, and when the view is from a node that has stopped.
+  message numbers (`turn_ended #1`, `ended`), with how many more are not listed. NO payload: no text, detail, meta or
+  bytes. Changes nothing. It says when no node with the journal on publishes here, and when the view is from a node
+  that has stopped.
+- **The view's size bound** (Sol's review of dcffa87: unbounded, 256 sessions of 1000 events could pass the 4 MiB the
+  CLI reads, and the CLI would then say nothing is held and refuse every discard). Each row is bounded: the report's
+  own events (at most a batch, 100), the first 20 events waiting behind it, both totals, kinds cut to 40 characters and
+  reasons to 200. The journal's worst case (256 held sessions at 1000 events, kinds longer than the cap) is 2.4 MB of
+  4 MiB, pinned. And the view is never written past the bound (`report_held.encode`): one that would is written with
+  every row's ids, reason, tries and totals and no event lists, so every held report stays listed and discardable;
+  pinned past the boundary (256 rows of 5000 events: all listed, "5000 event(s), not listed here", a discard asked).
 - **`board report-discard <session> <report> --confirm-loss`**: asks the running node to give up that ONE report.
   Refused (nothing asked) without `--confirm-loss`, for ids that are not ids, when no running node reads requests (its
   consumer lock), or when the node's view does not list that report as that session's held one.
@@ -1203,6 +1211,12 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   claimed; anything else is refused and logged as a refused request (session and report id only), and nothing is
   given up. Done: the report and its events are given up, the runner's queue (the journal's mirror) loses exactly
   those events (the session's oldest), and the session's later events go in order, its close included.
+- **One request's failure is its own** (Sol's review of dcffa87: `take` removes a pass's requests as it reads them,
+  and one discard that raised ended the pass, losing the rest unattempted). Each request taken is tried on its own;
+  one that raises is said by its exception's type ("the report stays held: ask again") and the next is still applied.
+  A discard whose write was renamed into place but whose directory sync then failed IS done (the journal installs it
+  with its sync owed, which repair pays): the runner's mirror loses those events and it is logged as a discard. Both
+  pinned (a write that fails before anything is stored; a directory sync that fails after the rename).
 - **Logged and visible afterwards.** One WARNING: the session, the report id and why it was held; nothing else. The
   journal keeps a diagnostic (`outcome` "discarded") naming each event given up by kind and message number with "why"
   "discarded by a person (held: <reason>)", shown in `report-journal-status.json`; the loss stays visible.
@@ -1230,7 +1244,10 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   logged as a persons', 'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread
   applies requests when the threads run' (against the end-to-end group), 'F1 a request is named by its report', 'F1
   discard asks only with --confirm-loss', 'F1 discard asks only for a listed held report', 'F1 discard asks only while
-  a node reads requests'. Each hand-checked: applied on disk, its test files run with parallel workers, caught, then
+  a node reads requests'. After Sol's review of dcffa87: 'F1b the held view samples what waits behind', 'F1b a kind
+  is cut to its bound', 'F1b the view is never written past its bound', 'F1b one requests failure never keeps another
+  from being applied', 'F1b a discard installed despite its failed sync is done' (and two F1 rows retargeted to the
+  bounded lists). Each hand-checked: applied on disk, its test files run with parallel workers, caught, then
   restored; the mutation script itself was not run.
 
 ### E7: more than 24 hours
