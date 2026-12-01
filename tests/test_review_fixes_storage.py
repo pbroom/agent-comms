@@ -63,6 +63,46 @@ def test_sol_87a_another_spelling_of_the_data_directory_is_todays_location(tmp_p
     assert resolve(data, environ={ENV: str(tmp_path / "STATE")}).refusal is None, "the same root, spelled otherwise"
 
 
+def test_sol_89c_differently_spelled_roots_are_one_only_by_identity(tmp_path, monkeypatch):
+    """(Sol's review of 89c17db) When a directory's identity cannot be read (a case-sensitive volume's distinct root,
+    or an old root that cannot be looked at: simulated here by `samefile` failing), names folding to the same string
+    are NOT the same root: the old journal is checked, records there keep admission closed, and the variable's root is
+    external (never silently the data directory)."""
+    data, old = tmp_path / "data", tmp_path / "OLD-ROOT"
+    data.mkdir()
+    for fd in take(data, environ={ENV: str(old)})[1].fds:      # (the pointer names OLD-ROOT)
+        os.close(fd)
+    journal_of(old).commit(record_for(tmp_path))
+    spelled = str(tmp_path / "old-root")                        # (folds to the same string)
+
+    def unreadable(a, b):
+        raise PermissionError(13, "identity cannot be read", a)
+    monkeypatch.setattr(supervisor_state.os.path, "samefile", unreadable)
+    r = resolve(data, environ={ENV: spelled})
+    assert r.refusal is not None and str(old) in r.refusal, "the old location's records keep admission closed"
+    s = resolve(tmp_path / "data", environ={ENV: str(tmp_path / "DATA")})
+    assert s.external is True, "an identity that cannot be read is not the data directory"
+
+
+def test_sol_89c_an_old_root_that_cannot_be_read_keeps_admission_closed(tmp_path, monkeypatch):
+    """(Sol's review of 89c17db) The pointer names an old root whose journal cannot be listed: refused, whatever the
+    new root's spelling."""
+    data, old = tmp_path / "data", tmp_path / "old"
+    data.mkdir()
+    for fd in take(data, environ={ENV: str(old)})[1].fds:
+        os.close(fd)
+    real_listdir = os.listdir
+
+    def denied(p):
+        if str(p).startswith(str(old)):
+            raise PermissionError(13, "denied", p)
+        return real_listdir(p)
+    monkeypatch.setattr(supervisor_state.os, "listdir", denied)
+    monkeypatch.setattr(supervisor_state.os.path, "samefile", lambda a, b: (_ for _ in ()).throw(OSError(13, "x")))
+    r = resolve(data, environ={ENV: str(tmp_path / "OLD")})
+    assert r.refusal is not None and str(old) in r.refusal
+
+
 @pytest.mark.parametrize("value", ["", "relative/state"])
 def test_r3_an_unusable_value_closes_admission_and_is_never_replaced_by_the_default(tmp_path, value):
     s = resolve(tmp_path / "data", environ={ENV: value})

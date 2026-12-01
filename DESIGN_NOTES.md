@@ -24576,8 +24576,13 @@ PR and must use the shared resolver below.
   treats as the same: it can only fence more (one git call's wait), never less. The reservation's check against
   recorded directories folds too. Neighbouring paths checked for the same fault:
   - `supervisor_state.resolve` (the variable naming the data directory with other casing; a pointer naming the root
-    with other casing): now compared by identity when both exist, folded otherwise. Before, it closed admission and
-    the node refused to lock its own data directory twice;
+    with other casing): now compared by file-system identity ONLY. Before, it closed admission and the node refused to
+    lock its own data directory twice. (Sol's review of 89c17db) The first form fell back to folded names when an
+    identity could not be read, and here "the same" SKIPS a check: on a case-sensitive volume two distinct roots fold
+    to one string, so an old root that could not be looked at would have had its journal skipped and work admitted
+    on an empty new root. Now an identity that cannot be read means "not the same": the old location is looked at,
+    and one that cannot be read keeps admission closed. (Folding stays in the maintenance fence and the installer's
+    check, where it can only refuse more);
   - the installer's board-home check: folded;
   - `shimtrust.within`: already identity-based after its component comparison, so a case variant was caught;
   - the registry's directory identity (`key`): an inode for an existing directory; a missing one's path key keeps its

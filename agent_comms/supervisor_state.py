@@ -31,7 +31,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from . import node_groups, shimjournal
+from . import shimjournal
 
 ENV = "AGENT_COMMS_SUPERVISOR_STATE"
 MARKER_DIR = "supervisor-markers"
@@ -63,12 +63,16 @@ def _has_records(journal_dir: str) -> bool:
 
 
 def _same_dir(a: str, b: str) -> bool:
-    """(Sol's third review, on 87a5b96) Whether two resolved paths name one directory: by identity when both exist (a
-    case-insensitive volume keeps the casing it is given), else by the fence's folded comparison."""
+    """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
+    matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
+    Any failure to read either identity is "not the same": names are never compared here, because "the same" SKIPS a
+    check (the old journal's records, the external root's lock), and on a case-sensitive volume two distinct roots can
+    fold to one string. Not the same, the old location is looked at, and one that cannot be read keeps admission
+    closed (`_has_records` answers True)."""
     try:
         return os.path.samefile(a, b)
     except OSError:
-        return node_groups.fold(a) == node_groups.fold(b)
+        return False
 
 
 def _pointer(data_dir: str) -> str | None:
