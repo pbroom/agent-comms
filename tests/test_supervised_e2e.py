@@ -15,7 +15,10 @@ if sys.platform != "darwin":
     pytest.skip("the supervisor is macOS-only", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPERVISED_E2E_LIMIT = 600      # (to be measured: the group's scenarios' times, said by the script)
+# Measured with nothing else running: the group takes about 150 s (V9's deliberately unprovable launch waits out its
+# watch window, 3 x the 3 s grace + 30 s, for about 45 s of it; V3's turn time limit 20 s; the rest a few seconds each,
+# the script printing each scenario's time). Twice that, as tests/test_hosted_sessions.py's end-to-end limit is.
+SUPERVISED_E2E_LIMIT = 300
 
 
 def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):

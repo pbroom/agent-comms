@@ -4268,7 +4268,22 @@ max_live = 8
         text = text.replace("[dispatch.sessions]\nenabled = true\n", "[dispatch.sessions]\nenabled = true\n"
                             "supervisor = true\n")
         assert "supervisor = true" in text and f"kill_grace_seconds = {SUP_GRACE}" in text
+        # V11 (cancel): the spawning agent, hosted with the ordinary runner (the script makes its board calls with its
+        # session's binding), and child sessions on at the hub
+        runner = next(line for line in text.splitlines() if line.startswith(f"{AGENT} = "))
+        text = text.replace(runner, runner + "\n" + runner.replace(f"{AGENT} = ", f"{SPAWN_AGENT} = ", 1), 1)
         path.write_text(text)
+        agents = self.hub_home / "agents.toml"
+        tokens = self.tmp / "tokens"
+        tokens.chmod(0o700)
+        token_file = tokens / f"{SPAWN_AGENT}.token"
+        token_file.touch(mode=0o600)
+        token_file.write_text(create_agent(agents, SPAWN_AGENT, "claude-code") + "\n")
+        hub = (self.hub_home / "board.toml").read_text()
+        listed = f"agents = {toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT])}"
+        assert listed in hub
+        hub = hub.replace(listed, f"agents = {toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT, SPAWN_AGENT])}")
+        (self.hub_home / "board.toml").write_text(hub + "\n[dispatch.sessions.spawn]\nenabled = true\n")
 
     @staticmethod
     def identity(pid: int) -> tuple[int, object]:
@@ -4386,6 +4401,36 @@ max_live = 8
         self._v8_node_killed()
         self._v9_held_and_released_by_a_person()
         self._v10_codex()
+        self._v11_cancel()
+
+    def _v11_cancel(self) -> None:
+        print("\n[V11] cancel: a parent session cancels its supervised child's turn in flight (board_session_cancel)")
+        out, _, _ = self.board("session", "start", str(self.project), "ready", "--agent", SPAWN_AGENT, "--wait", "--json")
+        rid = json.loads(out)["session"]["session_id"]
+        self.board("session", "grant", str(self.project), "--agent", SPAWN_AGENT, "--access", "workspace", "--hours", "1")
+        hold, child = self.tmp / "v11-hold", self.tmp / "v11-child"
+        [made] = self.mcp_calls(SPAWN_AGENT, [["board_session_spawn", {
+            "task": f"hold {hold} tool-child {child}", "child_agent": AGENT, "access": "read-only"}]], rid)
+        self.check(not made["error"], "the parent started a child")
+        kids = [k for k in self.show(rid).get("children", []) if (k.get("spawned_by") or {}).get("session") == rid]
+        self.check(len(kids) == 1, "one child of the parent")
+        kid_sid = kids[0]["session_id"]
+        self.message(kid_sid, 1, lambda m: m["state"] == "delivered", 30)
+        cli = self.identity(self.live_pid(kid_sid))
+        tool = self.member_identity(child)
+        self.check(self.supervised_by_shim(cli[0]), "the child's process runs under a per-group supervisor (ps)")
+        [cancelled] = self.mcp_calls(SPAWN_AGENT, [["board_session_cancel", {"child": kid_sid}]], rid)
+        self.check(not cancelled["error"] and json.loads(cancelled["text"])["cancelled"] == [1],
+                   "the cancel names the child's turn in flight")
+        m = self.message(kid_sid, 1, lambda m: m["state"] in ("done", "failed"), 40)
+        print(f"  the child's turn: {m and m['state']} {m and m.get('detail')!r}")
+        self.check(m is not None and m["state"] == "failed" and "cancel" in (m.get("detail") or ""),
+                   "the child's turn ended, cancelled")
+        self.check(self.identity_gone(cli) and self.identity_gone(tool),
+                   "the child's process and its tool's child are gone (stopped by command)")
+        self.close_gone(kid_sid)
+        self.close_gone(rid)
+        self.wait_for("every launch record to be released", lambda: self.journal_ids() == [], 30)
 
     def _v10_codex(self) -> None:
         print("\n[V10] a supervised Codex session: two turns, then close")
