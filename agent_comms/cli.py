@@ -116,6 +116,23 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--confirm-gone", action="store_true",
                    help="you checked that no process of this launch is left. A statement, not proof and not "
                         "authentication: nothing checks that a person passed it")
+    sub.add_parser("report-held", help="the session reports this machine's node holds for a person (its report journal, "
+                                       "[dispatch.sessions] report_journal): each with why it is held, how long it has "
+                                       "waited, and the kind and message number of its events and of those waiting "
+                                       "behind it (a held report holds its session's later events, its close "
+                                       "included); nothing is changed")
+    s = sub.add_parser("report-discard", help="give up ONE held report of ONE session on this machine (board "
+                                              "report-held lists them), so that the session's later events, its "
+                                              "close included, go in order. The events in it are LOST: a turn's "
+                                              "result in it never reaches the hub. Refused when the report is not "
+                                              "that session's held one (checked here and again by the running node "
+                                              "when it applies it) or when no running node reads requests. NOT "
+                                              "authentication: any process running as this user can run this command")
+    s.add_argument("session", help="the session id, as board report-held lists it")
+    s.add_argument("report", help="the held report's id, as board report-held lists it")
+    s.add_argument("--confirm-loss", action="store_true",
+                   help="you accept that the events in this report are given up. A statement, not authentication: "
+                        "nothing checks that a person passed it")
     s = sub.add_parser("mcp", help="run the MCP server on stdio (token from $AGENT_COMMS_TOKEN or --agent)")
     s.add_argument("--agent", help="load ~/.config/agent-comms/<agent>.token when $AGENT_COMMS_TOKEN is unset")
     s.add_argument("--channel", action="store_true",
@@ -543,6 +560,66 @@ def _node_held(a, out, data_dir=None) -> None:
           "no longer lists it once it is released")
 
 
+def _age(seconds: Any) -> str:
+    s = int(seconds) if isinstance(seconds, (int, float)) else 0
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+def _events(items: Any) -> str:
+    if not isinstance(items, list) or not items:
+        return "none"
+    return ", ".join(f"{i.get('kind')}" + (f" #{i['message']}" if isinstance(i.get("message"), int) else "")
+                     for i in items if isinstance(i, dict))
+
+
+def _report_held(a, data_dir=None) -> None:
+    """(Delivery end to end, F1) `board report-held` and `board report-discard`: node-local, through the files the
+    running node's report delivery writes and reads (report_held.py). Never the hub, never the journal's files.
+
+    `board report-discard` asks only when ALL of these hold, else it says why and asks nothing: `--confirm-loss`; a
+    running node reads requests here (its consumer lock); that node's view lists this report as this session's held
+    one. The node then asks its journal, which re-checks it (that session's report out, held, not claimed) before it
+    is given up. NOT authentication: any process of this user can run it (report_held.py)."""
+    from . import report_held
+    d = data_dir if data_dir is not None else report_held.log_dir()
+    held = report_held.held(d)
+    reading = report_held.consuming(d)
+    if a.cmd == "report-held":
+        if not held:
+            print("no session report is held for a person on this machine"
+                  + ("" if reading or held is not None else
+                     " (no running node with [dispatch.sessions] report_journal on publishes held reports here)"))
+            if held is not None and not reading:
+                print("(no running node reads discard requests here now: this view is from a node that has stopped)")
+            return
+        for h in held:
+            print(f"session {h['session_id']}  report {h['report_id']}  held: {h.get('reason')}"
+                  + (" (set aside past its limits)" if h.get("expiry") else " (refused by the hub)")
+                  + f"  waited {_age(h.get('waited_seconds'))} over {h.get('tries')} tries")
+            print(f"  carries: {_events(h.get('events'))}")
+            print(f"  waiting behind it: {_events(h.get('behind'))}")
+        if not reading:
+            print("(no running node reads discard requests here now: this view is from a node that has stopped)")
+        return
+    if not a.confirm_loss:
+        raise SystemExit("not asked: the events in a discarded report are given up (a turn's result in it never "
+                         "reaches the hub). Run this again with --confirm-loss if that is what you want")
+    if not report_held.is_id(a.session) or not report_held.is_id(a.report):
+        raise SystemExit("not asked: give the session id and the report id as board report-held lists them")
+    if not reading:
+        raise SystemExit("not asked: no running node on this machine reads discard requests (the held report waits "
+                         "in its journal; ask again once a node with the journal on runs)")
+    if not any(h["session_id"] == a.session and h["report_id"] == a.report for h in held or []):
+        raise SystemExit("not asked: this machine's node holds no such report for that session (board report-held "
+                         "lists what it holds)")
+    try:
+        report_held.ask(d, a.session, a.report)
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"not asked: {e}")
+    print("asked: the running node re-checks that the report is still that session's held one and gives it up on its "
+          "next pass; the session's later events then go, in order. board report-held no longer lists it once done")
+
+
 def _brief(a, out) -> None:
     key = a.state_key or (_stdin_session_id() if a.session_from_stdin else None)
     if not key and not a.seed and (a.state_key is not None or a.session_from_stdin):
@@ -790,6 +867,8 @@ def _run(a, out) -> None:
         return run_node(a.hub, os.environ.get("AGENT_COMMS_TOKEN") or load_agent_token(a.name))
     if a.cmd in ("node-held", "node-release"):
         return _node_held(a, out)
+    if a.cmd in ("report-held", "report-discard"):
+        return _report_held(a)
     if a.cmd == "mcp":
         from .mcp_server import run_stdio
         if a.agent and not os.environ.get("AGENT_COMMS_TOKEN"):

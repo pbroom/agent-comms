@@ -81,6 +81,14 @@ RETRY_KEEP, RETRY_STOP = "keep", "stop_after_24h"
 # (D2b, Part 0, F1) `forget`'s one evidence: the hub answered the session's report 404 (it does not know it)
 UNKNOWN_SESSION = "unknown_session"
 FORGOTTEN_WHY = "the hub does not know the session (404)"
+DISCARDED_WHY = "discarded by a person"     # (`give_up`) the diagnostic's word for each event given up
+
+
+def _kind_message(e: dict) -> dict:
+    """An event as a person's view shows it: its kind and message number, nothing else."""
+    ev = e["event"]
+    return {"kind": ev.get("kind") if type(ev.get("kind")) is str else None,
+            "message": ev.get("message") if type(ev.get("message")) is int else None}
 
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
     "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
@@ -1080,24 +1088,65 @@ class Journal:
         return RETRY, Decision(RETRY, reason=what, next_at=a["next_at"]), new
 
     def discard(self, session_id: str, report_id: str) -> bool:
-        """A PERSON's decision, never the sender's: the session's quarantined report `report_id` and the events in it
-        are given up, recorded as a diagnostic (`outcome` "discarded"), so that the session's later events can go.
-        False (nothing done): that report is not the session's quarantined one."""
+        """A PERSON's decision, never the sender's: `give_up`, True when it was done."""
+        return self.give_up(session_id, report_id) is not None
+
+    def give_up(self, session_id: str, report_id: str) -> dict | None:
+        """A PERSON's decision, never the sender's (`board report-discard`, through report_held.py): the session's
+        HELD report `report_id` (quarantined, or past its limits under stop_after_24h) and the events in it are given
+        up, so that the session's later events can go, in order. Re-checked here, under the session's write lock: the
+        report must be the session's own report out, held, and not claimed. Recorded as a diagnostic (`outcome`
+        "discarded") naming, for each event given up, its kind and message number (no payload), with why it was held,
+        so the loss stays visible. Returns {"events": the number given up (the session's oldest), "reason": why it
+        was held}, or None: nothing done (no such report, not held, or claimed)."""
         name = _name(session_id)
         with self._session_lock(name):
             with self._lock:
                 s = self._sessions.get(name)
-                if (s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims
-                        or not (s.quarantined() or _expired(s.attempt, self.clock(), self.stops) is not None)):
-                    return False
-                n = len(s.attempt["keys"])
+                if s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims:
+                    return None
+                a = s.attempt
+                reason = a["quarantine"]["reason"] if a["quarantine"] is not None else _expired(a, self.clock(),
+                                                                                                  self.stops)
+                if reason is None:
+                    return None
+                n = len(a["keys"])
+                items = [{"kind": e["event"].get("kind") if type(e["event"].get("kind")) is str else None,
+                          "message": e["event"].get("message") if type(e["event"].get("message")) is int else None,
+                          "why": f"{DISCARDED_WHY} (held: {reason})"[:200]} for e in s.events[:n]]
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
-                                   "ignored": [], "more": 0}])[-DIAG_MAX:]
-                dropped = s.diag_dropped + max(0, len(s.diag) + 1 - DIAG_MAX)
-                new = _Session(s.sid, s.events[n:], None, diag, dropped,
+                                   "ignored": items[:IGNORED_MAX], "more": max(0, len(items) - IGNORED_MAX)}])
+                dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
+                new = _Session(s.sid, s.events[n:], None, diag[-DIAG_MAX:], dropped,
                                s.event_bytes - sum(e["size"] for e in s.events[:n]))
             self._write(name, s, new)
-            return True
+            return {"events": n, "reason": reason}
+
+    def held(self) -> list[dict]:
+        """(`board report-held`, through report_held.py) Every session's HELD report: quarantined (the hub refused it,
+        or its file says so) or past its limits under stop_after_24h. Per report: the session, its id, why it is
+        held, since when, how long it has waited from its first send, its tries, and the kind and message number of
+        each event it carries and of each event waiting behind it. NO payload: no text, detail, meta or bytes."""
+        now = self.clock()
+        out = []
+        with self._lock:
+            for _, s in sorted(self._sessions.items()):
+                a = s.attempt
+                if a is None:
+                    continue
+                if a["quarantine"] is not None:
+                    reason, since = a["quarantine"]["reason"], a["quarantine"]["at"]
+                else:
+                    reason, since = _expired(a, now, self.stops), a["first_at"] + RETRY_FOR_SECONDS
+                    if reason is None:
+                        continue
+                n = len(a["keys"])
+                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason,
+                            "expiry": a["quarantine"] is None or a["quarantine"].get("expiry") is True,
+                            "since": since, "waited_seconds": max(0.0, now - a["first_at"]), "tries": a["tries"],
+                            "events": [_kind_message(e) for e in s.events[:n]],
+                            "behind": [_kind_message(e) for e in s.events[n:]]})
+        return out
 
     def forget(self, session_id: str, evidence: str) -> int | None:
         """(D2b, Part 0, F1; Sol's plan check, item 3) Drop a session's work for which delivery can no longer
