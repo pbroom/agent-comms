@@ -10,7 +10,9 @@ admitted (unchanged, R1). This module then PROVES each restored launch gone, or 
 - a record of this boot is WATCHED until the watch's deadline (the supervisor's own bound: its grace, repeated, plus a
   margin, counted from the loop's FIRST step, so the node's start-up work does not use it up): a READ worker checks its
   proof (shimlaunch `restart_proof`: the shim's restart attestation against the record's verifier) and answers, the
-  launch read longest ago first (every watched launch is read before the deadline, however many). A proof is applied
+  launch read longest ago first (no launch starved while reads come back; NOT a promise that every launch is read
+  before the deadline: with reads stalled in every slot, or a backlog beyond the readers, one may never be read, and is
+  held at the deadline all the same, as UNREAD). A proof is applied
   only if the launch is still watched when the loop takes the answer: it AUTHORIZES the removal. An answer that comes
   after the deadline is ignored (the watch is over);
 - the DEADLINE is the loop's own: at it every launch still watched is handed to a person (EXPIRED), whether or not any
@@ -28,7 +30,10 @@ admitted (unchanged, R1). This module then PROVES each restored launch gone, or 
   INBOX is two jobs, each one at a time, PUBLISH (the held view) and TAKE (the requests, which the loop hands to
   `release_by_person`), so a publish stalled on disk never stops the requests being read. A request is refused unless
   its launch is HANDED TO A PERSON (final): never while it is still being proved (independent review, S1), nor for a
-  launch not held here (R6). A request that passes is checked by an action worker against the WHOLE restored record (a
+  launch not held here (R6). And it must carry the RELEASE TOKEN of the launch's CURRENT final entry (fresh each time
+  the launch becomes final, published in the held view, never sent to the hub; Sol's fifth review), so a request made
+  while the launch was still being proved, against an earlier final entry, or left over, is refused whenever it is
+  read. A request that passes is checked by an action worker against the WHOLE restored record (a
   replaced record, or one gone, is refused); passing, it is an authorized removal like any other. NOTHING shows that a
   person asked: any process of this user can write a request (node_release.py, the same-user limit).
 

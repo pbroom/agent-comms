@@ -24175,9 +24175,12 @@ queued messages waiting (nothing launched, no interrupted turn replayed) until t
   - (Independent review and the Codex review) Three more:
     - The deadline is counted from the loop's FIRST step, not from the watch's construction, so the node's start-up
       work (its recover, its first hello) does not use up the window before anything is read.
-    - Reads are scheduled FAIRLY: the launch read longest ago (or never) first. Every watched launch is read before
-      the deadline, however many there are. Before this, five launches with four read workers could leave the fifth
-      unread, even with a valid proof.
+    - Reads are scheduled FAIRLY: the launch read longest ago (or never) first, so no launch is starved while reads
+      come back. Before this, five launches with four read workers could leave the fifth unread, even with a valid
+      proof. (Corrected after Sol's fifth review: this said every watched launch is read before the deadline,
+      however many there are. It is not a promise. With reads stalled in every slot, or more launches than JOBS_MAX
+      times the polls in the window, a launch may never be read. At the deadline it is HELD for a person all the
+      same, with its own reason, UNREAD: "its supervisor's proof could not be read within N s".)
     - The inbox is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the requests). A publish stalled on
       disk never stops the requests being read.
   - (Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary, not only at
@@ -24400,6 +24403,29 @@ After the independent review and the Codex review:
   NRL and CL3 now also run tests/test_shim_restart.py, where S1's real-supervisor pins are.
 - **Checked in parallel by hand** (`-n auto`, on tests/test_shim_restart.py and tests/test_shim_held.py), each applied
   alone: all 17 new and re-anchored rows caught, plus the S6 row. The rows now number 58.
+
+After Sol's fifth review:
+
+- **Blocker: a release token per final entry.** Each time a launch becomes final (one `_finalize`, for every site:
+  the start's REBOOTED, a bad proof, the deadline, a person's refused check, a voided removal), it gets a FRESH
+  release token. The token is published in the held view (`release_token`; never sent to the hub). A request,
+  version 2, must carry it (`board node-release` takes it from the entry it checked), and the node compares it, in
+  constant time, with the CURRENT final entry's. So a request queued while the launch was still being proved, made
+  against an earlier final entry, or left over, is refused whenever it is read. This is no authentication either: any
+  process of this user can read the view (S2).
+- **Should: the fair reads are not a promise** (above): a launch never read is HELD at the deadline as UNREAD.
+- **Should: private files are written whole.** `_write_private` continues short writes until every byte is written.
+  A write that takes nothing, or any failure, raises and removes the temporary file, so the held view or a request is
+  never replaced by a truncated one.
+- **Pins:**
+  - `test_sol_r5_a_request_queued_before_expiry_and_consumed_after_it_is_refused`: the take stalls past the
+    deadline; it failed before the fix, which accepted the request;
+  - `test_sol_r5_each_final_entry_gets_a_fresh_token_and_an_earlier_ones_request_is_refused`;
+  - `test_sol_r5_a_private_file_is_written_whole_or_not_at_all`;
+  - the deadline pin now tells the expired launches from the never-read ones.
+- **Rows:** two re-anchored (the expiry, S1's watch refusal) and five added (the UNREAD reason, the fresh token, the
+  token check, the CLI's token, the whole write). Checked in parallel by hand, each applied alone: all 7 caught. The
+  rows now number 63.
 
 Pins (independent review and Codex):
 
