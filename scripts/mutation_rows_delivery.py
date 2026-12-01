@@ -23,7 +23,11 @@ FILES = {"HD": "agent_comms/hosted.py", "AD": "agent_comms/api.py", "RD": "agent
          "RJR": "agent_comms/report_journal.py",
          # (D2b, the independent review of 1bc377a and the Codex review bot) the delivery module's fence, feature
          # snapshot, carried status, said-once memory and repeats
-         "DLF": "agent_comms/report_delivery.py"}
+         "DLF": "agent_comms/report_delivery.py",
+         # (Delivery end to end, F1) held reports: the journal's give_up and held view (RJH), the delivery's persons
+         # step (DLH; DLT for its status-thread call, run against the end-to-end group), report_held.py (RH), the CLI
+         "RJH": "agent_comms/report_journal.py", "DLH": "agent_comms/report_delivery.py",
+         "DLT": "agent_comms/report_delivery.py", "RH": "agent_comms/report_held.py", "CLH": "agent_comms/cli.py"}
 ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "AD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "RD": ["tests/test_delivery_d3.py"], "HDR": ["tests/test_delivery_d3.py"], "SDR": ["tests/test_delivery_d3.py"],
@@ -36,7 +40,10 @@ ONLY = {"HD": ["tests/test_delivery_d1.py", "tests/test_delivery_d3_part0.py"],
         "DL": ["tests/test_delivery_d2b.py", "tests/test_delivery_d2b_tree.py", "tests/test_delivery_d2b_review.py"],
         "HDB": ["tests/test_delivery_d2b_review.py"], "SHB": ["tests/test_delivery_d2b_review.py"],
         "DDR": ["tests/test_report_retry.py"], "DLR": ["tests/test_report_retry.py"],
-        "RJR": ["tests/test_report_retry.py"], "DLF": ["tests/test_delivery_d2b_fence.py"]}
+        "RJR": ["tests/test_report_retry.py"], "DLF": ["tests/test_delivery_d2b_fence.py"],
+        "RJH": ["tests/test_report_held.py"], "DLH": ["tests/test_report_held.py"],
+        "DLT": ["tests/test_delivery_e2e.py"], "RH": ["tests/test_report_held.py"],
+        "CLH": ["tests/test_report_held.py"]}
 
 ROWS = [
     # R1: the receipt is looked up, under the write lock, after the node check, before anything is applied
@@ -467,9 +474,10 @@ ROWS = [
      '                    if not got:\n                        continue\n'
      '                    with self._lock:\n                        s = self._sessions.get(v)\n'
      '                    if s is None:'),
+    # (Delivery end to end, F1: retargeted to `give_up`, which `discard` is the yes/no form of)
     ('RJ', 'D2a J5 a discard needs the quarantined report',
-     '                        or not (s.quarantined() or _expired(s.attempt, self.clock(), self.stops) is not None)):',
-     '                        ):'),
+     '                if reason is None:\n                    return None\n                n = len(a["keys"])',
+     '                n = len(a["keys"])'),
     ('RJ', 'D2a J5 the view carries no payload',
      'row["report"] = {"report_id": a["id"], ',
      'row["report"] = {"data": a["data"], "report_id": a["id"], '),
@@ -934,4 +942,53 @@ ROWS = [
     ('DLF', 'D2b Z5 a commit that raised remembers its keys',
      '                    self._raised.setdefault(sid, set()).update(s.key for s in items)',
      '                    pass'),
+    # (Delivery end to end, F1, option A) a person's view of the held reports and their discard
+    ('RJH', 'F1 give_up re-checks the report is the sessions own',
+     'if s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims:',
+     'if s is None or s.attempt is None or name in self._claims:'),
+    ('RJH', 'F1 the discard diagnostic names what was given up',
+     '"ignored": given[:IGNORED_MAX], ',
+     '"ignored": [], '),
+    ('RJH', 'F1 the held view lists only held reports',
+     '                    if reason is None:\n                        continue',
+     '                    pass'),
+    ('RJH', 'F1 the held view carries no payload',
+     '"events": [_kind_message(e) for e in s.events[:n]],',
+     '"events": [e["event"] for e in s.events[:n]],'),
+    ('RJH', 'F1 the held view shows what waits behind',
+     '"behind": [_kind_message(e) for e in s.events[n:]]',
+     '"behind": []'),
+    ('DLH', 'F1 an earlier processes view and requests are removed at start',
+     '        report_held.reset(runner.log_dir)\n',
+     '        pass\n'),
+    ('DLH', 'F1 requests are read only while this process reads them',
+     '            if self._consumer is not None:\n',
+     '            if True:\n'),
+    ('DLH', 'F1 the held view is published',
+     '                self._held_mod.publish(d, held)\n',
+     '                pass\n'),
+    ('DLH', 'F1 the mirror loses what was given up',
+     '            self._cleared(sid, done["events"])\n',
+     '            pass\n'),
+    ('DLH', 'F1 a discard is logged as a persons',
+     '        log.warning("session %s: report %s, held for a person (%s), was discarded',
+     '        log.debug("session %s: report %s, held for a person (%s), was discarded'),
+    ('DLH', 'F1 the loops report step applies requests when driven pass by pass',
+     '            self.persons()          # (a node driven pass by pass: inline)',
+     '            pass'),
+    ('DLT', 'F1 the status thread applies requests when the threads run',
+     '                self.persons()      # (F1: woken or not, at most IDLE_WAIT apart)',
+     '                pass'),
+    ('RH', 'F1 a request is named by its report',
+     "                and name == f\"{body['report_id']}.json\"):",
+     '                ):'),
+    ('CLH', 'F1 discard asks only with --confirm-loss',
+     '    if not a.confirm_loss:\n',
+     '    if False:\n'),
+    ('CLH', 'F1 discard asks only for a listed held report',
+     '    if not any(h["session_id"] == a.session and h["report_id"] == a.report for h in held or []):',
+     '    if False:'),
+    ('CLH', 'F1 discard asks only while a node reads requests',
+     '    if not reading:\n        raise SystemExit("not asked: no running node on this machine reads discard requests',
+     '    if False:\n        raise SystemExit("not asked: no running node on this machine reads discard requests'),
 ]

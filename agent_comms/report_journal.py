@@ -1111,11 +1111,9 @@ class Journal:
                 if reason is None:
                     return None
                 n = len(a["keys"])
-                items = [{"kind": e["event"].get("kind") if type(e["event"].get("kind")) is str else None,
-                          "message": e["event"].get("message") if type(e["event"].get("message")) is int else None,
-                          "why": f"{DISCARDED_WHY} (held: {reason})"[:200]} for e in s.events[:n]]
+                given = [_kind_message(e) | {"why": f"{DISCARDED_WHY} (held: {reason})"[:200]} for e in s.events[:n]]
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
-                                   "ignored": items[:IGNORED_MAX], "more": max(0, len(items) - IGNORED_MAX)}])
+                                   "ignored": given[:IGNORED_MAX], "more": max(0, len(given) - IGNORED_MAX)}])
                 dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
                 new = _Session(s.sid, s.events[n:], None, diag[-DIAG_MAX:], dropped,
                                s.event_bytes - sum(e["size"] for e in s.events[:n]))

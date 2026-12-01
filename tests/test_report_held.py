@@ -92,6 +92,7 @@ def test_a_held_report_is_seen_its_close_waits_and_a_persons_discard_lets_the_se
     # the close went through: the hub ended the session; the turn whose end was given up is not done
     assert show(jenv, a)["state"] == "ended"
     assert msg(jenv, a, 1)["state"] != "done"
+    assert not any(x == a for x, _ in jenv.node.sessions.pending), "the runner's queue lost what was given up"
     assert report_held.held(logs(jenv)) == [] and "no session report is held" in listing(jenv, capsys)
     # visible afterwards: the journal's diagnostic names what was given up and why it was held
     [row] = [r for r in jenv.node.sessions.delivery.view()["sessions"] if r["session_id"] == a]
@@ -120,6 +121,8 @@ def test_the_node_rechecks_a_request_when_it_applies_it(jenv, caplog):
     other = str(uuid.uuid4())
     report_held.ask(logs(jenv), a, other)                     # not A's held report
     (logs(jenv) / report_held.REQUESTS / "junk.json").write_text("{}")
+    renamed = json.dumps({"v": report_held.REQUEST_VERSION, "session_id": a, "report_id": h["report_id"]})
+    (logs(jenv) / report_held.REQUESTS / f"{uuid.uuid4()}.json").write_text(renamed)     # (not named by its report)
     caplog.set_level(logging.INFO)
     jtick(jenv)
     refused = [rec.getMessage() for rec in caplog.records if "was refused" in rec.getMessage()]
@@ -153,7 +156,7 @@ def test_a_restarted_node_removes_the_old_view_and_requests_and_reads_again(jenv
     assert again["report_id"] == h["report_id"], "still held after the restart, listed again"
 
 
-def test_with_no_running_node_reading_the_cli_asks_nothing(jenv, capsys):
+def test_with_no_running_node_reading_the_cli_asks_nothing_and_a_request_is_never_read(jenv, capsys):
     a, b, by, refuse = held_a(jenv)
     [h] = report_held.held(logs(jenv))
     jenv.node.sessions.delivery._stop_reading()
@@ -161,6 +164,21 @@ def test_with_no_running_node_reading_the_cli_asks_nothing(jenv, capsys):
     assert "this view is from a node that has stopped" in listing(jenv, capsys)
     with pytest.raises(SystemExit, match="no running node"):
         discard(jenv, a, h["report_id"])
+    report_held.ask(logs(jenv), a, h["report_id"])     # (written past the CLI)
+    jtick(jenv, times=2)
+    assert jenv.node.sessions.delivery.journal.blocked(a), "a node that stopped reading applies nothing"
+    assert os.listdir(logs(jenv) / report_held.REQUESTS) == [f"{h['report_id']}.json"]
+
+
+def test_a_report_that_is_only_being_retried_is_not_held(jenv):
+    """A 500 is retried by the node itself: nothing for a person, so not listed."""
+    a, b, by = two_sessions(jenv)
+    wire(jenv, lambda m, path, body: 500 if path.endswith(a) else None)
+    by[a].emit(init(a), result(a, text="for a"))
+    jtick(jenv, times=2)
+    [row] = [r for r in jenv.node.sessions.delivery.journal.view()["sessions"] if r["session_id"] == a]
+    assert row["report"]["tries"] >= 1 and not row["report"]["quarantined"], "A's report is out and being retried"
+    assert report_held.held(logs(jenv)) == []
 
 
 def test_with_the_switch_off_nothing_of_it_runs_publishes_or_creates_a_file(tmp_path):
