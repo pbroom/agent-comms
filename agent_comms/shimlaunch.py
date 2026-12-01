@@ -186,7 +186,8 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
        anything else: a checkout that holds or is inside the package root (or the package directory) the shim
        imports from, or holds one of its four package files or the interpreter it runs; a group- or world-writable
        package file, package directory or interpreter; a missing package source; or a package file with another hard
-       link, RAISES
+       link; (Supervisor review fixes, R3) a checkout that holds or is inside this launch's journal or marker
+       directory, RAISES
        `shimtrust.Untrusted` (its `reason` and `what` are facts) with nothing done: no shim, no record, no entry.
     1. A first look (`groups.blocked`): a fenced checkout (or closed admission) gets NOT_ADMITTED, nothing done.
     2. The owner (the returned `Launch`) is parked in `owners`; then `ShimChild.start` hands it the handle the moment
@@ -226,7 +227,9 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
 
     `pause(step, launch)`: TEST-ONLY (the node never passes it), at "started", "committed", "admitted", "go", "went"
     and "handed"."""
-    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable)
+    # (Supervisor review fixes, R3 (i)) the launch's own journal and marker directory are B1 components too
+    shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,
+                      marker_dir=marker_dir)
     k = node_groups.key(cwd)
     lid = shimjournal.new_launch_id()
     out = Launch(launch_id=lid, token=shimjournal.token_of(lid), key=k, cwd=cwd, owners=owners)

@@ -1,0 +1,196 @@
+"""Supervisor review fixes, storage and ownership (R3, R5 S3; Sol's plan check, point 2). DESIGN_NOTES "Supervisor
+review fixes (before the switch)".
+
+- ONE resolver (`supervisor_state.resolve`) places the node's supervision state: the variable's root, else today's
+  location under the data directory (unchanged layouts); the restore reads there.
+- A change of location never silently abandons records: admission closes, naming both places.
+- A supervised start whose checkout holds, or is inside, the journal or the marker directory is refused (B1).
+- One node process per data directory, and one data directory per external root (`own`), taken before the restore;
+  the locks are close-on-exec and a crash releases them.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from agent_comms import node as node_mod, shimjournal, shimtrust, supervisor_state
+from agent_comms.supervisor_state import ENV, NodeLocked, own, resolve
+
+from test_nodes import nenv  # noqa: F401 (the node with its fake processes)
+from test_shim_restore import fresh_node, journal_of, record_for
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_r3_unset_is_todays_location_and_a_set_root_holds_journal_and_markers(tmp_path):
+    data = tmp_path / "data"
+    s = resolve(data, environ={})
+    assert (s.root, s.external, s.refusal) == (os.path.realpath(data), False, None)
+    assert s.journal == shimjournal.journal_for(os.path.realpath(data)).directory
+    assert s.markers == os.path.join(os.path.realpath(data), supervisor_state.MARKER_DIR)
+    ext = tmp_path / "state"
+    s = resolve(data, environ={ENV: str(ext)})
+    assert (s.root, s.external, s.refusal) == (os.path.realpath(ext), True, None)
+    assert s.journal == os.path.join(os.path.realpath(ext), shimjournal.JOURNAL_DIR)
+    assert s.markers == os.path.join(os.path.realpath(ext), supervisor_state.MARKER_DIR)
+    assert resolve(data, environ={ENV: str(data)}).external is False, "the data directory itself: today's location"
+
+
+@pytest.mark.parametrize("value", ["", "relative/state"])
+def test_r3_an_unusable_value_closes_admission_and_is_never_replaced_by_the_default(tmp_path, value):
+    s = resolve(tmp_path / "data", environ={ENV: value})
+    assert s.refusal is not None and ENV in s.refusal
+
+
+def test_r3_records_at_the_data_directory_are_not_abandoned_by_setting_the_variable(tmp_path):
+    data, ext = tmp_path / "data", tmp_path / "state"
+    journal_of(data).commit(record_for(tmp_path))
+    s = resolve(data, environ={ENV: str(ext)})
+    assert s.refusal is not None and str(data / shimjournal.JOURNAL_DIR) in s.refusal and str(ext) in s.refusal
+
+
+def test_r3_records_at_an_external_root_are_not_abandoned_by_unsetting_or_changing_it(tmp_path):
+    data, ext, other = tmp_path / "data", tmp_path / "state", tmp_path / "other"
+    s = resolve(data, environ={ENV: str(ext)})
+    for fd in own(s).fds:       # (records the root in the data directory's pointer file)
+        os.close(fd)
+    assert resolve(data, environ={}).refusal is None, "nothing journalled there: nothing to abandon"
+    journal_of(ext).commit(record_for(tmp_path))
+    for env in ({}, {ENV: str(other)}):
+        r = resolve(data, environ=env)
+        assert r.refusal is not None and str(ext) in r.refusal, env
+    assert resolve(data, environ={ENV: str(ext)}).refusal is None
+
+
+def test_r3_the_node_restores_from_the_resolved_root_and_closes_admission_on_a_refusal(nenv, tmp_path):
+    ext = tmp_path / "state"
+    r = record_for(nenv.node_dir)
+    journal_of(ext).commit(r)
+    state = resolve(nenv.node.log_dir, environ={ENV: str(ext)})
+    node = fresh_node(nenv, state=state)
+    assert node.state is state and node.groups.state(r.token) == node.groups.HELD
+    assert node.restored is not None and node.restored.journal.directory == state.journal, "the watch reads it too"
+    assert node.groups.closed is None
+    journal_of(nenv.node.log_dir).commit(record_for(nenv.node_dir))     # records left at the old location too
+    node = fresh_node(nenv, state=resolve(nenv.node.log_dir, environ={ENV: str(ext)}))
+    assert node.groups.closed is not None and "move the records" in node.groups.closed
+    assert node.groups.state(r.token) == node.groups.HELD, "what is at the new location is held all the same"
+
+
+@pytest.mark.parametrize("which", ["journal", "markers"])
+def test_r3_a_checkout_holding_or_inside_the_state_directories_is_refused(tmp_path, which):
+    py = sys.executable
+    pkg = str(ROOT)
+    state = tmp_path / "board-home" / "data" / "node-logs"
+    d = str(state / (shimjournal.JOURNAL_DIR if which == "journal" else supervisor_state.MARKER_DIR))
+    kw = {"journal_dir": d} if which == "journal" else {"marker_dir": d}
+    holds = shimtrust.check(str(tmp_path / "board-home"), pkg, py, **kw)
+    assert isinstance(holds, shimtrust.SharesCheckout)
+    assert holds.reason == (shimtrust.HOLDS_JOURNAL if which == "journal" else shimtrust.HOLDS_MARKERS)
+    os.makedirs(os.path.join(d, "inner"))
+    inside = shimtrust.check(os.path.join(d, "inner"), pkg, py, **kw)
+    assert inside.reason == (shimtrust.INSIDE_JOURNAL if which == "journal" else shimtrust.INSIDE_MARKERS)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    assert shimtrust.shares_checkout(str(other), pkg, py, **kw) is None
+
+
+def test_r3_the_launch_judges_its_own_journal_and_marker_directory(tmp_path):
+    from agent_comms import node_groups, shimlaunch
+    from agent_comms.shimjournal import Journal
+    home = tmp_path / "home"
+    home.mkdir()
+    groups = node_groups.Groups()
+    with pytest.raises(shimtrust.SharesCheckout) as e:
+        shimlaunch.launch(groups=groups, journal=Journal(home / "data" / "shim-journal"), owners=shimlaunch.Owners(),
+                          marker_dir=str(tmp_path / "markers"), cwd=str(home), argv=["true"], env={}, kill_grace=1,
+                          log=str(tmp_path / "log"), stderr_log=str(tmp_path / "err"))
+    assert e.value.reason == shimtrust.HOLDS_JOURNAL and groups.entries == {}, "nothing done"
+
+
+_HOLDER = textwrap.dedent("""
+    import sys, time
+    from agent_comms import supervisor_state
+    s = supervisor_state.resolve(sys.argv[1], environ={} if len(sys.argv) < 3 else {supervisor_state.ENV: sys.argv[2]})
+    supervisor_state.own(s)
+    print("owned", flush=True)
+    time.sleep(120)
+""")
+
+
+def _holder(*args):
+    p = subprocess.Popen([sys.executable, "-c", _HOLDER, *map(str, args)], stdout=subprocess.PIPE, text=True,
+                         cwd=str(ROOT))
+    assert p.stdout.readline().strip() == "owned"
+    return p
+
+
+def test_r5_s3_a_second_node_process_on_one_data_directory_is_refused_and_a_crash_releases_it(tmp_path):
+    data = tmp_path / "data"
+    p = _holder(data)
+    try:
+        with pytest.raises(NodeLocked) as e:
+            own(resolve(data, environ={}))
+        assert "another node process already runs on this data directory" in str(e.value)
+        assert f"pid {p.pid}" in str(e.value)
+    finally:
+        p.send_signal(signal.SIGKILL)       # (a crash: the test's own child, through its handle)
+        p.wait(10)
+    for fd in own(resolve(data, environ={})).fds:
+        os.close(fd)
+
+
+def test_r5_s3_two_data_directories_never_share_one_external_root(tmp_path):
+    ext = tmp_path / "state"
+    p = _holder(tmp_path / "a", ext)
+    try:
+        with pytest.raises(NodeLocked) as e:
+            own(resolve(tmp_path / "b", environ={ENV: str(ext)}))
+        assert "supervisor state directory" in str(e.value)
+        assert not (tmp_path / "b" / supervisor_state.POINTER_FILE).exists()
+        held = own(resolve(tmp_path / "b", environ={}))     # its own data directory alone is free
+        for fd in held.fds:
+            os.close(fd)
+    finally:
+        p.send_signal(signal.SIGKILL)
+        p.wait(10)
+
+
+def test_r5_s3_the_locks_are_never_inherited_by_a_child(tmp_path):
+    data = tmp_path / "data"
+    held = own(resolve(data, environ={}))
+    child = subprocess.Popen(["sleep", "30"], close_fds=False)
+    try:
+        for fd in held.fds:
+            os.close(fd)
+        again = own(resolve(data, environ={}))      # the child kept nothing of it
+        for fd in again.fds:
+            os.close(fd)
+    finally:
+        child.kill()
+        child.wait(10)
+
+
+def test_r5_s3_run_takes_ownership_before_it_builds_the_node_and_refuses_with_one_line(tmp_path, monkeypatch, capsys):
+    from agent_comms import config as config_mod
+    order = []
+    monkeypatch.setattr(config_mod, "home", lambda: tmp_path)
+    monkeypatch.setattr(config_mod.Settings, "load", classmethod(lambda cls: type("S", (), {"dispatch": {}})()))
+    monkeypatch.setattr(node_mod.DispatchConfig, "from_dict", staticmethod(lambda d, settings=None: object()))
+    monkeypatch.setattr(node_mod, "log_to_stderr", lambda: None)
+
+    def locked(state):
+        order.append("own")
+        raise NodeLocked("another node process already runs on this data directory (x): this one does not start")
+    monkeypatch.setattr(supervisor_state, "own", locked)
+    monkeypatch.setattr(node_mod, "Node", lambda *a, **k: order.append("node"))
+    with pytest.raises(SystemExit) as e:
+        node_mod._run("http://hub", "t", latch=node_mod.ShutdownLatch())
+    assert e.value.code == 2 and order == ["own"], "refused before anything is built"
+    assert "board node: another node process already runs" in capsys.readouterr().err

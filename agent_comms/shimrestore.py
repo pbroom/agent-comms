@@ -379,7 +379,7 @@ class Restored:
 
 
 def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Record], clock: Callable[[], float],
-                     kill_grace: float) -> Restored | None:
+                     kill_grace: float, journal_dir: Any = None) -> Restored | None:
     """The node's restore watch for the records `shimjournal.restore` installed HELD; None when there are none (a node
     with an empty journal reads nothing more, not even this boot's identity).
 
@@ -387,10 +387,11 @@ def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Re
     view (which no longer says anything true) and its unread requests (made against that view). Nothing is created
     when there was nothing. Then, with records, the node takes the CONSUMER lock that tells `board node-release` a node
     reads requests here (held until nothing is held any more), and the watch publishes the fresh view on its first
-    pass."""
+    pass. (Supervisor review fixes, R3) `journal_dir`: the root the journal was restored from (supervisor_state's one
+    location); the person's files stay in the data directory, where `board node-held` reads them."""
     node_release.reset(data_dir)
     if not records:
         return None
     from . import groupshim
-    return Restored(groups, shimjournal.journal_for(data_dir), records, groupshim.boot_id(), clock, kill_grace,
+    return Restored(groups, shimjournal.journal_for(data_dir if journal_dir is None else journal_dir), records, groupshim.boot_id(), clock, kill_grace,
                     data_dir=data_dir, consumer=node_release.hold(data_dir))

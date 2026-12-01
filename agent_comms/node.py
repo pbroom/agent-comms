@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import access, hostlog, shimjournal
+from . import access, hostlog, shimjournal, supervisor_state
 from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_conflict, headless_browser_overrides,
                        plain_origins, probe_process, process_start, remove_browser_output, render_argv,
                        browser_output_path, make_browser_output,
@@ -85,8 +85,12 @@ class Node:
                  probe: Callable[[Any, Any], str] = probe_process, start_of: Callable[[int], Any] = process_start,
                  signal_group: Callable[[int, int], None] = _signal_group, sleep: Callable[[float], None] = time.sleep,
                  session_spawner: Callable[..., Any] = spawn_piped,
-                 session_group_alive: Callable[[int], bool] | None = None):
+                 session_group_alive: Callable[[int], bool] | None = None,
+                 state: "supervisor_state.State | None" = None):
         self.client, self.config, self.log_dir, self.spawner, self.clock = client, config, log_dir, spawner, clock
+        # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
+        # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
+        self.state = state if state is not None else supervisor_state.resolve(log_dir)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
         self.session_group_alive = session_group_alive
         from .session_host import group_alive
@@ -107,7 +111,12 @@ class Node:
         from .node_groups import Groups
         restored: list = []     # (C3-3) the records the restore below installs HELD, for the restore watch
         self.groups = self.sessions.host.groups if self.sessions is not None else Groups()
-        closed = shimjournal.restore(self.groups, log_dir, restored)
+        closed = shimjournal.restore(self.groups, self.state.root, restored)
+        if self.state.refusal is not None:
+            # (Supervisor review fixes, R3) an unusable location, or records left at another one: what is at this one
+            # is restored and held all the same, and admission is closed for the whole node
+            self.groups.close_admission(self.state.refusal)
+            log.warning("this node admits no work (no session and no run starts): %s", self.state.refusal)
         # (Ownership C3-2b-1) RESTORE AND RESERVE, the first thing once the shared registry exists: before any thread
         # starts, any hub contact and any admission of work (`recover`, the session runner's start, `hello`, `tick`
         # all come after `Node(...)` returns: `_run`), whether or not hosting is on. Every supervised launch in the
@@ -122,7 +131,8 @@ class Node:
         # loop steps (`tick`), whose reads and removals run on its own workers. None with an empty journal: nothing
         # differs from before then (not even the boot identity is read)
         from . import shimrestore
-        self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds)
+        self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds,
+                                                     journal_dir=self.state.root)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         self.running: dict[str, _Local] = {}
@@ -848,6 +858,16 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
     settings = Settings.load()
     config = DispatchConfig.from_dict(settings.dispatch, settings=settings)
     log_dir = home() / "data" / "node-logs"
+    # (Supervisor review fixes, R5 S3 and R3) THIS process owns the data directory (and an external supervisor state
+    # root) before the restore, the release status reset and any worker: a second node process on either is refused
+    # here, with one line, and starts nothing (not even its signal handlers). Held for the process's life
+    # (`ownership`, never closed: the kernel lets go at the process's end, a crash included).
+    state = supervisor_state.resolve(log_dir)
+    try:
+        ownership = supervisor_state.own(state)     # noqa: F841 (held, not used)
+    except supervisor_state.NodeLocked as e:
+        print(f"board node: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
 
     # ONE handler for both (ShutdownLatch): the first signal starts the shutdown, every later one is only counted
     signal.signal(signal.SIGTERM, latch.on_signal)      # launchd and `kill` stop the node cleanly, runs included
@@ -860,7 +880,7 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
         signal.signal(signal.SIGINT, latch.on_signal)
     with httpx.Client(base_url=hub.rstrip("/"), headers={"Authorization": "Bearer " + token},
                       timeout=CALL_TIMEOUT, trust_env=False) as client:
-        node = Node(client, config, log_dir)
+        node = Node(client, config, log_dir, state=state)
         node.recover()      # local cleanup first: it must not depend on reaching the hub
         if node.sessions is not None:
             node.sessions.recover()
