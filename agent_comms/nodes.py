@@ -240,17 +240,18 @@ def _supervisor(value: Any) -> dict | None:
 
 
 def supervision_view(info: Any, r: dict) -> dict:
-    """(C3-2b-5, K4) What a hosted session's view says of supervision, from its node's latest hello (capability) and the
-    session itself (state): `node_supervisor` (the node's capability, as it said it) and `supervised: true` when the
-    session has a live process on a node that supervises and is not refused. Exact, since a supervising node has no
-    per-session choice and never falls back to an unsupervised start: a live process there IS supervised. A queued
-    session (no process yet) has no `supervised`; a refused start ended its session with its reason; one held after a
-    restart says so in `held_by_node`. Nothing at all for a node that does not supervise (or does not say)."""
+    """(C3-2b-5, K4) What a hosted session's view says of supervision, capability and state APART:
+    `node_supervisor`, the node's capability from its latest hello, as it said it; and `supervised: true` from the
+    SESSION'S OWN process status, as its node reported it with that status (hosted.report's `supervised`, set or
+    cleared with every status taken). (Sol's review, finding 2) Never inferred from the capability: a node switched on
+    and restarted says so in its hello before the old, unsupervised process's status is cleared, and that process must
+    not be labelled supervised. A queued session (no process yet) and an ended one have no `supervised`; one held after
+    a restart says so in `held_by_node`."""
+    out: dict = {}
     sup = info.get("supervisor") if isinstance(info, dict) else None
-    if not isinstance(sup, dict) or sup.get("on") is not True:
-        return {}
-    out: dict = {"node_supervisor": dict(sup)}
-    if "refused" not in sup and r.get("pid") is not None and r.get("state") not in (None, "ended"):
+    if isinstance(sup, dict) and sup.get("on") is True:
+        out["node_supervisor"] = dict(sup)
+    if r.get("supervised") is True and r.get("pid") is not None and r.get("state") not in (None, "ended"):
         out["supervised"] = True
     return out
 

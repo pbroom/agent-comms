@@ -239,17 +239,125 @@ def test_k4_on_and_refused_the_hub_shows_the_nodes_capability(tmp_path, monkeypa
 
 
 def test_k4_the_session_label_follows_the_sessions_own_state():
-    """(K4; Sol's plan check 3) Capability and state apart: on a supervising node a LIVE process is labelled supervised
-    (exact: no per-session choice, no fallback); a queued session (no process yet), an ended one, or any session on a
-    refused node is not; a node that does not supervise (or does not say) gives nothing."""
+    """(K4; Sol's plan check 3; Sol's review finding 2) Capability and state apart: a session is labelled supervised
+    only from its OWN process status (the row's `supervised`, kept with the status), never from the node's capability;
+    a queued session (no process yet) or an ended one is not, whatever the row says; the capability is shown as said,
+    and a node that does not supervise (or does not say) gives nothing of it."""
     from agent_comms.nodes import supervision_view
     on, refused = {"supervisor": {"on": True}}, {"supervisor": {"on": True, "refused": "x"}}
-    assert supervision_view(on, {"pid": 42, "state": "running"}) == {"node_supervisor": {"on": True}, "supervised": True}
-    assert supervision_view(on, {"pid": 42, "state": "idle"})["supervised"] is True
-    assert supervision_view(on, {"pid": None, "state": "starting"}) == {"node_supervisor": {"on": True}}
-    assert supervision_view(on, {"pid": 42, "state": "ended"}) == {"node_supervisor": {"on": True}}
+    live = {"pid": 42, "state": "running", "supervised": True}
+    assert supervision_view(on, live) == {"node_supervisor": {"on": True}, "supervised": True}
+    assert supervision_view(on, live | {"state": "idle"})["supervised"] is True
+    # the capability alone labels nothing: a switched-on node's process whose status did not say so
+    assert supervision_view(on, {"pid": 42, "state": "running"}) == {"node_supervisor": {"on": True}}
+    assert supervision_view(on, live | {"supervised": "yes"}) == {"node_supervisor": {"on": True}}
+    assert supervision_view(on, live | {"pid": None, "state": "starting"}) == {"node_supervisor": {"on": True}}
+    assert supervision_view(on, live | {"state": "ended"}) == {"node_supervisor": {"on": True}}
     assert supervision_view(refused, {"pid": 42, "state": "running"}) == {"node_supervisor": refused["supervisor"]}
     assert supervision_view({}, {"pid": 42, "state": "running"}) == {} and supervision_view(None, {}) == {}
+    assert supervision_view({}, live) == {"supervised": True}, "the session's own status, whatever the hello says"
+
+
+def test_k4_switched_on_and_restarted_the_old_unsupervised_process_is_never_labelled(tmp_path, monkeypatch):
+    """(Sol's review, finding 2) The switch-on restart ORDERING: a session's process started unsupervised (key off)
+    and reported its pid; the node is switched on and restarted, and its hello says `supervisor: {on: true}` BEFORE
+    that old process's status is cleared. The hub shows the capability and does NOT label the old process. Only a
+    status carrying `supervised: true` labels it, and the next status without it clears it (the flag goes with the
+    status); an ended session is never labelled."""
+    from agent_comms import hosted
+    from test_hosted_sessions import show
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    tick(env, times=2)
+    old = show(env, sid)
+    assert old["pid"] is not None and old["state"] != "ended", old
+    assert "supervised" not in old and "node_supervisor" not in old
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "switched-on")
+    node.hello()
+    view = show(env, sid)
+    assert view["node_supervisor"] == {"on": True} and view["pid"] == old["pid"]
+    assert "supervised" not in view, "the old, unsupervised process is not labelled by the node's new capability"
+    seq = hosted._get(env.board.conn, hosted.SESSION_PREFIX + sid).get("status_seq") or 0
+
+    def report(n, **body):
+        r = env.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [], "seq": seq + n, **body})
+        assert r.status_code == 200, r.text
+        return show(env, sid)
+    assert report(1, state="running", pid=4242, supervised=True)["supervised"] is True
+    assert "supervised" not in report(2, state="running", pid=4243), "a status without it clears it"
+    assert report(3, state="idle", pid=4244, supervised=True)["supervised"] is True
+    assert "supervised" not in report(4, state="idle", pid=None, supervised=True), "no process, no label"
+    assert "supervised" not in report(5, state="running", pid=4245, supervised=False)
+    r = env.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [], "seq": seq + 6, "supervised": "yes"})
+    assert r.status_code == 422
+
+
+def test_k4_the_node_sends_supervised_only_to_a_hub_that_took_its_hello(tmp_path, monkeypatch):
+    """(Sol's review, finding 2) The node sends `supervised` with a supervised process's status only to a hub that
+    accepted its hello's `supervisor` field (a hub from C3-2b-5; the report listing's features stay main's); an older
+    hub (the hello's field refused) or one rolled back since (a report carrying it refused) gets none. An ordinary
+    process's status says nothing new, so the hub clears the flag with it."""
+    import httpx
+    from types import SimpleNamespace
+    from agent_comms.node_sessions import SessionRunner
+    assert SessionRunner._supervised_field(("running", 1, 0, 0, 0, True), True) == {"supervised": True}
+    assert SessionRunner._supervised_field(("running", 1, 0, 0, 0, False), True) == {}
+    assert SessionRunner._supervised_field(("running", 1, 0, 0, 0, True), False) == {}
+    assert SessionRunner._supervised_field(("running", 1, 0, 0, 0), True) == {}
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env = session_env(tmp_path)
+    off = env.node
+    assert off.sessions.hub_takes_supervised is False
+    off.hello()
+    assert off.sessions.hub_takes_supervised is False, "key off: the hello carries no supervisor field"
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-takes")
+    node.hello()
+    assert node.sessions.hub_takes_supervised is True
+    real = node.client.request
+
+    def older(method, path, **kw):
+        if path == "/api/nodes/hello" and "supervisor" in (kw.get("json") or {}):
+            return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    node.client = SimpleNamespace(request=older)
+    node.hello()
+    assert node.sessions.hub_takes_supervised is False, "an older hub: the field refused, none in reports"
+
+
+def test_k4_a_hub_rolled_back_since_the_hello_refuses_supervised_and_no_event_is_lost(tmp_path):
+    """(Sol's review, finding 2) A hub that took the hello's `supervisor` and was rolled back before the next report
+    refuses a report carrying `supervised` (422): the node stops sending it, drops nothing, and the report goes again
+    without it, its events and status taken."""
+    import httpx
+    from types import SimpleNamespace
+    from test_hosted_sessions import show
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    runner = env.node.sessions
+    tick(env, times=2)
+    st = runner.status[sid]
+    runner.status[sid] = st[:5] + (True,)       # as for a supervised process
+    runner.reported.pop(sid, None)
+    runner.hub_takes_supervised = True
+    real, bodies = runner.client.request, []
+
+    def rolled_back(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == f"/api/nodes/sessions/{sid}" and method == "POST":
+            bodies.append(dict(body))
+            if "supervised" in body:
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    runner.client = SimpleNamespace(request=rolled_back)
+    assert runner._post_pending() is False
+    assert runner.hub_takes_supervised is False and bodies and all("supervised" in b for b in bodies)
+    assert sid not in runner.reported, "nothing taken as reported: the status goes again"
+    n = len(bodies)
+    runner._post_pending()
+    assert bodies[n:] and "supervised" not in bodies[-1]
+    assert runner.reported.get(sid) == runner.status[sid]
+    assert "supervised" not in show(env, sid)
 
 
 def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch, caplog):

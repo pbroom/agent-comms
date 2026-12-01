@@ -100,6 +100,7 @@ class NodeSessionReportIn(Body):
     modes: list[str] | None = None  # what the session's adapter can do with a turn in flight (restart)
     held: Any = None    # Claude steering: the checkpoint of N's held native end (hosted_steer.checkpoint)
     report_id: str | None = None    # Delivery D1: the report's id, a UUID the node chose (hosted.report: its receipt)
+    supervised: StrictBool | None = None    # (C3-2b-5) the process this status is for runs under its supervisor
 
 
 class HostedStartIn(Body):
@@ -959,7 +960,9 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,
-                            checkout=body.checkout, modes=body.modes, held=body.held, **extra)
+                            checkout=body.checkout, modes=body.modes, held=body.held, **extra,
+                            # (C3-2b-5) only when sent: a report without it makes main's call exactly
+                            **({} if body.supervised is None else {"supervised": body.supervised}))
         if body.held is None:
             # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
             # ruling K): its own sender's call never counts as the node's contact. A replayed report is one (Delivery

@@ -327,6 +327,9 @@ class Node:
         self.last_hello = self.clock()
         if self.sessions is not None:
             self.sessions.note_hello(sent)      # (node_sessions: a steer's write authority, from the send time)
+            # (C3-2b-5, Sol's review finding 2) a hub that took this hello's `supervisor` field takes `supervised` with
+            # a session's status in its reports (the report listing's features stay main's)
+            self.sessions.hub_takes_supervised = "supervisor" in body
         return out
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:

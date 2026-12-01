@@ -215,6 +215,8 @@ class SessionRunner:
                  watch_seconds: float | None = None, **host_kw):
         self.client, self.log_dir, self.clock = client, Path(log_dir), clock
         self.config = config
+        # (C3-2b-5) the hub takes `supervised` in a report: set by the node's hello (its `supervisor` field accepted)
+        self.hub_takes_supervised = False
         if host is None and "supervision" not in host_kw:
             # (Ownership C3-2b-5, the switch) the node's ONE production construction point: None unless
             # `[dispatch.sessions] supervisor = true` (then nothing of it is built or read: main's runner)
@@ -672,6 +674,17 @@ class SessionRunner:
         return ok
 
     @staticmethod
+    def _supervised_field(status, takes: bool) -> dict:
+        """(C3-2b-5, Sol's review finding 2) `supervised: true` WITH the status of a process that runs supervised, and
+        only to a hub that takes it (`takes`: `hub_takes_supervised`, set by the node's hello: the hub accepted its
+        `supervisor` field, so it is a hub from C3-2b-5; an older hub refuses an unknown report field, and the report
+        listing's features stay main's); nothing otherwise, so an ordinary process's status says nothing new, and the
+        hub clears the flag with it."""
+        if takes and len(status) > 5 and status[5]:
+            return {"supervised": True}
+        return {}
+
+    @staticmethod
     def _reported_pid(s) -> int | None:
         """The pid the hub is told (for the human's view only: the hub never signals). Main's: the process's. (C3-2b-5,
         K4) A supervised process's view carries no pid at all, so that no numeric signal or probe can ever reach its
@@ -873,6 +886,7 @@ class SessionRunner:
                     # (Review round 2, ruling J) a Claude session's steering (`steer` with `held`) only to a hub
                     # whose listing names `held`: a step-2 hub never sees a Claude steer offered
                     body["modes"] = self._modes_for(status[4], self.hub_features)
+                body |= self._supervised_field(status, self.hub_takes_supervised)
             named = bool(self.hub_features)     # (a failed call forgets them: `_call`)
             try:
                 sent, answer, taken = self._post_report(sid, body, events)
@@ -883,6 +897,14 @@ class SessionRunner:
                 code = getattr(getattr(e, "response", None), "status_code", None)
                 if code not in (400, 404, 422):
                     log.warning("could not report session %s: %s", sid, hostlog.facts(e))
+                    self._drop_sent(sent_items)
+                    return False
+                if code == 422 and "supervised" in body:
+                    # (C3-2b-5) a hub rolled back since its hello took `supervisor`: nothing is dropped; the report
+                    # goes again without the field, which is not sent again until a hello's `supervisor` is taken
+                    self.hub_takes_supervised = False
+                    log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
+                                "an older version now; reporting again without it", sid)
                     self._drop_sent(sent_items)
                     return False
                 if code == 422 and named and sid not in self.refused:
@@ -1688,8 +1710,9 @@ class SessionRunner:
                 self._drop_worktree(sid)        # a child's own worktree, now that its process is gone
             elif not s.ended and sid not in self.dropped:
                 # (and what its adapter can do with a turn in flight NOW: Claude says it in each process's `init`)
+                # (C3-2b-5, Sol's review finding 2) and whether THIS process runs supervised: reported with its status
                 self.status[sid] = (s.state, self._reported_pid(s), bool(s.resume), self._own_id(s),
-                                    self.host.modes(sid))
+                                    self.host.modes(sid), bool(getattr(s, "supervised", False) and s.child is not None))
                 self._tree_now(sid, s)      # a root's ceiling changes when its process confirms full access
                 if (self.host.steer_live(sid) is not None
                         and now - self.report_ack.get(sid, (float("-inf"),))[0] >= STEER_STATUS_SECONDS):

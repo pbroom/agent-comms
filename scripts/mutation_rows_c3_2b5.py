@@ -6,11 +6,12 @@ _SWITCH = ["tests/test_supervisor_switch.py", "tests/test_supervised_launch.py"]
 
 FILES = {"DC5": "agent_comms/dispatch.py", "SH5": "agent_comms/session_host.py", "NS5": "agent_comms/node_sessions.py",
          "SC5": "agent_comms/shimchild.py", "N5": "agent_comms/node.py", "ND5": "agent_comms/nodes.py",
-         "IL5": "scripts/install-launchagents.py"}
+         "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py"}
 
 ONLY = {"DC5": _SWITCH, "SH5": _SWITCH, "NS5": _SWITCH, "SC5": ["tests/test_supervisor_switch.py"],
         "N5": ["tests/test_supervisor_switch.py"], "ND5": ["tests/test_supervisor_switch.py"],
-        "IL5": ["tests/test_supervisor_layout.py"]}
+        "IL5": ["tests/test_supervisor_layout.py"], "HS5": ["tests/test_supervisor_switch.py"],
+        "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"]}
 
 ROWS = [
     # K1: the key and the one construction point
@@ -52,9 +53,24 @@ ROWS = [
     ('ND5', 'C3-2b-5 K4 the hub keeps the capability only when given',
      '    if supervisor is not None:\n        info["supervisor"] = supervisor',
      '    if True:\n        info["supervisor"] = supervisor'),
-    ('ND5', 'C3-2b-5 K4 a session is labelled supervised only for a live process on an unrefused node',
-     '    if "refused" not in sup and r.get("pid") is not None and r.get("state") not in (None, "ended"):',
-     '    if True:'),
+    # (Sol's review, finding 2: re-anchored) the label comes from the session's own status, never the capability
+    ('ND5', "C3-2b-5 K4 a session is labelled supervised only from its own live process's status",
+     '    if r.get("supervised") is True and r.get("pid") is not None and r.get("state") not in (None, "ended"):',
+     '    if r.get("pid") is not None and r.get("state") not in (None, "ended"):'),
+    ('HS5', 'C3-2b-5 K4 the hub clears the flag with every status taken without it',
+     '                else:\n                    r.pop("supervised", None)', '                else:\n                    pass'),
+    ('HS5', 'C3-2b-5 K4 the hub keeps the flag only with a process',
+     '                if supervised is True and pid is not None:', '                if supervised is True:'),
+    ('NS5', 'C3-2b-5 K4 a report carries supervised only to a hub that took the hello',
+     '        if takes and len(status) > 5 and status[5]:', '        if len(status) > 5 and status[5]:'),
+    ('NS5', 'C3-2b-5 K4 a hub that refuses supervised in a report gets it no more, and the report goes again',
+     '                    self.hub_takes_supervised = False\n                    log.warning(',
+     '                    self.hub_takes_supervised = True\n                    log.warning('),
+    ('N5', "C3-2b-5 K4 the hub takes supervised only after it took the hello's supervisor",
+     '            self.sessions.hub_takes_supervised = "supervisor" in body',
+     '            self.sessions.hub_takes_supervised = True'),
+    ('AP5', "C3-2b-5 K4 the route passes supervised only when sent (main's call otherwise)",
+     '**({} if body.supervised is None else {"supervised": body.supervised}))', 'supervised=body.supervised)'),
     ('NS5', "C3-2b-5 K4 a supervised session reports its CLI's pid",
      '        if pid is None and getattr(s, "supervised", False):', '        if False:'),
     # K6: the layout
