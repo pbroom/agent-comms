@@ -70,10 +70,15 @@ ROWS = [
      '        if os.path.realpath(checkout) != os.path.realpath(r.cwd):', '        if False:'),
     ('RS3', "Sol finding 3 a person's release checks the WHOLE restored record",
      '        if current != r:\n            return _REFUSED, REPLACED', '        if False:\n            return _REFUSED, REPLACED'),
-    ('RS3', "Sol finding 3 a person's authorized removal is kept across a failed sync",
-     '        # (_NO_PROOF: watched on, until the deadline; _RETRY: asked again on the next poll, the fence kept)',
-     '        elif kind == _RETRY and lid in self.removing and lid in self.final:\n'
-     '            self.removing.discard(lid)\n            self._asked[lid] = self.pending[lid].cwd'),
+    # (Retired, the orchestrator's serial run on ccf6504: "Sol finding 3 a person's authorized removal is kept across a
+    # failed sync" is an equivalent mutant now. Since Sol's third review an unlink whose sync failed comes back
+    # _UNLINKED, never _RETRY, and its retry only syncs: that is what keeps the authorization, pinned by the rows "Sol
+    # second review 1 an unlink whose sync failed is remembered", "Sol third review unlinked is recorded only from this
+    # call's own unlink" and "Sol third review the sync-only retry never unlinks". On any other _RETRY the mutant's fresh
+    # person's check ends where the kept authorization does: the record unchanged, allowed again and removed; replaced or
+    # gone, refused by the check (REPLACED, GONE) exactly as the removal's own exact-record check voids it ("Sol second
+    # review 1 the removal checks the exact record at its own boundary", "... a missing record is no removal unless this
+    # removal unlinked it"). Hand-applied on this head: not caught, as that predicts.)
     ('RS3', "Sol finding 2 the deadline is the loop's own",
      '        if self.clock() >= self.deadline:\n            for lid in list(self.waiting):',
      '        if False:\n            for lid in list(self.waiting):'),

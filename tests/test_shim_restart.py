@@ -506,17 +506,26 @@ def test_sol_2_a_removal_authorized_in_time_completes_after_the_deadline(env, mo
     assert step_until(watch, lambda: launch.launch_id in watch.released) and not fenced(groups, env.cwd)
 
 
-def test_sol_3_a_replaced_record_refuses_the_persons_release(env, tmp_path):
+def test_sol_3_a_replaced_record_refuses_the_persons_release(env, tmp_path, monkeypatch):
     """(Sol, finding 3) The journal's record for the launch was REPLACED after the restore (same launch id and
-    checkout, another identity field): the person's release is refused, nothing removed, the fence kept."""
+    checkout, another identity field): the person's release is refused, nothing removed, the fence kept. And refused
+    by the person's CHECK itself: no removal is ever authorized or attempted for it (the removal's own exact-record
+    check, Sol's second review, would void it too, with the same reason; this pins that the check before it holds)."""
     import dataclasses
     [r] = crafted(env, tmp_path, 1, verifiers=None)
     groups, watch = restart(env)
     assert step_until(watch, lambda: watch.held()[0]["final"])
+    removals, real = [], watch._remove
+    monkeypatch.setattr(watch, "_remove", lambda rec, unlinked: (removals.append(rec.launch_id), real(rec, unlinked))[1])
     os.unlink(Path(env.journal.directory) / f"{r.launch_id}.json")     # (the file replaced: a same-user writer)
     env.journal.commit(dataclasses.replace(r, shim_pid=4242))
     assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REPLACED)
+    for _ in range(3):
+        watch._next_poll = float("-inf")
+        watch.step()
+        time.sleep(0.05)
+    assert removals == [] and r.launch_id not in watch._person_ok, "no removal was authorized for a replaced record"
     assert fenced(groups, r.cwd) and env.ids() == [r.launch_id] and watch.released == []
 
 

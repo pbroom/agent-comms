@@ -87,13 +87,19 @@ def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_re
 def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_nothing(tmp_path):
     env, node, sid, r, log_dir = held_node(tmp_path)
     node_release.ask(log_dir, "e" * 32, str(env.work), "1" * 32)    # (another launch: one this node does not hold)
+    # A request that is valid in every way (this version, the current final entry's token, the right checkout) BUT the
+    # asker's confirmation that the group is gone: dropped, never acted on (only that clause refuses it)
     bad = log_dir / node_release.REQUESTS / f"{r.launch_id}.json"
-    bad.write_text(json.dumps({"v": 1, "launch": r.launch_id, "checkout": str(env.work), "group_gone": False}) + "\n")
+    bad.write_text(json.dumps({"v": node_release.REQUEST_VERSION, "launch": r.launch_id, "checkout": str(env.work),
+                               "group_gone": False, "token": node.restored.token_of(r.launch_id)}) + "\n")
     assert step(env, node, lambda: os.listdir(log_dir / node_release.REQUESTS) == [])
     for _ in range(3):
         env.clock.advance(shimrestore.POLL_SECONDS)
         node._restore_step()
     assert node.restored.ignored == ["e" * 32] and node.restored.released == []
+    w = node.restored
+    assert not any(r.launch_id in s for s in (w._asked, w.removing, w._person_ok, w.lift_owed)), \
+        "the unconfirmed request never reached the person's release"
     assert [x.launch_id for x in journal_of(log_dir).load()] == [r.launch_id] and node.groups.blocked(str(env.work))
     node_release.ask(log_dir, r.launch_id, str(tmp_path), node.restored.token_of(r.launch_id))  # (another checkout)
     assert step(env, node, lambda: "another checkout" in node.restored.held()[0]["reason"])
