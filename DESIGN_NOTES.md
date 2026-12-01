@@ -24527,8 +24527,9 @@ PR and must use the shared resolver below.
     (an unwritable parent: `PermissionError EACCES`; a file in the way: `FileExistsError EEXIST`) is an unusable value:
     the node starts, admission is closed for the whole node with a fixed reason plus the error's type and errno name
     (never its message, never what the path holds), published like every other closed-admission reason (the hello,
-    `board node-held`), and the default location is never used instead. That reason is installed before the restore,
-    so a journal that cannot be read at such a root does not replace it.
+    `board node-held`), and the default location is never used instead. That reason is PREFERRED
+    (`close_admission(..., prefer=True)`, right after the restore, which stays the first statement after the registry
+    is chosen), so a journal that cannot be read at such a root does not replace it.
   - The DATA DIRECTORY's own lock failing for any reason other than contention ends the start with one line (`board
     node: the node's data directory <path> cannot be used (<type> <errno name>): this one does not start`) and exit 2,
     like the second-node refusal. Before this, both raised a traceback, and a LaunchAgent restarted the node every few

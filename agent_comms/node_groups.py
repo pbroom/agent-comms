@@ -675,12 +675,13 @@ class Groups:
                 self._drop(k, token)
             self.maintaining.pop(token, None)
 
-    def close_admission(self, reason: str) -> None:
+    def close_admission(self, reason: str, prefer: bool = False) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`
         answers True, for the life of the process (the supervised-launch journal could not be read: which checkouts
-        a launch of an earlier node process may hold is unknown). The first reason is kept."""
+        a launch of an earlier node process may hold is unknown). The first reason is kept, unless (ruling S2)
+        `prefer`: the node's unusable state location says why it is closed, whatever the journal there said."""
         with hostlog.BOUNDARY, self.lock:
-            if self.closed is None:
+            if self.closed is None or prefer:
                 self.closed = reason
 
     def stopping_dirs(self) -> set[str]:

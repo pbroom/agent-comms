@@ -50,8 +50,11 @@ ROWS = [
     ('NRF', 'R3 the restore watch reads the resolved journal',
      '                                                     journal_dir=self.state.root)',
      '                                                     journal_dir=None)'),
-    ('NRF', 'R3 a refused location closes admission for the whole node',
-     '            self.groups.close_admission(self.state.refusal)', '            pass'),
+    ('NRF', 'R3 a refused location closes admission for the whole node',     # (re-anchored, ruling S2)
+     '            self.groups.close_admission(self.state.refusal, prefer=True)', '            pass'),
+    ('NRF', "S2 an unusable location's reason is the one the node gives",
+     '            self.groups.close_admission(self.state.refusal, prefer=True)',
+     '            self.groups.close_admission(self.state.refusal)'),
     # R3 (i): the checkout and the node's own state never overlap
     ('TRF', 'R3 the journal and marker directories are B1 components',
      '+ state_components(journal_dir, marker_dir)):', '+ state_components(None, None)):'),
