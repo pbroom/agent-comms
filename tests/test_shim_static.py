@@ -13,8 +13,10 @@
    nothing of the journal but its start-up `restore`. So the journal is always empty in production, and a node behaves
    exactly as before.
    (Ownership C3-2b-3) The session host now imports the helpers and the handle, for its two-phase supervised start;
-   it reaches them only through its TEST-ONLY seam (`SessionHost(supervision=...)`), which no code under agent_comms/
-   passes and no config key selects (tests/test_supervised_launch.py pins both). Nothing else may import them.
+   it reaches them only through its seam (`SessionHost(supervision=...)`). (Ownership C3-2b-5, the switch) Production
+   builds that seam in ONE place (`session_host.node_supervision`, called only by `SessionRunner.__init__`), and only
+   with `[dispatch.sessions] supervisor = true` (tests/test_supervised_launch.py pins both). Nothing else may import
+   them.
    (Ownership C3-3) The restore after restart (`shimrestore`, which `node.py` builds only for a non-empty journal)
    imports the journal, the helpers for their restart check alone (`restart_proof`), and groupshim for `boot_id`
    alone: it can start, stop or signal nothing (`test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_

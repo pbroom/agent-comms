@@ -24646,3 +24646,41 @@ install or ~/Library) and asks the install's own interpreter what the node would
   four package sources are 0644 with one link each, the package directory 0755, and the interpreter (uv's CPython
   3.12.14) 0755 with one link; both install under umask 022. The layout as deployed matches the case the test
   accepts.
+
+### Mutation rows
+
+scripts/mutation_rows_c3_2b5.py: 17 rows, one per decision, each run against the switch's own pins (`ONLY`; the
+end-to-end group is too slow for a row). tests/test_c3_2b5_rows.py checks every anchor. Checked in parallel by hand
+(`-n auto`), each applied alone; all 17 caught:
+
+| Row | The pin that fails under it |
+|---|---|
+| the key is off by default | the off pins (omitted, explicit false), K4 off, the seam pin |
+| off builds nothing | the off pins (the parts are asked for) |
+| the runner is the construction point | every on pin, the seam pin |
+| a refused machine refuses every start | the refusal pin (its stated reason) |
+| a refused machine says so at its start | the refusal pin (said once) |
+| the readiness check: platform, boot, runtime, an uncheckable one refuses | the readiness pin, one assertion each |
+| known checkouts checked for diagnostics | the diagnostics pin |
+| the hello carries the capability | K4 on and refused; K4 mixed versions |
+| an older hub's 422 drops it first | K4 mixed versions |
+| the hub drops a malformed capability | K4 mixed versions |
+| the hub keeps it only when given | K4 off; K4 mixed versions |
+| the label: a live process on an unrefused node | K4 on and refused; the label per state |
+| a supervised session reports its CLI's pid | the reported-pid pin |
+| the installer extracts under umask 022 | the installer's static pin |
+
+The C3-3 row on the hello's 422 order is re-anchored on the new optional list (same mutant: the held launches no
+longer droppable); checked by hand: caught by `test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_
+and_not_again`.
+
+### Runs
+
+The new and changed files, both supervised files, every shim file, the session host, node and hosted-session files
+(the end-to-end test included), every steering and correlation file, `test_read_path`, `test_structured_results`,
+`test_final_reads`, `test_dispatch`, `test_account_pools`, `test_access_routing`, `test_hostlog`,
+`test_spawn_discipline`, `test_shutdown_latch` and the three row-anchor tests, in parallel (`-n 8`): 3527 passed, 1
+failed. The failure was `test_shim_trust`'s evidence-6 pin ("exactly one call into shimtrust"). It is restated
+deliberately: the start-up readiness (B2) and the diagnostics (B1) are the two new calls, neither able to allow a
+launch, and the launch's own `require` is still its first step. After that, `test_shim_trust` and `test_shim_static`
+gave 96 passed. The three serial chunks and the mutation script were not run.
