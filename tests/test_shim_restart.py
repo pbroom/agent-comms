@@ -874,16 +874,41 @@ time.sleep(600)
 """
 
 
+@pytest.fixture(params=["low-fds", "high-fds"])
+def fds(request):
+    """As tests/test_supervised_facts.py's `fds`: "high-fds" holds about 1100 descriptors for the whole test, so every
+    descriptor it opens is numbered above FD_SETSIZE (1024), as in a single-process run of the whole suite whose earlier
+    tests left that many open. Nothing the test waits on may depend on a descriptor's number (`select.select` refuses
+    one past FD_SETSIZE; `poll` does not). Skipped where the soft descriptor limit is too low to hold that many; every
+    descriptor is opened inside the `try`, so one that fails to open leaks none of those already opened."""
+    import resource
+    held = []
+    if request.param == "high-fds" and resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1200:
+        pytest.skip("the soft RLIMIT_NOFILE is below 1200: descriptors past FD_SETSIZE cannot be held")
+    try:
+        if request.param == "high-fds":
+            r, w = os.pipe()
+            held += [r, w]
+            while held[-1] < 1100:
+                held.append(os.dup(w))
+        yield request.param
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
 @pytest.mark.parametrize("ignores_term,grace", [(False, 0.5), (True, 2.0)],
                          ids=["finished-after-the-node-died", "still-in-its-grace-at-the-start"])
-def test_a_launching_process_killed_mid_launch_and_a_restore_over_the_same_directories(env, ignores_term, grace):
+def test_a_launching_process_killed_mid_launch_and_a_restore_over_the_same_directories(env, ignores_term, grace, fds):
     """A real PROCESS restart of the launching side: a process (this test's child) launches a supervised CLI through
     `shimlaunch.launch` and is SIGKILLed (through its own handle) while the CLI runs. That process is a bare script
     around `shimlaunch.launch`, NOT `Node` or `board node` (independent review, nit: no test drives the real `Node`
     with a real supervisor across a restart; tests/test_shim_held.py drives the real `Node` with records it writes).
     The supervisor sees its command pipe end, stops the group and leaves its proof (the CLI that ignores TERM, the shim
     tests' stand-in, is KILLed a grace later; the old process dies only once it is up). A restore in this process over
-    the same directories holds the launch before anything else and releases it on that proof alone."""
+    the same directories holds the launch before anything else and releases it on that proof alone. Run with this
+    process's descriptors numbered low and above FD_SETSIZE (`fds`): the wait for the child's first line is a `poll`
+    (a `select.select` here failed a whole-suite run with "filedescriptor out of range in select()")."""
     import json
     import select
     import subprocess
@@ -897,8 +922,9 @@ def test_a_launching_process_killed_mid_launch_and_a_restore_over_the_same_direc
     old = subprocess.Popen([sys.executable, str(script), json.dumps(spec)], stdout=subprocess.PIPE,
                            cwd=str(env.kit.tmp))
     env.kit.procs.append(old)
-    ready, _, _ = select.select([old.stdout], [], [], WAIT)
-    assert ready, "the old node launched"
+    waiter = select.poll()
+    waiter.register(old.stdout.fileno(), select.POLLIN)
+    assert waiter.poll(int(WAIT * 1000)), "the old node launched"
     said = json.loads(old.stdout.readline())
     assert said["outcome"] == shimlaunch.STARTED and env.ids() == [said["launch"]]
     if ignores_term:
