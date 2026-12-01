@@ -38,8 +38,10 @@ ROWS = [
      '        if state.external and state.refusal is None:\n            tmp =', '        if False:\n            tmp ='),
     # (Sol's review of 3ef583c, finding 2) the data directory's lock before any migration state is read
     ('SSRF', 'Sol f2 the data directory is locked before the state is resolved',
-     '    fds = [_lock(data, "data directory")]\n    try:\n        state = resolve(data_dir, environ)',
-     '    state = resolve(data_dir, environ)\n    fds = [_lock(data, "data directory")]\n    try:\n        pass'),
+     # (re-anchored, ruling S2: the data directory's lock has its own refusal now) the state read before the lock too
+     '    data = os.path.realpath(os.fspath(data_dir))\n    try:\n        fds = [_lock(data, "data directory")]',
+     '    data = os.path.realpath(os.fspath(data_dir))\n    resolve(data_dir, environ)\n    try:\n'
+     '        fds = [_lock(data, "data directory")]'),
     ('SSRF', "Sol f2 the pointer's directory is synced before a launch can be admitted",
      '            _sync_dir(state.data_dir)', '            pass'),
     ('NRF', 'R3 the restore reads the resolved root',
@@ -65,8 +67,9 @@ ROWS = [
     # R5 S3: one node process per data directory, one data directory per external root
     ('SSRF', 'R5 S3 the lock is exclusive', 'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)',
      'fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)'),
-    ('SSRF', 'R5 S3 an external root is locked too', '        if state.external:\n            fds.append(',
-     '        if False:\n            fds.append('),
+    ('SSRF', 'R5 S3 an external root is locked too',      # (re-anchored, ruling S2)
+     '            try:\n                fds.append(_lock(state.root, "supervisor state directory"))',
+     '            try:\n                pass'),
     ('NRF', 'R5 S3 the node takes ownership before it builds anything',
      '        state, ownership = supervisor_state.take(log_dir)',
      '        state, ownership = supervisor_state.resolve(log_dir), None'),
@@ -131,6 +134,14 @@ ROWS = [
     ('NGRF', "Sol 87a the reservation's recorded directories are compared folded",
      '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_held',
      '                    for theirs in {os.path.normpath(os.path.abspath(cwd)), self.resolved_held'),
+    # (The independent reviewer's should 2; ruling S2) an unusable root or data directory never crashes the start
+    ('SSRF', 'S2 an external root that cannot be used closes admission and the node starts',
+     '            except LockUnusable as e:\n                # (Ruling S2 (i))',
+     '            except NodeLocked as e:\n                # (Ruling S2 (i))'),
+    ('SSRF', 'S2 a data directory that cannot be locked ends the start with one line',
+     '    except LockUnusable as e:\n        # (Ruling S2 (ii))', '    except NodeLocked as e:\n        # (Ruling S2 (ii))'),
+    ('SSRF', "S2 an unusable directory is said by the error's type and errno name only",
+     '    return f"{type(e).__name__} {name}"', '    return f"{type(e).__name__} {e}"'),
     ('SSRF', 'Sol 89c differently spelled roots are one only by identity',
      '        return os.path.samefile(a, b)\n    except OSError:\n        return False',
      '        return os.path.samefile(a, b)\n    except OSError:\n        return a.casefold() == b.casefold()'),

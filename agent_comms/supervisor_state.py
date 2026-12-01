@@ -24,6 +24,7 @@ SIGKILL) or exits releases them at once, and a stale lock file is harmless (its 
 """
 from __future__ import annotations
 
+import dataclasses
 import errno
 import fcntl
 import json
@@ -121,13 +122,26 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
 
 
 class NodeLocked(RuntimeError):
-    """Another node process owns this data directory (or this external state root)."""
+    """Another node process owns this data directory (or this external state root); or (ruling S2 (ii)) the data
+    directory cannot be locked at all. Either way the start ends with this one line."""
+
+
+class LockUnusable(Exception):
+    """(Ruling S2) A directory that cannot be made, opened or locked for a reason other than another process holding
+    its lock: its text is the error's type and errno name only (never its message, never what the path holds)."""
+
+
+def _facts(e: OSError) -> str:
+    name = errno.errorcode.get(e.errno, str(e.errno)) if isinstance(e.errno, int) else "no errno"
+    return f"{type(e).__name__} {name}"
 
 
 def _lock(directory: str, what: str) -> int:
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    path = os.path.join(directory, LOCK_FILE)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(directory, LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        raise LockUnusable(_facts(e)) from None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
@@ -140,9 +154,12 @@ def _lock(directory: str, what: str) -> int:
             raise NodeLocked(f"another node process already runs on this {what} ({directory}"
                              + (f", pid {holder}" if holder.isdigit() else "")
                              + "): this one does not start. Stop that one first") from None
-        raise
-    os.ftruncate(fd, 0)
-    os.pwrite(fd, f"{os.getpid()}\n".encode("ascii"), 0)
+        raise LockUnusable(_facts(e)) from None
+    try:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode("ascii"), 0)
+    except OSError:
+        pass        # (the pid is a diagnostic only: the lock is held)
     return fd
 
 
@@ -170,11 +187,24 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
        BEFORE this returns, so before any launch can be admitted at the new root: a crash after a launch there always
        leaves a pointer that names it."""
     data = os.path.realpath(os.fspath(data_dir))
-    fds = [_lock(data, "data directory")]
+    try:
+        fds = [_lock(data, "data directory")]
+    except LockUnusable as e:
+        # (Ruling S2 (ii)) one line and exit 2, like the second-node refusal: never a traceback
+        raise NodeLocked(f"the node's data directory {data} cannot be used ({e}): this one does not start") from None
     try:
         state = resolve(data_dir, environ)
         if state.external:
-            fds.append(_lock(state.root, "supervisor state directory"))
+            try:
+                fds.append(_lock(state.root, "supervisor state directory"))
+            except LockUnusable as e:
+                # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
+                # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno
+                # name only), and the default location is never used instead
+                state = dataclasses.replace(state, refusal=state.refusal or (
+                    f"{ENV} names a directory this node cannot use ({e}): the node's supervision state has no usable "
+                    f"location, so this node admits no work until it is fixed (the default location is never used "
+                    f"instead)"))
         if state.external and state.refusal is None:
             tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

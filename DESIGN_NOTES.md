@@ -24522,6 +24522,17 @@ PR and must use the shared resolver below.
 
   An unusable value (relative, empty) closes admission too; it is never replaced by the default. Whatever is at the
   current root is restored and held all the same.
+- **(The independent reviewer's should 2; ruling S2) A directory that cannot be used never crashes the start.**
+  - An EXTERNAL root that cannot be made, opened or locked for any reason other than another process holding its lock
+    (an unwritable parent: `PermissionError EACCES`; a file in the way: `FileExistsError EEXIST`) is an unusable value:
+    the node starts, admission is closed for the whole node with a fixed reason plus the error's type and errno name
+    (never its message, never what the path holds), published like every other closed-admission reason (the hello,
+    `board node-held`), and the default location is never used instead. That reason is installed before the restore,
+    so a journal that cannot be read at such a root does not replace it.
+  - The DATA DIRECTORY's own lock failing for any reason other than contention ends the start with one line (`board
+    node: the node's data directory <path> cannot be used (<type> <errno name>): this one does not start`) and exit 2,
+    like the second-node refusal. Before this, both raised a traceback, and a LaunchAgent restarted the node every few
+    seconds.
 - **The installer** sets the variable in the node's LaunchAgent to
   `~/Library/Application Support/Agent Comms/supervisor-state`. That is beside the runtimes, outside every checkout and
   outside the board home; the installer refuses a board home that holds it. It creates the directory 0700, and

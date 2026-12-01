@@ -128,6 +128,86 @@ def test_r3_a_hosted_launch_never_carries_the_nodes_supervisor_state_setting(tmp
     assert ENV not in call["env"] and not any(k == ENV or str(tmp_path / "state") == v for k, v in call["env"].items())
 
 
+def _unusable(tmp_path, how):
+    if how == "a file in the way":
+        target = tmp_path / "a-file"
+        target.write_text("not a directory")
+        return target
+    parent = tmp_path / "read-only"
+    parent.mkdir()
+    parent.chmod(0o500)                         # (no write: the directory cannot be made in it)
+    return parent / "state"
+
+
+@pytest.mark.parametrize("how", ["a file in the way", "an unwritable parent"])
+def test_s2_an_external_root_that_cannot_be_used_closes_admission_and_the_node_starts(tmp_path, how):
+    """(The independent reviewer's should 2; ruling S2 (i)) An absolute AGENT_COMMS_SUPERVISOR_STATE that cannot be
+    created or locked: the node starts, admission is closed for the whole node with a reason of fixed wording, the
+    error's type and errno name (never its message), and the default location is never substituted."""
+    data = tmp_path / "data"
+    bad = _unusable(tmp_path, how)
+    try:
+        state, own = take(data, environ={ENV: str(bad)})
+        try:
+            assert state.external and state.root == os.path.realpath(bad), "never the default location"
+            assert state.refusal is not None and state.refusal.startswith(f"{ENV} names a directory this node cannot use")
+            want = ("FileExistsError EEXIST", "NotADirectoryError ENOTDIR") if how == "a file in the way" else (
+                "PermissionError EACCES",)
+            assert any(w in state.refusal for w in want), state.refusal
+            assert len(own.fds) == 1, "the data directory's lock alone"
+            assert not (data / supervisor_state.POINTER_FILE).exists()
+            assert "not a directory" not in state.refusal and "denied" not in state.refusal, "never the message"
+        finally:
+            for fd in own.fds:
+                os.close(fd)
+    finally:
+        if how != "a file in the way":
+            (tmp_path / "read-only").chmod(0o700)
+
+
+def test_s2_a_node_over_an_unusable_external_root_starts_with_admission_closed_and_says_why(nenv, tmp_path):
+    """(Ruling S2 (i)) The node itself starts; its closed admission carries the fixed reason, published like every
+    other closed-admission reason (the hello's `admission_closed`)."""
+    bad = tmp_path / "a-file"
+    bad.write_text("x")
+    state, own = take(nenv.node.log_dir, environ={ENV: str(bad)})
+    try:
+        node = fresh_node(nenv, state=state)
+        assert node.groups.closed == state.refusal and "cannot use" in node.groups.closed
+        node.hello()
+        from agent_comms import nodes
+        assert nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["admission_closed"] == state.refusal
+    finally:
+        for fd in own.fds:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("how", ["a file in the way", "an unwritable parent"])
+def test_s2_a_data_directory_that_cannot_be_locked_ends_the_start_with_one_line(tmp_path, monkeypatch, capsys, how):
+    """(Ruling S2 (ii)) The DATA DIRECTORY's own lock failing for a reason other than contention ends the start with
+    one line (type and errno name) and exit 2, like the second-node refusal; never a traceback."""
+    from agent_comms import config as config_mod
+    bad = _unusable(tmp_path, how)
+    try:
+        with pytest.raises(supervisor_state.NodeLocked) as e:
+            take(bad, environ={})
+        assert "cannot be used" in str(e.value) and str(bad) not in str(e.value).split("(")[-1]
+        monkeypatch.setattr(config_mod, "home", lambda: tmp_path)
+        monkeypatch.setattr(config_mod.Settings, "load", classmethod(lambda cls: type("S", (), {"dispatch": {}})()))
+        monkeypatch.setattr(node_mod.DispatchConfig, "from_dict", staticmethod(lambda d, settings=None: object()))
+        monkeypatch.setattr(node_mod, "log_to_stderr", lambda: None)
+        real_take = supervisor_state.take
+        monkeypatch.setattr(supervisor_state, "take", lambda d, environ=None: real_take(bad, environ={}))
+        with pytest.raises(SystemExit) as ex:
+            node_mod._run("http://hub", "t", latch=node_mod.ShutdownLatch())
+        err = capsys.readouterr().err
+        assert ex.value.code == 2 and err.count("\n") == 1 and err.startswith("board node: "), err
+        assert "Traceback" not in err
+    finally:
+        if how != "a file in the way":
+            (tmp_path / "read-only").chmod(0o700)
+
+
 @pytest.mark.parametrize("value", ["", "relative/state"])
 def test_r3_an_unusable_value_closes_admission_and_is_never_replaced_by_the_default(tmp_path, value):
     s = resolve(tmp_path / "data", environ={ENV: value})

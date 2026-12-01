@@ -129,12 +129,13 @@ class Node:
         from .node_groups import Groups
         restored: list = []     # (C3-3) the records the restore below installs HELD, for the restore watch
         self.groups = self.sessions.host.groups if self.sessions is not None else Groups()
-        closed = shimjournal.restore(self.groups, self.state.root, restored)
         if self.state.refusal is not None:
-            # (Supervisor review fixes, R3) an unusable location, or records left at another one: what is at this one
-            # is restored and held all the same, and admission is closed for the whole node
+            # (Supervisor review fixes, R3; ruling S2) an unusable location, or records left at another one: admission
+            # is closed for the whole node with THIS reason (first, so a journal that cannot be read at an unusable
+            # root does not replace it), and what is at the location is restored and held all the same
             self.groups.close_admission(self.state.refusal)
             log.warning("this node admits no work (no session and no run starts): %s", self.state.refusal)
+        closed = shimjournal.restore(self.groups, self.state.root, restored)
         # (Ownership C3-2b-1) RESTORE AND RESERVE, the first thing once the shared registry exists: before any thread
         # starts, any hub contact and any admission of work (`recover`, the session runner's start, `hello`, `tick`
         # all come after `Node(...)` returns: `_run`), whether or not hosting is on. Every supervised launch in the
