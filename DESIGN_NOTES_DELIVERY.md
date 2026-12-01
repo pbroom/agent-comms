@@ -1217,6 +1217,14 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   A discard whose write was renamed into place but whose directory sync then failed IS done (the journal installs it
   with its sync owed, which repair pays): the runner's mirror loses those events and it is logged as a discard. Both
   pinned (a write that fails before anything is stored; a directory sync that fails after the rename).
+- **Whether it was done is the journal's own fact** (Sol's review of e41a2a6: the node inferred it from the held view,
+  which under stop_after_24h moves with the clock; a write failing before its rename while the wall clock stepped
+  back below the cutoff dropped the report from the view, and the node then cleared its mirror and logged a discard
+  that never happened). `give_up` raises only when nothing changed (its new state not installed); installed with its
+  sync owed it returns `synced` False; the delivery acts only on that. Pinned with exactly that case: the report and
+  its events stay, the mirror keeps them, no discard is logged, and it is held again once past the cutoff. Rows 'F1b a
+  discard installed despite its failed sync is done' (retargeted to the journal) and 'F1c a discard is done only when
+  its state was installed', each hand-checked.
 - **Logged and visible afterwards.** One WARNING: the session, the report id and why it was held; nothing else. The
   journal keeps a diagnostic (`outcome` "discarded") naming each event given up by kind and message number with "why"
   "discarded by a person (held: <reason>)", shown in `report-journal-status.json`; the loss stays visible.
