@@ -77,7 +77,7 @@ ROWS = [
      '            if (lid, _ACT) in self._jobs or lid in self.lift_owed:',
      '            if any(j == lid for j, _ in self._jobs) or lid in self.lift_owed:'),
     ('RS3', "Sol second review 1 the removal checks the exact record at its own boundary",
-     '        if current is not None and current != r:\n            return _VOID, REPLACED',
+     '        if current != r:\n            return _VOID, REPLACED',      # (re-anchored: the third review split it)
      '        if False:\n            return _VOID, REPLACED'),
     ('RS3', 'Sol second review 1 a missing record is no removal unless this removal unlinked it (re-anchored: third)',
      '        if current is None:\n            return _VOID, GONE', '        if False:\n            return _VOID, GONE'),
