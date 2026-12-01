@@ -145,6 +145,9 @@ def test_k2_on_with_a_refusing_machine_says_so_once_and_never_starts_unsupervise
     assert node.session_spawner.calls == [], "never started unsupervised"
     s = node.sessions.host.sessions.get(sid)
     assert s is None or s.ended, "the start is refused"
+    from test_hosted_sessions import msg
+    detail = msg(env, sid, 1).get("detail") or ""
+    assert f"supervised starts are refused on this node: {reason}" in detail, detail
     assert journal_of(log_dir).load() == []
     assert len([r for r in caplog.records if "cannot supervise" in r.getMessage()]) == 1, "said once"
 

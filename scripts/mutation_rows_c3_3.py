@@ -193,8 +193,8 @@ ROWS = [
     ('N3', 'C3-3 the hello carries held launches only while there are any',
      '        if held:\n            body["held_launches"]', '        if True:\n            body["held_launches"]'),
     ('N3', "C3-3 an older hub's 422 drops the held launches first",
-     'optional = [k for k in ("held_launches", "usage", "homes") if k in body]',
-     'optional = [k for k in ("usage", "homes") if k in body]'),
+     'optional = [k for k in ("supervisor", "held_launches", "usage", "homes") if k in body]',   # (re-anchored: C3-2b-5)
+     'optional = [k for k in ("supervisor", "usage", "homes") if k in body]'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]
