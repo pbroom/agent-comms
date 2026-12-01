@@ -181,7 +181,7 @@ ROWS = [
      '                    for token, (state, cwd) in groups.items() if state in self._FENCE]',
      '                    for token, (state, cwd) in groups.items() if state == "stopping"]'),
     ('NRF', 'R2 the hello carries the live held checkouts',
-     '            body["held_checkouts"] = [dict(h) for h in snap["held_checkouts"]]', '            pass'),
+     '            body["held_checkouts"] = checkouts', '            pass'),      # (re-anchored: C3-2b-6 P4)
     ('NRF', "Sol f3 a restored launch's fence is matched for the work waiting on it",
      '            if isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,):\n'
      '                continue        # (a worktree\'s maintenance lasts one git call)',
@@ -210,7 +210,7 @@ ROWS = [
     ('HSRF', "R2 a waiting session's view says why", '        out["waiting_on_node"] = waiting', '        pass'),
     ('DPRF', "R2 a waiting run's listing says why", '                d["waiting_on_node"] = waiting', '                pass'),
     ('NLRF', 'R2 the held view carries the live checkouts',
-     '    if checkouts:\n        body["checkouts"]', '    if False:\n        body["checkouts"]'),
+     '    if checkouts:\n        # (C3-2b-6, Part 0, P4)', '    if False:\n        # (C3-2b-6, Part 0, P4)'),    # (re-anchored)
     # R5 S1: a closed admission is said
     ('NRF', 'R5 S1 the hello carries a closed admission',
      '            body["admission_closed"] = snap["admission_closed"]', '            pass'),
