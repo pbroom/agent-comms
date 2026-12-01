@@ -14,9 +14,11 @@ def test_every_c3_3_mutation_row_names_text_that_is_there_exactly_once():
     rows = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rows)
     assert len({name for _, name, _, _ in rows.ROWS}) == len(rows.ROWS)
+    stale = [(name, (ROOT / rows.FILES[key]).read_text().count(old)) for key, name, old, new in rows.ROWS
+             if old == new or (ROOT / rows.FILES[key]).read_text().count(old) != 1]
+    assert stale == [], stale
     for key, name, old, new in rows.ROWS:
         text = (ROOT / rows.FILES[key]).read_text()
-        assert old != new and text.count(old) == 1, (name, text.count(old))
         ast.parse(text.replace(old, new, 1))
         assert rows.ONLY[key] and all((ROOT / f).is_file() for f in rows.ONLY[key]), name
         assert "tests/test_c3_3_rows.py" not in rows.ONLY[key], name

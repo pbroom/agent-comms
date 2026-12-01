@@ -727,12 +727,14 @@ def test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_
     monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
     fake.failing = True
     node_release.ask(env.kit.tmp / "logs", r.launch_id, r.cwd)
+    watch._published = None             # (a view to publish too: its thread cannot start either)
     for _ in range(3):
         watch._next_poll = float("-inf")
         watch.step()
     assert not watch._take_busy and not watch._publish_busy and fenced(groups, r.cwd), "the inbox is not left busy"
     fake.failing = False
     assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
+    assert step_until(watch, lambda: node_release.held(env.kit.tmp / "logs") == []), "the view is published again"
 
 
 def test_a_removal_that_fails_keeps_the_fence_and_is_asked_again(env, monkeypatch):
