@@ -1479,9 +1479,12 @@ class SessionRunner:
         """(Supervisor review fixes, R1) The session's worktree, made or reused. REUSING the session's own registered
         worktree changes nothing on disk, and a process is admitted there only by the registry (a held one waits).
         MAKING one is maintenance: the path is reserved first, so nothing is made where the registry holds anything,
-        a launch's checkout since deleted included (refused, said as a Conflict); git runs outside the registry lock."""
-        if os.path.lexists(path):
-            return session_worktrees.ensure(self.config, checkout, sid)
+        a launch's checkout since deleted included (refused, said as a Conflict); git runs outside the registry lock.
+        (Sol's review of 65ffc8a, finding 2) Reuse is VALIDATION ONLY (`session_worktrees.reuse`, which never creates):
+        every path that can create the worktree (`ensure`) runs under the reservation."""
+        reused = session_worktrees.reuse(self.config, checkout, sid)
+        if reused is not None:
+            return reused
         token = (WORKTREE_TOKEN, sid)
         if not self.host.groups.reserve_maintenance(path, token):
             raise Conflict(WORKTREE_HELD)

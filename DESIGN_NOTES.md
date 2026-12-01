@@ -24562,7 +24562,14 @@ PR and must use the shared resolver below.
   next sweep.
 - **Creation** reserves the path first; over a held path it is refused, as a Conflict, a deleted launch checkout
   included. Reusing the session's own registered worktree changes nothing on disk, and the registry decides whether
-  anything starts there.
+  anything starts there. (Sol's review of 65ffc8a, finding 2) Reuse is validation only (`session_worktrees.reuse`):
+  it never creates, so a worktree gone between the look and the check is a Conflict, and every call that can make the
+  worktree (`ensure`) runs under the reservation.
+- **The path fence** (Sol's reviews of 3ef583c and 65ffc8a, finding 1 each): the reservation is also kept by RESOLVED
+  path (`maintaining`), and `start`, `admit_provisional` and `blocked` resolve theirs before the lock (only while a
+  maintenance is under way: a node that maintains nothing does no extra I/O), so neither the directory's change of
+  identity while git makes or removes it, nor another spelling of it (a symlinked parent), lets an admission past.
+  One that looked before a maintenance began, or whose path cannot be resolved, is refused once and asked again.
 - **Pins:**
   - a real git worktree, a real restore (a journal record for it), then the first listing: the worktree is kept and
     still fenced, and the next sweep removes it once the launch is released on proof;

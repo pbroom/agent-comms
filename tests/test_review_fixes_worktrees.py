@@ -156,6 +156,57 @@ def test_sol_65f_f1_admission_through_a_symlinked_parent_stays_fenced_while_the_
     assert groups.maintaining == {} and not groups.blocked(through)
 
 
+def test_sol_65f_f2_every_creation_runs_under_the_reservation_and_reuse_never_creates(wtenv, monkeypatch):
+    """(Sol's review of 65ffc8a, finding 2) The one call that makes a worktree (`ensure_run_worktree`) only ever runs
+    under the session's maintenance reservation. Reuse is validation only: a worktree that disappears between the look
+    and the check is a Conflict, and nothing is made for it."""
+    top, kid, path = _child_with_worktree(wtenv)
+    kid2 = child(wtenv, top, "w2", isolation="worktree")["session_id"]
+    tick(wtenv)
+    path2 = show(wtenv, kid2)["worktree"]
+    assert os.path.isdir(path2)
+    runner, groups = wtenv.node.sessions, wtenv.node.groups
+    checkout = str(wtenv.work)
+    made, real_make = [], session_worktrees.ensure_run_worktree
+
+    def make(co, p):
+        made.append(dict(groups.maintaining))
+        return real_make(co, p)
+    monkeypatch.setattr(session_worktrees, "ensure_run_worktree", make)
+    assert runner._ensure_worktree(checkout, kid, path) == path, "its own worktree, reused"
+    assert made == [], "reuse made nothing"
+    real_registered = session_worktrees.registered
+
+    def gone_meanwhile(co, p):          # (the worktree vanishes between reuse's look and its check)
+        git(wtenv.work, "worktree", "remove", "--force", p)
+        return real_registered(co, p)
+    monkeypatch.setattr(session_worktrees, "registered", gone_meanwhile)
+    with pytest.raises(Exception) as e:
+        runner._ensure_worktree(checkout, kid, path)
+    assert session_worktrees.NOT_OURS in str(e.value) and not os.path.exists(path) and made == []
+    monkeypatch.setattr(session_worktrees, "registered", real_registered)
+    assert session_worktrees.reuse(wtenv.node.config, checkout, kid) is None and made == [], "absent: None, no creation"
+    # the race as Sol named it: the worktree is there at the FIRST look, and gone right after it
+    real_lexists, looked = os.path.lexists, []
+
+    def vanishes_after_the_look(p):
+        out = real_lexists(p)
+        if p == path2 and out and not looked:
+            looked.append(p)
+            git(wtenv.work, "worktree", "remove", "--force", p)
+        return out
+    monkeypatch.setattr(os.path, "lexists", vanishes_after_the_look)
+    with pytest.raises(Exception):
+        runner._ensure_worktree(checkout, kid2, path2)
+    monkeypatch.setattr(os.path, "lexists", real_lexists)
+    assert looked == [path2] and made == [] and not os.path.exists(path2), "nothing made without the reservation"
+    # (its own session's process is still recorded there, so that path is not made again: a fresh session's is)
+    sid = "0b3e3f0e-2a3c-4f4a-9d4e-333333333333"
+    fresh = session_worktrees.path_for(wtenv.node.config, checkout, sid)
+    assert runner._ensure_worktree(checkout, sid, fresh) == fresh, "made, under the reservation"
+    assert len(made) == 1 and set(made[0].values()) == {os.path.realpath(fresh)}, made
+
+
 def test_sol_f1_admission_stays_fenced_after_git_removes_the_directory_and_before_maintenance_returns(wtenv,
                                                                                                      monkeypatch):
     """(Sol's review of 3ef583c, finding 1) The inverse: once git has REMOVED the directory, its identity is a path key

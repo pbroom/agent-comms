@@ -13,7 +13,7 @@ FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py"
          "RSRF": "agent_comms/shimrestore.py", "NDRF": "agent_comms/nodes.py", "HSRF": "agent_comms/hosted.py",
          "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py",
          "GSRF": "agent_comms/groupshim.py", "SHRF": "agent_comms/session_host.py",
-         "SCRF": "agent_comms/shimchild.py"}
+         "SCRF": "agent_comms/shimchild.py", "SWRF": "agent_comms/session_worktrees.py"}
 
 ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
         "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS,
@@ -21,7 +21,7 @@ ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _S
         "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py"],
         "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
         "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"],
-        "SCRF": ["tests/test_review_fixes_signals.py"]}
+        "SCRF": ["tests/test_review_fixes_signals.py"], "SWRF": _WORKTREES}
 
 ROWS = [
     # R3 (ii): one location, never silently abandoned
@@ -91,6 +91,14 @@ ROWS = [
     ('NSRF', 'R1 a worktree is made only where nothing is held',
      '        if not self.host.groups.reserve_maintenance(path, token):\n            raise Conflict(WORKTREE_HELD)',
      '        if False:\n            raise Conflict(WORKTREE_HELD)'),
+    # (Sol's review of 65ffc8a, finding 2) reuse is validation only: every creation under the reservation
+    ('NSRF', 'Sol 65f f2 reuse never creates',
+     '        reused = session_worktrees.reuse(self.config, checkout, sid)\n        if reused is not None:\n'
+     '            return reused',
+     '        if os.path.lexists(path):\n            return session_worktrees.ensure(self.config, checkout, sid)'),
+    ('SWRF', 'Sol 65f f2 reuse refuses a path that is not its registered worktree',
+     '    if not registered(checkout, path):\n        raise Conflict(NOT_OURS)\n    return path\n\n\ndef holds_nothing',
+     '    return path\n\n\ndef holds_nothing'),
     # (Sol's review of 3ef583c, finding 1) the reservation also holds by path, at every admission
     ('NGRF', 'Sol f1 the reservation is kept by path', '            self.maintaining[token] = real',
      '            pass'),
