@@ -96,6 +96,60 @@ def test_r1_admission_is_fenced_while_git_removes_and_the_registry_lock_is_free(
     assert node_groups.key(path) not in groups.entries
 
 
+def _admitted_from_another_thread(groups, path) -> dict:
+    out = {}
+    t = threading.Thread(target=lambda: out.update(
+        start=groups.start(path, ("run", "late"), lambda: object()),
+        provisional=groups.admit_provisional(path, ("supervised", "f" * 32)), blocked=groups.blocked(path)))
+    t.start()
+    t.join(5)
+    assert not t.is_alive(), "the registry lock is free while git runs"
+    return out
+
+
+def test_sol_f1_admission_stays_fenced_after_git_makes_the_directory_and_before_maintenance_returns(wtenv,
+                                                                                                    monkeypatch):
+    """(Sol's review of 3ef583c, finding 1) While the worktree is MADE, the directory's identity changes from a path key
+    to an inode key as soon as git creates it. An admission between that moment and the end of maintenance is still
+    refused: the reservation holds by path too."""
+    root(wtenv)
+    runner, groups = wtenv.node.sessions, wtenv.node.groups
+    sid = "0b3e3f0e-2a3c-4f4a-9d4e-111111111111"
+    checkout = str(wtenv.work)
+    path = session_worktrees.path_for(wtenv.node.config, checkout, sid)
+    seen, real = [], session_worktrees.ensure
+
+    def made(config, co, s):
+        out = real(config, co, s)
+        assert os.path.isdir(path), "git made it"
+        seen.append(_admitted_from_another_thread(groups, path))
+        return out
+    monkeypatch.setattr(session_worktrees, "ensure", made)
+    assert runner._ensure_worktree(checkout, sid, path) == path
+    assert seen == [{"start": (False, None), "provisional": False, "blocked": True}], seen
+    assert groups.maintaining == {} and not groups.blocked(path), "and free once maintenance returned"
+
+
+def test_sol_f1_admission_stays_fenced_after_git_removes_the_directory_and_before_maintenance_returns(wtenv,
+                                                                                                     monkeypatch):
+    """(Sol's review of 3ef583c, finding 1) The inverse: once git has REMOVED the directory, its identity is a path key
+    again; an admission before the end of maintenance is still refused."""
+    _, kid, path = _child_with_worktree(wtenv)
+    groups = wtenv.node.groups
+    seen, real = [], session_worktrees.remove_if_safe
+
+    def removed(checkout, p):
+        out = real(checkout, p)
+        assert not os.path.exists(p), "git removed it"
+        seen.append(_admitted_from_another_thread(groups, p))
+        return out
+    monkeypatch.setattr(session_worktrees, "remove_if_safe", removed)
+    assert wtenv.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200
+    tick(wtenv, times=3)
+    assert seen == [{"start": (False, None), "provisional": False, "blocked": True}], seen
+    assert groups.maintaining == {}
+
+
 def test_r1_a_failing_removal_ends_its_reservation(wtenv, monkeypatch):
     _, kid, path = _child_with_worktree(wtenv)
 

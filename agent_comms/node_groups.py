@@ -194,6 +194,18 @@ class Groups:
         # not be read at the node's start: shimjournal.restore): every start is refused, `blocked` answers True for
         # every directory, for the life of the process. Written under the lock; nothing reopens it.
         self.closed: str | None = None
+        # (Supervisor review fixes, R1; Sol's review of 3ef583c, finding 1) maintenance reservations by PATH as well:
+        # token -> the reserved directory, normalized. A directory git is creating or removing changes identity
+        # (`key`: a path key while absent, an inode key once it exists), so every admission also honours these by path
+        self.maintaining: dict[Hashable, str] = {}
+
+    def _maintained(self, cwd: Any) -> bool:
+        """(Under the lock; no I/O) `cwd` is a directory under maintenance, or inside or around one, by path."""
+        if not self.maintaining or not isinstance(cwd, str):
+            return False
+        mine = os.path.normpath(os.path.abspath(cwd))
+        return any(m == mine or mine.startswith(m.rstrip("/") + "/") or m.startswith(mine.rstrip("/") + "/")
+                   for m in self.maintaining.values())
 
     def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
         """Start a process group in `cwd` unless one being stopped is there (or admission is closed: C3-2b-1): (False,
@@ -205,6 +217,8 @@ class Groups:
             if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)
                 return False, None
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
+                return False, None
+            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
                 return False, None
             self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]
             try:
@@ -227,6 +241,8 @@ class Groups:
             if self.closed is not None:
                 return False
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
+                return False
+            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
                 return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]
             return True
@@ -502,6 +518,8 @@ class Groups:
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed: every directory)
                 return True
+            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
+                return True
             return any(state in self._FENCE for state, _ in self.entries.get(key(cwd), {}).values())
 
     def restore_held(self, token: Hashable, keys: list, cwd: Any) -> None:
@@ -562,7 +580,7 @@ class Groups:
         k = key(path)
         mine = os.path.normpath(os.path.abspath(path))
         with hostlog.BOUNDARY, self.lock:
-            if self.closed is not None or self.entries.get(k):
+            if self.closed is not None or self.entries.get(k) or self._maintained(path):
                 return False
             for groups in self.entries.values():
                 for _, cwd in groups.values():
@@ -572,14 +590,18 @@ class Groups:
                                 or mine.startswith(theirs.rstrip("/") + "/")):
                             return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
+            # (Sol's review of 3ef583c, finding 1) and by path: honoured by every admission whatever the directory's
+            # identity becomes while git makes or removes it
+            self.maintaining[token] = mine
             return True
 
     def end_maintenance(self, token: Hashable) -> None:
-        """(R1) End a reservation `reserve_maintenance` made: its PROVISIONAL entry goes (an entry of the token in any
-        other state is left as it is)."""
+        """(R1) End a reservation `reserve_maintenance` made: its PROVISIONAL entry and its path reservation go (an
+        entry of the token in any other state is left as it is)."""
         with hostlog.BOUNDARY, self.lock:
             for k in [k for k, groups in self.entries.items() if groups.get(token, [None])[0] == self.PROVISIONAL]:
                 self._drop(k, token)
+            self.maintaining.pop(token, None)
 
     def close_admission(self, reason: str) -> None:
         """(Ownership C3-2b-1) Close admission for the whole node: from now on every `start` is refused and `blocked`

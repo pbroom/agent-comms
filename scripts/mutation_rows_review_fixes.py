@@ -67,8 +67,8 @@ ROWS = [
      'extra_env={SUPERVISOR_STATE_ENV: str(state_dir)})]', 'extra_env=None)]'),
     # R1: a worktree the registry holds is never removed or made over
     ('NGRF', 'R1 maintenance is refused with any entry at the directory',
-     '            if self.closed is not None or self.entries.get(k):\n                return False',
-     '            if self.closed is not None:\n                return False'),
+     '            if self.closed is not None or self.entries.get(k) or self._maintained(path):\n                return False',
+     '            if self.closed is not None or self._maintained(path):\n                return False'),
     ('NGRF', "R1 maintenance is refused with an entry's directory at, in or around it",
      '                        if (theirs == mine or theirs.startswith(',
      '                        if False and (theirs == mine or theirs.startswith('),
@@ -83,6 +83,22 @@ ROWS = [
     ('NSRF', 'R1 a worktree is made only where nothing is held',
      '        if not self.host.groups.reserve_maintenance(path, token):\n            raise Conflict(WORKTREE_HELD)',
      '        if False:\n            raise Conflict(WORKTREE_HELD)'),
+    # (Sol's review of 3ef583c, finding 1) the reservation also holds by path, at every admission
+    ('NGRF', 'Sol f1 the reservation is kept by path', '            self.maintaining[token] = mine',
+     '            pass'),
+    ('NGRF', 'Sol f1 a start honours the path reservation',
+     '            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)\n'
+     '                return False, None',
+     '            if False:\n                return False, None'),
+    ('NGRF', 'Sol f1 a supervised admission honours the path reservation',
+     '            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)\n'
+     '                return False\n            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]',
+     '            if False:\n                return False\n'
+     '            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]'),
+    ('NGRF', "Sol f1 blocked() honours the path reservation",
+     '            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)\n'
+     '                return True',
+     '            if False:\n                return True'),
     # R2: a live node's held checkouts, and the work waiting on them, at the hub and in board node-held
     ('NGRF', 'R2 the registry lists every fencing entry',
      '                    for token, (state, cwd) in groups.items() if state in self._FENCE]',
