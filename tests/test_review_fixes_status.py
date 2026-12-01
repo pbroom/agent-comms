@@ -213,6 +213,75 @@ def test_bot_the_hub_cuts_an_oversized_waiter_list_and_still_drops_a_malformed_o
     assert r.status_code == 200 and "held_checkouts" not in nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")
 
 
+def _cut_by_one(nenv):
+    from agent_comms import nodes
+    _held_live(nenv.node, nenv.node_dir)
+    rids = [f"run-{i:03d}" for i in range(nodes.MAX_ITEMS + 1)]
+    nenv.node.waiting_runs = {rid: nenv.node_dir for rid in rids}
+    return rids
+
+
+def test_p4_a_cut_waiter_list_says_how_many_were_left_out_at_the_hub_and_in_node_held(nenv, tmp_path, capsys):
+    """(C3-2b-6, Part 0, P4) One run more than the limit waits on a held checkout. The node's entry keeps the first
+    MAX_ITEMS waiters and says how many it left out (1). The hello sends that count apart from the entry (whose keys
+    stay exactly the five every hub requires); the hub keeps it on the held checkout; `board node-held` says it."""
+    from agent_comms import nodes
+    rids = _cut_by_one(nenv)
+    [held] = nenv.node._held_checkouts()
+    assert held["waiting_runs"] == rids[:nodes.MAX_ITEMS] and held["waiting_cut"] == 1
+    bodies = _bodies(nenv.node)
+    nenv.node.hello()
+    [sent] = bodies[-1]["held_checkouts"]
+    assert set(sent) == nodes._CHECKOUT_KEYS, "the entry's keys are exactly the ones every hub requires"
+    assert bodies[-1]["held_checkouts_cut"] == [{"checkout": held["checkout"], "waiting_cut": 1}]
+    [kept] = nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["held_checkouts"]
+    assert kept["waiting_cut"] == 1 and kept["waiting_runs"] == rids[:nodes.MAX_ITEMS]
+    d = tmp_path / "view"
+    node_release.publish(d, [], checkouts=nenv.node._held_checkouts())
+    assert "(and 1 more waiting, not listed)" in _node_held(d, capsys)
+
+
+def test_p4_an_older_hub_refuses_the_count_once_and_keeps_the_held_checkout(nenv, caplog):
+    """(Part 0, P4) New node, older hub: the hub answers 422 to the unknown field. The node sends the held checkout
+    again without it, said once in its log, and never sends the count to that hub again; the hub keeps the checkout."""
+    from agent_comms import nodes
+    _cut_by_one(nenv)
+    node = nenv.node
+    real, seen = node.client.request, []
+
+    def older(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == "/api/nodes/hello":
+            seen.append(("held_checkouts_cut" in body, "held_checkouts" in body))
+            if "held_checkouts_cut" in body:
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    node.client = SimpleNamespace(request=older)
+    caplog.set_level(logging.WARNING, logger="agent_comms.node")
+    node.hello()
+    node.hello()
+    assert seen == [(True, True), (False, True), (False, True)], seen
+    said = [r for r in caplog.records if "count of waiters cut" in r.getMessage()]
+    assert len(said) == 1
+    [kept] = nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["held_checkouts"]
+    assert "waiting_cut" not in kept and "not proved gone" in kept["reason"]
+
+
+def test_p4_an_older_node_sends_no_count_and_a_malformed_one_is_dropped(nenv):
+    """(Part 0, P4) Older node, new hub: a hello with no count keeps the held checkout as before (no `waiting_cut`). A
+    count that is not one, or that names no held checkout, is dropped, never a refusal."""
+    from agent_comms import nodes
+    body = {"projects": ["/work/repo"], "runners": ["grok"], "max_concurrent": 1}
+    entry = {"checkout": "/x", "reason": "r", "session": None, "waiting_sessions": [], "waiting_runs": ["a"]}
+    for cut in (None, [{"checkout": "/x", "waiting_cut": 0}], [{"checkout": "/x", "waiting_cut": "3"}],
+                [{"checkout": "/y", "waiting_cut": 3}], [{"checkout": "/x", "waiting_cut": 3, "extra": 1}], "s"):
+        extra = {} if cut is None else {"held_checkouts_cut": cut}
+        r = nenv.node.client.request("POST", "/api/nodes/hello", json=body | {"held_checkouts": [entry]} | extra)
+        assert r.status_code == 200, r.text
+        [kept] = nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["held_checkouts"]
+        assert kept == entry, (cut, kept)
+
+
 @pytest.mark.parametrize("left", ["checkouts only", "closed only"])
 def test_n6_a_view_left_by_a_node_that_has_stopped_says_so_whatever_it_holds(tmp_path, capsys, left):
     """(The independent reviewer's nit 6) A status file left by a node that has exited (no consumer lock held) with

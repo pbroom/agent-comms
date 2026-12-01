@@ -109,7 +109,9 @@ def publish(data_dir: Any, held: list[dict], checkouts: list[dict] | None = None
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     body: dict = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS} for h in held]}
     if checkouts:
-        body["checkouts"] = [{k: c.get(k) for k in _CHECKOUT_KEYS} for c in checkouts]
+        # (C3-2b-6, Part 0, P4) with how many waiters the node left out of a list, only when it left some out
+        body["checkouts"] = [{k: c.get(k) for k in _CHECKOUT_KEYS}
+                             | ({"waiting_cut": c["waiting_cut"]} if c.get("waiting_cut") else {}) for c in checkouts]
     if closed is not None:
         body["closed"] = closed
     _write_private(d / STATUS, (json.dumps(body, sort_keys=True) + "\n").encode())
