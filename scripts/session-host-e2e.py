@@ -4385,6 +4385,26 @@ max_live = 8
         self._v7_node_shutdown()
         self._v8_node_killed()
         self._v9_held_and_released_by_a_person()
+        self._v10_codex()
+
+    def _v10_codex(self) -> None:
+        print("\n[V10] a supervised Codex session: two turns, then close")
+        first = "Reply with exactly the word: ready" if self.real_codex else "ready"
+        out, _, _ = self.board("session", "start", str(self.project), first, "--agent", CODEX_AGENT, "--model",
+                               self.args.codex_model, "--wait", "--json")
+        data = json.loads(out)
+        sid = data["session"]["session_id"]
+        self.check(data["message"]["state"] == "done" and bool(data["reply"].strip()), "its first turn ended with a reply")
+        view = self.show(sid)
+        cli = self.identity(self.live_pid(sid))
+        self.check(view.get("supervised") is True and self.supervised_by_shim(cli[0]),
+                   "the hub says it is supervised, and its process runs under a per-group supervisor (ps)")
+        out, _, _ = self.board("session", "send", sid, "Reply with exactly the word: pong" if self.real_codex
+                               else "pong", "--wait")
+        self.check(bool(out.strip()) and self.live_pid(sid) == cli[0], "a second turn, in the same process")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is really gone")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
 
     def _v3_turn_timeout(self) -> None:
         print(f"\n[V3] a turn that runs past the node's turn limit ({SUP_TIMEOUT} s)")
