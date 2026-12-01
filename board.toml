@@ -219,6 +219,22 @@ allow_full_access = false
 # copy of the runtime gives it); and the supervisor refuses to start unless those four are source files, never bytecode.
 # These checks sample the paths at launch, before the supervisor imports them: a deploy or a symlink changed in
 # between can invalidate them. They guard against accidents; they are not attestation.
+# What a supervised Claude session does NOT cover: Claude Code runs every Bash tool command in a process group and
+# session of its own (observed on this machine's Claude Code), so that command and anything it starts (a background
+# task, a dev server, a watcher) are outside its supervisor's stop and outside its proof. A release on proof says the
+# CLI's group is gone, not that nothing of the session still runs in the checkout. Before you reuse a checkout such a
+# session worked in, check for leftovers yourself (`lsof +D <checkout>`, or `ps`).
+# A checkout held in a LIVE node (a supervised CLI not proved gone: its supervisor was lost, or its turn expired)
+# admits no work there for the life of that node process; `board node-held` lists it, with the work waiting on it, and
+# the hub shows that work's reason. To free it: make sure no process of it is left, restart the node, then follow
+# `board node-held` (the restarted node proves the launch gone itself, or hands it to you for `board node-release`).
+# A disk that hangs while a supervised launch commits its journal record stalls this node's hosted-sessions loop, hub
+# calls included, until the disk answers: the commit runs on that loop, by design (nothing starts before it is
+# durable). Dispatched runs, the restore watch and the deadline watchdog go on.
+# Where the supervision state lives: AGENT_COMMS_SUPERVISOR_STATE (the node's LaunchAgent sets it to
+# ~/Library/Application Support/Agent Comms/supervisor-state), else data/node-logs under the board home. A supervised
+# start is refused in a checkout that contains that directory or is inside it. One node process per data directory:
+# a second `board node` there is refused at its start.
 
 # Child sessions (README "Parent and child sessions"): `board session start --parent <id> ...` starts a session
 # under another one, on the same node and in the same project, possibly for another agent and model, with its own
