@@ -45,7 +45,8 @@ log = hostlog.get("agent_comms.node")     # (host-side logging: every line a def
 DISPATCH_LOG = hostlog.get("agent_comms.dispatch")
 
 HELLO_SECONDS = 10.0
-MAX_HELD_CHECKOUTS = 50     # (R2) the hub keeps at most this many (nodes.MAX_ITEMS)
+MAX_HELD_CHECKOUTS = 50     # (R2) at most this many held checkouts are sent (the hub keeps up to nodes.MAX_ITEMS)
+MAX_WAITERS = 200           # (the bot's finding) per waiter list: the hub's own limit, nodes.MAX_ITEMS (a test pins it)
 STATUS_JOIN_SECONDS = 2.0   # (R5 S4) the bound on joining each status thread at the node's shutdown
 
 
@@ -552,6 +553,12 @@ class Node:
             if k in by_key and rid not in by_key[k]["waiting_runs"]:
                 by_key[k]["waiting_runs"].append(rid)
         unique = list({id(e): e for e in by_key.values()}.values())
+        for e in unique:
+            # (The Codex review bot's finding) each waiter list cut to the protocol's limit, in this node's own order
+            # (sessions as it opened them, runs as they were assigned): the hub keeps the held checkout and the first
+            # MAX_WAITERS waiters' reason; the rest show none there
+            e["waiting_sessions"] = e["waiting_sessions"][:MAX_WAITERS]
+            e["waiting_runs"] = e["waiting_runs"][:MAX_WAITERS]
         return sorted(unique, key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
 
     def _publish_status(self, snap: dict) -> None:

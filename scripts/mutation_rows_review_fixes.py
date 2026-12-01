@@ -192,9 +192,16 @@ ROWS = [
      '                self.waiting_runs[rid] = cwd        # (R2: the hub is told why it waits)', '                pass'),
     ('NRF', "R2 an older hub's refusal of the field is kept",
      '                    self._checkouts_refused = True', '                    pass'),
-    ('NDRF', 'R2 the hub keeps only well-formed held checkouts',
-     '    return [dict(c) for c in value[:MAX_ITEMS] if good(c)]',
+    ('NDRF', 'R2 the hub keeps only well-formed held checkouts',     # (re-anchored: the waiter cut)
+     '    return [cut(c) for c in value[:MAX_ITEMS] if good(c)]',
      '    return [dict(c) for c in value[:MAX_ITEMS] if isinstance(c, dict)]'),
+    # (The Codex review bot's finding) an oversized waiter list never makes a held checkout disappear
+    ('NDRF', 'Bot the hub cuts an oversized waiter list instead of dropping the checkout',
+     '    return [cut(c) for c in value[:MAX_ITEMS] if good(c)]',
+     '    return [dict(c) for c in value[:MAX_ITEMS] if good(c) and len(c["waiting_sessions"]) <= MAX_ITEMS\n'
+     '            and len(c["waiting_runs"]) <= MAX_ITEMS]'),
+    ('NRF', 'Bot the node cuts each waiter list to the protocol limit',
+     '            e["waiting_runs"] = e["waiting_runs"][:MAX_WAITERS]', '            pass'),
     ('NDRF', 'R2 a run is matched by the node\'s own list of waiting work',
      '                run_id is not None and run_id in (h.get("waiting_runs") or ())):', '                False):'),
     ('HSRF', "R2 a waiting session's view says why", '        out["waiting_on_node"] = waiting', '        pass'),

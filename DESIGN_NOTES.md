@@ -24656,6 +24656,11 @@ PR and must use the shared resolver below.
   ONE entry under every key it is fenced by, so a sibling session or a dispatched run waiting on it, through any
   spelling of the directory, gets its reason. Its own view, `held_launches` (and the session's `held_by_node`), is kept
   as it was.
+  (The Codex review bot's finding) Each waiter list is cut to the protocol's limit, `nodes.MAX_ITEMS` (200; the
+  finding named 50, but the fault was the same one item past the real limit): the node keeps the first 200 in its own
+  order (sessions in the order it opened them, runs in the order they were assigned), and the rest show no reason at
+  the hub. The hub, too, CUTS an oversized waiter list instead of dropping the held checkout, so a node of another
+  version cannot make a held checkout disappear; a malformed entry (a wrong type, a bad id) still drops it.
 - **At the hub:** a waiting session's view has `waiting_on_node` ({checkout, reason}), shown by `board session show`.
   For a closed node it is the closed reason, on any session with no process yet. A waiting dispatched run's listing
   has it too.

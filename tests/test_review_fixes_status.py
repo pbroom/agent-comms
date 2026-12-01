@@ -179,6 +179,40 @@ def test_sol_f3_a_run_waiting_on_a_restored_checkout_through_an_alias_says_why(n
     assert run["waiting_on_node"]["checkout"] == str(alias)
 
 
+def test_bot_one_more_run_than_the_limit_waiting_on_one_held_checkout_keeps_it_held_at_the_hub(nenv):
+    """(The Codex review bot's finding, node side) The node cuts each waiter list to the protocol's limit
+    (`nodes.MAX_ITEMS`: 200, not the 50 the finding named; the fault is the same one item past it), in its own order
+    (runs in the order they were assigned, sessions in the order it opened them): the held checkout stays at the hub
+    with the first MAX_ITEMS waiters; the rest show no reason there."""
+    from agent_comms import node as node_mod, nodes
+    assert node_mod.MAX_WAITERS == nodes.MAX_ITEMS, "the node's limit is the hub's"
+    _held_live(nenv.node, nenv.node_dir)
+    rids = [f"run-{i:03d}" for i in range(nodes.MAX_ITEMS + 1)]
+    nenv.node.waiting_runs = {rid: nenv.node_dir for rid in rids}
+    [held] = nenv.node._held_checkouts()
+    assert held["waiting_runs"] == rids[:nodes.MAX_ITEMS]
+    nenv.node.hello()
+    [kept] = nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["held_checkouts"]
+    assert kept["waiting_runs"] == rids[:nodes.MAX_ITEMS] and "not proved gone" in kept["reason"]
+
+
+def test_bot_the_hub_cuts_an_oversized_waiter_list_and_still_drops_a_malformed_one(nenv):
+    """(The bot's finding, hub side) Through the hub's real hello route: a node of another version that sends one
+    waiter past the limit keeps its held checkout, cut to the limit; a malformed waiter (not a string id) still drops
+    the entry."""
+    from agent_comms import nodes
+    body = {"projects": ["/work/repo"], "runners": ["grok"], "max_concurrent": 1}
+    sids = [f"s{i:03d}" for i in range(nodes.MAX_ITEMS + 1)]
+    entry = {"checkout": "/x", "reason": "r", "session": None, "waiting_sessions": sids, "waiting_runs": []}
+    r = nenv.node.client.request("POST", "/api/nodes/hello", json=body | {"held_checkouts": [entry]})
+    assert r.status_code == 200, r.text
+    [kept] = nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["held_checkouts"]
+    assert kept["waiting_sessions"] == sids[:nodes.MAX_ITEMS]
+    bad = dict(entry, waiting_sessions=sids[:3] + [7])
+    r = nenv.node.client.request("POST", "/api/nodes/hello", json=body | {"held_checkouts": [bad]})
+    assert r.status_code == 200 and "held_checkouts" not in nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")
+
+
 def test_r2_nothing_held_sends_the_hello_it_sent_before(nenv):
     bodies = _bodies(nenv.node)
     nenv.node.hello()

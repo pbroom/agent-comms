@@ -245,16 +245,22 @@ def _held_checkouts(value: Any) -> list[dict]:
     text, session: a session id or null, waiting_sessions: [session ids], waiting_runs: [run ids]}. For the human's
     view only: what is not one is DROPPED, never a refusal of the hello."""
     def ids(v: Any) -> bool:
-        return isinstance(v, list) and len(v) <= MAX_ITEMS and all(_text(x, 64) for x in v)
+        return isinstance(v, list) and all(_text(x, 64) for x in v)
 
     def good(h: Any) -> bool:
         return (isinstance(h, dict) and set(h) == _CHECKOUT_KEYS and _text(h["checkout"], 1024)
                 and h["checkout"].startswith("/") and _text(h["reason"], 300)
                 and (h["session"] is None or _text(h["session"], 64))
                 and ids(h["waiting_sessions"]) and ids(h["waiting_runs"]))
+
+    def cut(c: dict) -> dict:
+        # (The Codex review bot's finding) an oversized waiter list is CUT to the limit, never a reason to drop the
+        # held checkout (a node of another version cannot make one disappear); a malformed entry still drops it
+        return dict(c) | {"waiting_sessions": c["waiting_sessions"][:MAX_ITEMS],
+                          "waiting_runs": c["waiting_runs"][:MAX_ITEMS]}
     if not isinstance(value, list):
         return []
-    return [dict(c) for c in value[:MAX_ITEMS] if good(c)]
+    return [cut(c) for c in value[:MAX_ITEMS] if good(c)]
 
 
 def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiting: bool = False) -> dict | None:
