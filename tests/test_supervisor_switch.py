@@ -288,6 +288,7 @@ def test_k4_switched_on_and_restarted_the_old_unsupervised_process_is_never_labe
     assert "supervised" not in report(2, state="running", pid=4243), "a status without it clears it"
     assert report(3, state="idle", pid=4244, supervised=True)["supervised"] is True
     assert "supervised" not in report(4, state="idle", pid=None, supervised=True), "no process, no label"
+    assert "supervised" not in hosted._get(env.board.conn, hosted.SESSION_PREFIX + sid), "nor kept on the hub"
     assert "supervised" not in report(5, state="running", pid=4245, supervised=False)
     r = env.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [], "seq": seq + 6, "supervised": "yes"})
     assert r.status_code == 422

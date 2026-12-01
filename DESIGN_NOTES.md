@@ -24564,12 +24564,28 @@ In "What is true when the switch is on" and board.toml's paragraph:
 - **Capability and state apart.**
   - **Capability:** with the key on, the node's hello carries `supervisor: {on: true[, refused: why]}`. With it off
     the body is main's.
-  - **State:** the hub labels each session from that capability and the session's own state (`nodes.supervision_
-    view`). `node_supervisor` is the capability as said. `supervised: true` marks a LIVE process on a supervising,
-    unrefused node; that is exact, as there is no per-session choice and no fallback. A queued session (no process
-    yet), an ended one, and every session on a refused node are not labelled; a launch held after a restart keeps
-    saying so in `held_by_node` (C3-3).
-- **No report field.** A report's top fields feed delivery's receipts digest, which this PR doesn't change.
+  - **State:** each session's label comes from its OWN process status, never from the capability (`nodes.supervision_
+    view`; Sol's review, finding 2, replacing the first form, which inferred it from the capability and a pid).
+    `node_supervisor` is the capability as said. `supervised: true` is shown only when the session's last status
+    taken said so, with a process and not ended. A queued session (no process yet) and an ended one are not labelled;
+    a launch held after a restart keeps saying so in `held_by_node` (C3-3).
+- **One optional report field, `supervised`, kept with the status** (Sol's review, finding 2):
+  - The node sends `supervised: true` with the status of a process that runs supervised; an ordinary process's status
+    says nothing new.
+  - The hub sets the flag, or clears it, with every status it takes, and keeps it only with a process. So it can never
+    outlive the process it was reported for.
+  - The route passes it only when sent: a report without it makes main's call exactly.
+  - The report listing's `features` stay main's. They are pinned by the schema-free listing fixture, which must not
+    change. So the node sends the field only to a hub that ACCEPTED its hello's `supervisor` field (a hub from this
+    PR), and none to an older hub.
+  - A hub rolled back since that hello refuses a report carrying it (422). The node stops sending it, nothing is
+    dropped, and the report goes again without it.
+  - The digest (`_digest_v2`) covers the whole body as sent, so a receipt covers the field with no change to
+    delivery's code.
+- **The switch-on restart ordering** (Sol's review, finding 2): a node switched on and restarted says
+  `supervisor: {on: true}` in its hello BEFORE the old, unsupervised process's status is cleared. That process is not
+  labelled. Pinned through the hub's API; a status without the field then clears the label, and so does one with no
+  process.
 - **Mixed versions:**
   - an older hub refuses the hello field (422): the node sends it again without it, says so once, and stops sending
     it;
@@ -24594,6 +24610,11 @@ stop, and that very process is proved gone afterwards. Supervision itself is che
 until the whole group is gone, so its pid can't be reused while it may signal it; a CLI's EXIT is therefore read as
 "exited or zombie".
 
+**Gone means positively absent** (Sol's review, finding 1). A process counts as gone only on a POSITIVE observation
+from the OS: `ps` exiting 1 with empty output (no such pid), or the same pid with a different start time (reused). A
+probe that fails, times out or can't be read is "unknown", and never passes a check. Pinned by
+tests/test_supervised_e2e.py's failed-probe test.
+
 | | Scenario | What it checks |
 |---|---|---|
 | V1 | two turns | one supervised process takes both; the hub labels it supervised; after the close the process is gone and its record released |
@@ -24614,7 +24635,9 @@ runner is always tests/stand_in_claude.py, also in the real-CLI form, so they st
 - a tool's child (the stand-in's `tool-child PATH`);
 - a member that ignores TERM (`stubborn-member`);
 - V9's proof made impossible: the node's marker directory is made unwritable while the supervisor ends, then put
-  back before the new node starts.
+  back before the new node starts. It stays unwritable until the ORIGINAL supervisor itself is positively gone (its
+  identity captured before the kill), not merely its CLI, so the supervisor cannot publish its proof late (Sol's
+  review, finding 3).
 
 Every stand-in member writes its pid (`PATH.pid`).
 
@@ -24649,7 +24672,7 @@ install or ~/Library) and asks the install's own interpreter what the node would
 
 ### Mutation rows
 
-scripts/mutation_rows_c3_2b5.py: 17 rows, one per decision, each run against the switch's own pins (`ONLY`; the
+scripts/mutation_rows_c3_2b5.py: 17 rows at first (now 23), one per decision, each run against the switch's own pins (`ONLY`; the
 end-to-end group is too slow for a row). tests/test_c3_2b5_rows.py checks every anchor. Checked in parallel by hand
 (`-n auto`), each applied alone; all 17 caught:
 
@@ -24666,9 +24689,22 @@ end-to-end group is too slow for a row). tests/test_c3_2b5_rows.py checks every 
 | an older hub's 422 drops it first | K4 mixed versions |
 | the hub drops a malformed capability | K4 mixed versions |
 | the hub keeps it only when given | K4 off; K4 mixed versions |
-| the label: a live process on an unrefused node | K4 on and refused; the label per state |
+| the label: only from the session's own live status (re-anchored for finding 2) | the label per state; K4 off; the switch-on restart ordering |
 | a supervised session reports its CLI's pid | the reported-pid pin |
 | the installer extracts under umask 022 | the installer's static pin |
+
+Sol's review, finding 2 added six rows (23 in all), checked the same way, each alone in its own worktree:
+
+| Row | The pin that fails under it |
+|---|---|
+| the hub clears the flag with every status taken without it | the switch-on restart ordering |
+| the hub keeps the flag only with a process | the same pin's stored-row assertion (added after this row first survived: the view's own pid check hid it) |
+| a report carries `supervised` only to a hub that took the hello | the node-gating pin; the rollback 422 pin |
+| a hub refusing it in a report gets it no more, the report goes again | the rollback 422 pin |
+| the hub takes it only after it took the hello's `supervisor` | the node-gating pin |
+| the route passes it only when sent | test_delivery_d1's `test_without_a_report_id_the_route_makes_mains_call_exactly` |
+
+Finding 1's rule lives in the end-to-end script, which is too slow for a row; its failed-probe test pins it.
 
 The C3-3 row on the hello's 422 order is re-anchored on the new optional list (same mutant: the held launches no
 longer droppable); checked by hand: caught by `test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_
