@@ -4303,37 +4303,56 @@ max_live = 8
         (self.hub_home / "board.toml").write_text(hub + "\n[dispatch.sessions.spawn]\nenabled = true\n")
 
     @staticmethod
-    def identity(pid: int) -> tuple[int, object]:
-        """A process's identity, taken BEFORE anything is stopped: its pid and its start time (a reused pid has
-        another), from the OS, never from a report or a marker."""
-        from agent_comms.dispatch import process_start
-        start = process_start(pid)
-        if start is None:
-            raise SystemExit(f"FAIL: process {pid} is not there to identify")
-        return pid, start
-
-    @staticmethod
-    def identity_gone(ident: tuple[int, object], seconds: float = 30.0) -> bool:
-        """That very process is gone (its pid has no process, or one with another start time), within `seconds`."""
-        from agent_comms.dispatch import process_start
-        deadline = time.monotonic() + seconds
-        while process_start(ident[0]) == ident[1] and time.monotonic() < deadline:
-            time.sleep(0.1)
-        return process_start(ident[0]) != ident[1]
+    def os_process(pid: int) -> tuple[str, str | None, str | None]:
+        """(Sol's review, finding 1) What the OS says of `pid`, POSITIVELY: ("present", its start time, its state),
+        ("absent", None, None) only when `ps` exits 1 with nothing listed (its answer for no such process), and
+        ("unknown", None, None) for anything else (a timeout, a failure, an odd answer). Unknown is never absence."""
+        try:
+            r = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(int(pid))], capture_output=True,
+                               text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return "unknown", None, None
+        out = r.stdout.strip()
+        if r.returncode == 1 and not out:
+            return "absent", None, None
+        if r.returncode == 0 and out:
+            state, _, start = out.partition(" ")
+            return "present", " ".join(start.split()), state
+        return "unknown", None, None
 
     @classmethod
-    def exited(cls, ident: tuple[int, object], seconds: float = 30.0) -> bool:
-        """That very process has EXITED (gone, or a zombie its parent has not reaped yet), within `seconds`: read from
-        the OS (`ps`)."""
-        from agent_comms.dispatch import process_start
+    def identity(cls, pid: int) -> tuple[int, str]:
+        """A process's identity, taken BEFORE anything is stopped: its pid and its start time (a reused pid has
+        another), from the OS, never from a report or a marker."""
+        seen, start, _ = cls.os_process(pid)
+        if seen != "present":
+            raise SystemExit(f"FAIL: process {pid} could not be identified ({seen})")
+        return pid, start
+
+    @classmethod
+    def identity_gone(cls, ident: tuple[int, str], seconds: float = 30.0) -> bool:
+        """That very process is gone, within `seconds`: the OS says POSITIVELY that its pid has no process, or that the
+        pid's process has another start time. A probe that fails proves nothing (finding 1)."""
         deadline = time.monotonic() + seconds
         while True:
-            if process_start(ident[0]) != ident[1]:
+            seen, start, _ = cls.os_process(ident[0])
+            if seen == "absent" or (seen == "present" and start != ident[1]):
                 return True
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(ident[0])], capture_output=True,
-                                   text=True).stdout.strip()
-            if state.startswith("Z") or time.monotonic() >= deadline:
-                return state.startswith("Z")
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    @classmethod
+    def exited(cls, ident: tuple[int, str], seconds: float = 30.0) -> bool:
+        """That very process has EXITED (positively gone, or a zombie of the same identity its parent has not reaped
+        yet), within `seconds`: read from the OS. A failed probe proves nothing."""
+        deadline = time.monotonic() + seconds
+        while True:
+            seen, start, state = cls.os_process(ident[0])
+            if seen == "absent" or (seen == "present" and (start != ident[1] or (state or "").startswith("Z"))):
+                return True
+            if time.monotonic() >= deadline:
+                return False
             time.sleep(0.05)
 
     @staticmethod
@@ -4520,7 +4539,6 @@ max_live = 8
         sid = json.loads(out)["session"]["session_id"]
         cli = self.identity(self.live_pid(sid))
         kept = self.member_identity(member)
-        from agent_comms.dispatch import process_start
         t0 = time.monotonic()
         self.board("session", "close", sid)
         # The CLI (the group's leader) EXITS at the TERM; its supervisor keeps it unreaped (a zombie) until the whole
@@ -4528,7 +4546,9 @@ max_live = 8
         self.check(self.exited(cli), "the CLI exited (TERM)")
         t_term = time.monotonic()           # (the grace runs from about here)
         print(f"  the CLI exited {t_term - t0:.2f} s after the close")
-        self.check(process_start(kept[0]) == kept[1], "the member outlived the TERM (it ignores it)")
+        seen, start, state = self.os_process(kept[0])
+        self.check(seen == "present" and start == kept[1] and not (state or "").startswith("Z"),
+                   "the member outlived the TERM (it ignores it): the OS lists it, running")
         self.check(self.identity_gone(kept, seconds=SUP_GRACE + 20), "the member is gone after the grace (KILL)")
         after = time.monotonic() - t_term
         print(f"  the member was gone {after:.1f} s after the CLI")
@@ -4580,13 +4600,18 @@ max_live = 8
         hold = self.tmp / "v9-hold"
         sid, cli = self.running_session(f"hold {hold}")
         [launch] = self.journal_ids()
+        record = json.loads((self.node_home / "data" / "node-logs" / "shim-journal" / f"{launch}.json").read_text())
+        shim = self.identity(record["shim_pid"])        # (its supervisor, identified from the OS before anything)
         markers.chmod(0o500)        # (the fixture: no proof can be written there)
         try:
             self.kill_node()
             self.check(self.identity_gone(cli), "its process is gone (its supervisor stopped the group)")
+            # (Sol's review, finding 3) unwritable until the ORIGINAL supervisor has ended, its publication attempt
+            # over: a positive observation that it is gone, not the CLI's disappearance
+            self.check(self.identity_gone(shim, seconds=3 * SUP_GRACE + 30),
+                       f"its supervisor (pid {shim[0]}) has ended, its publication attempt over")
         finally:
             markers.chmod(0o700)
-        record = json.loads((self.node_home / "data" / "node-logs" / "shim-journal" / f"{launch}.json").read_text())
         self.check(not os.path.exists(record["marker"]), "no proof was written for it (its record's marker path)")
         self.start_node()
         rc, out, _ = self.node_board("node-held")

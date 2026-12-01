@@ -21,6 +21,44 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPERVISED_E2E_LIMIT = 300
 
 
+def _script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("session_host_e2e", ROOT / "scripts" / "session-host-e2e.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_sol_a_failed_process_probe_never_counts_as_gone(monkeypatch):
+    """(Sol's review of the switch, finding 1) The group's gone-checks need a POSITIVE observation from the OS: `ps`
+    saying there is no such process (exit 1, nothing listed), or a process of another start time under the pid. A
+    probe that times out, fails or answers oddly proves nothing: `identity_gone` and `exited` stay False."""
+    mod = _script()
+    run = mod.Run
+    ident = (4242, "Tue Dec 1 01:00:00 2026")
+
+    def answers(rc=None, out="", raises=None):
+        def fake(argv, **kw):
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(argv, rc, out, "")
+        return fake
+    for bad in (answers(raises=subprocess.TimeoutExpired("ps", 10)), answers(raises=OSError("no ps")),
+                answers(rc=2), answers(rc=0, out=""), answers(rc=1, out="garbage")):
+        monkeypatch.setattr(mod.subprocess, "run", bad)
+        assert run.os_process(4242)[0] == "unknown"
+        assert run.identity_gone(ident, seconds=0.2) is False, "a failed probe never proves the process gone"
+        assert run.exited(ident, seconds=0.2) is False
+    monkeypatch.setattr(mod.subprocess, "run", answers(rc=1, out=""))
+    assert run.identity_gone(ident, seconds=0.2) is True, "ps: no such process"
+    monkeypatch.setattr(mod.subprocess, "run", answers(rc=0, out="S    Tue Dec  1 01:00:00 2026"))
+    assert run.identity_gone(ident, seconds=0.2) is False and run.exited(ident, seconds=0.2) is False, "still there"
+    monkeypatch.setattr(mod.subprocess, "run", answers(rc=0, out="Z    Tue Dec  1 01:00:00 2026"))
+    assert run.exited(ident, seconds=0.2) is True and run.identity_gone(ident, seconds=0.2) is False, "a zombie"
+    monkeypatch.setattr(mod.subprocess, "run", answers(rc=0, out="S    Tue Dec  1 02:00:00 2026"))
+    assert run.identity_gone(ident, seconds=0.2) is True, "another process under the pid"
+
+
 def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
     """A run that takes too long is stopped with SIGTERM, on which the script stops its hub, its node and every
     session process and removes its temp directory (as tests/test_hosted_sessions.py's end-to-end test does)."""
