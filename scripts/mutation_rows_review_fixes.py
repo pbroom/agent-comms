@@ -19,7 +19,7 @@ ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _S
         "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS,
         "NSRF": _WORKTREES + ["tests/test_review_fixes_turns.py"],
         "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py"],
-        "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
+        "RSRF": _STORAGE + _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
         "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"],
         "SCRF": ["tests/test_review_fixes_signals.py"], "SWRF": _WORKTREES}
 
@@ -48,8 +48,8 @@ ROWS = [
      '        closed = shimjournal.restore(self.groups, self.state.root, restored)',
      '        closed = shimjournal.restore(self.groups, log_dir, restored)'),
     ('NRF', 'R3 the restore watch reads the resolved journal',
-     '                                                     journal_dir=self.state.root)',
-     '                                                     journal_dir=None)'),
+     '                                                     journal_dir=self.state.root, owned=',   # (re-anchored)
+     '                                                     journal_dir=None, owned='),
     ('NRF', 'R3 a refused location closes admission for the whole node',     # (re-anchored, ruling S2)
      '            self.groups.close_admission(self.state.refusal, prefer=True)', '            pass'),
     ('NRF', "S2 an unusable location's reason is the one the node gives",
@@ -249,8 +249,8 @@ ROWS = [
      '        if False:\n            return'),
     # R8 (area C): the boot identity, refused requests, the consumer lock, one record per release
     ('RSRF', 'R8 an unreadable boot identity is not a restart',
-     '            if boot is None:\n                self._finalize(lid, BOOT_UNKNOWN)',
-     '            if False:\n                self._finalize(lid, BOOT_UNKNOWN)'),
+     '            elif boot is None:\n                self._finalize(lid, BOOT_UNKNOWN)',     # (re-anchored)
+     '            elif False:\n                self._finalize(lid, BOOT_UNKNOWN)'),
     ('RSRF', 'R8 a refused request is kept for the node to log',
      '                        self.refusals.append((launch, refused))', '                        pass'),
     ('RSRF', 'R8 a refused request is shown in the held view',
@@ -305,4 +305,20 @@ ROWS = [
      '            if self.wake_r is not None:     # (R4: a stop signal wakes the loop\'s wait)\n'
      '                self.kq.control(',
      '            if False:\n                self.kq.control('),
+    # (Sol's review of 07fb81c, finding 1) records at an external root this node could not lock are held, never acted on
+    ('SSRF', 'Sol 07f a root whose lock cannot be taken is not owned',
+     'state = dataclasses.replace(state, root_owned=False, refusal=',
+     'state = dataclasses.replace(state, root_owned=True, refusal='),
+    ('NRF', 'Sol 07f the restore watch is told whether the node owns the root',
+     'journal_dir=self.state.root, owned=self.state.root_owned)', 'journal_dir=self.state.root)'),
+    ('RSRF', "Sol 07f a record at a root not owned is a person's at once",
+     '            if not owned:\n                self._finalize(lid, NOT_OWNED)',
+     '            if False:\n                self._finalize(lid, NOT_OWNED)'),
+    ('RSRF', 'Sol 07f no release token at a root not owned',
+     '        if (self.owned and launch_id in self.final', '        if (launch_id in self.final'),
+    ('RSRF', 'Sol 07f no request is taken at a root not owned',
+     '        if self.owned and not self._take_busy and self.pending:',
+     '        if not self._take_busy and self.pending:'),
+    ('RSRF', 'Sol 07f no consumer lock at a root not owned',
+     'consumer=node_release.hold(data_dir) if owned else None', 'consumer=node_release.hold(data_dir)'),
 ]

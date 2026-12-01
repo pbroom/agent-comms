@@ -182,6 +182,51 @@ def test_s2_a_node_over_an_unusable_external_root_starts_with_admission_closed_a
             os.close(fd)
 
 
+def test_sol_07f_a_readable_journal_at_a_root_the_node_does_not_own_is_held_and_never_released(nenv, tmp_path,
+                                                                                                 monkeypatch):
+    """(Sol's review of 07fb81c, finding 1) The external root's journal is READABLE but its lock cannot be taken (the
+    root is read-only): the node starts with admission closed and its records reserved and published, but it applies
+    no proof and takes no person's release, since it does not own the root: no proof is read, the record stays, a
+    person's request is refused and no node is said to read requests."""
+    import time
+    from agent_comms import node_release, shimlaunch
+    ext = tmp_path / "state"
+    r = record_for(nenv.node_dir)
+    journal_of(ext).commit(r)
+    reads = []
+    monkeypatch.setattr(shimlaunch, "restart_proof", lambda rec: (reads.append(rec.launch_id), ("empty", ""))[1])
+    ext.chmod(0o500)                                    # (the journal stays readable; the lock file cannot be made)
+    try:
+        state, own = take(nenv.node.log_dir, environ={ENV: str(ext)})
+        try:
+            assert state.refusal is not None and not state.root_owned
+            node = fresh_node(nenv, state=state)
+            assert node.groups.state(r.token) == node.groups.HELD and node.groups.closed == state.refusal
+            assert node.restored is not None
+            for _ in range(5):
+                node.status_step()
+                node.restored._next_poll = float("-inf")
+                time.sleep(0.05)        # (any worker the step started has finished)
+            assert reads == [], "no proof is read or applied at a root this node does not own"
+            assert [x.launch_id for x in journal_of(ext).load()] == [r.launch_id], "the record stays"
+            assert node.groups.state(r.token) == node.groups.HELD
+            [h] = node.restored.held()
+            assert h["release_token"] is None, "no release token is offered"
+            assert not node_release.consuming(nenv.node.log_dir), "no node is said to read a person's requests"
+            minted = node.restored._tokens.get(r.launch_id)
+            assert not node.restored.release_by_person(r.launch_id, r.cwd, minted), "a person's release is refused"
+            assert "does not own" in h["reason"], h["reason"]
+            published = node_release.status(nenv.node.log_dir)
+            assert published is not None and published["closed"] == state.refusal, "the refusal is published"
+            assert [x["launch"] for x in published["held"]] == [r.launch_id]
+            assert all(x.get("release_token") is None for x in published["held"])
+        finally:
+            for fd in own.fds:
+                os.close(fd)
+    finally:
+        ext.chmod(0o700)
+
+
 @pytest.mark.parametrize("how", ["a file in the way", "an unwritable parent"])
 def test_s2_a_data_directory_that_cannot_be_locked_ends_the_start_with_one_line(tmp_path, monkeypatch, capsys, how):
     """(Ruling S2 (ii)) The DATA DIRECTORY's own lock failing for a reason other than contention ends the start with

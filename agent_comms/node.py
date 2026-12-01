@@ -152,7 +152,7 @@ class Node:
         # differs from before then (not even the boot identity is read)
         from . import shimrestore
         self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds,
-                                                     journal_dir=self.state.root)
+                                                     journal_dir=self.state.root, owned=self.state.root_owned)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a

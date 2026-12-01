@@ -24530,6 +24530,13 @@ PR and must use the shared resolver below.
     `board node-held`), and the default location is never used instead. That reason is PREFERRED
     (`close_admission(..., prefer=True)`, right after the restore, which stays the first statement after the registry
     is chosen), so a journal that cannot be read at such a root does not replace it.
+  - (Sol's review of 07fb81c, finding 1) Such a root's journal may still be READABLE (a read-only root). Its records
+    are restored HELD as usual and published, but the node does not own the root (`State.root_owned` False), so its
+    restore watch is inert (`owned=False`). Every record goes to a person at once with the reason "this node does not
+    own its supervision state's location ...". No boot identity or proof is read. No release token is minted, so a
+    person's release is refused. No request is taken and no consumer lock is held, so `board node-release` refuses to
+    leave a request. That lasts until the root is fixed and the node restarted. Pinned with a readable journal at a
+    root made read-only (`test_sol_07f_a_readable_journal_at_a_root_the_node_does_not_own_is_held_and_never_released`).
   - The DATA DIRECTORY's own lock failing for any reason other than contention ends the start with one line (`board
     node: the node's data directory <path> cannot be used (<type> <errno name>): this one does not start`) and exit 2,
     like the second-node refusal. Before this, both raised a traceback, and a LaunchAgent restarted the node every few

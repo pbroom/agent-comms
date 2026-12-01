@@ -78,6 +78,9 @@ REPLACED = "the journal's record for this launch is not the one this node restor
 GONE = "this launch's record is no longer in the journal: nothing was released"
 REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
               "nothing was released")
+# (Sol's review of 07fb81c, finding 1) the external state root could be read but not locked: its records are held
+NOT_OWNED = ("this node does not own its supervision state's location (it cannot use its lock), so no proof is applied "
+             "and no person's release is taken until that is fixed and the node restarted")
 
 # Worker answers
 _PROVED, _NO_PROOF, _BAD, _LEGACY = "proved", "no proof", "bad", "legacy"     # a read
@@ -93,8 +96,14 @@ class Restored:
     for a person. `step()` is the node loop's; everything that reads or writes a file is a worker's."""
 
     def __init__(self, groups: node_groups.Groups, journal: Journal, records: list[Record], boot: str | None,
-                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None):
+                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None,
+                 owned: bool = True):
         self.groups, self.journal, self.clock, self.boot = groups, journal, clock, boot
+        # (Sol's review of 07fb81c, finding 1) False: the journal's root is not this node's (its lock could not be
+        # taken). Every record is then a person's at once (NOT_OWNED), so none is ever watched and no proof is read;
+        # but no release token is ever minted for one and no request is taken, so no removal is ever authorized: only
+        # the view is published. (No consumer lock either: `watch_from_start`)
+        self.owned = owned
         self.data_dir = data_dir                # the node's log directory (None: no person's files, as in some tests)
         # (Independent review, nit) the INBOX is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the
         # person's requests), so a publish stalled on disk never stops the requests being read
@@ -134,7 +143,9 @@ class Restored:
         # (R2, R5 S1) what the node's status adds to the person's view: its live held checkouts and a closed admission
         self.extra: dict = {"checkouts": [], "closed": None}
         for lid, r in self.pending.items():
-            if boot is None:
+            if not owned:
+                self._finalize(lid, NOT_OWNED)
+            elif boot is None:
                 self._finalize(lid, BOOT_UNKNOWN)   # (R8: never watched, as a restart could not be ruled out)
             elif r.boot != boot:
                 self._finalize(lid, REBOOTED)   # (R5: decided here, before any read; never watched)
@@ -149,8 +160,9 @@ class Restored:
         self._tokens[lid] = secrets.token_hex(16)
 
     def token_of(self, launch_id: str) -> str | None:
-        """The release token of the launch's current final entry (None: not final, or not held here)."""
-        if launch_id in self.final and launch_id not in self.removing and launch_id not in self.lift_owed:
+        """The release token of the launch's current final entry (None: not final, or not held here, or not owned)."""
+        if (self.owned and launch_id in self.final and launch_id not in self.removing
+                and launch_id not in self.lift_owed):
             return self._tokens.get(launch_id)
         return None
 
@@ -237,7 +249,7 @@ class Restored:
         if not self._publish_busy and view != self._published:
             self._published, self._publish_busy = view, True
             self._start(_PUBLISH, None, lambda: self._publish(view))
-        if not self._take_busy and self.pending:
+        if self.owned and not self._take_busy and self.pending:
             # (R8; area C N4; Sol 4) without the consumer lock the job only tries to take it again: a watch without it
             # never takes requests
             self._take_busy = True
@@ -439,7 +451,7 @@ class Restored:
 
 
 def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Record], clock: Callable[[], float],
-                     kill_grace: float, journal_dir: Any = None) -> Restored | None:
+                     kill_grace: float, journal_dir: Any = None, owned: bool = True) -> Restored | None:
     """The node's restore watch for the records `shimjournal.restore` installed HELD; None when there are none (a node
     with an empty journal reads nothing more, not even this boot's identity).
 
@@ -448,10 +460,15 @@ def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Re
     when there was nothing. Then, with records, the node takes the CONSUMER lock that tells `board node-release` a node
     reads requests here (held until nothing is held any more), and the watch publishes the fresh view on its first
     pass. (Supervisor review fixes, R3) `journal_dir`: the root the journal was restored from (supervisor_state's one
-    location); the person's files stay in the data directory, where `board node-held` reads them."""
+    location); the person's files stay in the data directory, where `board node-held` reads them.
+
+    (Sol's review of 07fb81c, finding 1) `owned` False: that root's lock could not be taken (supervisor_state's
+    `root_owned`). The records stay reserved and the view is published, but nothing proves or releases them here: no
+    consumer lock is taken (so `board node-release` refuses), no proof is read, no request taken."""
     node_release.reset(data_dir)
     if not records:
         return None
     from . import groupshim
-    return Restored(groups, shimjournal.journal_for(data_dir if journal_dir is None else journal_dir), records, groupshim.boot_id(), clock, kill_grace,
-                    data_dir=data_dir, consumer=node_release.hold(data_dir))
+    return Restored(groups, shimjournal.journal_for(data_dir if journal_dir is None else journal_dir), records,
+                    groupshim.boot_id() if owned else None, clock, kill_grace, data_dir=data_dir,
+                    consumer=node_release.hold(data_dir) if owned else None, owned=owned)

@@ -43,13 +43,16 @@ POINTER_FILE = "supervisor-state.json"   # in the data directory, only while the
 @dataclass(frozen=True)
 class State:
     """Where this node's supervision state is. `refusal`: why admission is closed for the whole node (an unusable
-    location, or records left at another one), else None."""
+    location, or records left at another one), else None. `root_owned`: (Sol's review of 07fb81c, finding 1) False only
+    when `take` could not lock an EXTERNAL root: its records may still be read, but this node does not own them, so it
+    applies no proof to them and takes no person's release of them."""
     data_dir: str
     root: str
     journal: str
     markers: str
     external: bool
     refusal: str | None = None
+    root_owned: bool = True
 
 
 def _has_records(journal_dir: str) -> bool:
@@ -200,8 +203,9 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
             except LockUnusable as e:
                 # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
                 # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno
-                # name only), and the default location is never used instead
-                state = dataclasses.replace(state, refusal=state.refusal or (
+                # name only), and the default location is never used instead. (Sol's review of 07fb81c) Nor is the
+                # root OWNED: any records readable there are held, never acted on
+                state = dataclasses.replace(state, root_owned=False, refusal=state.refusal or (
                     f"{ENV} names a directory this node cannot use ({e}): the node's supervision state has no usable "
                     f"location, so this node admits no work until it is fixed (the default location is never used "
                     f"instead)"))
