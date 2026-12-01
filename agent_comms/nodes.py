@@ -95,7 +95,7 @@ def _access_levels() -> tuple[str, ...]:
 def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurrent: Any,
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
-          held_launches: Any = None) -> dict:
+          held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -112,9 +112,14 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     pool's eligible members and decides nothing else; what cannot be used is dropped, never a refusal.
     `held_launches` (Ownership C3-3): the supervised launches the node restored at its start and still holds (their
     checkouts admit no work there), each {launch, checkout, session, reason, final}; sent only while there are any. For
-    the human's view only (`board node-held` and `board node-release` act on that machine): the hub never acts on it."""
+    the human's view only (`board node-held` and `board node-release` act on that machine): the hub never acts on it.
+    `held_checkouts` (Supervisor review fixes, R2): the checkouts the LIVE node holds or is stopping now, each
+    {checkout, reason, session, waiting_sessions, waiting_runs}; `admission_closed` (R5 S1): why the node admits no work
+    at all. Each sent only while there is one; for the human's view only; what is not one is dropped."""
     _require_node(board, p)
     held_launches = _held_launches(held_launches)
+    held_checkouts = _held_checkouts(held_checkouts)
+    admission_closed = admission_closed if _text(admission_closed, 600) else None
     projects = _strings(projects, "projects", lambda v: v.startswith("/"))
     runners = _strings(runners, "runners", lambda v: _NAME.fullmatch(v) is not None)
     headless = _strings([] if headless_browser is None else headless_browser, "headless_browser",
@@ -183,6 +188,10 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         info["homes"] = dict(homes)
     if held_launches:
         info["held_launches"] = held_launches
+    if held_checkouts:
+        info["held_checkouts"] = held_checkouts
+    if admission_closed is not None:
+        info["admission_closed"] = admission_closed
     with db.write_tx(board.conn) as c:
         _put(c, NODE_PREFIX + p.name, info, p.name, now)
         if pooled:      # every hello while pools are configured: what it carries kept, the record pruned
@@ -222,6 +231,49 @@ def _held_launches(value: Any) -> list[dict]:
     if not isinstance(value, list):
         return []
     return [dict(h) for h in value[:MAX_ITEMS] if good(h)]
+
+
+def _text(v: Any, n: int) -> bool:
+    return isinstance(v, str) and 0 < len(v) <= n and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+
+
+_CHECKOUT_KEYS = {"checkout", "reason", "session", "waiting_sessions", "waiting_runs"}
+
+
+def _held_checkouts(value: Any) -> list[dict]:
+    """(Supervisor review fixes, R2) A live node's held checkouts, each exactly {checkout: an absolute path, reason:
+    text, session: a session id or null, waiting_sessions: [session ids], waiting_runs: [run ids]}. For the human's
+    view only: what is not one is DROPPED, never a refusal of the hello."""
+    def ids(v: Any) -> bool:
+        return isinstance(v, list) and len(v) <= MAX_ITEMS and all(_text(x, 64) for x in v)
+
+    def good(h: Any) -> bool:
+        return (isinstance(h, dict) and set(h) == _CHECKOUT_KEYS and _text(h["checkout"], 1024)
+                and h["checkout"].startswith("/") and _text(h["reason"], 300)
+                and (h["session"] is None or _text(h["session"], 64))
+                and ids(h["waiting_sessions"]) and ids(h["waiting_runs"]))
+    if not isinstance(value, list):
+        return []
+    return [dict(c) for c in value[:MAX_ITEMS] if good(c)]
+
+
+def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiting: bool = False) -> dict | None:
+    """(Supervisor review fixes, R2 and R5 S1) Why this session or run waits on its node, from that node's latest
+    hello: the held checkout whose waiting work the node named it in (the node's own registry decision, aliases
+    included): {checkout, reason}; else, for work the caller knows is waiting (`waiting`: no process yet, not ended),
+    a closed admission: {checkout: None, reason}. None: the node does not say it waits."""
+    if not isinstance(info, dict):
+        return None
+    for h in info.get("held_checkouts") or ():
+        if not isinstance(h, dict):
+            continue
+        if (session_id is not None and session_id in (h.get("waiting_sessions") or ())) or (
+                run_id is not None and run_id in (h.get("waiting_runs") or ())):
+            return {"checkout": h.get("checkout"), "reason": h.get("reason")}
+    closed = info.get("admission_closed")
+    if waiting and isinstance(closed, str):
+        return {"checkout": None, "reason": f"its node admits no work: {closed}"}
+    return None
 
 
 def held_for_session(conn, node: Any, session_id: Any, info: Any = None) -> dict | None:

@@ -26,7 +26,9 @@ from typing import Any, Callable
 
 import httpx
 
-from . import access, hostlog, shimjournal, supervisor_state
+import threading
+
+from . import access, hostlog, node_release, shimjournal, supervisor_state
 from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_conflict, headless_browser_overrides,
                        plain_origins, probe_process, process_start, remove_browser_output, render_argv,
                        browser_output_path, make_browser_output,
@@ -43,6 +45,21 @@ log = hostlog.get("agent_comms.node")     # (host-side logging: every line a def
 DISPATCH_LOG = hostlog.get("agent_comms.dispatch")
 
 HELLO_SECONDS = 10.0
+MAX_HELD_CHECKOUTS = 50     # (R2) the hub keeps at most this many (nodes.MAX_ITEMS)
+
+
+def _fence_reason(state: str, supervised: bool) -> str:
+    """(Supervisor review fixes, R2) Why a LIVE node's checkout admits no work now, in a person's words."""
+    if state == "held" and supervised:
+        return ("a supervised session's process group there was not proved gone (its supervisor was lost, or its turn "
+                "expired): restart the node, then see board node-held there")
+    if state == "held":
+        return "a process group there was not proved gone: it stays held for the life of this node process"
+    if state == "fenced":
+        return "a process group there is being released (its proof is being checked)"
+    if state == "provisional":
+        return "a supervised launch is starting there"
+    return "a process group of this node is being stopped there"
 # Without hub contact this long, the node stops its own runs: the hub counts them lost after
 # nodes.NODE_LOST_SECONDS (180 s) and may start a replacement, which must never run beside the original.
 SELF_STOP_SECONDS = 90.0     # leaves room for a hung hub call (CALL_TIMEOUT) and the kill grace before 180 s
@@ -135,8 +152,22 @@ class Node:
                                                      journal_dir=self.state.root)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
+        # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
+        # hello: not sent again
+        self._checkouts_refused = self._closed_refused = False
+        # (R2, R5 S1, R5 S4; Sol's plan check, point 4) THE status owner: one step (`status_step`) applies the restore
+        # watch and computes what is held now; hello and status readers take its memory-only snapshot (no release
+        # tokens). Production runs it on its own thread (`start_status`), never behind hub calls; without that thread
+        # (tests) `tick` steps it, as before
+        self.status_snapshot: dict = {"held_launches": [], "held_checkouts": [], "admission_closed": None}
+        self._status_thread: threading.Thread | None = None
+        self._status_stop = threading.Event()
+        self._status_lock = threading.Lock()
+        self._status_publishing = False
+        self._status_published: dict | None = None
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
+        self.waiting_runs: dict[str, str] = {}  # (R2) assigned runs waiting on a fenced checkout -> that checkout
         self.report_usage = False       # the hub's last hello answer asked for usage (account_pools.py)
         self.last_hello = float("-inf")
         self.last_contact = clock()
@@ -283,11 +314,24 @@ class Node:
             body["usage"] = usage
         # (Ownership C3-3) the supervised launches restored at the start and still held, with why: only while there
         # are any (a node with an empty journal sends exactly what it sent before), for the human's view on the hub
-        held = self.restored.held() if self.restored is not None and not self._held_refused else []
+        # (Sol's plan check, point 4) from the status owner's snapshot (memory only, no release token); without the
+        # owner's thread (tests), taken now, without stepping the watch
+        if self._status_thread is None:
+            with self._status_lock:
+                self.status_snapshot = self._snapshot()
+        snap = self.status_snapshot
+        held = snap["held_launches"] if not self._held_refused else []
         if held:
-            body["held_launches"] = [{k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
-                                     for h in held]
-        optional = [k for k in ("held_launches", "usage", "homes") if k in body]    # newest first: an older hub's 422
+            body["held_launches"] = [dict(h) for h in held]
+        # (Supervisor review fixes, R2) the checkouts held or being stopped in this LIVE node, with why, the session
+        # that held each and the work waiting on it; (R5 S1) a closed admission, with its reason. Only while there is
+        # something to say: a node with nothing held sends exactly what it sent before
+        if snap["held_checkouts"] and not self._checkouts_refused:
+            body["held_checkouts"] = [dict(h) for h in snap["held_checkouts"]]
+        if snap["admission_closed"] is not None and not self._closed_refused:
+            body["admission_closed"] = snap["admission_closed"]
+        optional = [k for k in ("admission_closed", "held_checkouts", "held_launches", "usage", "homes")
+                    if k in body]    # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -301,7 +345,16 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "held_launches":
+            if field in ("admission_closed", "held_checkouts"):
+                # (R2, R5 S1) a hub from before the review fixes: what is held here is still held, said in this
+                # node's log and by `board node-held`; only the hub's view lacks it, and it is not sent again
+                log.warning("the hub refused this node's %s: it runs an older version of agent-comms. board node-held "
+                            "on this machine shows it", field.replace("_", " "))
+                if field == "admission_closed":
+                    self._closed_refused = True
+                else:
+                    self._checkouts_refused = True
+            elif field == "held_launches":
                 # A hub from before C3-3: the held launches stay held here, said in this node's log and by
                 # `board node-held`; only the hub's view lacks them, and they are not sent to this process's hub again
                 log.warning("the hub refused this node's held supervised launches: it runs an older version of "
@@ -344,6 +397,8 @@ class Node:
             runs = self._call("GET", "/api/nodes/assignments").get("runs", [])
             listed = set()
             self.waits_said &= {r.get("run_id") for r in runs if r.get("state") == "assigned"}
+            assigned = {r.get("run_id") for r in runs if r.get("state") == "assigned"}
+            self.waiting_runs = {rid: cwd for rid, cwd in self.waiting_runs.items() if rid in assigned}
             for r in runs:
                 rid = r.get("run_id")
                 if not isinstance(rid, str):
@@ -368,9 +423,119 @@ class Node:
             if self.clock() - self.last_contact >= SELF_STOP_SECONDS:
                 for local in self.running.values():
                     self._stop(local, "terminate")
-            if self.restored is not None:
-                self._restore_step()
+            if self._status_thread is None:
+                self.status_step()      # (no thread of its own: tests; production steps it on `start_status`'s)
             self._reap()
+
+    # ------------------------------------------------------------ the status owner (R2, R5 S1 and S4)
+
+    def start_status(self) -> None:
+        """(Supervisor review fixes, R5 S4; Sol's plan check, point 4) The status owner on its own thread, every
+        shimrestore.POLL_SECONDS of wall time: the restore watch's steps (its deadline, proofs and the person's
+        requests) never wait behind a hub call, and `tick` steps it no more."""
+        if self._status_thread is not None:
+            return
+        from . import shimrestore
+
+        def loop() -> None:
+            while not self._status_stop.is_set():
+                self.status_step()
+                self._status_stop.wait(shimrestore.POLL_SECONDS)
+        self._status_thread = threading.Thread(target=loop, name="node-status", daemon=True)
+        self._status_thread.start()
+
+    def stop_status(self) -> None:
+        self._status_stop.set()
+
+    def status_step(self) -> None:
+        """ONE step of the status owner (serialized: one at a time, whoever calls): the restore watch stepped and its
+        transitions said, then the snapshot of what this node holds (memory only), then the person's view written by a
+        worker when it changed. Never raises."""
+        with self._status_lock:
+            try:
+                if self.restored is not None:
+                    self._restore_step()
+                snap = self._snapshot()
+                self.status_snapshot = snap
+                self._publish_status(snap)
+            except Exception:
+                log.exception("the node's status could not take a step; the next one tries again")
+
+    def _snapshot(self) -> dict:
+        """What this node holds now, memory only: no file read, no release token."""
+        return {"held_launches": [] if self.restored is None else [
+                    {k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
+                    for h in self.restored.held()],
+                "held_checkouts": self._held_checkouts(),
+                "admission_closed": self.groups.closed}
+
+    def _held_checkouts(self) -> list[dict]:
+        """(R2) The checkouts a LIVE node's registry fences now (beside the launches restored at its start, which
+        `held_launches` carries), each with why, the session whose process group holds it (when known) and the work
+        waiting on it: sessions without a process whose next start the registry refuses there, and assigned runs
+        waiting there. The registry's own decision (its directory identity) matches them, aliases included."""
+        from .node_groups import SUPERVISED
+        from .node_sessions import WORKTREE_TOKEN
+        restored = {r.token for r in self.restored.pending.values()} if self.restored is not None else set()
+        host = self.sessions.host if self.sessions is not None else None
+        owner: dict = {}
+        sessions = list(host.sessions.items()) if host is not None else []
+        for sid, s in sessions:
+            if getattr(s, "group_token", None) is not None:
+                owner[s.group_token] = sid
+        by_key: dict = {}
+        for k, state, token, cwd in self.groups.fenced():
+            if token in restored or (isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,)):
+                continue        # (shown as a restored launch; a worktree's maintenance lasts one git call)
+            supervised = isinstance(token, tuple) and token[:1] == (SUPERVISED,)
+            sid = owner.get(token) or (token[1] if isinstance(token, tuple) and token[:1] == ("session",)
+                                       and len(token) > 1 and isinstance(token[1], str) else None)
+            entry = by_key.setdefault(k, {"checkout": str(cwd), "reason": _fence_reason(state, supervised),
+                                          "session": sid, "waiting_sessions": [], "waiting_runs": []})
+            if entry["session"] is None:
+                entry["session"] = sid
+        if not by_key:
+            return []
+        for sid, s in sessions:
+            if s.child is None and not s.ended and s.inbox:
+                k = key(s.cwd)
+                if k in by_key and sid != by_key[k]["session"]:
+                    by_key[k]["waiting_sessions"].append(sid)
+        for rid, cwd in list(self.waiting_runs.items()):
+            k = key(cwd)
+            if k in by_key:
+                by_key[k]["waiting_runs"].append(rid)
+        return sorted(by_key.values(), key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
+
+    def _publish_status(self, snap: dict) -> None:
+        """The person's view (`board node-held`): written by a worker, one at a time, when it changed. With a restore
+        watch, the watch writes it (its view with this snapshot's checkouts and closed admission: `extra`); without one,
+        here, and only once there was something to say."""
+        extra = {"checkouts": snap["held_checkouts"], "closed": snap["admission_closed"]}
+        if self.restored is not None:
+            self.restored.extra = extra
+            return
+        if self._status_publishing or extra == self._status_published:
+            return
+        if self._status_published is None and not extra["checkouts"] and extra["closed"] is None:
+            return      # (nothing ever said: nothing is written, as before)
+        self._status_publishing = True
+
+        def write() -> None:
+            ok = False
+            try:
+                node_release.publish(self.log_dir, [], **extra)
+                ok = True
+            except Exception:
+                pass
+            finally:
+                if ok:
+                    self._status_published = extra
+                self._status_publishing = False
+        try:
+            threading.Thread(target=write, name="node-status-publish", daemon=True).start()
+        except Exception:
+            self._status_publishing = False
 
     def _restore_step(self) -> None:
         """(Ownership C3-3) One step of the restore watch (never waits; its reads are its workers'), and each release
@@ -390,8 +555,13 @@ class Node:
                 else:
                     log.info("a supervised launch restored from the journal (%s) is released on its supervisor's "
                              "proof", lid)
+        while self.restored.refusals:
+            # (Supervisor review fixes, R8; area C N1) a person's request not acted on is said, with why
+            asked, why = self.restored.refusals.pop(0)
+            log.warning("a release request for supervised launch %s was not acted on: %s", asked, why)
         for held in self.restored.held():
-            key = "held:" + held["launch"]
+            # (R8; area C N7) said again when its reason changes (another checkout, a replaced record, ...)
+            key = "held:" + held["launch"] + ":" + str(held["reason"])
             if held["final"] and key not in self._restore_said:
                 self._restore_said.add(key)
                 log.warning("a supervised launch restored from the journal (%s) stays held for a person: its "
@@ -412,7 +582,9 @@ class Node:
                 # kill grace or outliving it): the run waits, assigned, and starts on a later pass. (Asked again,
                 # atomically, at the spawn below; this first look only spares the side effects in between.)
                 self._say_wait(rid, "run %s waits: a process group in %s is still being stopped", cwd)
+                self.waiting_runs[rid] = cwd        # (R2: the hub is told why it waits)
                 return
+            self.waiting_runs.pop(rid, None)
             prompt = r.get("prompt")
             if not isinstance(prompt, str) or not prompt:
                 raise ValueError("assignment has no prompt")
@@ -884,6 +1056,10 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
         node.recover()      # local cleanup first: it must not depend on reaching the hub
         if node.sessions is not None:
             node.sessions.recover()
+        # (Supervisor review fixes, R5 S4) the status owner: one step now (the first hello carries its snapshot), then
+        # its own thread, so the restore watch never waits behind a hub call
+        node.status_step()
+        node.start_status()
         me = node.hello()
         print(f"node {me['node']} connected to {hub}: {len(me['projects'])} project(s), runners "
               f"{', '.join(me['runners']) or 'none'}"

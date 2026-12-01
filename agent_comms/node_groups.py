@@ -542,6 +542,13 @@ class Groups:
             finally:
                 self.lock.release()
 
+    def fenced(self) -> list[tuple[Hashable, str, Hashable, Any]]:
+        """(Supervisor review fixes, R2) Every entry that fences its directory, for the node's status: (the directory's
+        identity, its state, its token, its directory as recorded). A copy, taken under the lock; no I/O."""
+        with hostlog.BOUNDARY, self.lock:
+            return [(k, state, token, cwd) for k, groups in self.entries.items()
+                    for token, (state, cwd) in groups.items() if state in self._FENCE]
+
     def reserve_maintenance(self, path: str, token: Hashable) -> bool:
         """(Supervisor review fixes, R1; Sol's plan check, point 1) Reserve a directory for maintenance (a session
         worktree's removal or creation) under the registry's lock, in one step with admission: refused (False, nothing

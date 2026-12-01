@@ -195,13 +195,14 @@ def test_sol_r5_a_private_file_is_written_whole_or_not_at_all(tmp_path, monkeypa
     node_release.publish(tmp_path, view)
     node_release.ask(tmp_path, "a" * 32, str(tmp_path), "b" * 32)
     monkeypatch.setattr(node_release.os, "write", real_write)
-    assert node_release.held(tmp_path) == view, "every byte written"
+    # (review fixes, R8: a held launch also carries its last refused request, none here)
+    assert node_release.held(tmp_path) == [dict(h, request=None) for h in view], "every byte written"
     assert node_release.take(tmp_path) == [("a" * 32, str(tmp_path), "b" * 32)]
     monkeypatch.setattr(node_release.os, "write", lambda fd, data: 0)
     with pytest.raises(OSError):
         node_release.publish(tmp_path, [])
     monkeypatch.setattr(node_release.os, "write", real_write)
-    assert node_release.held(tmp_path) == view, "the destination as it was"
+    assert node_release.held(tmp_path) == [dict(h, request=None) for h in view], "the destination as it was"
     assert [n for n in os.listdir(tmp_path) if n.endswith(".tmp")] == [], "no temporary file left"
 
 

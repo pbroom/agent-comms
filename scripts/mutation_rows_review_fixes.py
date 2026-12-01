@@ -5,13 +5,18 @@ runs only the pins of its decision (`ONLY`)."""
 
 _STORAGE = ["tests/test_review_fixes_storage.py"]
 _WORKTREES = ["tests/test_review_fixes_worktrees.py"]
+_STATUS = ["tests/test_review_fixes_status.py"]
 
 FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py", "TRF": "agent_comms/shimtrust.py",
          "SLRF": "agent_comms/shimlaunch.py", "ILRF": "scripts/install-launchagents.py",
-         "NGRF": "agent_comms/node_groups.py", "NSRF": "agent_comms/node_sessions.py"}
+         "NGRF": "agent_comms/node_groups.py", "NSRF": "agent_comms/node_sessions.py",
+         "RSRF": "agent_comms/shimrestore.py", "NDRF": "agent_comms/nodes.py", "HSRF": "agent_comms/hosted.py",
+         "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py"}
 
-ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE, "TRF": _STORAGE, "SLRF": _STORAGE,
-        "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES, "NSRF": _WORKTREES}
+ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
+        "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS, "NSRF": _WORKTREES,
+        "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
+        "NLRF": _STATUS, "CLRF": _STATUS}
 
 ROWS = [
     # R3 (ii): one location, never silently abandoned
@@ -73,4 +78,75 @@ ROWS = [
     ('NSRF', 'R1 a worktree is made only where nothing is held',
      '        if not self.host.groups.reserve_maintenance(path, token):\n            raise Conflict(WORKTREE_HELD)',
      '        if False:\n            raise Conflict(WORKTREE_HELD)'),
+    # R2: a live node's held checkouts, and the work waiting on them, at the hub and in board node-held
+    ('NGRF', 'R2 the registry lists every fencing entry',
+     '                    for token, (state, cwd) in groups.items() if state in self._FENCE]',
+     '                    for token, (state, cwd) in groups.items() if state == "stopping"]'),
+    ('NRF', 'R2 the hello carries the live held checkouts',
+     '            body["held_checkouts"] = [dict(h) for h in snap["held_checkouts"]]', '            pass'),
+    ('NRF', 'R2 the sessions waiting on a held checkout are named',
+     '                    by_key[k]["waiting_sessions"].append(sid)', '                    pass'),
+    ('NRF', 'R2 the runs waiting on a held checkout are named',
+     '                by_key[k]["waiting_runs"].append(rid)', '                pass'),
+    ('NRF', 'R2 a run that waits on a fenced checkout is recorded',
+     '                self.waiting_runs[rid] = cwd        # (R2: the hub is told why it waits)', '                pass'),
+    ('NRF', "R2 an older hub's refusal of the field is kept",
+     '                    self._checkouts_refused = True', '                    pass'),
+    ('NDRF', 'R2 the hub keeps only well-formed held checkouts',
+     '    return [dict(c) for c in value[:MAX_ITEMS] if good(c)]',
+     '    return [dict(c) for c in value[:MAX_ITEMS] if isinstance(c, dict)]'),
+    ('NDRF', 'R2 a run is matched by the node\'s own list of waiting work',
+     '                run_id is not None and run_id in (h.get("waiting_runs") or ())):', '                False):'),
+    ('HSRF', "R2 a waiting session's view says why", '        out["waiting_on_node"] = waiting', '        pass'),
+    ('DPRF', "R2 a waiting run's listing says why", '                d["waiting_on_node"] = waiting', '                pass'),
+    ('NLRF', 'R2 the held view carries the live checkouts',
+     '    if checkouts:\n        body["checkouts"]', '    if False:\n        body["checkouts"]'),
+    # R5 S1: a closed admission is said
+    ('NRF', 'R5 S1 the hello carries a closed admission',
+     '            body["admission_closed"] = snap["admission_closed"]', '            pass'),
+    ('NDRF', 'R5 S1 the hub drops a malformed closed reason',
+     '    admission_closed = admission_closed if _text(admission_closed, 600) else None',
+     '    admission_closed = admission_closed'),
+    ('NLRF', 'R5 S1 the held view carries a closed admission',
+     '    if closed is not None:\n        body["closed"] = closed', '    if False:\n        body["closed"] = closed'),
+    ('CLRF', 'R5 S1 board node-held prints a closed admission',
+     '            print(f"admission closed: this node starts no session and no run: {status[\'closed\']}")',
+     '            pass'),
+    # R5 S2: an invalid marker is no proof yet until the deadline
+    ('RSRF', 'R5 S2 a marker that does not verify is watched on',
+     '            if lid in self.waiting:\n                self._last_bad[lid] = why',
+     '            if lid in self.waiting:\n                self._finalize(lid, why)'),
+    ('RSRF', 'R5 S2 its last diagnostic is kept for the deadline',
+     '                self._finalize(lid, self._last_bad.get(lid) or (', '                self._finalize(lid, None or ('),
+    ('RSRF', "R5 S2 a record without a verifier is a person's at once",
+     '            return _LEGACY, why', '            return _BAD, why'),
+    # R5 S4: the status owner on its own schedule
+    ('NRF', 'R5 S4 the status thread steps the watch',
+     '                self.status_step()\n                self._status_stop.wait(',
+     '                pass\n                self._status_stop.wait('),
+    ('NRF', 'R5 S4 with its own thread the tick no longer steps it',
+     '            if self._status_thread is None:\n                self.status_step()      # (no thread',
+     '            if True:\n                self.status_step()      # (no thread'),
+    # R8 (area C): the boot identity, refused requests, the consumer lock, one record per release
+    ('RSRF', 'R8 an unreadable boot identity is not a restart',
+     '            if boot is None:\n                self._finalize(lid, BOOT_UNKNOWN)',
+     '            if False:\n                self._finalize(lid, BOOT_UNKNOWN)'),
+    ('RSRF', 'R8 a refused request is kept for the node to log',
+     '                        self.refusals.append((launch, refused))', '                        pass'),
+    ('RSRF', 'R8 a refused request is shown in the held view',
+     '"request": self._refusal.get(lid)}', '"request": None}'),
+    ('RSRF', 'R8 nothing is taken without the consumer lock',
+     '            if fd is None:\n                return _ASKED, ((), None)',
+     '            if False:\n                return _ASKED, ((), None)'),
+    ('RSRF', 'R8 the consumer lock is taken again', '            need = self._consumer is None',
+     '            need = False'),
+    ('RSRF', "R8 a release reads only its own launch's record",
+     '        current = self.journal.get(r.launch_id)     # (review fixes, R8: this launch\'s record alone)\n'
+     '        if unlinked:',
+     '        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)\n        if unlinked:'),
+    ('RSRF', "R8 a person's check reads only its own launch's record",
+     '    def _person(self, r: Record, checkout: str) -> tuple[str, Any]:\n'
+     '        current = self.journal.get(r.launch_id)',
+     '    def _person(self, r: Record, checkout: str) -> tuple[str, Any]:\n'
+     '        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)'),
 ]

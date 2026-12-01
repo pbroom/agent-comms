@@ -45,10 +45,12 @@ ROWS = [
      '        if not (session is None or _uuid_shaped(session)):', '        if False:'),
     # the restore watch
     ('RS3', 'C3-3 no timeout releases: an expired watch holds for a person (re-anchored: Sol finding 2, fifth review)',
-     '                self._finalize(lid, (EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))',
+     # (re-anchored again, Supervisor review fixes R5 S2: a launch whose proof never verified keeps its diagnostic)
+     '                self._finalize(lid, self._last_bad.get(lid) or (\n                    EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))',
      '                self.removing.add(lid)\n                self.waiting.discard(lid)'),
     ('RS3', 'Sol fifth review a launch never read says so at the deadline (held all the same)',
-     '(EXPIRED if lid in self._last_read else UNREAD)', 'EXPIRED'),
+     '                    EXPIRED if lid in self._last_read else UNREAD).format(',
+     '                    EXPIRED).format('),
     ('RS3', 'Sol fifth review each final entry gets a FRESH release token',
      '        self._tokens[lid] = secrets.token_hex(16)', '        self._tokens.setdefault(lid, secrets.token_hex(16))'),
     ('RS3', "Sol fifth review a person's request must carry the current final entry's token",
@@ -59,7 +61,8 @@ ROWS = [
     ('NRL', 'Sol fifth review a private file is written whole before it replaces the destination',
      '            while view:\n                n = os.write(fd, view)', '            if view:\n                n = os.write(fd, view)'),
     ('RS3', 'C3-3 R5 another boot is handed over at once, even with a valid proof (re-anchored: Sol finding 1)',
-     '            if boot is None or r.boot != boot:', '            if False:'),
+     # (re-anchored, review fixes R8: an unreadable boot identity is said as itself, not as a restart)
+     '            elif r.boot != boot:', '            elif False:'),
     # (Retired after Sol's review: "a stale completion acts on nothing" is now an equivalent mutant. Each kind in
     # `_apply` acts only while its launch is in `removing`, `waiting` or `_asked`, so dropping the `pending` check
     # changes nothing observable; the check is kept as defence. The pin stays: test_a_stale_completion_...)
@@ -137,7 +140,9 @@ ROWS = [
     ('RS3', 'C3-3 an empty journal builds no watch',
      '    if not records:\n        return None', '    if False:\n        return None'),
     ('RS3', 'C3-3 the inbox writes the held view for the person (re-anchored: its publish job)',
-     '        node_release.publish(self.data_dir, view)\n        return _PUBLISHED, None',
+     # (re-anchored, review fixes R2: the view carries the live checkouts and a closed admission too)
+     '        node_release.publish(self.data_dir, view["held"], checkouts=view["checkouts"], closed=view["closed"])\n'
+     '        return _PUBLISHED, None',
      '        return _PUBLISHED, None'),
     # (Independent review and the Codex review) S1, S4, S5, the fair reads and the nits
     ('RS3', "Independent review S1 the watch refuses a person's release while the launch is proved (re-anchored: fifth)",
@@ -193,8 +198,9 @@ ROWS = [
     ('N3', 'C3-3 the hello carries held launches only while there are any',
      '        if held:\n            body["held_launches"]', '        if True:\n            body["held_launches"]'),
     ('N3', "C3-3 an older hub's 422 drops the held launches first",
-     'optional = [k for k in ("held_launches", "usage", "homes") if k in body]',
-     'optional = [k for k in ("usage", "homes") if k in body]'),
+     # (re-anchored, review fixes R2 and R5 S1: two newer optional fields come before it)
+     'optional = [k for k in ("admission_closed", "held_checkouts", "held_launches", "usage", "homes")',
+     'optional = [k for k in ("admission_closed", "held_checkouts", "usage", "homes")'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]

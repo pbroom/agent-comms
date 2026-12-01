@@ -161,7 +161,8 @@ def test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_pr
     tree = ast.parse((PACKAGE / "shimrestore.py").read_text())
     used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
             and n.value.id == "shimlaunch"}
-    assert used == {"restart_proof", "RESTART_NO_PROOF"}, used
+    # (review fixes, R5 S2: a record without a verifier is told apart from a marker that does not verify)
+    assert used == {"restart_proof", "RESTART_NO_PROOF", "RESTART_LEGACY"}, used
     shim = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
             and n.value.id == "groupshim"}
     assert shim == {"boot_id"}, shim

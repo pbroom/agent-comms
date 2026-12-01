@@ -368,6 +368,17 @@ class Journal:
                                         f"this file)") from None
         return out
 
+    def get(self, launch_id: str) -> Record | None:
+        """(Supervisor review fixes, R8; area C N3) THIS launch's record alone, or None when there is none: another
+        launch's partial or damaged file (which `load` refuses whole) never stalls this one's release. Raises OSError
+        or ValueError when the directory is not the node's private one, or this record cannot be read whole (the
+        caller asks again)."""
+        _check_private(self.directory)
+        try:
+            return self._read(os.path.basename(self._path(launch_id)))
+        except FileNotFoundError:
+            return None
+
     def _read(self, name: str) -> Record:
         if _NAME.fullmatch(name) is None:
             raise ValueError("not a record's name")
