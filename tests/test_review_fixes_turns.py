@@ -107,6 +107,33 @@ def test_r6_s2_a_routes_kept_reason_fails_its_message_once_after_a_refused_launc
     assert len(w.reported("turn_ended", 1)) == 1, "m1 was never retried"
 
 
+def test_r6_s2_a_broken_pipes_kept_reason_is_retried_after_a_refused_launch(sup, tmp_path, monkeypatch):
+    """(Ruling N8: deterministic) The turn's write into a supervisor that is about to REFUSE breaks (its pipe gone, as
+    when the shim exits before the CLI ever ran). The broken pipe's kept reason is of the retry kind: when the refusal
+    is settled the message is put back, never failed, and the next start runs it. (The earlier pin saw a broken pipe
+    only when the write happened to land after the refusing shim exited: a race.)"""
+    w, gate = _refusing_world(sup, tmp_path)
+    w.send("one")
+    w.step(tick=True)
+    la = w.s.launch or (sup.seen[0] if sup.seen else None)
+    assert la is not None and la.outcome == shimlaunch.STARTED
+    assert w.until(lambda: w.s.launch is la, tick=False)
+
+    def broken(data):
+        raise BrokenPipeError(32, "the supervisor's pipe is gone")
+    monkeypatch.setattr(w.s.child, "write", broken)
+    assert w.until(lambda: w.s.sup_stop_reason is not None, timeout=WAIT), "the write broke, its reason kept"
+    assert w.s.sup_stop_for == "1"
+    la.handle._kill_shim(signal.SIGCONT)        # (now it refuses: it never started a CLI)
+    assert w.until(lambda: w.s.launch is not la, tick=False), (w.s.sup_seen, w.reported("turn_ended"))
+    assert w.reported("turn_ended", 1) == [], "put back, never failed"
+    assert [m.id for m in w.s.inbox] == ["1"]
+    (gate / "fail-boot").unlink()
+    sup.at.clear()
+    assert w.until(lambda: w.reported("turn_ended", 1)), "the next start runs it"
+    assert w.reported("turn_ended", 1)[0]["ok"] is True
+
+
 def test_r6_s3_max_live_parks_an_idle_supervised_process_by_command_and_waits_for_its_release(tmp_path,
                                                                                                monkeypatch):
     from test_dispatch import FakeSpawner
