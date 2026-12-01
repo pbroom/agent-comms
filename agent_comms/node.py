@@ -373,8 +373,13 @@ class Node:
         for lid in self.restored.released:
             if lid not in self._restore_said:
                 self._restore_said.add(lid)
-                log.info("a supervised launch restored from the journal (%s) is released on its supervisor's proof",
-                         lid)
+                if lid in self.restored.by_person:
+                    # (Independent review, S4) an override: said as one, for the audit, with its identity only
+                    log.warning("a supervised launch restored from the journal was released by a person's request: "
+                                "launch %s, checkout %s", lid, self.restored.by_person[lid])
+                else:
+                    log.info("a supervised launch restored from the journal (%s) is released on its supervisor's "
+                             "proof", lid)
         for held in self.restored.held():
             key = "held:" + held["launch"]
             if held["final"] and key not in self._restore_said:

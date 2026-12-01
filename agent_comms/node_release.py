@@ -4,26 +4,41 @@ running node. DESIGN_NOTES "Ownership C3-3: restore after restart (test-driven o
 
 - STATUS (`supervised-held.json` in the node's log directory): the held launches as the running node last saw them,
   written by its restore watch's worker (`publish`), read by `board node-held` (`held`).
-- REQUESTS (`supervised-release/` in the node's log directory): one file per release a person asked for (`ask`), named
-  by the launch and carrying its checkout and the person's confirmation that its process group is gone. The node's
-  restore watch reads and removes them on a worker (`take`) and asks its watch to release that ONE launch, which
-  rechecks the record's identity (that launch id, that checkout) before the record is removed and its fence lifted.
+- REQUESTS (`supervised-release/` in the node's log directory): one file per release asked for (`ask`), named by the
+  launch and carrying its checkout and the asker's word that its process group is gone. The node's restore watch reads
+  and removes them on a worker (`take`) and asks its watch to release that ONE launch, which refuses it unless the
+  launch is handed to a person (final), and rechecks the record's identity (that launch id, that checkout, every field)
+  before the record is removed and its fence lifted.
+- CONSUMER (`supervised-release.lock`): an advisory lock the running node holds while it reads requests (`hold`); a
+  free lock means no node reads them (`consuming`), and `board node-release` then asks nothing.
 
-Nothing here talks to the hub, starts, signals or probes a process, or imports the supervisor's modules. Both files
-live in the node's private log directory (mode 0700): whoever can write there is this machine's same user, who can
-also edit the journal itself (the same-user trust limit, DESIGN_NOTES). A request is consumed when read: a node that
-dies before applying it leaves the launch HELD, and the person asks again."""
+NOT AUTHENTICATION (independent review, S2). Nothing here shows that a PERSON asked. A request is a file any process
+of this user can write, and `--confirm-gone` is a flag any such process can pass: the hosted agent CLIs this node runs
+(they have a shell) and even a held CLI that survived could run `board node-held` and `board node-release`. This adds
+no power that user lacks (it can edit the journal itself), but a documented command makes a "helpful" self-release
+easier than hand-editing the journal. What the command and the node DO check is in `board node-release`'s help and
+in DESIGN_NOTES (the launch is final; its record is the one restored; no process seems to run in its checkout).
+
+Nothing here talks to the hub, starts or signals a process, or imports the supervisor's modules; the one probe is
+`processes_in`, a read-only `lsof` listing for the CLI's liveness hint. The files live in the node's private log
+directory (mode 0700). A request is consumed when read: a node that dies before applying it leaves the launch HELD,
+and the person asks again."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 
 STATUS = "supervised-held.json"
 REQUESTS = "supervised-release"
+CONSUMER = "supervised-release.lock"
+LSOF = "/usr/sbin/lsof"
+LSOF_SECONDS = 10.0
 REQUEST_VERSION = 1
 STATUS_VERSION = 1
 MAX_REQUEST_BYTES = 4096
@@ -139,3 +154,89 @@ def take(data_dir: Any) -> list[tuple[str, str]]:
                 and type(body["checkout"]) is str and os.path.isabs(body["checkout"])):
             out.append((body["launch"], body["checkout"]))
     return out
+
+
+# ---------------------------------------------------------------- start, and who reads (independent review, S5)
+
+def reset(data_dir: Any) -> None:
+    """(At the node's start, before its restore watch) What an earlier node process left: its held view (no longer
+    true) and its unread requests (made against that view), removed. Nothing is created; nothing there, nothing done."""
+    d = Path(data_dir)
+    try:
+        os.unlink(d / STATUS)
+    except OSError:
+        pass
+    try:
+        names = os.listdir(d / REQUESTS)
+    except OSError:
+        return
+    for name in names:
+        try:
+            os.unlink(d / REQUESTS / name)
+        except OSError:
+            pass
+
+
+def hold(data_dir: Any) -> int | None:
+    """(The node, while its watch reads requests) The CONSUMER lock, held: its descriptor (None if it cannot be taken:
+    the CLI then says no node reads requests, the safe answer)."""
+    d = Path(data_dir)
+    try:
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(d / CONSUMER, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def let_go(fd: int) -> None:
+    """The consumer lock let go (nothing held any more: no request will be read)."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def consuming(data_dir: Any) -> bool:
+    """(`board node-release`) Whether a running node reads requests here: its consumer lock is held."""
+    try:
+        fd = os.open(Path(data_dir) / CONSUMER, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)        # (also lets go of a shared lock this call took)
+    return False
+
+
+def processes_in(checkout: str) -> list[int] | None:
+    """(`board node-release`'s liveness hint, independent review S1) The pids of this user's processes whose working
+    directory is the checkout or inside it, by a read-only `lsof` listing: never a signal. None when it could not be
+    told (no lsof, a failure, a timeout): the CLI says so. A hint only: a process that changed directory is not seen."""
+    try:
+        out = subprocess.run([LSOF, "-nP", "-w", "-d", "cwd", "-F", "pn"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=LSOF_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode not in (0, 1):
+        return None
+    root = os.path.realpath(checkout)
+    pids, pid = [], None
+    for line in out.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None and pid != os.getpid():
+            path = line[1:]
+            if path == root or path.startswith(root.rstrip("/") + "/"):
+                pids.append(pid)
+    return sorted(set(pids))

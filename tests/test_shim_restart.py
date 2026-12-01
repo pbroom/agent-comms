@@ -65,17 +65,51 @@ def test_the_supervisor_finished_after_the_node_died_the_new_node_releases_on_it
 
 def test_the_supervisor_still_in_its_grace_at_the_start_is_watched_then_released_with_its_member_gone(env):
     """The CLI ignores TERM; the node dies; the new node starts while the supervisor waits out its grace before the
-    KILL. The launch is WATCHED (held, waiting), then released on its proof once the group is really gone."""
-    launch = env.launch(["/bin/sh", "-c", "trap '' TERM; sleep 60"], grace=2.0)
+    KILL. The launch is WATCHED (held, waiting), then released on its proof once the group is really gone. (The CLI is
+    the shim tests' TERM-ignoring stand-in, and the node dies only once it is up: a shell's `trap` could still be
+    starting when the TERM came, and the CLI die at once, so the grace was never shown.)"""
+    up = env.kit.path("grace-up")
+    launch = env.launch(env.kit.argv(ignore_term=True, started=up, wait_abort=True), grace=2.0)
     cli = launch.handle
+    assert wait_for(lambda: Path(up).exists(), WAIT)
     launch.handle.close_commands()
     groups, watch = restart(env)
     watch.step()
     [held] = watch.held()
     assert held["reason"] == shimrestore.WAITING and not held["final"] and fenced(groups, env.cwd)
+    time.sleep(0.5)
+    assert cli.shim_poll() is None and not watch.released, "still in its grace: the supervisor runs, nothing released"
     assert step_until(watch, lambda: launch.launch_id in watch.released), watch.held()
     assert shim_exit(cli) == groupshim.EXIT_EMPTY and not fenced(groups, env.cwd)
     assert cli.cli_pid is None or not _alive(cli.cli_pid), "the member is really gone"
+
+
+def test_review_s1_a_release_asked_while_the_launch_is_still_being_proved_is_refused(env):
+    """(Independent review, S1; its reproduction) A CLI that ignores TERM, with a grace of 8 s; its node dies; the new
+    node is still PROVING it (its supervisor is in its grace). A person's release asked now is REFUSED, by
+    `board node-release` (with a message to wait, and why) and by the watch itself (`release_by_person`): the checkout
+    stays fenced, the record stays, and the supervisor and its CLI run on untouched."""
+    from types import SimpleNamespace
+    from agent_comms import cli, node_release
+    # (the shim tests' stand-in that ignores TERM and waits until the test's cleanup: a CLI that outlives the TERM;
+    # its node dies only once it is up, its TERM ignored, as the shim's own tests wait for it)
+    up = env.kit.path("s1-up")
+    launch = env.launch(env.kit.argv(ignore_term=True, started=up, wait_abort=True), grace=8.0)
+    assert wait_for(lambda: Path(up).exists(), WAIT)
+    launch.handle.close_commands()
+    groups, watch = restart(env)
+    logs = env.kit.tmp / "logs"
+    assert step_until(watch, lambda: node_release.held(logs) and not node_release.held(logs)[0]["final"])
+    ask = SimpleNamespace(cmd="node-release", launch=launch.launch_id, checkout=env.cwd, confirm_gone=True)
+    with pytest.raises(SystemExit, match="still being proved"):
+        cli._node_held(ask, None, data_dir=logs)
+    assert not (logs / node_release.REQUESTS).exists() or os.listdir(logs / node_release.REQUESTS) == []
+    assert watch.release_by_person(launch.launch_id, env.cwd) is False, "the watch refuses it too"
+    for _ in range(10):
+        watch.step()
+        time.sleep(0.1)
+    assert fenced(groups, env.cwd) and env.ids() == [launch.launch_id] and watch.released == []
+    assert launch.handle.shim_poll() is None, "the supervisor (and so its group) runs on, untouched"
 
 
 def _alive(pid: int) -> bool:
@@ -569,7 +603,8 @@ def test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again(env, tmp_pa
     for _ in range(3):
         watch._next_poll = float("-inf")
         watch.step()
-    assert watch._jobs == set() and not watch._inbox_busy and fenced(groups, r.cwd), "nothing left reserved"
+    assert watch._jobs == set() and not watch._take_busy and not watch._publish_busy and fenced(groups, r.cwd), \
+        "nothing left reserved"
     fake.failing = False
     assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
 
@@ -581,7 +616,7 @@ def test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_
     from agent_comms import node_release
     [r] = crafted(env, tmp_path, 1, verifiers=None)
     groups, watch = restart(env)
-    assert step_until(watch, lambda: watch.held()[0]["final"] and not watch._inbox_busy)
+    assert step_until(watch, lambda: watch.held()[0]["final"] and not watch._take_busy and not watch._publish_busy)
     fake = _NoThreads(shimrestore.threading.Thread)
     monkeypatch.setattr(shimrestore, "threading", types.SimpleNamespace(Thread=fake))
     fake.failing = True
@@ -589,7 +624,7 @@ def test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_
     for _ in range(3):
         watch._next_poll = float("-inf")
         watch.step()
-    assert not watch._inbox_busy and watch._published is None and fenced(groups, r.cwd)
+    assert not watch._take_busy and not watch._publish_busy and fenced(groups, r.cwd), "the inbox is not left busy"
     fake.failing = False
     assert step_until(watch, lambda: r.launch_id in watch.released) and not fenced(groups, r.cwd)
 
@@ -658,17 +693,21 @@ time.sleep(600)
 """
 
 
-@pytest.mark.parametrize("argv,grace", [(["/bin/sh", "-c", "sleep 60"], 0.5),
-                                        (["/bin/sh", "-c", "trap '' TERM; sleep 60"], 2.0)],
+@pytest.mark.parametrize("ignores_term,grace", [(False, 0.5), (True, 2.0)],
                          ids=["finished-after-the-node-died", "still-in-its-grace-at-the-start"])
-def test_a_real_node_process_killed_mid_launch_and_a_new_one_over_the_same_directories(env, argv, grace):
-    """A REAL node restart: a node process (this test's child) launches a supervised CLI and is SIGKILLed (through its
-    own handle) while the CLI runs. Its supervisor sees its command pipe end, stops the group and leaves its proof
-    (the CLI that ignores TERM is KILLed a grace later). A new node (this process) over the same directories restores
-    the launch HELD before anything else and releases it on that proof alone."""
+def test_a_launching_process_killed_mid_launch_and_a_restore_over_the_same_directories(env, ignores_term, grace):
+    """A real PROCESS restart of the launching side: a process (this test's child) launches a supervised CLI through
+    `shimlaunch.launch` and is SIGKILLed (through its own handle) while the CLI runs. That process is a bare script
+    around `shimlaunch.launch`, NOT `Node` or `board node` (independent review, nit: no test drives the real `Node`
+    with a real supervisor across a restart; tests/test_shim_held.py drives the real `Node` with records it writes).
+    The supervisor sees its command pipe end, stops the group and leaves its proof (the CLI that ignores TERM, the shim
+    tests' stand-in, is KILLed a grace later; the old process dies only once it is up). A restore in this process over
+    the same directories holds the launch before anything else and releases it on that proof alone."""
     import json
     import select
     import subprocess
+    up = env.kit.path("old-up")
+    argv = env.kit.argv(ignore_term=True, started=up, wait_abort=True) if ignores_term else ["/bin/sh", "-c", "sleep 60"]
     script = env.kit.tmp / "old_node.py"
     script.write_text(OLD_NODE.format(root=str(Path(__file__).resolve().parents[1])))
     spec = {"journal": str(env.journal.directory), "markers": str(env.kit.tmp / "old-markers"), "cwd": env.cwd,
@@ -681,6 +720,8 @@ def test_a_real_node_process_killed_mid_launch_and_a_new_one_over_the_same_direc
     assert ready, "the old node launched"
     said = json.loads(old.stdout.readline())
     assert said["outcome"] == shimlaunch.STARTED and env.ids() == [said["launch"]]
+    if ignores_term:
+        assert wait_for(lambda: Path(up).exists(), WAIT), "the CLI is up, its TERM ignored"
     old.kill()                                  # (the node process dies; its own child, through its handle)
     old.wait(timeout=WAIT)
     groups, watch = restart(env)

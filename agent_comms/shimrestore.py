@@ -60,8 +60,8 @@ REAPPEARED = ("this launch's record reappeared in the journal after this node re
 _PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
 _REMOVED, _ALLOWED, _REFUSED = "removed", "allowed", "refused"      # an action
 _UNLINKED, _VOID = "unlinked", "void"   # a removal: unlinked but not synced yet; its authorization void (record changed)
-_RETRY, _ASKED = "retry", "asked"
-_INBOX = "\0inbox"          # the inbox job's key (never a launch id)
+_RETRY, _ASKED, _PUBLISHED = "retry", "asked", "published"
+_PUBLISH, _TAKE = "\0publish", "\0take"     # the inbox's two jobs' keys (never a launch id)
 _READ, _ACT = "read", "act"
 
 
@@ -70,12 +70,18 @@ class Restored:
     for a person. `step()` is the node loop's; everything that reads or writes a file is a worker's."""
 
     def __init__(self, groups: node_groups.Groups, journal: Journal, records: list[Record], boot: str | None,
-                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None):
+                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None):
         self.groups, self.journal, self.clock, self.boot = groups, journal, clock, boot
         self.data_dir = data_dir                # the node's log directory (None: no person's files, as in some tests)
-        self._inbox_busy = False
-        self._published: list[dict] | None = None   # the held view the inbox last wrote (None: never, or it failed)
-        self.ignored: list[str] = []            # requests that named a launch not held here (acted on nothing)
+        # (Independent review, nit) the INBOX is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the
+        # person's requests), so a publish stalled on disk never stops the requests being read
+        self._publish_busy = self._take_busy = False
+        self._published: list[dict] | None = None   # the held view last written (None: never, or it failed)
+        self._consumer = consumer               # (S5) the lock that says a node reads requests here (node_release)
+        self.ignored: list[str] = []            # requests that named a launch not held for a person here (acted on nothing)
+        self.by_person: dict[str, str] = {}     # (S4) released by a person's request: launch id -> its checkout
+        self._person_ok: set[str] = set()       # its removal authorized by a person's request (not by a proof)
+        self._last_read: dict[str, float] = {}  # (fair reads) launch id -> when its last read was started
         self.pending: dict[str, Record] = {r.launch_id: r for r in records}    # restored, not released
         self.final: dict[str, str] = {}         # launch id -> why it is handed to a person (no automatic release)
         self.waiting: set[str] = set()          # watched: a proof read in time authorizes its removal
@@ -84,7 +90,9 @@ class Restored:
         self.lift_owed: set[str] = set()        # removed durably; its fence not lifted yet (the registry was busy)
         self.released: list[str] = []           # in the order they were released (for the node's log and tests)
         self.watch_seconds = KILL_ROUNDS * kill_grace + WATCH_MARGIN
-        self.deadline = clock() + self.watch_seconds
+        # (Independent review, nit) set at the FIRST step, not here: the node's start-up work (its recover, the first
+        # hello) must not use up the window before anything is read
+        self.deadline: float | None = None
         self._next_poll = float("-inf")
         self._jobs: set[tuple[str, str]] = set()    # (launch id, pool) outstanding: a stalled read never holds an action
         self._done: queue.SimpleQueue = queue.SimpleQueue()
@@ -100,17 +108,21 @@ class Restored:
     def step(self) -> None:
         """(The node's loop: never waits, never reads a file.) Completions applied (each only if its launch is still
         eligible), the deadline applied, owed lifts retried, and the jobs that are due handed to workers."""
+        if self.deadline is None:
+            self.deadline = self.clock() + self.watch_seconds
         while True:
             try:
                 lid, pool, kind, why = self._done.get_nowait()
             except queue.Empty:
                 break
-            if lid == _INBOX:
-                self._inbox_busy = False
-                if kind != _ASKED:
+            if lid == _PUBLISH:
+                self._publish_busy = False
+                if kind != _PUBLISHED:
                     self._published = None      # (the view not written: written again on the next pass)
-                    continue
-                for launch, checkout in why:
+                continue
+            if lid == _TAKE:
+                self._take_busy = False
+                for launch, checkout in (why if kind == _ASKED else ()):
                     if not self.release_by_person(launch, checkout):
                         self.ignored.append(launch)
                 continue
@@ -129,6 +141,8 @@ class Restored:
             self.lift_owed.discard(lid)
             self.final.pop(lid, None)
             self._asked.pop(lid, None)
+            if lid in self._person_ok:
+                self.by_person[lid] = r.cwd     # (S4: the node logs it as a person's release)
             del self.pending[lid]
             self.released.append(lid)
         now = self.clock()
@@ -142,15 +156,28 @@ class Restored:
                 self._start(lid, _ACT, lambda r=r, u=lid in self._unlinked: self._remove(r, u))
             elif lid in self._asked:
                 self._start(lid, _ACT, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
-        for lid, r in list(self.pending.items()):       # reads, in their own pool
-            if lid in self.waiting and (lid, _READ) not in self._jobs and lid not in self.removing:
-                self._start(lid, _READ, lambda r=r: self._check(r))
-        if self.data_dir is not None and not self._inbox_busy:
-            view = self.held()
-            if self.pending or view != self._published:
-                snapshot = None if view == self._published else view
-                self._published, self._inbox_busy = view, True
-                self._start(_INBOX, None, lambda: self._inbox(snapshot))
+        # Reads, in their own pool, FAIRLY (the Codex review's finding): the launch read longest ago (or never) first,
+        # so every watched launch is read before the deadline however many there are
+        due = [lid for lid in self.pending
+               if lid in self.waiting and (lid, _READ) not in self._jobs and lid not in self.removing]
+        for lid in sorted(due, key=lambda x: self._last_read.get(x, float("-inf"))):
+            r = self.pending[lid]
+            if self._start(lid, _READ, lambda r=r: self._check(r)):
+                self._last_read[lid] = now
+        if self.data_dir is None:
+            return
+        view = self.held()
+        if not self._publish_busy and view != self._published:
+            self._published, self._publish_busy = view, True
+            self._start(_PUBLISH, None, lambda: self._publish(view))
+        if not self._take_busy and self.pending:
+            self._take_busy = True
+            self._start(_TAKE, None, self._take)
+        if not self.pending and not self._publish_busy and self._published == [] and self._consumer is not None:
+            # (S5) nothing is held any more and the empty view is written: this node reads no more requests, and says
+            # so (`board node-release` refuses to leave a request nothing would read)
+            node_release.let_go(self._consumer)
+            self._consumer = None
 
     def _apply(self, lid: str, kind: str, why: Any) -> None:
         if kind == _PROVED:
@@ -167,6 +194,7 @@ class Restored:
             if self._asked.pop(lid, None) is not None:
                 self.waiting.discard(lid)
                 self.removing.add(lid)
+                self._person_ok.add(lid)
         elif kind == _REFUSED:
             if self._asked.pop(lid, None) is not None and lid not in self.removing:
                 self.final[lid] = why       # (a person's request that failed its check: not asked again)
@@ -203,10 +231,15 @@ class Restored:
 
     def release_by_person(self, launch_id: str, checkout: str) -> bool:
         """(R4) A person's explicit release of ONE restored launch, for the checkout they name, after they verified
-        its process group is gone: asked here (False: no such launch is held here), then checked by a worker against
-        the whole restored record and the checkout, and, passing, an authorized removal (`step` lifts the fence of
-        this launch's token only, once the removal is durable)."""
-        if launch_id not in self.pending:
+        its process group is gone: asked here, then checked by a worker against the whole restored record and the
+        checkout, and, passing, an authorized removal (`step` lifts the fence of this launch's token only, once the
+        removal is durable).
+
+        (Independent review, S1) Only for a launch HANDED TO A PERSON (final): while it is still being proved (watched:
+        its supervisor may still be stopping its processes) the request is REFUSED (False), as it is for a launch not
+        held here. Nothing here checks who asked: the request comes from a file a process of this user can write (the
+        same-user limit, node_release.py)."""
+        if launch_id not in self.pending or launch_id not in self.final:
             return False
         if launch_id not in self.removing and launch_id not in self.lift_owed:
             self._asked[launch_id] = checkout
@@ -215,10 +248,12 @@ class Restored:
 
     # ------------------------------------------------------------ the workers
 
-    def _start(self, lid: str, pool: str | None, job: Callable[[], tuple[str, Any]]) -> None:
+    def _start(self, lid: str, pool: str | None, job: Callable[[], tuple[str, Any]]) -> bool:
+        """A job on its own daemon thread; True if it was started (False: its pool is full, or no thread could be
+        made, and nothing stays reserved)."""
         if pool is not None:
             if sum(1 for _, p in self._jobs if p == pool) >= JOBS_MAX:
-                return
+                return False
             self._jobs.add((lid, pool))
 
         def run() -> None:
@@ -234,8 +269,12 @@ class Restored:
             # here, and the job is asked again on the next poll (the fence kept meanwhile)
             if pool is not None:
                 self._jobs.discard((lid, pool))
-            elif lid == _INBOX:
-                self._inbox_busy, self._published = False, None
+            elif lid == _PUBLISH:
+                self._publish_busy, self._published = False, None
+            elif lid == _TAKE:
+                self._take_busy = False
+            return False
+        return True
 
     def _check(self, r: Record) -> tuple[str, Any]:
         outcome, why = shimlaunch.restart_proof(r)
@@ -293,18 +332,27 @@ class Restored:
             return _REFUSED, ANOTHER_CHECKOUT
         return _ALLOWED, None
 
-    def _inbox(self, snapshot: list[dict] | None) -> tuple[str, Any]:
-        if snapshot is not None:
-            node_release.publish(self.data_dir, snapshot)
+    def _publish(self, view: list[dict]) -> tuple[str, Any]:
+        node_release.publish(self.data_dir, view)
+        return _PUBLISHED, None
+
+    def _take(self) -> tuple[str, Any]:
         return _ASKED, node_release.take(self.data_dir)
 
 
 def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Record], clock: Callable[[], float],
                      kill_grace: float) -> Restored | None:
     """The node's restore watch for the records `shimjournal.restore` installed HELD; None when there are none (a node
-    with an empty journal does exactly what it did before C3-3: nothing is read, not even this boot's identity)."""
+    with an empty journal reads nothing more, not even this boot's identity).
+
+    (Independent review, S5) First, whatever an earlier node process left of the person's files is cleared: its held
+    view (which no longer says anything true) and its unread requests (made against that view). Nothing is created
+    when there was nothing. Then, with records, the node takes the CONSUMER lock that tells `board node-release` a node
+    reads requests here (held until nothing is held any more), and the watch publishes the fresh view on its first
+    pass."""
+    node_release.reset(data_dir)
     if not records:
         return None
     from . import groupshim
     return Restored(groups, shimjournal.journal_for(data_dir), records, groupshim.boot_id(), clock, kill_grace,
-                    data_dir=data_dir)
+                    data_dir=data_dir, consumer=node_release.hold(data_dir))
