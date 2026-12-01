@@ -1104,10 +1104,13 @@ changed (agent_comms/ is untouched by this work).
 
 - `scripts/session-host-e2e.py --only delivery` runs `scripts/e2e_delivery.py`: a hub (`board serve`) and a node
   (`board node`, `[dispatch.sessions] report_journal = true`) of their own in the script's temp directory, both the
-  script's children. The stand-in Claude CLI by default; with `--claude-bin` the real one for all three runners the
-  group uses (`claude`, `claude-steer`, `claude-corr` go through the same wrapper to the same binary, and the header
-  line names it). `--codex-bin`, `--with-board` and `--gateway` are refused with `--only delivery`: the group never
-  substitutes a stand-in for a CLI that was asked for.
+  script's children. **The provider is explicit** (`--delivery-provider claude|codex`, default claude, said in the
+  header): every session of the group runs on it, three agents of it (Claude: `claude`, `claude-steer`,
+  `claude-corr`; Codex: `codex-host` and two more the group adds, `codex-host-b`, `codex-host-c`, on the same Codex
+  runner). The stand-in CLI by default; `--claude-bin` / `--codex-bin` the real one (each provider's agents go through
+  one wrapper to one binary). Each session's hub record must name the provider's agent and runtime, and the group
+  ends by checking every session's runtime, so a run asked for one provider cannot pass on the other; a binary for
+  the provider NOT chosen is refused before anything runs, as are `--with-board` and `--gateway`.
 - **The fault proxy** (`FaultProxy`, a threaded HTTP server in the script's own process) is the node's only way to
   the hub (`--hub` points at it). It forwards everything (the listing's long poll, every other session's traffic,
   `held` checkpoints) and applies a rule to ONE session's ordinary report POSTs (`POST /api/nodes/sessions/<sid>`
@@ -1121,41 +1124,49 @@ changed (agent_comms/ is untouched by this work).
 - **Processes:** the node is killed with SIGKILL by its own `Popen` handle and stopped with SIGTERM the same way; the
   hub likewise. At the end the script checks that no session process is left. The hub keeps one open ROOT session
   per agent and checkout, so each scenario closes its sessions and waits until the hub records them ended.
-- `tests/test_delivery_e2e.py` runs the stand-in form under a 180 s limit (measured 59-60 s for the whole run;
-  three times that for a loaded parallel run). On the limit: SIGTERM to the script (it stops its own processes),
-  then SIGKILL.
+- **The verdict.** A problem a scenario reproduces that needs the owner's decision is an OPEN FINDING: the scenario
+  says so, the other scenarios still run and check, and the script ends `FAIL: N open finding(s) awaiting a
+  decision` (exit 1). Today that is F1 (below), so the group is NOT rollout evidence yet.
+- `tests/test_delivery_e2e.py` runs both stand-in forms, each under a 180 s limit (measured 64-74 s for Claude,
+  about 86 s for Codex; the limit allows a loaded parallel run), and pins the verdict exactly: every check passes,
+  F1 is reproduced and is the only open finding, FAIL. Any other failed check, or F1 no longer reproducing, fails
+  the test. On the limit: SIGTERM to the script (it stops its own processes), then SIGKILL. A third test: a binary
+  for the provider not chosen is refused.
 
-### The scenarios (times from the stand-in run: 1.0 s to 13.0 s each, the group about 57 s)
+### The scenarios (times from the Claude stand-in run, after the review fixes; Codex in brackets)
 
 | | what it does | what it checks (hub rows, journal, proxy bytes) | time |
 |---|---|---|---|
 | E1 | two turns of one session | both messages done once with their replies; journal holds no pending, in-flight or quarantined work; every ordinary report POST carried a report id (8 POSTs; `held` checkpoints counted separately, unkeyed); one receipt per id; each end reported once, nothing ignored as settled; the journal directory 0700, its files 0600, the node's user | 1.2 s |
-| E2 | the hub SIGTERMed while a turn runs; started again | its port closed; the turn's end committed in the journal while it is down, message not done; after the return: done, the receipt names the id the node sent with that end, `applied`, no other id carried it, every send of it the same bytes, one receipt per id | 5.8 s |
+| E2 | message 2's first report (no end) held at the proxy; the hub SIGTERMed; the hold let go; turn 2 ends while the hub is down; the hub started again | before the outage that report is the journal's attempt, byte for byte; port closed; during the outage the attempt is STILL that id and those bytes and turn 2's end waits behind it, in no report (it gets its id at its first claim); after the restart the spanning report reaches the hub under the same id with the same bytes (every send identical, receipt `applied`); the end goes under one id first claimed after the restart, stored once; one receipt per id | 8.8 s (7.4) |
 | E3 | the node SIGKILLed with the terminal report held at the proxy before forwarding | the held bytes are the journal's attempt byte for byte; no receipt; exit -9; a second message sent while no node runs; a new node over the same directories delivers the end under the SAME id once (`applied`, not LOST), then runs the second message; the killed node's session process is stopped by the new node's recovery; the end never went under another id | 4.8 s |
 | E4 | forwarded, the hub's answer withheld, the node SIGKILLed | the hub's receipt is committed (`applied`) before the kill; the new node resends the SAME bytes; the hub answers `replayed`; one result row, one receipt, the end under one id | 4.9 s |
-| E5 | one session's reports answered 429, then 500 | the other session's result is stored meanwhile and the listing goes on; then the faulted one is stored: same id, same bytes, statuses [429, 500, 200, ...]; one receipt per id | 6.2 s |
-| E6 | one session's reports answered 409, repeatedly | quarantined in `report-journal-status.json`; the other session done; no receipt, not done at the hub; after a graceful node restart still quarantined with the attempt kept whole; never resent | 10.2 s |
+| E5 | A's reports answered 429, then 500 for as long as the fault stands; B started only after both | while A is STILL refused (every A send a 429 or 500, no receipt, not done): B's result stored and listings answered 200 since A's first refusal; only then is the fault lifted; A stored, its refused report sent again under the same id with the same bytes; one receipt per id | 6.2 s (12.7) |
+| E6 | one session's reports answered 409, repeatedly; then the human closes it | quarantined in `report-journal-status.json`; the other session done; no receipt, not done at the hub; after a graceful node restart still quarantined with the attempt kept whole; never resent. The close: OPEN FINDING F1 | 9.9 s (22.2) |
 | E7 | one session's reports dropped unanswered (a short outage) | the status file shows it waiting (tries, `waiting_seconds`); after the outage delivered once; the dropped id resent byte for byte; one receipt per id | 13.0 s |
 | E8 | a child's terminal report held before forwarding; the node SIGKILLed | the child's end is the journal's attempt and the parent has no result yet; after a new node: the child done, ONE result row for the parent (`delivered`), its carrier message done, the parent's process given it once (stand-in stdin log) | 5.7 s |
 | E9 | turn 1's end refused (503) so turn 2's end queues behind it; the node SIGTERMed | exit 0 (graceful, not a kill); both ends in the journal in order, neither done at the hub; after a restart both delivered in order [1, 2] | 5.0 s |
 | E10 | the switch OFF on a FRESH node directory, same run | the result stored; none of its report POSTs carried an id; no journal directory and no status file; no receipt | 1.0 s |
 
-### What the scenarios found (no product bug; four things to know)
+### What the scenarios found (one open finding awaiting a decision; three things to know)
 
-1. **A quarantined session cannot be closed at the hub (E6, measured).** Its `ended` is queued behind the
-   quarantined report (FIFO, as D2a designed: later events wait until a person calls `discard`). After the human's
-   close the hub's record stays `state='idle', stop='close'`, and the hub's one-root-per-agent-and-checkout rule keeps
-   that agent out of that checkout. `Journal.discard()` is internal: there is no supported command for a person on
-   this base. What a person can do today: read the status file (session, report id, tries, history, reason); fixing
-   the hub's side needs code or a new command.
+1. **OPEN FINDING F1: a quarantined session cannot be closed at the hub (E6, reproduced every run).** Its `ended`
+   is queued behind the quarantined report (FIFO, as D2a designed: later events wait until a person calls
+   `discard`). 15 s after the human's close the hub's record is still `state='idle', stop='close'`, and the hub's
+   one-root-per-agent-and-checkout rule keeps that agent out of that checkout. `Journal.discard()` is internal:
+   there is no supported command for a person on this base, and a node over another directory (E10, below) ends the
+   hub's record only by abandoning the journal. A first review called this a rollout gap and let the group PASS;
+   Sol's review of 9ad0ddb rightly held that it needs the owner's decision first. Fixing it means product code
+   (a supported discard, or a close that is not queued behind a quarantine), which this work may not change.
 2. **Work in a journal is sent only by a node with the switch on over THAT directory (E10 after E6).** The node on
    the fresh directory ended E6's closed session at the hub itself (`ended_by='node'`: it does not host it), while the
    old directory still held the rejected report and its six events. Switched OFF, a node never opens the journal
    (D2b "The switch"), so pending work there is neither sent nor shown. What main's recovery then makes of those
    turns (LOST, most likely) was not run here.
-3. **An end committed during a hub outage gets its id at its first claim (E2).** The node claims only while a
-   listing says the hub takes ids; the report out before the outage (carrying earlier events) kept its id, and the end
-   went out after the return under a new id, once. "The same id across the outage" holds for the report already out.
+3. **An end committed during a hub outage gets its id at its first claim (E2).** A session has one report out at a
+   time and the node claims only while a listing says the hub takes ids; the report out across the outage keeps its
+   id and bytes (checked before, during and after), and the end, waiting behind it, goes out after the return under
+   a new id, once. "The same id across the outage" holds for the report that spans it.
 4. **The node polls the listing about once a second while a session's status is unreported (E7: 5 fetches
    without waiting in a 5.9 s outage)** rather than long-polling. The same rule as with the switch off; for a long
    per-session refusal under `keep` that is a steady load on the hub.
@@ -1192,23 +1203,28 @@ every 30 s until its owner runs `chmod 700` on it. Nothing under the real `~/Lib
 
 ### The real-CLI form (not run here)
 
-`--only delivery --claude-bin <path>`: the same scenarios against real Claude Code (`--model haiku`), costing real
-turns. Prompts ask for an exact word and, where a turn must last, for the shell command `sleep N` (the steer runner
-allows only `Bash(sleep:*)`); replies are checked for presence, not text, and the stand-in-only checks (E1's exact
-replies, E8's stdin count) are skipped. Real turns are slower and may batch events differently, so report counts
-differ; every boundary is still a proxy event the scenario waits for. Real Codex is not part of this group.
+`--only delivery --claude-bin <path>` (provider claude) or `--only delivery --delivery-provider codex --codex-bin
+<path>`: the same scenarios against the real CLI (Claude `--model haiku`; Codex `--codex-model`, low effort, the
+run's real-Codex runner with its `workspace-write` sandbox), costing real turns. Prompts ask for an exact word and,
+where a turn must last, for the shell command `sleep N` (Claude's steer runner allows only `Bash(sleep:*)`; for
+Codex whether the command runs without an approval request is NOT verified); replies are checked for presence, not
+text (E1's exact replies are stand-in only); E8's count of carrier turns reads the wrapper's stdin log, real or not.
+A real Codex run also checks afterwards that the user's Codex configuration is as it was. Real turns are slower and
+may batch events differently, so report counts differ; every boundary is still a proxy event the scenario waits for.
 
 ### Before turning report_journal on for a real node
 
-1. **Not verified until checked on that machine:** the group against the real provider CLI (`--claude-bin`), and the
-   real node's ownership: `<board home>/data/node-logs` owned by the node's user, and no `report-journal` there yet or
-   one that is 0700 and that user's.
+0. **F1 decided first.** The group ends FAIL while open finding F1 stands; it is not rollout evidence until the
+   owner has decided it (and any fix has been made and the group re-run).
+1. **Not verified until checked on that machine:** the group against each real provider CLI the node hosts
+   (`--claude-bin`; `--delivery-provider codex --codex-bin`), and the real node's ownership: `<board
+   home>/data/node-logs` owned by the node's user, and no `report-journal` there yet or one that is 0700 and that
+   user's.
 2. **The hub:** running a build with report receipts (D1, #133, with D3's follow-ups #135; its listing says it takes
    `report_id`). Against a hub whose listing does not, the node claims nothing (D2a, `takes_ids`): every end waits in
    the journal and no turn is done at the hub until it does (E2's mechanism, while the hub was down).
-3. **Quarantine has no supported way out.** A 409, or a refusal under `stop_after_24h`, holds the session's later
-   events and its close (finding 1). Decide who runs `discard` and how before it is needed; until then, watch
-   `report-journal-status.json`.
+3. **Quarantine has no supported way out** (F1). A 409, or a refusal under `stop_after_24h`, holds the session's
+   later events and its close. Until F1 is decided, watch `report-journal-status.json`.
 4. **Stopping or rolling back.** Stop the node with SIGTERM (launchctl), never SIGKILL by choice. Before switching
    OFF: read `report-journal-status.json`; any session with pending events, a report out, or a quarantined one must be
    delivered first (start with the switch on until it settles) or written down, because a node with the switch off
