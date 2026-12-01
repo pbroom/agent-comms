@@ -102,8 +102,8 @@ ROWS = [
      '                                           else self.MAINTENANCE_PROCESS)',
      '            return refused(self.MAINTENANCE_BLOCKED)'),
     ('NGRF', "Nit 5 a restored launch's resolved directory is compared too",
-     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_held.get(token_)}:',
-     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd)))}:'),
+     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_dirs.get(token_)}:',
+     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd)))}:'),      # (re-anchored)
     ('NGRF', 'R1 the reservation fences admission',
      '            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]', '            pass'),
     ('NSRF', 'R1 a drop reserves the worktree first (both drop sites)',
@@ -135,8 +135,8 @@ ROWS = [
     ('NGRF', 'Sol 87a the reservation is stored folded', '            self.maintaining[token] = fold(real)',
      '            self.maintaining[token] = real'),
     ('NGRF', "Sol 87a the reservation's recorded directories are compared folded",
-     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_held',
-     '                    for theirs in {os.path.normpath(os.path.abspath(cwd)), self.resolved_held'),
+     '                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_dirs',  # (re-anchored)
+     '                    for theirs in {os.path.normpath(os.path.abspath(cwd)), self.resolved_dirs'),
     # (The independent reviewer's should 2; ruling S2) an unusable root or data directory never crashes the start
     ('SSRF', 'S2 an external root that cannot be used closes admission and the node starts',
      '            except LockUnusable as e:\n                # (Ruling S2 (i))',
@@ -321,4 +321,22 @@ ROWS = [
      '        if not self._take_busy and self.pending:'),
     ('RSRF', 'Sol 07f no consumer lock at a root not owned',
      'consumer=node_release.hold(data_dir) if owned else None', 'consumer=node_release.hold(data_dir)'),
+    # (Sol's review of 07fb81c, finding 2) every entry keeps its directory as resolved, not only a restored launch's
+    ('NGRF', "Sol 07f a start keeps its entry's resolved directory",
+     '            self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]\n            self._keep_resolved(token, resolved)',
+     '            self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]'),
+    ('NGRF', "Sol 07f a supervised admission keeps its entry's resolved directory",
+     '            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]\n'
+     '            self._keep_resolved(token, resolved)',
+     '            self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]'),
+    ('NGRF', "Sol 07f a barrier keeps its entry's resolved directory",
+     '                    self.entries.setdefault(k, {})[token] = [self.STOPPING, cwd]\n'
+     '                    self._keep_resolved(token, resolved)',
+     '                    self.entries.setdefault(k, {})[token] = [self.STOPPING, cwd]'),
+    ('NGRF', "Sol 07f a release's fence keeps its entry's resolved directory",
+     '            self.entries.setdefault(k, {})[token] = [self.FENCED, cwd]\n            self._keep_resolved(token, resolved)',
+     '            self.entries.setdefault(k, {})[token] = [self.FENCED, cwd]'),
+    ('NGRF', "Sol 07f a refused release's HELD fence keeps its entry's resolved directory",
+     '            self.entries.setdefault(k, {})[token] = [self.HELD, cwd]\n            self._keep_resolved(token, resolved)',
+     '            self.entries.setdefault(k, {})[token] = [self.HELD, cwd]'),
 ]

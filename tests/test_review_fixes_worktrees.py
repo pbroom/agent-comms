@@ -248,6 +248,75 @@ def test_nit5_a_launch_restored_under_an_alias_whose_directory_was_deleted_still
     assert not g.reserve_maintenance(str(real), ("worktree", "z"))
 
 
+def test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_live_one_does_not(tmp_path):
+    """(Sol's review of 07fb81c, finding 2) A live node's entry recorded through a symlinked spelling of an ANCESTOR of
+    a worktree named by its canonical path: once it fences (stopping, provisional, held, fenced, or a barrier or fence
+    installed for a registry miss), maintenance of the worktree is refused, as for the canonical spelling; while it is
+    LIVE, maintenance goes ahead (ruling B1). The identity lookup cannot catch this: it compares the worktree's inode
+    with the ancestor's."""
+    from agent_comms.node_groups import SUPERVISED, Groups
+    home = tmp_path / "real-home"
+    wt = home / "agent-comms-worktrees" / "repo" / "session-x"
+    wt.mkdir(parents=True)
+    alias = tmp_path / "alias-home"
+    alias.symlink_to(home)
+    a = str(alias)
+
+    def refused(g: Groups, name: str) -> None:
+        why: list = []
+        assert not g.reserve_maintenance(str(wt), ("worktree", name), why), name
+        assert why == [Groups.MAINTENANCE_BLOCKED], (name, why)
+
+    g = Groups()
+    assert g.start(a, ("session", "s", 1), lambda: 1)[0]
+    assert g.reserve_maintenance(str(wt), ("worktree", "live")), "a LIVE ancestor through the alias never refuses"
+    g.end_maintenance(("worktree", "live"))
+    g.stopping(("session", "s", 1))
+    refused(g, "stopping")
+    sup = (SUPERVISED, "f" * 32)
+    p = Groups()
+    assert p.admit_provisional(a, sup)
+    refused(p, "provisional")
+    assert p.hold_if_provisional(sup)
+    refused(p, "held")
+    b = Groups()
+    assert b.try_stopping(("run", "b"), barrier=(node_groups.key(a), a)) == Groups.RESERVED
+    refused(b, "a barrier")
+    f = Groups()
+    assert not f.release(("run", "f"), lambda: False, lambda: None, fence=(node_groups.key(a), a))
+    refused(f, "a fence")
+    assert f.release(("run", "f"), lambda: True, lambda: None)
+    assert f.reserve_maintenance(str(wt), ("worktree", "after")), "nothing is kept once the group is proved gone"
+    # the HELD fence a refused proof installs when the token's entry went meanwhile (here: during the proof)
+    h = Groups()
+    assert not h.prove_gone(("run", "h"), lambda: h._gone(("run", "h")) or False, fence=(node_groups.key(a), a))
+    assert h.state(("run", "h")) == Groups.HELD
+    refused(h, "a refused proof's fence")
+
+
+def test_sol_07f_an_entry_whose_directory_could_not_be_resolved_is_compared_by_its_folded_spelling(tmp_path,
+                                                                                                   monkeypatch):
+    """(Sol's review of 07fb81c, finding 2; Sol's third review) With no resolved directory kept (its resolution failed
+    at the install), an entry is still compared by its RECORDED spelling, folded: a stopping one recorded in other
+    casing at an ANCESTOR (so not at the worktree's identity) still refuses maintenance of the worktree."""
+    from agent_comms.node_groups import Groups
+    home = (tmp_path / "home").resolve()
+    wt = home / "worktrees" / "session-x"
+    wt.mkdir(parents=True)
+    g = Groups()
+
+    def unresolvable(p, *a, **k):
+        raise OSError("cannot resolve")
+    with monkeypatch.context() as m:
+        m.setattr(node_groups.os.path, "realpath", unresolvable)
+        assert g.start(str(home).upper(), ("run", "u"), lambda: 1)[0]
+    assert g.resolved_dirs == {}
+    g.stopping(("run", "u"))
+    why: list = []
+    assert not g.reserve_maintenance(str(wt), ("worktree", "x"), why), "refused by the folded recorded directory"
+    assert why == [Groups.MAINTENANCE_BLOCKED], why
+
+
 def test_b1_the_refusal_text_says_what_was_found(wtenv):
     """(Ruling B1) Never "a supervised launch" when none is involved: a process at or inside the path is said as such;
     a blocking entry as a held or stopping group."""

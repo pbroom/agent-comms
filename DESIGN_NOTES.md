@@ -24597,10 +24597,19 @@ PR and must use the shared resolver below.
   - the live node's status (`_held_checkouts`): only fencing entries (`Groups.fenced`), never a LIVE one: right;
   - the creation and both drop sites call the one `reserve_maintenance`: covered by it.
 - **(The reviewer's nit 5) A launch restored under a symlink spelling** whose directory has since been deleted: the
-  restore now also keeps the directory as it resolved then (folded, `Groups.resolved_held`; a supervised record only,
-  no cost to any other start), and the reservation compares it too, so maintenance by the canonical path is refused.
-  An entry promoted to HELD in a LIVE node keeps only its recorded spelling (a session's configured checkout or its
-  canonical worktree path: no alias in practice).
+  restore now also keeps the directory as it resolved then (folded), and the reservation compares it too, so
+  maintenance by the canonical path is refused.
+- **(Sol's review of 07fb81c, finding 2) Every entry keeps its resolved directory**, not only a restored one
+  (`Groups.resolved_dirs`, which replaces `resolved_held`). Before, a live node's entry kept only its recorded
+  spelling. So a STOPPING or HELD group started through a symlinked spelling of an ANCESTOR did not stop a worktree
+  named by its canonical path from being removed: the identity lookup compares the worktree's inode, not the
+  ancestor's. Now the directory is resolved (`_resolve_dir`: realpath, folded) before the registry lock wherever an
+  entry is installed: `start`, `admit_provisional`, `restore_held`, a `try_stopping` barrier, and a `release` or
+  `prove_gone` fence for a registry miss. It is dropped with the token's last entry. The cost is one realpath per start,
+  where before there was none while nothing was being maintained. A LIVE ancestor through the alias still never
+  refuses (ruling B1). A directory that cannot be resolved keeps only its recorded spelling, compared folded as before.
+  Pins: `test_sol_07f_a_blocking_ancestor_reached_through_a_symlink_refuses_and_a_live_one_does_not` and
+  `test_sol_07f_an_entry_whose_directory_could_not_be_resolved_is_compared_by_its_folded_spelling`.
 - **Both drop sites** (the listing's sweep and a session's end, `_drop_worktree`) reserve first, run git outside the
   lock and end the reservation in `finally`. A held worktree is kept, said once in the log, and asked again by the
   next sweep.
