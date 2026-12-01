@@ -43,30 +43,51 @@ def _restart_holding(env, path):
     return node, r
 
 
-def test_r1_the_first_listing_after_a_restore_never_removes_a_held_worktree(wtenv, caplog):
-    """Area B's B1, end to end at its order: the child ended at the hub while the node was down; the restore holds its
-    worktree; the first listing's sweep (and a session end) keeps it, says so once, and keeps it on record. Once the
-    launch is released on proof, the next sweep removes it."""
+def _ended_at_the_hub_while_the_node_was_away(env, kid):
+    """The child is ended at the HUB while its node is away (closed after the node went stale: ended at once), so the
+    hub's listings no longer name it."""
+    from agent_comms import nodes
+    env.clock.advance(nodes.NODE_STALE_SECONDS + 1)
+    assert env.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200
+    assert show(env, kid)["state"] == "ended"
+
+
+def test_r1_the_first_listing_after_a_restore_never_removes_a_held_worktree(wtenv, caplog, monkeypatch):
+    """Area B's B1, end to end at its order (the independent reviewer's should 3: this order, really): the child ended at
+    the hub while the node was down; the node restarts and the restore holds its worktree; the hub's FIRST listing
+    after that does NOT list the child, so the sweep runs at that very listing, and the held worktree is kept, said
+    once, kept on record. Once the launch is released on proof, the next sweep removes it."""
     import logging
     _, kid, path = _child_with_worktree(wtenv)
-    assert wtenv.human.post(f"/api/hosted-sessions/{kid}/close").status_code == 200    # (the node is away)
+    _ended_at_the_hub_while_the_node_was_away(wtenv, kid)
     node, r = _restart_holding(wtenv, path)
     caplog.set_level(logging.INFO, logger="agent_comms.node_sessions")
+    swept, real_drop = [], node.sessions._drop_worktree
+    monkeypatch.setattr(node.sessions, "_drop_worktree", lambda sid: (swept.append(sid), real_drop(sid))[1])
     node.hello()
-    tick(wtenv, node, times=3)
+    tick(wtenv, node)                       # (the FIRST listing after the restore)
+    assert swept == [kid], "the sweep ran at the first listing: the hub no longer lists the child"
     assert os.path.isdir(path) and path in git(wtenv.work, "worktree", "list"), "kept"
     assert node.groups.blocked(path), "and still held (the HELD entry is the directory's own identity)"
     assert kid in json.loads((wtenv.tmp / "laptop-logs" / WORKTREES_FILE).read_text()), "kept on record"
-    node.sessions._drop_worktree(kid)       # (the session-end drop site: the same answer)
-    assert os.path.isdir(path)
-    said = [x for x in caplog.records if "the node holds its directory" in x.getMessage()]
-    assert len(said) == 1, [x.getMessage() for x in caplog.records]
+    said = [x for x in caplog.records if "its worktree" in x.getMessage() and "is kept for now" in x.getMessage()]
+    assert len(said) == 1 and "supervised" not in said[0].getMessage(), [x.getMessage() for x in caplog.records]
     assert node.groups.release(r.token, lambda: True, lambda: None) is True     # (its proof, as the watch takes it)
     assert not node.groups.blocked(path)
     wtenv.clock.advance(3601)
     node.hello()
     tick(wtenv, node, times=2)
     assert not os.path.exists(path), "released on proof: removed by the next sweep"
+
+
+def test_r1_a_session_end_drop_of_a_held_worktree_removes_nothing(wtenv):
+    """(Kept apart, the reviewer's should 3) The other drop site, a session's end (`_drop_worktree` called directly):
+    the held worktree is kept and stays on record."""
+    _, kid, path = _child_with_worktree(wtenv)
+    node, r = _restart_holding(wtenv, path)
+    node.sessions._drop_worktree(kid)
+    assert os.path.isdir(path) and path in git(wtenv.work, "worktree", "list")
+    assert kid in json.loads((wtenv.tmp / "laptop-logs" / WORKTREES_FILE).read_text())
 
 
 def test_r1_admission_is_fenced_while_git_removes_and_the_registry_lock_is_free(wtenv, monkeypatch):
@@ -154,6 +175,93 @@ def test_sol_65f_f1_admission_through_a_symlinked_parent_stays_fenced_while_the_
     assert runner._ensure_worktree(checkout, sid, path) == path
     assert seen == [{"start": (False, None), "provisional": False, "blocked": True}], seen
     assert groups.maintaining == {} and not groups.blocked(through)
+
+
+def _inside_config(env, **over):
+    config = git_config(env, **over)
+    config.worktree_dir = os.path.realpath(env.work / ".worktrees")    # (inside the checkout: config allows it)
+    return config
+
+
+def test_b1_a_worktree_dir_inside_the_checkout_makes_and_removes_child_worktrees_as_main_did(tmp_path):
+    """(The independent reviewer's blocker 1; the orchestrator's ruling B1) With `[dispatch] worktree_dir` INSIDE the
+    checkout, the parent session is LIVE in an ancestor of the child's worktree: a live ancestor never refuses. The
+    child starts and its worktree is made; when the child finishes while the parent lives, its worktree is removed."""
+    from test_hosted_tree import close
+    env = session_env(tmp_path, dispatch=TREE, config=_inside_config)
+    sid = root(env)
+    kid = child(env, sid, "w", isolation="worktree")["session_id"]
+    tick(env)
+    view = show(env, kid)
+    assert view["state"] != "ended", view.get("error")
+    path = view["worktree"]
+    assert path.startswith(os.path.realpath(env.work / ".worktrees") + os.sep) and os.path.isdir(path)
+    assert env.node.groups.state(("session", sid, 1)) is not None or show(env, sid)["state"] != "ended"
+    view = close(env, kid)
+    assert view["worktree_removed_at"] is not None and not os.path.exists(path), "removed while the parent lives"
+    assert show(env, sid)["state"] != "ended"
+
+
+def test_b1_a_live_session_in_an_ancestor_never_refuses_maintenance_and_a_blocking_one_does(tmp_path):
+    """(Ruling B1) An entry counts against maintenance of P when it is AT or INSIDE P (any state), or an ANCESTOR of P
+    in a blocking state (held, stopping, fenced, provisional). A LIVE ancestor (a session in the home folder above the
+    default worktree directory) never refuses. The refusal says what was found."""
+    from agent_comms.node_groups import SUPERVISED
+    home = tmp_path / "home"
+    wt = home / "agent-comms-worktrees" / "repo" / "session-x"
+    wt.mkdir(parents=True)
+    g = node_groups.Groups()
+    assert g.start(str(home), ("session", "root", 1), lambda: 1)[0]           # (LIVE, in an ancestor)
+    assert g.reserve_maintenance(str(wt), ("worktree", "a")), "a live ancestor never refuses"
+    assert g.start(str(home), ("run", "r"), lambda: 1)[0], "nor is a start in the ancestor refused DURING it"
+    assert not g.blocked(str(home)) and g.blocked(str(wt / "x")), "only at or inside the path under maintenance"
+    g.end_maintenance(("worktree", "a"))
+    held = node_groups.Groups()
+    held.restore_held((SUPERVISED, "d" * 32), [node_groups.key(str(home))], str(home))
+    why: list = []
+    assert not held.reserve_maintenance(str(wt), ("worktree", "b"), why), "a blocking ancestor refuses"
+    assert why == [node_groups.Groups.MAINTENANCE_BLOCKED], why
+    inside = node_groups.Groups()
+    assert inside.start(str(wt), ("run", "in"), lambda: 1)[0]                # (LIVE, AT the path)
+    why = []
+    assert not inside.reserve_maintenance(str(wt), ("worktree", "c"), why), "any entry at the path refuses"
+    assert why == [node_groups.Groups.MAINTENANCE_PROCESS], why
+    sub = node_groups.Groups()
+    (wt / "deep").mkdir()
+    assert sub.start(str(wt / "deep"), ("run", "deep"), lambda: 1)[0]        # (LIVE, INSIDE the path)
+    assert not sub.reserve_maintenance(str(wt), ("worktree", "d"), why := []) and why == [
+        node_groups.Groups.MAINTENANCE_PROCESS]
+
+
+def test_nit5_a_launch_restored_under_an_alias_whose_directory_was_deleted_still_refuses(tmp_path):
+    """(The independent reviewer's nit 5) A restored launch's record names its checkout through a symlink; the
+    directory has since been deleted. Maintenance by the canonical path is still refused: the restore kept the
+    directory as it resolved then."""
+    from agent_comms.node_groups import SUPERVISED
+    real = tmp_path / "real-checkout"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    g = node_groups.Groups()
+    g.restore_held((SUPERVISED, "e" * 32), [node_groups.key(str(alias))], str(alias))
+    real.rmdir()
+    assert not g.reserve_maintenance(str(real), ("worktree", "z"))
+
+
+def test_b1_the_refusal_text_says_what_was_found(wtenv):
+    """(Ruling B1) Never "a supervised launch" when none is involved: a process at or inside the path is said as such;
+    a blocking entry as a held or stopping group."""
+    from agent_comms.node_sessions import WORKTREE_PROCESS, WORKTREE_BLOCKED
+    root(wtenv)
+    runner, groups = wtenv.node.sessions, wtenv.node.groups
+    checkout = str(wtenv.work)
+    sid = "0b3e3f0e-2a3c-4f4a-9d4e-555555555555"
+    path = session_worktrees.path_for(wtenv.node.config, checkout, sid)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    groups.start(os.path.dirname(path), ("run", "around"), lambda: 1)       # (a LIVE ancestor: not a refusal)
+    assert runner._ensure_worktree(checkout, sid, path) == path
+    assert "supervised" not in WORKTREE_PROCESS and "process" in WORKTREE_PROCESS
+    assert "held" in WORKTREE_BLOCKED or "stopp" in WORKTREE_BLOCKED
 
 
 def _case_insensitive(d) -> bool:

@@ -24559,9 +24559,29 @@ PR and must use the shared resolver below.
 
 - **The reservation.** `Groups.reserve_maintenance(path, token)` reserves a directory under the registry's lock, in one
   step with admission. It is refused while admission is closed, while ANY entry is at the directory's identity (a
-  restored launch's HELD one included), or while any entry's recorded directory is the path, inside it or around it.
-  That catches another spelling, or a directory since replaced. Otherwise a PROVISIONAL entry fences the directory
-  until `end_maintenance`.
+  restored launch's HELD one included), or while an entry's recorded directory is the path or inside it. That catches
+  another spelling, or a directory since replaced. Otherwise a PROVISIONAL entry fences the directory until
+  `end_maintenance`.
+- **(The independent reviewer's blocker 1; ruling B1) A LIVE ancestor never refuses.** An entry recorded in a directory
+  AROUND the path counts only in a blocking state (held, stopping, fenced, provisional). The first form counted every
+  state: with `[dispatch] worktree_dir` inside a checkout the parent session (always live there when it starts a
+  child) refused the child's worktree, and finished worktrees were kept while anything lived in the checkout, which
+  main never did. So main's behaviour with supervision off is restored, and pinned with the reviewer's reproduction
+  (`worktree_dir = <work>/.worktrees`: the child starts, its worktree is made, and removed when it finishes while the
+  parent lives) and the home-folder case. Still refused, and pinned: a blocking ancestor; any entry at or inside. The
+  refusal says what was found: "a process of this node runs at or inside it", or "a process group at, in or above it
+  is being stopped, or was not proved gone" (never "a supervised launch" when none is involved), in the creation's
+  Conflict and the drop's log line. The other R1 sites re-read for the same mistake:
+  - the path fence on admissions (`_maintained`, so `start`, `admit_provisional`, `blocked`): it refused an admission
+    AROUND a directory under maintenance (a start in the parent's checkout while a child's worktree was made inside
+    it). Now only at or inside, as for the reservation;
+  - the live node's status (`_held_checkouts`): only fencing entries (`Groups.fenced`), never a LIVE one: right;
+  - the creation and both drop sites call the one `reserve_maintenance`: covered by it.
+- **(The reviewer's nit 5) A launch restored under a symlink spelling** whose directory has since been deleted: the
+  restore now also keeps the directory as it resolved then (folded, `Groups.resolved_held`; a supervised record only,
+  no cost to any other start), and the reservation compares it too, so maintenance by the canonical path is refused.
+  An entry promoted to HELD in a LIVE node keeps only its recorded spelling (a session's configured checkout or its
+  canonical worktree path: no alias in practice).
 - **Both drop sites** (the listing's sweep and a session's end, `_drop_worktree`) reserve first, run git outside the
   lock and end the reservation in `finally`. A held worktree is kept, said once in the log, and asked again by the
   next sweep.

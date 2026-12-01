@@ -164,8 +164,14 @@ PARENT_GONE = ("its parent session is not open on this node (it could not be ope
                "session runs only under its parent")
 PARENT_UNKNOWN = "its parent session's access is not known on this node"
 WORKTREE_TOKEN = "worktree"     # (Supervisor review fixes, R1) a session worktree's maintenance reservation's kind
-WORKTREE_HELD = ("the session's worktree path is held by this node (a supervised launch there is not proved gone, or a "
-                 "process is in or around it): nothing is made there until it is released")
+# (The independent reviewer's blocker 1; ruling B1) why a worktree is not made, said as what was found
+WORKTREE_BLOCKED = ("the session's worktree path is held by this node: a process group at, in or above it is being "
+                    "stopped, or was not proved gone; nothing is made there until it is released")
+WORKTREE_PROCESS = ("the session's worktree path is in use: a process of this node runs at or inside it; nothing is "
+                    "made there while it does")
+WORKTREE_CLOSED = "this node admits no work (its admission is closed): nothing is made"
+WORKTREE_REFUSALS = {"blocked": WORKTREE_BLOCKED, "process": WORKTREE_PROCESS, "closed": WORKTREE_CLOSED}
+WORKTREE_HELD = WORKTREE_BLOCKED    # (the name earlier pins import)
 ROOT_ACCESS = ("the hub named an access level for a session that has no parent. A session of its own runs as this "
                "node's runner for its agent says; an access word is only taken for a child, which is held to its "
                "parent's")
@@ -1486,8 +1492,9 @@ class SessionRunner:
         if reused is not None:
             return reused
         token = (WORKTREE_TOKEN, sid)
-        if not self.host.groups.reserve_maintenance(path, token):
-            raise Conflict(WORKTREE_HELD)
+        why: list = []
+        if not self.host.groups.reserve_maintenance(path, token, why):
+            raise Conflict(WORKTREE_REFUSALS.get(why[0] if why else "blocked", WORKTREE_BLOCKED))
         try:
             return session_worktrees.ensure(self.config, checkout, sid)
         finally:
@@ -1503,11 +1510,18 @@ class SessionRunner:
         # reserved in the shared registry first, in one step with admission: one a restored supervised launch holds
         # (or any process group, or a start under way) is never removed. It is kept, and asked again by the next sweep.
         token = (WORKTREE_TOKEN, sid)
-        if not self.host.groups.reserve_maintenance(w["path"], token):
+        why: list = []
+        if not self.host.groups.reserve_maintenance(w["path"], token, why):
             if sid not in self._worktree_held_said:
                 self._worktree_held_said.add(sid)
-                log.info("session %s: its worktree %s is kept: the node holds its directory (a supervised launch not "
-                         "proved gone, or a process there); it is looked at again later", sid, w["path"])
+                # (Ruling B1) said as what was found: never "a supervised launch" when none is involved
+                if why and why[0] == "process":
+                    log.info("session %s: its worktree %s is kept for now: a process of this node runs at or inside "
+                             "it; it is looked at again later", sid, w["path"])
+                else:
+                    log.info("session %s: its worktree %s is kept for now: a process group at, in or above it is "
+                             "being stopped or was not proved gone (or admission is closed); it is looked at again "
+                             "later", sid, w["path"])
             return
         self._worktree_held_said.discard(sid)
         try:

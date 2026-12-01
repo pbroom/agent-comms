@@ -210,6 +210,10 @@ class Groups:
         # (Sol's review of 65ffc8a, finding 1) Both sides RESOLVED (`os.path.realpath`, before the lock), so another
         # spelling of the same directory (a symlinked parent) matches too
         self.maintaining: dict[Hashable, str] = {}
+        # (The independent reviewer's nit 5) a restored launch's recorded directory as RESOLVED at its restore (folded):
+        # a record that names its checkout through a symlink, whose directory has since been deleted, still refuses
+        # maintenance by the canonical path
+        self.resolved_held: dict[Hashable, str] = {}
 
     def _resolved(self, cwd: Any) -> str | None:
         """(Before the registry lock: it reads the file system) `cwd` resolved as the kernel resolves it, only while a
@@ -230,8 +234,9 @@ class Groups:
         if not real:
             return True
         mine = fold(real)       # (Sol's third review: folded, as the reservation is)
-        return any(m == mine or mine.startswith(m.rstrip("/") + "/") or m.startswith(mine.rstrip("/") + "/")
-                   for m in self.maintaining.values())
+        # (Ruling B1) only an admission AT or INSIDE a directory under maintenance: one in a directory AROUND it (the
+        # parent session's checkout that holds the worktree directory) is not held up by it, as on main
+        return any(m == mine or mine.startswith(m.rstrip("/") + "/") for m in self.maintaining.values())
 
     def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
         """Start a process group in `cwd` unless one being stopped is there (or admission is closed: C3-2b-1): (False,
@@ -478,6 +483,7 @@ class Groups:
                     self._drop(k, token)
                 self.held.discard(token)
                 self.refused.pop(token, None)
+                self.resolved_held.pop(token, None)
                 if during is not None:
                     during()
                 return self.RESERVED
@@ -502,6 +508,7 @@ class Groups:
                 self._drop(k, token)
             self.held.discard(token)
             self.refused.pop(token, None)
+            self.resolved_held.pop(token, None)
 
     def unproved_line(self, token: Hashable, now: float, after: float, final: bool = False) -> bool:
         """(Review round 4, R11 and A4) Asked by an owner after `release` refused `token`: whether to write its
@@ -561,10 +568,15 @@ class Groups:
         one in this PR). The keys are computed by the caller: no I/O under the lock."""
         if not (isinstance(token, tuple) and len(token) == 2 and token[0] == SUPERVISED and isinstance(token[1], str)):
             raise ValueError("a restored reservation takes a supervised token")
+        # (The independent reviewer's nit 5) its directory as resolved now, before the lock (a supervised launch only:
+        # no cost to any other start); consulted by `reserve_maintenance` beside the recorded spelling
+        resolved = fold(os.path.realpath(cwd)) if isinstance(cwd, str) else None
         with hostlog.BOUNDARY, self.lock:
             for k in keys:
                 self.entries.setdefault(k, {})[token] = [self.HELD, cwd]
             self.held.add(token)
+            if resolved is not None:
+                self.resolved_held[token] = resolved
 
     def try_hold(self, token: Hashable) -> str:
         """(Ownership C3-2b-4a, review round 1, R1; C3-2b-4b-1, P3(b)) PROMOTE an EXISTING reservation of `token` to
@@ -596,13 +608,20 @@ class Groups:
             return [(k, state, token, cwd) for k, groups in self.entries.items()
                     for token, (state, cwd) in groups.items() if state in self._FENCE]
 
-    def reserve_maintenance(self, path: str, token: Hashable) -> bool:
+    # (Ruling B1) why a maintenance reservation was refused, said as what was found (`reserve_maintenance`'s `why`)
+    MAINTENANCE_CLOSED = "closed"       # admission is closed for the whole node
+    MAINTENANCE_BLOCKED = "blocked"     # a group held, being stopped, fenced or provisional at, in or above the path
+    MAINTENANCE_PROCESS = "process"     # a live process at or inside the path (or a maintenance there already)
+
+    def reserve_maintenance(self, path: str, token: Hashable, why: list | None = None) -> bool:
         """(Supervisor review fixes, R1; Sol's plan check, point 1) Reserve a directory for maintenance (a session
         worktree's removal or creation) under the registry's lock, in one step with admission: refused (False, nothing
         changed) while admission is closed, while ANY entry is at the directory's identity (live, stopping, held,
         fenced or provisional: a restored supervised launch's HELD one included), or while any entry's recorded
-        directory is the path, inside it or around it (so another spelling, or a directory since replaced, is caught
-        too). Else a PROVISIONAL entry under `token` fences the directory: nothing is admitted there until
+        directory is the path or inside it, or (ruling B1) while an entry in a BLOCKING state (held, stopping, fenced,
+        provisional) is recorded around it; a LIVE entry around it never refuses (so another spelling, or a directory
+        since replaced, is caught too). `why`, given: the refusal's kind is appended (MAINTENANCE_*: what was found).
+        Else a PROVISIONAL entry under `token` fences the directory: nothing is admitted there until
         `end_maintenance`. The caller runs git OUTSIDE this lock and ends the reservation in `finally`. The directory's
         identity is read before the lock (no I/O under it); the recorded directories are compared as normalized
         absolute paths."""
@@ -611,16 +630,37 @@ class Groups:
         real = os.path.realpath(path)
         # (Sol's third review) folded: another casing or normalization of a recorded directory matches too
         spellings = {fold(os.path.normpath(os.path.abspath(path))), fold(real)}
+
+        def refused(reason: str) -> bool:
+            if why is not None:
+                why.append(reason)
+            return False
         with hostlog.BOUNDARY, self.lock:
-            if self.closed is not None or self.entries.get(k) or self._maintained(path, real):
-                return False
+            if self.closed is not None:
+                return refused(self.MAINTENANCE_CLOSED)
+            if self._maintained(path, real):
+                return refused(self.MAINTENANCE_PROCESS)
+            if self.entries.get(k):
+                # an entry AT the directory's identity, in any state (a process there, or a group held there)
+                return refused(self.MAINTENANCE_BLOCKED if any(
+                    state in self._FENCE for state, _ in self.entries[k].values()) else self.MAINTENANCE_PROCESS)
+            # (The independent reviewer's blocker 1; the orchestrator's ruling B1) by recorded directory: an entry AT
+            # or INSIDE the path counts in ANY state; an ANCESTOR of it only in a blocking state. A LIVE ancestor (the
+            # parent session in a checkout that holds `[dispatch] worktree_dir`, a session in the home folder above
+            # it) never refuses: main made and removed such worktrees, and so does this
             for groups in self.entries.values():
-                for _, cwd in groups.values():
-                    if isinstance(cwd, str):
-                        theirs = fold(os.path.normpath(os.path.abspath(cwd)))
-                        if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/")
-                               or mine.startswith(theirs.rstrip("/") + "/") for mine in spellings):
-                            return False
+                for token_, (state, cwd) in groups.items():
+                    if not isinstance(cwd, str):
+                        continue
+                    for theirs in {fold(os.path.normpath(os.path.abspath(cwd))), self.resolved_held.get(token_)}:
+                        if theirs is None:
+                            continue
+                        if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/") for mine in spellings):
+                            return refused(self.MAINTENANCE_BLOCKED if state in self._FENCE
+                                           else self.MAINTENANCE_PROCESS)
+                        if state in self._FENCE and any(mine.startswith(theirs.rstrip("/") + "/")
+                                                        for mine in spellings):
+                            return refused(self.MAINTENANCE_BLOCKED)
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
             # (Sol's review of 3ef583c, finding 1) and by resolved path: honoured by every admission whatever the
             # directory's identity becomes while git makes or removes it, through any spelling of it
