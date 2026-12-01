@@ -49,7 +49,8 @@ def check_verdict(code: int, out: str) -> None:
         assert f"({name} took " in out, f"{name} did not run:\n" + out[-8000:]
     assert "no session process is left behind" in out
     # E6, the person's path: seen, the close waiting, discarded, the close through, a new session
-    for step in ("board report-held lists it", "cannot start another session in this checkout",
+    for step in ("the HUB refused report", "is FAILED at the hub for its true reason",
+                 "board report-held lists it", "cannot start another session in this checkout",
                  "board report-discard --confirm-loss asked the running node", "the close went through",
                  "then starts a new session in this checkout"):
         assert step in out, step

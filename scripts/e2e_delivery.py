@@ -4,8 +4,9 @@ A hub, and a node whose `[dispatch.sessions] report_journal = true`, both real `
 script in its temp directory. The node reaches the hub ONLY through `FaultProxy`, a small threaded HTTP proxy in the
 script's own process: it forwards everything (the listing's long poll, every other session's reports) and, per
 session, can hold a report before forwarding it, forward it and withhold the hub's answer, answer a fixed status
-(429, 500, 503, 409) without forwarding, or drop the connection unanswered. Every fault boundary is an event the
-scenario waits for and checks (`reached`): no scenario passes without reaching its boundary. Evidence is the HUB's
+(429, 500, 503, 409) without forwarding, drop the connection unanswered, or ("preempt") let the script send the hub
+its own request under that report's id first and then forward the node's, so the hub's own answer (a real 409) comes
+back. Every fault boundary is an event the scenario waits for and checks (`reached`): no scenario passes without reaching its boundary. Evidence is the HUB's
 database (read-only: its message rows, results and report receipts, `host.msg.`, `host.result.`, `host.report.`)
 and the node's journal directory (`<node home>/data/node-logs/report-journal`, its session files and the status file
 `report-journal-status.json`), never log lines. The proxy also keeps every request's exact bytes and the hub's answer.
@@ -31,6 +32,8 @@ import time
 from pathlib import Path
 
 REPORT_PATH = re.compile(r"^/api/nodes/sessions/([0-9a-f-]{36})$")
+# the hub's word for a turn whose result a person discarded on the node (report_journal._in_place_of), for a 409
+DISCARDED_409 = "its result was discarded on the node by a person (the report was held: 409)"
 
 
 def _free_port() -> int:
@@ -71,9 +74,10 @@ class Rule:
     not forwarded, until `release`; then dropped), "hold_after" (the first matching request is forwarded, the hub's
     answer recorded and withheld until `release`; then dropped). `reached` is set at the boundary."""
 
-    def __init__(self, kind: str, statuses: list[int] | None = None, repeat: bool = False, match=None):
+    def __init__(self, kind: str, statuses: list[int] | None = None, repeat: bool = False, match=None, hook=None):
         self.kind, self.statuses, self.repeat = kind, list(statuses or []), repeat
         self.match = match or (lambda body: True)
+        self.hook = hook        # ("preempt") called with the request and its body before it is forwarded
         self.reached, self.release = threading.Event(), threading.Event()
         self.held: bytes | None = None
         self.answer: tuple[int, bytes] | None = None
@@ -183,6 +187,19 @@ class FaultProxy:
                 entry["action"] = "held before forwarding, then dropped"
                 h.close_connection = True
                 return
+            if rule.kind == "preempt" and rule.held is None and rule.match(body):
+                rule.held = body
+                rule.hook(h, body)          # (the script's own request to the hub, first)
+                got = self._forward(h, body)
+                if got is None:
+                    entry["action"] = "dropped (hub unreachable)"
+                    h.close_connection = True
+                    return
+                rule.answer = (got[0], got[2])
+                entry.update(action="forwarded after the script's own request", status=got[0], answer=got[2])
+                rule.reached.set()
+                self._answer(h, *got)
+                return
             if rule.kind == "hold_after" and rule.held is None and rule.match(body):
                 rule.held = body
                 got = self._forward(h, body)
@@ -216,6 +233,7 @@ class DeliveryGroup:
         self.times: list[tuple[str, float]] = []
         self.sids: list[str] = []
         self.left_open: set[str] = set()     # sessions a scenario closes itself (E6)
+        self.preempted: tuple = (None, b"")  # (E6) the hub's answer to the script's own request
         # The provider every session of the group runs on, chosen explicitly (`--delivery-provider`): three agents
         # of it (one ROOT session each per checkout at the hub): plain, one whose turns may `sleep`, and a second.
         self.provider = run.args.delivery_provider
@@ -344,6 +362,23 @@ class DeliveryGroup:
                 return got
             time.sleep(0.1)
         raise SystemExit(f"FAIL: timed out ({seconds:g}s) waiting for {what}")
+
+    def conflict_first(self, h, body: bytes) -> None:
+        """(E6, a real hub 409) Before the node's report reaches the hub, the script sends the hub a report of its own
+        under the SAME report id with OTHER bytes (the node's, its turn ends left out), as the node, with the node's
+        own credentials from that request: the hub applies it and keeps a receipt for that id. `preempted`: its
+        status and answer."""
+        data = json.loads(body)
+        data["events"] = [e for e in data.get("events", []) if e.get("kind") != "turn_ended"]
+        conn = http.client.HTTPConnection("127.0.0.1", self.run.port, timeout=30)
+        try:
+            conn.request("POST", h.path, body=json.dumps(data).encode(),
+                         headers={"Authorization": h.headers.get("Authorization", ""),
+                                  "Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.preempted = (r.status, r.read())
+        finally:
+            conn.close()
 
     def until_or_none(self, check, seconds: float):
         """`until`, without failing: the first true value, or None when the time is up (the caller checks it)."""
@@ -510,8 +545,10 @@ class DeliveryGroup:
         j = self.until("turn 2's end to be committed to the journal while the hub is down",
                        lambda: (j := self.journal(sid)) and 2 in [e["event"].get("message") for e in j["events"]
                                                                   if e["event"].get("kind") == "turn_ended"] and j, 40)
+        # (Independent review N3) "in no report yet" from what was SENT: no request the proxy saw so far carries it
         run.check(self.hub.poll() is not None and (j.get("attempt") or {}).get("id") == rid
-                  and j["attempt"]["data"].encode() == held and 2 not in ends_in(held),
+                  and j["attempt"]["data"].encode() == held
+                  and not any(2 in ends_in(e["body"]) for e in self.reports(sid)),
                   "while the hub is down the end is durable in the journal BEHIND the report out, which is still "
                   f"{rid[:8]} with the same bytes; the end is in no report yet (it gets its id at its first claim)")
         before = self.reports(sid)
@@ -633,20 +670,31 @@ class DeliveryGroup:
 
     def e6(self) -> None:
         run = self.run
-        print("  a 409 for one session (answered by the proxy as the hub's report conflict): held for a person")
-        # (the report that carries turn 1's end is the one refused: so the held report always holds that end)
+        print("  a REAL hub 409 for one session (the hub holds a receipt for that id with other bytes): held for a person")
+        # (Independent review S3) The report carrying turn 1's end is caught at the proxy; the SCRIPT first sends the
+        # hub its own report under that same id with other bytes (turn 1's end left out), which the hub applies and
+        # keeps a receipt for; then the node's own request is forwarded, and the HUB itself refuses it: 409,
+        # report_conflict. (The earlier proxy-made 409 adds nothing this does not: it is not kept.)
         c = self.start("gamma", other=True)
-        self.proxy.set(c, Rule("statuses", statuses=[409], repeat=True, match=lambda b: 1 in ends_in(b)))
+        rule = self.proxy.set(c, Rule("preempt", match=lambda b: 1 in ends_in(b), hook=self.conflict_first))
         d = self.start("delta")
+        self.until("the node's report carrying turn 1's end to reach the hub after the script's own", rule.reached.is_set,
+                   40)
         row = self.until("the conflicted report to be quarantined in the node's status",
                          lambda: (r := self.status_row(c)) and (r.get("report") or {}).get("quarantined") and r, 40)
         rid = row["report"]["report_id"]
         md = self.done(d, 1)
         run.check(md["state"] == "done", "the other session is unaffected: its result stored")
         held_bytes = self.journal(c)["attempt"]["data"]
-        run.check((self.msg(c, 1) or {}).get("state") != "done" and 1 in ends_in(held_bytes.encode())
-                  and not [r for r in self.receipts(c) if r["report_id"] == rid],
-                  "the held report carries turn 1's end; the result is not at the hub, and no receipt for it")
+        mine = [r for r in self.receipts(c) if r["report_id"] == rid]
+        run.check(rule.answer is not None and rule.answer[0] == 409
+                  and json.loads(rule.answer[1]).get("error") == "report_conflict"
+                  and self.preempted[0] == 200 and len(mine) == 1 and report_id_of(rule.held) == rid
+                  and held_bytes.encode() == rule.held and 1 in ends_in(rule.held),
+                  f"the HUB refused report {rid[:8]} itself (409 report_conflict): it holds a receipt for that id, "
+                  "applied from the script's own request with other bytes; the node's report carries turn 1's end")
+        run.check((self.msg(c, 1) or {}).get("state") != "done",
+                  "turn 1's result is not at the hub (the bytes the hub applied under that id had no end)")
         tries = len(self.reports(c))
         code = self.stop_node()
         self.start_node()
@@ -699,9 +747,10 @@ class DeliveryGroup:
                   "the person's discard: the close went through and the hub ended the session; the loss is visible "
                   "in the node's status (a `discarded` diagnostic naming turn 1's end and why it was held); "
                   "board report-held no longer lists it")
-        run.check((self.msg(c, 1) or {}).get("state") != "done" and self.no_duplicate(c) == [],
-                  f"turn 1, whose end was given up, is not done at the hub (state "
-                  f"{(self.msg(c, 1) or {}).get('state')!r}); nothing ignored as settled")
+        m1 = self.msg(c, 1) or {}
+        run.check(m1.get("state") == "failed" and m1.get("detail") == DISCARDED_409 and self.no_duplicate(c) == [],
+                  f"turn 1, whose result was given up, is FAILED at the hub for its true reason ({m1.get('detail')!r}), "
+                  "not for the close; nothing ignored as settled")
         e = self.start("again", other=True)
         me = self.done(e, 1)
         run.check(me["state"] == "done", f"{self.agents[2]} then starts a new session in this checkout, and it runs")
