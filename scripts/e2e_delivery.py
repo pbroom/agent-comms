@@ -46,6 +46,15 @@ def ends_in(body: bytes) -> list[int]:
     return [e.get("message") for e in data.get("events", []) if isinstance(e, dict) and e.get("kind") == "turn_ended"]
 
 
+def messages_in(body: bytes) -> list[int]:
+    """The message numbers any event of a report body names, in order."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    return [e.get("message") for e in data.get("events", []) if isinstance(e, dict)]
+
+
 def report_id_of(body: bytes) -> str | None:
     try:
         return json.loads(body).get("report_id")
@@ -271,11 +280,6 @@ class DeliveryGroup:
     def session(self, sid: str) -> dict:
         return self.rows(f"host.session.{sid}")[f"host.session.{sid}"]
 
-    def msg_offline(self, sid: str) -> dict | None:
-        """(the hub stopped) Turn 1's row as the database file holds it: not done (its end never reached the hub)."""
-        m = self.msg(sid, 1)
-        return m if m is not None and m.get("state") == "done" else None
-
     def msg(self, sid: str, n: int) -> dict | None:
         return self.rows(f"host.msg.{sid}.{n}").get(f"host.msg.{sid}.{n}")
 
@@ -428,34 +432,52 @@ class DeliveryGroup:
     def e2(self) -> None:
         run = self.run
         print("  the hub stopped while a turn ends, then started again")
-        sid = self.start("late", sleep=4)
-        self.until("the turn to be written", lambda: (m := self.msg(sid, 1)) and m.get("state") == "delivered", 30)
+        # A report that SPANS the outage, made deterministic: message 2's first report (its delivery, no end) is held
+        # at the proxy before forwarding; the hub is stopped; the hold let go (dropped), the node's retries meet a hub
+        # that is down; turn 2 ends meanwhile.
+        sid = self.start("early", sleep=0.1)
+        self.done(sid, 1)
+        rule = self.proxy.set(sid, Rule("hold_before", match=lambda b: 2 in messages_in(b) and 2 not in ends_in(b)))
+        self.send(sid, "late", sleep=4)
+        self.until("message 2's first report to reach the proxy (held, not forwarded)", rule.reached.is_set, 30)
+        held, rid = rule.held, report_id_of(rule.held)
+        j = self.journal(sid)
+        run.check(rid is not None and j is not None and (j.get("attempt") or {}).get("id") == rid
+                  and j["attempt"]["data"].encode() == held,
+                  f"the report out before the outage ({rid and rid[:8]}) is the journal's attempt, byte for byte")
         self.stop_hub()
         run.check(not self.e2e.listening(run.port), "the hub's process exited (SIGTERM, by its handle): its port is "
                                                     "closed")
-        j = self.until("the turn's end to be committed to the journal while the hub is down",
-                       lambda: (j := self.journal(sid)) and 1 in [e["event"].get("message") for e in j["events"]
+        self.proxy.clear(sid)
+        j = self.until("turn 2's end to be committed to the journal while the hub is down",
+                       lambda: (j := self.journal(sid)) and 2 in [e["event"].get("message") for e in j["events"]
                                                                   if e["event"].get("kind") == "turn_ended"] and j, 40)
-        out = j["attempt"]
-        run.check(self.hub.poll() is not None and self.msg_offline(sid) is None,
-                  "its end is durable in the journal (committed, synced) while the hub process is down; "
-                  + (f"the report out then ({out['id'][:8]}) carries "
-                     + ("the end" if 1 in ends_in(out["data"].encode()) else "only its earlier events") if out else
-                     "no report claimed yet (the node sends only while a listing says what the hub takes)"))
-        before = len(self.reports(sid))
+        run.check(self.hub.poll() is not None and (j.get("attempt") or {}).get("id") == rid
+                  and j["attempt"]["data"].encode() == held and 2 not in ends_in(held),
+                  "while the hub is down the end is durable in the journal BEHIND the report out, which is still "
+                  f"{rid[:8]} with the same bytes; the end is in no report yet (it gets its id at its first claim)")
+        before = self.reports(sid)
+        pre_ids = {report_id_of(e["body"]) for e in before}
         self.start_hub()
-        m = self.done(sid, 1)
-        ids = [report_id_of(e["body"]) for e in self.reports(sid)[before:] if 1 in ends_in(e["body"])]
-        rid = ids[0]
+        m = self.done(sid, 2)
+        spans = [e for e in self.reports(sid) if report_id_of(e["body"]) == rid]
+        landed = [e for e in spans[len([e for e in before if report_id_of(e["body"]) == rid]):] if e["status"] == 200]
         [rec] = [r for r in self.receipts(sid) if r["report_id"] == rid]
-        run.check(m["state"] == "done" and rec["outcome"] == "applied" and set(ids) == {rid},
-                  f"after the hub's return the result is stored once: the hub's receipt names the report id the "
-                  f"node sent for it ({rid[:8]}), applied, and no other id carried it")
-        sent = [e["body"] for e in self.reports(sid) if report_id_of(e["body"]) == rid]
-        run.check(len(set(sent)) == 1, f"every send of that report was the same bytes ({len(sent)} sends)")
-        run.check([n for e in self.reports(sid) for n in ends_in(e["body"])].count(1) >= 1
-                  and len([r for r in self.receipts(sid)]) == len({report_id_of(e['body']) for e in self.reports(sid)})
-                  and self.no_duplicate(sid) == [], "nothing duplicated: one receipt per report id, nothing ignored")
+        run.check(bool(landed) and all(e["body"] == held for e in spans) and rec["outcome"] == "applied",
+                  f"after the restart the report that spanned the outage reached the hub under the SAME id "
+                  f"({rid[:8]}) with the SAME bytes ({len(spans)} sends, all identical; its receipt `applied`)")
+        end_ids = {report_id_of(e["body"]) for e in self.reports(sid) if 2 in ends_in(e["body"])}
+        recs = [r for r in self.receipts(sid) if r["report_id"] in end_ids]
+        run.check(m["state"] == "done" and len(end_ids) == 1 and not (end_ids & pre_ids) and len(recs) == 1
+                  and recs[0]["outcome"] == "applied",
+                  f"turn 2's end went under one id ({next(iter(end_ids))[:8]}), first claimed after the restart, "
+                  "and was stored once")
+        sent = {}
+        for e in self.reports(sid):
+            sent.setdefault(report_id_of(e["body"]), set()).add(e["body"])
+        run.check(all(len(v) == 1 for v in sent.values()) and len(self.receipts(sid)) == len(sent)
+                  and self.no_duplicate(sid) == [],
+                  "nothing duplicated: every id's sends identical, one receipt per id, nothing ignored")
 
     # E3 ------------------------------------------------------------------------------------------------------------
 
@@ -522,24 +544,32 @@ class DeliveryGroup:
     def e5(self) -> None:
         run = self.run
         print("  429 then 500 for one session's reports, while another's and the listing go on")
+        # A is refused 429, then 500 for as long as the rule stands (`repeat` keeps the last status): it is lifted
+        # only after B's result and a successful listing were seen, so both happened while A was refused.
         a = self.start("alpha", sleep=1)
-        rule = self.proxy.set(a, Rule("statuses", statuses=[429, 500]))
+        rule = self.proxy.set(a, Rule("statuses", statuses=[429, 500], repeat=True))
+        self.until("the faulted session to have met 429 and then 500", lambda: rule.used >= 2, 40)
+        t_fault = self.reports(a)[0]["t"]
         b = self.start("beta", sleep=1, other=True)
-        t0 = time.monotonic()
         mb = self.done(b, 1)
-        self.until("the faulted session to have met 429 and 500", lambda: rule.used >= 2, 40)
-        listings = [e for e in self.proxy.entries(kind="listing") if e["t"] >= t0]
-        run.check(mb["state"] == "done", "the other session's result was stored meanwhile")
-        run.check(bool(listings), f"the listing went on meanwhile ({len(listings)} listing calls)")
+        ok_listings = self.until("a listing answered 200 since A's first refusal", lambda: [
+            e for e in self.proxy.entries(kind="listing") if e["t"] >= t_fault and e["status"] == 200], 40)
+        a_now = self.reports(a)
+        run.check(mb["state"] == "done" and bool(ok_listings) and (self.msg(a, 1) or {}).get("state") != "done"
+                  and all(e["status"] in (429, 500) for e in a_now) and not self.receipts(a),
+                  f"while A was still refused ({len(a_now)} refusals, no receipt, not done) B's result was stored and "
+                  f"{len(ok_listings)} listing(s) were answered 200")
+        self.proxy.clear(a)
         ma = self.done(a, 1)
         statuses = [e["status"] for e in self.reports(a)]
         rid = report_id_of(self.reports(a)[0]["body"])
         sent = [e["body"] for e in self.reports(a) if report_id_of(e["body"]) == rid]
-        run.check(ma["state"] == "done" and statuses[:2] == [429, 500] and len(set(sent)) == 1,
-                  f"once the fault ended the faulted session's result was stored, same id, same bytes ({statuses})")
+        run.check(ma["state"] == "done" and statuses[:2] == [429, 500] and 200 in statuses[len(a_now):]
+                  and len(set(sent)) == 1,
+                  f"once the fault was lifted A's result was stored, its refused report sent again under the same id "
+                  f"with the same bytes ({statuses[:len(a_now)]} then {statuses[len(a_now):]})")
         run.check(len(self.receipts(a)) == len({report_id_of(e["body"]) for e in self.reports(a)})
                   and self.no_duplicate(a) == [], "one receipt per report id; nothing duplicated")
-        self.proxy.clear(a)
 
     # E6 ------------------------------------------------------------------------------------------------------------
 
