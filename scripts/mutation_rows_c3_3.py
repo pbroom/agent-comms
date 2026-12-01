@@ -157,7 +157,8 @@ ROWS = [
     ('RS3', 'Independent review S5 the start clears what an earlier node left',
      '    node_release.reset(data_dir)\n    if not records:', '    if not records:'),
     ('RS3', 'Independent review S5 the node takes the consumer lock',
-     'data_dir=data_dir, consumer=node_release.hold(data_dir))', 'data_dir=data_dir, consumer=None)'),
+     # (re-anchored: Sol's review of 07fb81c takes it only at a root the node owns)
+     'consumer=node_release.hold(data_dir) if owned else None, owned=owned)', 'consumer=None, owned=owned)'),
     ('RS3', 'Independent review S5 the node lets go of requests once nothing is held',
      '            node_release.let_go(self._consumer)\n            self._consumer = None',
      '            self._consumer = None'),
@@ -166,7 +167,8 @@ ROWS = [
     ('RS3', 'Independent review nit the deadline starts at the first step',
      '        self.deadline: float | None = None', '        self.deadline: float | None = clock() + self.watch_seconds'),
     ('RS3', "Independent review nit a stalled publish never stops the requests' reads",
-     '        if not self._take_busy and self.pending:', '        if not self._take_busy and not self._publish_busy and self.pending:'),
+     '        if self.owned and not self._take_busy and self.pending:',     # (re-anchored: Sol's review of 07fb81c)
+     '        if self.owned and not self._take_busy and not self._publish_busy and self.pending:'),
     ('NRL', "Independent review S1 the liveness hint finds a process in the checkout",
      '            if path == root or path.startswith(root.rstrip("/") + "/"):', '            if False:'),
     # the person's files
