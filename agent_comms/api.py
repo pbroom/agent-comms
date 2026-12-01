@@ -60,6 +60,7 @@ class NodeHelloIn(Body):
     homes: dict[str, str] | None = None             # runner key -> its account folder (agent_accounts.py), path only
     usage: Any = None   # runner key -> plan usage seen (account_pools.py): advisory, any shape; what is unusable is dropped
     held_launches: Any = None   # (C3-3) the supervised launches the node restored and holds, with why (nodes.hello)
+    supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
 
 
 class NodeReportIn(Body):
@@ -903,7 +904,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         return nodes.hello(board, p, body.projects, body.runners, body.max_concurrent,
                            body.headless_browser, body.checkout_roots, body.access, body.sessions,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
-                           held_launches=body.held_launches)
+                           held_launches=body.held_launches, supervisor=body.supervisor)
 
     @app.get("/api/nodes/assignments")
     def node_assignments(p: Principal = P):

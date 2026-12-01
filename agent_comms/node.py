@@ -125,6 +125,7 @@ class Node:
         self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
+        self._supervisor_refused = False    # (C3-2b-5) this hub refused the supervisor status: not sent again
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
         self.report_usage = False       # the hub's last hello answer asked for usage (account_pools.py)
@@ -277,7 +278,14 @@ class Node:
         if held:
             body["held_launches"] = [{k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
                                      for h in held]
-        optional = [k for k in ("held_launches", "usage", "homes") if k in body]    # newest first: an older hub's 422
+        # (Ownership C3-2b-5, K4) the node's supervision CAPABILITY (`[dispatch.sessions] supervisor = true`): on, or
+        # refused machine-wide and why; only with the key on (a node with it off sends exactly main's body). Each
+        # session's ACTUAL state is the hub's to label from it (hosted `_human_view`): exact, as there is no
+        # per-session choice and no fallback to an unsupervised start
+        sup = self.sessions.host.supervision if self.sessions is not None else None
+        if sup is not None and not self._supervisor_refused:
+            body["supervisor"] = {"on": True} | ({"refused": sup.refusal} if sup.refusal is not None else {})
+        optional = [k for k in ("supervisor", "held_launches", "usage", "homes") if k in body]  # newest first: 422s
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -291,7 +299,13 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "held_launches":
+            if field == "supervisor":
+                # A hub from before C3-2b-5: this node still supervises every session it starts; only the hub's view
+                # lacks the label. Not sent to this process's hub again
+                log.warning("the hub refused this node's supervisor status: it runs an older version of agent-comms. "
+                            "Sessions here are still supervised; only the hub's view lacks it")
+                self._supervisor_refused = True
+            elif field == "held_launches":
                 # A hub from before C3-3: the held launches stay held here, said in this node's log and by
                 # `board node-held`; only the hub's view lacks them, and they are not sent to this process's hub again
                 log.warning("the hub refused this node's held supervised launches: it runs an older version of "

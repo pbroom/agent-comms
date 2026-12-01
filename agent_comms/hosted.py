@@ -261,6 +261,7 @@ def _human_view(board: Board, r: dict) -> dict:
     held = nodes.held_for_session(board.conn, r.get("node"), r.get("session_id"), info=info)
     if held is not None:    # (C3-3) its node restored a supervised launch of it and holds it: no process starts there
         out["held_by_node"] = held      # until it is proved gone or a person releases it (board node-release there)
+    out |= nodes.supervision_view(info, r)      # (C3-2b-5, K4) its node's capability and its own state; else nothing
     from . import hosted_tree
     return out | hosted_tree.view(r)        # parent, access and the rest; nothing for a session from before trees
 

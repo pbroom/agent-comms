@@ -185,6 +185,103 @@ def test_k2_the_preflight_judges_the_machine_wide_readiness(monkeypatch):
     assert shimchild.preflight() is None
 
 
+def _hello_bodies(node):
+    bodies, real = [], node.client.request
+
+    def request(method, path, **kw):
+        if path == "/api/nodes/hello":
+            bodies.append(dict(kw.get("json") or {}))
+        return real(method, path, **kw)
+    from types import SimpleNamespace
+    node.client = SimpleNamespace(request=request)
+    return bodies
+
+
+def test_k4_off_the_hello_and_the_session_view_are_mains(tmp_path):
+    """(K4) Off: the hello carries no `supervisor`, the hub keeps none, a session's view has neither label."""
+    from agent_comms import nodes
+    from test_hosted_sessions import show
+    env = session_env(tmp_path)
+    bodies = _hello_bodies(env.node)
+    env.node.hello()
+    assert bodies and "supervisor" not in bodies[-1]
+    assert "supervisor" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")
+    sid = start(env, "first")["session_id"]
+    tick(env)
+    view = show(env, sid)
+    assert "node_supervisor" not in view and "supervised" not in view
+
+
+def test_k4_on_and_refused_the_hub_shows_the_nodes_capability(tmp_path, monkeypatch):
+    """(K4) On: the hello says so and the hub keeps it; refused: it says why, and no session there is labelled
+    supervised (its start is refused, its session ended with the reason)."""
+    from agent_comms import nodes
+    from test_hosted_sessions import show
+    env = session_env(tmp_path)
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-on")
+    bodies = _hello_bodies(node)
+    node.hello()
+    assert bodies[-1]["supervisor"] == {"on": True}
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True}
+    reason = "this boot's identity cannot be read (kern.bootsessionuuid)"
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: reason)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-refused")
+    node.hello()
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": reason}
+    sid = start(env, "first")["session_id"]
+    tick(env, times=2)
+    view = show(env, sid)
+    assert view["node_supervisor"] == {"on": True, "refused": reason} and "supervised" not in view
+
+
+def test_k4_the_session_label_follows_the_sessions_own_state():
+    """(K4; Sol's plan check 3) Capability and state apart: on a supervising node a LIVE process is labelled supervised
+    (exact: no per-session choice, no fallback); a queued session (no process yet), an ended one, or any session on a
+    refused node is not; a node that does not supervise (or does not say) gives nothing."""
+    from agent_comms.nodes import supervision_view
+    on, refused = {"supervisor": {"on": True}}, {"supervisor": {"on": True, "refused": "x"}}
+    assert supervision_view(on, {"pid": 42, "state": "running"}) == {"node_supervisor": {"on": True}, "supervised": True}
+    assert supervision_view(on, {"pid": 42, "state": "idle"})["supervised"] is True
+    assert supervision_view(on, {"pid": None, "state": "starting"}) == {"node_supervisor": {"on": True}}
+    assert supervision_view(on, {"pid": 42, "state": "ended"}) == {"node_supervisor": {"on": True}}
+    assert supervision_view(refused, {"pid": 42, "state": "running"}) == {"node_supervisor": refused["supervisor"]}
+    assert supervision_view({}, {"pid": 42, "state": "running"}) == {} and supervision_view(None, {}) == {}
+
+
+def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch, caplog):
+    """(K4) A NEW node and an OLD hub: the hub refuses the unknown field (422); the hello goes again without it, the
+    node says so once and sends it no more (its sessions stay supervised). A NEW hub and an OLD node: no field, nothing
+    kept, nothing shown (the off pin). A malformed value is dropped by the hub, never a refusal of the hello."""
+    import httpx
+    from types import SimpleNamespace
+    from agent_comms import nodes
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env = session_env(tmp_path)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-mixed")
+    real, seen = node.client.request, []
+
+    def older(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == "/api/nodes/hello":
+            seen.append("supervisor" in body)
+            if "supervisor" in body:
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    node.client = SimpleNamespace(request=older)
+    caplog.set_level(logging.WARNING, logger="agent_comms.node")
+    node.hello()
+    node.hello()
+    assert seen == [True, False, False]
+    assert len([r for r in caplog.records if "refused this node's supervisor status" in r.getMessage()]) == 1
+    assert node.sessions.host.supervision is not None, "still supervising"
+    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": "a\nb"}, "on"):
+        r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
+                                                     "supervisor": bad})
+        assert r.status_code == 200, r.text
+        assert "supervisor" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop"), bad
+
+
 def test_k1_the_key_is_a_boolean_off_by_default():
     assert SessionsConfig().supervisor is False and SessionsConfig.from_dict({}).supervisor is False
     with pytest.raises(ValueError, match="supervisor must be true or false"):

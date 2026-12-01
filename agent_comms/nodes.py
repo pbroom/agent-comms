@@ -95,7 +95,7 @@ def _access_levels() -> tuple[str, ...]:
 def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurrent: Any,
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
-          held_launches: Any = None) -> dict:
+          held_launches: Any = None, supervisor: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -115,6 +115,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     the human's view only (`board node-held` and `board node-release` act on that machine): the hub never acts on it."""
     _require_node(board, p)
     held_launches = _held_launches(held_launches)
+    supervisor = _supervisor(supervisor)
     projects = _strings(projects, "projects", lambda v: v.startswith("/"))
     runners = _strings(runners, "runners", lambda v: _NAME.fullmatch(v) is not None)
     headless = _strings([] if headless_browser is None else headless_browser, "headless_browser",
@@ -183,6 +184,8 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         info["homes"] = dict(homes)
     if held_launches:
         info["held_launches"] = held_launches
+    if supervisor is not None:
+        info["supervisor"] = supervisor
     with db.write_tx(board.conn) as c:
         _put(c, NODE_PREFIX + p.name, info, p.name, now)
         if pooled:      # every hello while pools are configured: what it carries kept, the record pruned
@@ -222,6 +225,34 @@ def _held_launches(value: Any) -> list[dict]:
     if not isinstance(value, list):
         return []
     return [dict(h) for h in value[:MAX_ITEMS] if good(h)]
+
+
+def _supervisor(value: Any) -> dict | None:
+    """(C3-2b-5, K4) A node's supervision capability: exactly {"on": true} or {"on": true, "refused": why (text)}. For
+    the human's view only, so anything else is DROPPED (None), never a refusal of the hello."""
+    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:
+        return None
+    why = value.get("refused")
+    if why is not None and not (isinstance(why, str) and 0 < len(why) <= 300
+                                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in why)):
+        return None
+    return {"on": True} | ({"refused": why} if why is not None else {})
+
+
+def supervision_view(info: Any, r: dict) -> dict:
+    """(C3-2b-5, K4) What a hosted session's view says of supervision, from its node's latest hello (capability) and the
+    session itself (state): `node_supervisor` (the node's capability, as it said it) and `supervised: true` when the
+    session has a live process on a node that supervises and is not refused. Exact, since a supervising node has no
+    per-session choice and never falls back to an unsupervised start: a live process there IS supervised. A queued
+    session (no process yet) has no `supervised`; a refused start ended its session with its reason; one held after a
+    restart says so in `held_by_node`. Nothing at all for a node that does not supervise (or does not say)."""
+    sup = info.get("supervisor") if isinstance(info, dict) else None
+    if not isinstance(sup, dict) or sup.get("on") is not True:
+        return {}
+    out: dict = {"node_supervisor": dict(sup)}
+    if "refused" not in sup and r.get("pid") is not None and r.get("state") not in (None, "ended"):
+        out["supervised"] = True
+    return out
 
 
 def held_for_session(conn, node: Any, session_id: Any, info: Any = None) -> dict | None:
