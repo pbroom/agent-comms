@@ -1,0 +1,396 @@
+"""(Ownership C3-3) Restore after restart: what a node does, after its start, with the supervised launches it found in
+its journal. DESIGN_NOTES "Ownership C3-3: restore after restart (test-driven only)" has the state table.
+
+At the node's start `shimjournal.restore` has already made every record a HELD reservation, before any work is
+admitted (unchanged, R1). This module then PROVES each restored launch gone, or hands it to a person. The node's loop
+(`step`, from `Node.tick`) DECIDES everything; workers only read, check and remove:
+
+- a record of another boot (the machine restarted since its launch) is handed to a person at once, before anything is
+  read: a reboot is no proof in this PR, whatever its marker says (R5);
+- a record of this boot is WATCHED until the watch's deadline (the supervisor's own bound: its grace, repeated, plus a
+  margin, counted from the loop's FIRST step, so the node's start-up work does not use it up): a READ worker checks its
+  proof (shimlaunch `restart_proof`: the shim's restart attestation against the record's verifier) and answers, the
+  launch read longest ago first (no launch starved while reads come back; NOT a promise that every launch is read
+  before the deadline: with reads stalled in every slot, or a backlog beyond the readers, one may never be read, and is
+  held at the deadline all the same, as UNREAD). A proof is applied
+  only if the launch is still watched when the loop takes the answer: it AUTHORIZES the removal. An answer that comes
+  after the deadline is ignored (the watch is over);
+- the DEADLINE is the loop's own: at it every launch still watched is handed to a person (EXPIRED), whether or not any
+  read has come back (a stalled read holds nothing but its own slot, and can no longer authorize anything);
+- what the attestation protects against: accidents, and another launch's or another boot's marker. NOT against a
+  hostile process of this user that can write the node's data directory: it can rewrite a record's verifiers and write
+  a matching marker without the key (the same-user limit; tests/test_shim_restart.py pins it as a known limit);
+- an AUTHORIZED removal (by a proof in time, or by a person's request that passed its check) is retried by an ACTION
+  worker until it is durable (unlink, then the directory's sync; a retry after an unlink whose sync failed completes
+  it), after the deadline too. Only then does the loop lift THAT record's token's fence, without waiting
+  (`Groups.try_lift`; busy: asked again on the next step);
+- anything else stays HELD, for a person, with a stated reason (`held`). NO timeout ever releases (R4); only a
+  verified attestation in time, or a person's explicit release (`release_by_person`), does;
+- the person's view and release are node-local files (node_release.py: `board node-held`, `board node-release`): the
+  INBOX is two jobs, each one at a time, PUBLISH (the held view) and TAKE (the requests, which the loop hands to
+  `release_by_person`), so a publish stalled on disk never stops the requests being read. A request is refused unless
+  its launch is HANDED TO A PERSON (final): never while it is still being proved (independent review, S1), nor for a
+  launch not held here (R6). And it must carry the RELEASE TOKEN of the launch's CURRENT final entry (fresh each time
+  the launch becomes final, published in the held view, never sent to the hub; Sol's fifth review), so a request made
+  while the launch was still being proved, against an earlier final entry, or left over, is refused whenever it is
+  read. A request that passes is checked by an action worker against the WHOLE restored record (a
+  replaced record, or one gone, is refused); passing, it is an authorized removal like any other. NOTHING shows that a
+  person asked: any process of this user can write a request (node_release.py, the same-user limit).
+
+Reads and actions have their own bounded worker pools (JOBS_MAX each), so stalled reads never hold up a person's
+release. Nothing here signals, stops or probes any process (a record's pid and start time are diagnostic only, R6),
+and it never logs (the node logs the transitions it reads from `held` and `by_person`).
+"""
+from __future__ import annotations
+
+import hmac
+import os
+import queue
+import secrets
+import threading
+from typing import Any, Callable
+
+from . import node_groups, node_release, shimjournal, shimlaunch
+from .shimjournal import Journal, Record
+
+POLL_SECONDS = 1.0          # the watch's cadence on the node's clock
+WATCH_MARGIN = 30.0         # added to the supervisor's own bound (KILL_ROUNDS x its grace)
+KILL_ROUNDS = 3             # the shim's TERM, its KILL a grace later, and one more grace for the KILL to land
+JOBS_MAX = 4                # outstanding jobs per pool (reads; actions): a stalled one holds only its own slot
+
+# Why a restored launch is held, in a person's words (shimlaunch's RESTART_* for the proof's own answers).
+WAITING = "waiting for its supervisor's proof"
+EXPIRED = "its supervisor left no proof within {seconds:g} s of this node's start"
+UNREAD = ("its supervisor's proof could not be read within {seconds:g} s of this node's start (its readers were busy "
+          "or stalled)")
+REBOOTED = "the machine restarted since this launch: a restart is not proof, so it waits for a person"
+REMOVING = "its release is authorized; its record's removal is not durable yet (asked again)"
+LIFTING = "its record is removed; its checkout is freed on the next pass"
+ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
+REPLACED = "the journal's record for this launch is not the one this node restored: nothing was released"
+GONE = "this launch's record is no longer in the journal: nothing was released"
+REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
+              "nothing was released")
+
+# Worker answers
+_PROVED, _NO_PROOF, _BAD = "proved", "no proof", "bad"              # a read
+_REMOVED, _ALLOWED, _REFUSED = "removed", "allowed", "refused"      # an action
+_UNLINKED, _VOID = "unlinked", "void"   # a removal: unlinked but not synced yet; its authorization void (record changed)
+_RETRY, _ASKED, _PUBLISHED = "retry", "asked", "published"
+_PUBLISH, _TAKE = "\0publish", "\0take"     # the inbox's two jobs' keys (never a launch id)
+_READ, _ACT = "read", "act"
+
+
+class Restored:
+    """The launches restored HELD at this node's start, until each is released (on its proof, or by a person) or held
+    for a person. `step()` is the node loop's; everything that reads or writes a file is a worker's."""
+
+    def __init__(self, groups: node_groups.Groups, journal: Journal, records: list[Record], boot: str | None,
+                 clock: Callable[[], float], kill_grace: float, data_dir: Any = None, consumer: Any = None):
+        self.groups, self.journal, self.clock, self.boot = groups, journal, clock, boot
+        self.data_dir = data_dir                # the node's log directory (None: no person's files, as in some tests)
+        # (Independent review, nit) the INBOX is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the
+        # person's requests), so a publish stalled on disk never stops the requests being read
+        self._publish_busy = self._take_busy = False
+        self._published: list[dict] | None = None   # the held view last written (None: never, or it failed)
+        self._consumer = consumer               # (S5) the lock that says a node reads requests here (node_release)
+        self.ignored: list[str] = []            # requests that named a launch not held for a person here (acted on nothing)
+        self.by_person: dict[str, str] = {}     # (S4) released by a person's request: launch id -> its checkout
+        self._person_ok: set[str] = set()       # its removal authorized by a person's request (not by a proof)
+        self._last_read: dict[str, float] = {}  # (fair reads) launch id -> when its last read was started
+        self.pending: dict[str, Record] = {r.launch_id: r for r in records}    # restored, not released
+        self.final: dict[str, str] = {}         # launch id -> why it is handed to a person (no automatic release)
+        self.waiting: set[str] = set()          # watched: a proof read in time authorizes its removal
+        self.removing: set[str] = set()         # its removal AUTHORIZED: retried until durable
+        self._unlinked: set[str] = set()        # removals that unlinked their record and owe only the sync
+        self.lift_owed: set[str] = set()        # removed durably; its fence not lifted yet (the registry was busy)
+        self.released: list[str] = []           # in the order they were released (for the node's log and tests)
+        self.watch_seconds = KILL_ROUNDS * kill_grace + WATCH_MARGIN
+        # (Independent review, nit) set at the FIRST step, not here: the node's start-up work (its recover, the first
+        # hello) must not use up the window before anything is read
+        self.deadline: float | None = None
+        self._next_poll = float("-inf")
+        self._jobs: set[tuple[str, str]] = set()    # (launch id, pool) outstanding: a stalled read never holds an action
+        self._done: queue.SimpleQueue = queue.SimpleQueue()
+        self._asked: dict[str, str] = {}        # launch id -> the checkout a person released it for (`release_by_person`)
+        # (Sol's fifth review) launch id -> the RELEASE TOKEN of its current final entry: fresh each time it becomes
+        # final, published in the held view, required in a person's request (`release_by_person`)
+        self._tokens: dict[str, str] = {}
+        for lid, r in self.pending.items():
+            if boot is None or r.boot != boot:
+                self._finalize(lid, REBOOTED)   # (R5: decided here, before any read; never watched)
+            else:
+                self.waiting.add(lid)
+
+    def _finalize(self, lid: str, why: str) -> None:
+        """The launch is handed to a person, for `why`: watched no more, and a FRESH release token minted for this final
+        entry (a request made against any earlier state of it, or none, no longer matches)."""
+        self.final[lid] = why
+        self.waiting.discard(lid)
+        self._tokens[lid] = secrets.token_hex(16)
+
+    def token_of(self, launch_id: str) -> str | None:
+        """The release token of the launch's current final entry (None: not final, or not held here)."""
+        if launch_id in self.final and launch_id not in self.removing and launch_id not in self.lift_owed:
+            return self._tokens.get(launch_id)
+        return None
+
+    # ------------------------------------------------------------ the node's loop
+
+    def step(self) -> None:
+        """(The node's loop: never waits, never reads a file.) Completions applied (each only if its launch is still
+        eligible), the deadline applied, owed lifts retried, and the jobs that are due handed to workers."""
+        if self.deadline is None:
+            self.deadline = self.clock() + self.watch_seconds
+        while True:
+            try:
+                lid, pool, kind, why = self._done.get_nowait()
+            except queue.Empty:
+                break
+            if lid == _PUBLISH:
+                self._publish_busy = False
+                if kind != _PUBLISHED:
+                    self._published = None      # (the view not written: written again on the next pass)
+                continue
+            if lid == _TAKE:
+                self._take_busy = False
+                for launch, checkout, token in (why if kind == _ASKED else ()):
+                    if not self.release_by_person(launch, checkout, token):
+                        self.ignored.append(launch)
+                continue
+            self._jobs.discard((lid, pool))
+            if lid not in self.pending:
+                continue        # (a stale completion: that launch was already settled here)
+            self._apply(lid, kind, why)
+        if self.clock() >= self.deadline:
+            for lid in list(self.waiting):      # (the loop's own deadline: no read needs to have come back)
+                # (Sol's fifth review) one never read (its readers busy or stalled) says so; HELD either way
+                self._finalize(lid, (EXPIRED if lid in self._last_read else UNREAD).format(seconds=self.watch_seconds))
+        for lid in list(self.lift_owed):
+            r = self.pending[lid]
+            if self.groups.try_lift(r.token) == node_groups.Groups.BUSY:
+                continue        # (asked again on the next step; the record is gone, the fence still holds)
+            self.lift_owed.discard(lid)
+            self.final.pop(lid, None)
+            self._tokens.pop(lid, None)
+            self._asked.pop(lid, None)
+            if lid in self._person_ok:
+                self.by_person[lid] = r.cwd     # (S4: the node logs it as a person's release)
+            del self.pending[lid]
+            self.released.append(lid)
+        now = self.clock()
+        if now < self._next_poll:
+            return
+        self._next_poll = now + POLL_SECONDS
+        for lid, r in list(self.pending.items()):       # actions: authorized removals, then persons' requests
+            if (lid, _ACT) in self._jobs or lid in self.lift_owed:
+                continue
+            if lid in self.removing:
+                self._start(lid, _ACT, lambda r=r, u=lid in self._unlinked: self._remove(r, u))
+            elif lid in self._asked:
+                self._start(lid, _ACT, lambda r=r, cwd=self._asked[lid]: self._person(r, cwd))
+        # Reads, in their own pool, FAIRLY (the Codex review's finding): the launch read longest ago (or never) first,
+        # so no launch is starved while reads come back. NOT a promise that every launch is read before the deadline
+        # (Sol's fifth review): with reads stalled in every slot, or more launches than JOBS_MAX x the polls in the
+        # window, some may never be read; at the deadline those are HELD for a person all the same (UNREAD)
+        due = [lid for lid in self.pending
+               if lid in self.waiting and (lid, _READ) not in self._jobs and lid not in self.removing]
+        for lid in sorted(due, key=lambda x: self._last_read.get(x, float("-inf"))):
+            r = self.pending[lid]
+            if self._start(lid, _READ, lambda r=r: self._check(r)):
+                self._last_read[lid] = now
+        if self.data_dir is None:
+            return
+        view = self.held()
+        if not self._publish_busy and view != self._published:
+            self._published, self._publish_busy = view, True
+            self._start(_PUBLISH, None, lambda: self._publish(view))
+        if not self._take_busy and self.pending:
+            self._take_busy = True
+            self._start(_TAKE, None, self._take)
+        if not self.pending and not self._publish_busy and self._published == [] and self._consumer is not None:
+            # (S5) nothing is held any more and the empty view is written: this node reads no more requests, and says
+            # so (`board node-release` refuses to leave a request nothing would read)
+            node_release.let_go(self._consumer)
+            self._consumer = None
+
+    def _apply(self, lid: str, kind: str, why: Any) -> None:
+        if kind == _PROVED:
+            # A proof AUTHORIZES the removal only while the launch is watched: not after the deadline (expired, or
+            # about to be in this step), not once it is a person's
+            if lid in self.waiting and self.clock() < self.deadline:
+                self.waiting.discard(lid)
+                self.removing.add(lid)
+        elif kind == _BAD:
+            if lid in self.waiting:
+                self._finalize(lid, why)
+        elif kind == _ALLOWED:
+            if self._asked.pop(lid, None) is not None:
+                self.waiting.discard(lid)
+                self.removing.add(lid)
+                self._person_ok.add(lid)
+        elif kind == _REFUSED:
+            if self._asked.pop(lid, None) is not None and lid not in self.removing:
+                self._finalize(lid, why)    # (a person's request that failed its check: not asked again; a new token)
+        elif kind == _REMOVED:
+            if lid in self.removing:
+                self.removing.discard(lid)
+                self._unlinked.discard(lid)
+                self.lift_owed.add(lid)
+        elif kind == _UNLINKED:
+            if lid in self.removing:
+                self._unlinked.add(lid)     # (this removal unlinked it: its retry only syncs)
+        elif kind == _VOID:
+            if lid in self.removing:
+                self.removing.discard(lid)
+                self._unlinked.discard(lid)
+                self._finalize(lid, why)    # (the record changed under the authorization: a person's, fence kept)
+        # (_NO_PROOF: watched on, until the deadline; _RETRY: asked again on the next poll, the fence kept)
+
+    def held(self) -> list[dict]:
+        """Every restored launch not released yet, with why: for the node's status and the hub (a person's view). The
+        shim's pid is diagnostic only (it may have been reused): nothing here acts on it."""
+        def reason(lid: str) -> str:
+            if lid in self.lift_owed:
+                return LIFTING
+            if lid in self.removing:
+                return REMOVING
+            return self.final.get(lid, WAITING)
+        return [{"launch": lid, "checkout": r.cwd, "session": r.session, "reason": reason(lid),
+                 "final": lid in self.final and lid not in self.removing and lid not in self.lift_owed,
+                 "shim_pid": r.shim_pid, "release_token": self.token_of(lid)}
+                for lid, r in sorted(self.pending.items())]
+
+    def release_by_person(self, launch_id: str, checkout: str, token: Any = None) -> bool:
+        """(R4) A person's explicit release of ONE restored launch, for the checkout they name, after they verified
+        its process group is gone: asked here, then checked by a worker against the whole restored record and the
+        checkout, and, passing, an authorized removal (`step` lifts the fence of this launch's token only, once the
+        removal is durable).
+
+        (Independent review, S1) Only for a launch HANDED TO A PERSON (final): while it is still being proved (watched:
+        its supervisor may still be stopping its processes) the request is REFUSED (False), as it is for a launch not
+        held here. Nothing here checks who asked: the request comes from a file a process of this user can write (the
+        same-user limit, node_release.py).
+
+        (Sol's fifth review) And only with the RELEASE TOKEN of the launch's CURRENT final entry (`token_of`, published
+        in the held view since it became final): a request made while it was still being proved, or against an earlier
+        final entry, or left over, carries no such token and is refused, whenever it is read."""
+        current = self.token_of(launch_id)
+        if (launch_id not in self.pending or launch_id not in self.final or current is None
+                or not isinstance(token, str) or not hmac.compare_digest(token, current)):
+            return False
+        if launch_id not in self.removing and launch_id not in self.lift_owed:
+            self._asked[launch_id] = checkout
+            self._next_poll = float("-inf")
+        return True
+
+    # ------------------------------------------------------------ the workers
+
+    def _start(self, lid: str, pool: str | None, job: Callable[[], tuple[str, Any]]) -> bool:
+        """A job on its own daemon thread; True if it was started (False: its pool is full, or no thread could be
+        made, and nothing stays reserved)."""
+        if pool is not None:
+            if sum(1 for _, p in self._jobs if p == pool) >= JOBS_MAX:
+                return False
+            self._jobs.add((lid, pool))
+
+        def run() -> None:
+            try:
+                kind, why = job()
+            except Exception:
+                kind, why = _RETRY, None
+            self._done.put((lid, pool, kind, why))
+        try:
+            threading.Thread(target=run, name="supervised-restore", daemon=True).start()
+        except Exception:
+            # (Sol's second review, finding 2) No thread, so no completion will ever free what was reserved: undone
+            # here, and the job is asked again on the next poll (the fence kept meanwhile)
+            if pool is not None:
+                self._jobs.discard((lid, pool))
+            elif lid == _PUBLISH:
+                self._publish_busy, self._published = False, None
+            elif lid == _TAKE:
+                self._take_busy = False
+            return False
+        return True
+
+    def _check(self, r: Record) -> tuple[str, Any]:
+        outcome, why = shimlaunch.restart_proof(r)
+        if outcome is not None:
+            return _PROVED, outcome
+        return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
+
+    def _remove(self, r: Record, unlinked: bool) -> tuple[str, Any]:
+        """(Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary: the
+        journal's record for this launch must still be the one restored (every field), else nothing is removed and the
+        authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only
+        when THIS removal already unlinked it (`unlinked`, from its earlier attempt); otherwise GONE. (What remains is
+        the window between this read and the unlink, open to a same-user writer: the same-user limit.) (Sol's third
+        review) `unlinked` is recorded only from THIS worker's own unlink (`SyncFailed.unlinked`), and the sync-only
+        retry never unlinks: a record that reappeared is refused. (Sol's fourth review) Both paths check again for a
+        reappeared record after their sync (`_durable`) before they report the removal."""
+        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
+        if unlinked:
+            # (Sol's third review) The sync-only retry: this removal's own unlink succeeded earlier. A record there now
+            # REAPPEARED (an offline repair put it back): refused, never unlinked again, a person's
+            if current is not None:
+                return _VOID, REAPPEARED
+            self.journal.remove(r.launch_id, unlink=False)      # (the directory's sync only)
+            return self._durable(r)
+        if current is None:
+            return _VOID, GONE
+        if current != r:
+            return _VOID, REPLACED
+        try:
+            did = self.journal.remove(r.launch_id)  # (unlink, then the directory's sync)
+        except shimjournal.SyncFailed as e:
+            if e.unlinked:
+                return _UNLINKED, None          # (THIS call's unlink succeeded, its sync failed: the retry syncs only)
+            raise
+        if not did:
+            return _VOID, GONE      # (gone between the read and the unlink, by someone else: nothing lifted)
+        return self._durable(r)
+
+    def _durable(self, r: Record) -> tuple[str, Any]:
+        """(Sol's fourth review) After the sync, on the worker, before the completion is reported: nothing may be back at
+        the record's path. A record restored while the sync waited (an operator's repair) is REAPPEARED: the fence is
+        kept and the launch is a person's. `exists` answers True on any doubt. (The loop lifts only after this; the window
+        between this check and the lift stays open to a same-user writer: the same-user limit.)"""
+        if self.journal.exists(r.launch_id):
+            return _VOID, REAPPEARED
+        return _REMOVED, None
+
+    def _person(self, r: Record, checkout: str) -> tuple[str, Any]:
+        current = {x.launch_id: x for x in self.journal.load()}.get(r.launch_id)
+        if current is None:
+            return _REFUSED, GONE
+        if current != r:
+            return _REFUSED, REPLACED       # (every field: the token, keys, boot, marker, verifiers, session, pids)
+        if os.path.realpath(checkout) != os.path.realpath(r.cwd):
+            return _REFUSED, ANOTHER_CHECKOUT
+        return _ALLOWED, None
+
+    def _publish(self, view: list[dict]) -> tuple[str, Any]:
+        node_release.publish(self.data_dir, view)
+        return _PUBLISHED, None
+
+    def _take(self) -> tuple[str, Any]:
+        return _ASKED, node_release.take(self.data_dir)
+
+
+def watch_from_start(groups: node_groups.Groups, data_dir: Any, records: list[Record], clock: Callable[[], float],
+                     kill_grace: float) -> Restored | None:
+    """The node's restore watch for the records `shimjournal.restore` installed HELD; None when there are none (a node
+    with an empty journal reads nothing more, not even this boot's identity).
+
+    (Independent review, S5) First, whatever an earlier node process left of the person's files is cleared: its held
+    view (which no longer says anything true) and its unread requests (made against that view). Nothing is created
+    when there was nothing. Then, with records, the node takes the CONSUMER lock that tells `board node-release` a node
+    reads requests here (held until nothing is held any more), and the watch publishes the fresh view on its first
+    pass."""
+    node_release.reset(data_dir)
+    if not records:
+        return None
+    from . import groupshim
+    return Restored(groups, shimjournal.journal_for(data_dir), records, groupshim.boot_id(), clock, kill_grace,
+                    data_dir=data_dir, consumer=node_release.hold(data_dir))

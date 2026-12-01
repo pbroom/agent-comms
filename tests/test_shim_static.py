@@ -14,15 +14,20 @@
    exactly as before.
    (Ownership C3-2b-3) The session host now imports the helpers and the handle, for its two-phase supervised start;
    it reaches them only through its TEST-ONLY seam (`SessionHost(supervision=...)`), which no code under agent_comms/
-   passes and no config key selects (tests/test_supervised_launch.py pins both). Nothing else may import them."""
+   passes and no config key selects (tests/test_supervised_launch.py pins both). Nothing else may import them.
+   (Ownership C3-3) The restore after restart (`shimrestore`, which `node.py` builds only for a non-empty journal)
+   imports the journal, the helpers for their restart check alone (`restart_proof`), and groupshim for `boot_id`
+   alone: it can start, stop or signal nothing (`test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_
+   restart_proof`)."""
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "agent_comms"
-GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py"},
-           "groupshim": {"shimchild.py"}, "shimjournal": {"node.py", "shimlaunch.py"}}
+GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py", "shimrestore.py"},
+           "groupshim": {"shimchild.py", "shimrestore.py"},
+           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py"}}
 
 
 def _modules():
@@ -129,8 +134,26 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
                 found.append((rel, line, mod))
     assert found == [], found
     importers = {mod: {rel for rel, src in _modules() if any(m == mod for m, _ in _imports(src))} for mod in GUARDED}
-    assert importers == {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py"},
-                         "groupshim": {"shimchild.py"}, "shimjournal": {"node.py", "shimlaunch.py"}}, importers
+    # (C3-3) shimrestore, the restore after restart, reads markers and records and removes records: it starts nothing
+    # (`test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_proof`)
+    assert importers == {"shimchild": {"shimlaunch.py", "session_host.py"},
+                         "shimlaunch": {"session_host.py", "shimrestore.py"},
+                         "groupshim": {"shimchild.py", "shimrestore.py"},
+                         "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py"}}, importers
+
+
+def test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_proof():
+    """(C3-3) shimrestore imports shimlaunch for the restart check alone: it names nothing of it but `restart_proof`
+    and its RESTART_* reasons (never `launch`, `release`, a handle or a command), and nothing of groupshim but
+    `boot_id`, so the restore after restart cannot start, stop or signal a shim."""
+    tree = ast.parse((PACKAGE / "shimrestore.py").read_text())
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "shimlaunch"}
+    assert used == {"restart_proof", "RESTART_NO_PROOF"}, used
+    shim = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "groupshim"}
+    assert shim == {"boot_id"}, shim
+    assert not any(isinstance(n, ast.ImportFrom) and (n.module or "").endswith("shimlaunch") for n in ast.walk(tree))
 
 
 def test_node_uses_nothing_of_the_journal_but_its_restore():

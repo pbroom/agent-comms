@@ -61,8 +61,8 @@ def legacy_plain(env, post_id: int, type: str | None = None) -> None:
 
 
 # A parallel run (`pytest -n auto --dist worksteal`, README "Tests") starts this test first. It runs
-# scripts/session-host-e2e.py, which takes about 240 s, mostly waiting: longer than the whole rest of the suite
-# on 18 workers (about 45 s), so started late it decides the wall time. Started first, with worksteal handing what
+# scripts/session-host-e2e.py, which takes about 300 s (measured by C3-3 T3), mostly waiting: longer than the rest of
+# the suite on 18 workers (about 45 s), so started late it decides the wall time. Started first, with worksteal handing what
 # was queued behind it to idle workers, the run ends soon after it does. Only one test goes first: a worker
 # holds the test after the one it is running (pytest's `nextitem`), so a second long test placed next would wait
 # out the first. Order only: every test still runs, and a serial `pytest` keeps its usual order. If the node id

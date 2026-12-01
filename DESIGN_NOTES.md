@@ -21481,7 +21481,9 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - *Removed by C3-2b-4c:* a supervised CLI that exits by itself while a member of its group lives (Q1), and the
     release's journal removal and sync on the loop (Q2): both built (see that section);
   - **hub visibility of held checkouts** (Sol, on the C3-2b-4c plan): the node exposes `stopping_checkouts()`, but
-    the hub has no field for a held checkout; part of the reporting work, before the switch;
+    the hub has no field for a held checkout; part of the reporting work, before the switch. *Partly built by C3-3:*
+    a launch restored at a node's start and held reaches the hub (`held_launches`, a session's `held_by_node`); a
+    LIVE node's stopping or held checkouts still have no hub field;
   - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
     supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
     offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
@@ -21491,9 +21493,10 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
   - **the watchdog behind locked stderr I/O** (review round 2, R5), for ALL sessions: a process's final reads
     (`_correct_start_mode` reading its stderr log) run under the runner lock, as on main, so the deadline watchdog
     waits behind that file I/O;
-  - **restore after restart** (C3-3): a node that restarts finds its supervised launches in the journal (restored
-    HELD) and must prove or hand them to a person; an ended LOST or expired session's launch is where C3-2b-4a leaves
-    it, on the session (`s.launch`).
+  - *Removed by C3-3:* restore after restart: a restarted node proves each journalled launch gone, or hands it to a
+    person (see "Ownership C3-3: restore after restart (test-driven only)"). Still open from it: an ended LOST or
+    expired session's launch in a LIVE node stays where C3-2b-4a leaves it, on the session (`s.launch`), until that
+    node restarts; and a reboot-based proof rule (R5), for a separately reviewed PR.
   - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
@@ -24028,6 +24031,11 @@ From the independent review of #140; each item verified first. Built on main e1e
   and says so once. Nothing differs when no save fails (the goldens). Pins: the idle retry then a restart that resumes
   and reports nothing lost; an ordinary save paying the debt; a disk full for ten minutes (bounded attempts, no pass
   raises, frames handled). Rows: seven ("PS1b A1 …").
+  (C3-3 Part 0, T4) The first failure's line, "the sessions' state could not be saved (TYPE); it is retried", is
+  written for EVERY recoverable fault, also when the step that failed was another committed step after the frame's
+  commit point (the turn end's `_forget_restart`, redone by the recovery) and not the save itself: the save then did
+  not run at all, and is owed for that reason; the TYPE named is that step's exception's. The line says the state was
+  not saved, which is true either way; it does not say the save was the step that failed.
 - **A2, goldens.** A missing recording or key FAILS; one is written only with the pytest option `--record-goldens`
   (tests/conftest.py, `golden_compare`; an option, since an environment variable would need a command form this
   environment does not allow). The read-path and supervised goldens use it. Checked the other goldens in tests/:
@@ -24051,3 +24059,434 @@ From the independent review of #140; each item verified first. Built on main e1e
   for GATE_WAIT (60 s), past the test's 20 s wait. Each gate is now opened as the shim reaches it, and each stage has
   its own bounded wait and message. Not reproduced here (62 serially; 210 three times under `-n 8`).
 - **A5** is the two updates above, in "As built" and the rows paragraph.
+
+## Ownership C3-3: restore after restart (test-driven only)
+
+A node that restarts finds its supervised launches in the journal and must PROVE each one gone, or hand it to a
+person. Still test-driven only: no config key selects supervision, and a node with no supervised launch in its
+journal behaves as on main. Sol's plan check is binding; the map and the decisions below were written before any code.
+
+### The map, as on main (58e8081)
+
+- **The record** (agent_comms/shimjournal.py:95, `Record`, version 1): the launch id, its registry token
+  (`(SUPERVISED, id)`), the checkout's key and directory, the boot identity (`kern.bootsessionuuid`), the marker path,
+  and the shim's pid and start time (diagnostic only). NOT the launch secret K (node memory only, shimchild.py:445),
+  NOT any verifier, NOT the owning session. Committed by `shimlaunch.launch` (shimlaunch.py:247-250) after the shim
+  holds K and before GO.
+- **The restore** (shimjournal.py:337, called first in `Node.__init__`, node.py:109): every record becomes a HELD
+  reservation under its recorded checkout key and its key now; an unreadable journal closes admission for the whole
+  node. Nothing is ever released afterwards: a restored record is held for ever.
+- **What the supervisor leaves** (agent_comms/groupshim.py, its module text, steps 8, 9 and 11): when the node dies
+  the shim gets EOF on its command pipe, stops the group itself (TERM, KILL after the grace, repeated), and once the
+  group is proved absent it publishes the marker at the record's path: `{v: 2, outcome: "empty" | "never_started",
+  cli_pid, leader_exit, boot, mac}`, every field authenticated by HMAC-SHA256 under K (`marker_mac`). A shim killed
+  publishes nothing; a shim that cannot write leaves no marker or a partial file.
+- **Why a restarted node cannot use it today.** The MAC needs K, which died with the old node; and the live release
+  pair (`shimlaunch.remove_record`) also needs the exit status the old node's handle observed. So the evidence exists
+  on disk and cannot be checked.
+
+### States at node start, and what the node does (each per record)
+
+| State at node start | What the node does | What a person sees |
+|---|---|---|
+| R-a: a v2 record of THIS boot whose marker carries a restart attestation that VERIFIES (`empty` or `never_started`, its boot the record's), taken by the loop before the watch's deadline | the removal authorized on the loop; the record removed and synced on a bounded worker (retried until durable, after the deadline too); then, on the loop, the fence of THAT restored token lifted | nothing held; the checkout's queued work starts |
+| R-b: a v2 record, no marker yet, this boot | WATCHED: the marker polled off the loop on a bounded schedule, up to the supervisor's own bound (its grace, repeated, plus a margin); released as R-a the moment its attestation verifies | held "waiting for its supervisor's proof" until then |
+| R-c: R-b's watch expired with no proof | stays HELD, handed to a person | held, with the reason and the release action |
+| R-d: a record of another boot (the machine restarted), with or without a valid marker | HELD for a person at the watch's start, nothing read (no reboot-based release in this PR: Sol's #3; Sol's review, finding 1) | held, with the reason and the action |
+| R-e: a marker that does not verify (a v1/v2 marker with no attestation, a forged or swapped one, unparseable, a partial file, another boot's) | stays HELD | held, with the reason and the action |
+| R-f: a version-1 record (written before this PR: no verifier) | stays HELD | held, with the reason and the action |
+| R-g: the journal unreadable | admission closed for the whole node (unchanged); offline repair | the node says so (unchanged) |
+
+Nothing is ever released by a timeout (R4): expiry only changes the reason a person sees. A persisted pid or start
+time is never probed or signalled (diagnostic only): nothing a restored record carries can signal, stop or release
+anything but its own launch incarnation (R6).
+
+### The evidence protocol (Sol's #1)
+
+- **The marker, version 3**, adds `restart`: HMAC-SHA256(K, a restart domain tag + the outcome), published only
+  where the marker is (after the group is proved absent, or when the CLI was never forked), covered by the MAC like
+  every field. Revealing it later proves only that outcome of that launch.
+- **The record, version 2**, adds `verifiers` (per releasing outcome: SHA-256 over a domain tag, the launch id, the
+  record's boot, the outcome and that outcome's `restart` value, all computed by the node from K before the commit)
+  and `session` (the owning session's id). K is in no record, file, argv or environment; a verifier is a one-way
+  commitment, so no attestation can be derived from a verifier. (Corrected after the independent review, S3: this
+  said "neither the journal nor the CLI can forge an attestation". A writer of the journal does not need to: it can
+  REPLACE the verifier with one of its own choosing; see the same-user limit below.)
+- **After a restart**: a marker attests release only if it is version 3, its outcome has a verifier in the record,
+  its boot is the record's, and SHA-256 over (the tag, the record's launch id, the record's boot, the outcome, the
+  marker's `restart`) is that verifier. A marker moved to another launch's path fails (the launch id is the record's).
+- **The same-user limit (stated; widened after the independent review, S3).** The restart attestation protects
+  against ACCIDENTS (a stale, partial or damaged marker) and against ANOTHER launch's or ANOTHER boot's marker. It does
+  NOT protect against a hostile process of the same user that can write the node's data directory, and the CLI is that
+  user's child. Such a process can:
+  - read the shim's memory (a debugger attaching to it) and learn K: the trust boundary C3-2a states for the live MAC;
+  - with no key at all, kill the supervisor, rewrite the record's `verifiers` to `verifier_of(id, boot, "empty", X)`,
+    and write a version-3-shaped marker with `restart: X` and any MAC (which a restarted node cannot check). The
+    restarted node then RELEASES the launch while its CLI still lives.
+
+  `test_review_s3_known_limit_a_same_user_writer_can_forge_a_release_without_the_key` pins this as a KNOWN LIMIT,
+  asserting what happens today, so nobody mistakes the attestation for a guarantee against the same user.
+- **The live path is unchanged**: a live node still releases on its own handle's proof pair (`remove_record`); a
+  version-3 marker is read by the live reader exactly as version 2 plus one authenticated field.
+
+### The operator action, and the session side (Sol's #4; R4, R7)
+
+The plan, written before the code: a node-local administrative release keyed to the exact launch id and checkout,
+with the operator's explicit confirmation that the group is gone, applied by the running node (the record's identity
+rechecked at application, then the same durable removal and fence lift); the held checkouts and their reasons in the
+node's status and a compatible hub field (empty-journal payloads unchanged); a restored launch's session keeps its
+queued messages waiting (nothing launched, no interrupted turn replayed) until the release, then ordinary admission.
+
+### As built
+
+- **The evidence.** groupshim.py `restart_value` and marker version 3; shimchild.py `read_marker` checks `restart`
+  under K like the MAC, and `peek_marker` (the restarted node's read: the same file discipline, no K, no
+  authentication); `ShimChild.restart_attestations`. shimjournal.py record version 2 (`verifiers`, `session`;
+  version 1 still loads, as legacy); shimlaunch.py `restart_verifiers` (computed from the handle before the commit)
+  and `restart_proof` (the restarted node's check, answering an outcome or RESTART_LEGACY / NO_PROOF / BAD_PROOF).
+  The session host passes the owning session's id to `launch` (its only change, outside the functions another
+  builder is editing).
+- **The restore watch** (agent_comms/shimrestore.py, new). `Node.__init__` builds it right after `shimjournal.restore`
+  (which stays the first statement after the registry), and only for a non-empty journal: with none, `None`, and
+  nothing is read, not even the boot identity. `Node.tick` steps it in its `finally`, before `_reap`.
+  - (Reworked after Sol's review: the loop decides everything; workers only read, check and remove.)
+  - At the watch's start, a record of another boot is handed to a person (REBOOTED) before anything is read, even
+    if its marker is valid (finding 1). Every other record is watched.
+  - `step()` is the loop's: it never reads a file and never waits. It applies each completion only if its launch is
+    still eligible for it:
+    - a proof authorizes the removal only while the launch is watched and the deadline has not passed (finding 2);
+    - a person's passed check authorizes it only while the request stands;
+    - a removal's success counts only for an authorized removal.
+  - The DEADLINE is the loop's own (finding 2): KILL_ROUNDS (3) times the node's kill grace, plus WATCH_MARGIN
+    (30 s). At it, every launch still watched becomes final, EXPIRED ("its supervisor left no proof within N s of
+    this node's start"), whether or not any read has come back: still held, for a person.
+  - An AUTHORIZED removal is retried until it is durable, after the deadline too. A retry after an unlink whose sync
+    failed completes it (`Journal.remove` tolerates a record already gone), and nothing is checked again (finding 3).
+    Then THAT record's token's fence is lifted by `Groups.try_lift`; if the registry is busy, it is asked again on
+    the next step.
+  - The workers:
+    - READS: `_check`, the proof only;
+    - ACTIONS: `_remove`, and `_person`, which compares the journal's record with the WHOLE restored record: one
+      replaced or gone is refused (finding 3);
+    - the INBOX (below).
+  - Reads and actions each have their own pool of JOBS_MAX (4), keyed by launch and pool. Due jobs are started every
+    POLL_SECONDS (1 s). So stalled reads never hold up a removal or a person's release, not even of the same launch.
+    A worker that raises counts as a retry: the fence stays.
+  - (Independent review and the Codex review) Three more:
+    - The deadline is counted from the loop's FIRST step, not from the watch's construction, so the node's start-up
+      work (its recover, its first hello) does not use up the window before anything is read.
+    - Reads are scheduled FAIRLY: the launch read longest ago (or never) first, so no launch is starved while reads
+      come back. Before this, five launches with four read workers could leave the fifth unread, even with a valid
+      proof. (Corrected after Sol's fifth review: this said every watched launch is read before the deadline,
+      however many there are. It is not a promise. With reads stalled in every slot, or more launches than JOBS_MAX
+      times the polls in the window, a launch may never be read. At the deadline it is HELD for a person all the
+      same, with its own reason, UNREAD: "its supervisor's proof could not be read within N s".)
+    - The inbox is two jobs, each one at a time: PUBLISH (the held view) and TAKE (the requests). A publish stalled on
+      disk never stops the requests being read.
+  - (Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary, not only at
+    the authorization. A replaced record VOIDS the authorization: nothing is removed, the fence is kept, and the launch
+    is a person's (REPLACED). A missing record is a sync-only retry only when this removal already unlinked it (an
+    unlink whose sync failed is remembered on the loop); otherwise GONE, and nothing is lifted. The window between that
+    read and the unlink remains open to a same-user writer: the same-user limit.
+  - (Sol's third review) The unlink is split from the directory's sync. `Journal.remove` returns whether THIS call
+    unlinked the record. With `unlink=False` it only syncs. A failed sync raises `SyncFailed` (an OSError), saying
+    whether that call had unlinked first. `os.unlink` is still only in `Journal.remove`.
+    - The restore's removal records "unlinked" only from that: never from the file's absence, which someone else may
+      have caused.
+    - Its retry then only syncs, and refuses a record that has reappeared (REAPPEARED, a person's) without unlinking
+      it.
+    - A record gone just before this call's unlink is not this removal (GONE).
+    - Checked and left unchanged: the live release paths (shimlaunch `release` and `remove_record`). Each attempt
+      there re-proves from the launch's own handle, under its lock, and carries no authorization over from an earlier
+      attempt.
+  - (Sol's fourth review) Once its sync returns, and before it reports the removal, each removal path checks the
+    record's path again on the worker (`_durable`: an lstat, through `Journal.exists`, which answers "present" on any
+    doubt). This covers both the first unlink-and-sync and the sync-only retry. A record restored while the sync
+    waited is REAPPEARED: no removal is reported, the entry and the fence are kept, and the launch is a person's.
+    - What remains is the window between this check and the loop's lift, open to a same-user writer: the same-user
+      limit.
+    - Checked and left unchanged: the live release paths. Their lift rests on the handle's own proof that this exact
+      launch's group is gone, not on the record's absence; a record restored there is held at the next start and
+      proved again from its marker.
+  - (Sol's second review, finding 2) If a worker's thread cannot be started, what it reserved is undone at once: the
+    action's slot, or the inbox's busy flag and its published view. The job is asked again on the next poll, and the
+    fence is kept meanwhile.
+- **The person's view and release** (agent_comms/node_release.py, new; cli.py `_node_held`).
+  - `board node-held` lists each held launch: id, checkout, "being proved" or "for a person", the reason, the session,
+    and the shim's pid, marked diagnostic. It reads `supervised-held.json` in the node's log directory, which the
+    watch's inbox worker writes whenever the view changes.
+  - `board node-release <launch> --checkout <dir> --confirm-gone` is the ONE explicit action (R4). It lives on the
+    node's machine and never touches the hub. It asks nothing, and says why, unless ALL of these hold (after the
+    independent review, S1 and S5):
+    - `--confirm-gone` is passed;
+    - a running node reads requests here (its CONSUMER lock, `supervised-release.lock`, is held);
+    - that node lists this launch for this checkout;
+    - it lists it HANDED TO A PERSON (final). While the launch is still being proved ("being proved": its supervisor
+      may still be stopping its processes, and its proof may yet come), the command refuses and says to wait;
+    - no process seems to run in the checkout: a read-only `lsof` listing of working directories, never a signal.
+      When processes are found it refuses and names their pids; when lsof gives no answer it says so and asks.
+  - It then writes `supervised-release/<launch>.json` (mode 0600, written whole, then renamed): `{v, launch,
+    checkout, group_gone: true}`.
+  - The inbox's TAKE job reads and removes each request (a malformed one is removed, never acted on) and hands it to
+    `release_by_person`. That refuses a launch not held here, or one not handed to a person (S1; both counted in
+    `ignored`). Otherwise a worker checks the journal's record against the WHOLE restored record and the checkout,
+    then the removal is authorized; the loop lifts that token's fence once it is durable.
+  - A request read and not applied (the node died first) is lost, and the launch stays held: the safe direction.
+  - **NOT AUTHENTICATION (independent review, S2).** Nothing shows that a PERSON issued a release. A request is a file
+    that any process of this user can write, and `--confirm-gone` is a flag it can pass. The hosted agent CLIs this
+    node runs (they have a shell), and even a held CLI that survived, can run `board node-held` and then
+    `board node-release`. This adds no power that user lacks: it can already edit the journal. But a documented
+    command makes a "helpful" self-release more likely than hand-editing the journal would. The command's help, its
+    docstrings and node_release.py say so; the checks above narrow mistakes, and they do not authenticate anyone.
+  - **Start and stop (S5).** A node's start clears what an earlier node process left: its held view (no longer true)
+    and its unread requests (made against that view). Nothing is created when there was nothing. With records, the
+    node takes the consumer lock and publishes a fresh view on its first pass. Once nothing is held any more, it
+    writes the empty view and lets the lock go. `board node-held` says when its view is from a node that has stopped.
+  - **The node's log (S4).** A person's release is logged as one, at WARNING, with the launch and the checkout and
+    nothing else. A release on a supervisor's proof is logged as that.
+- **The hub** (R4, R7).
+  - The node's hello carries `held_launches` (`{launch, checkout, session, reason, final}` each) only while the watch
+    holds any. An empty journal sends exactly main's body.
+  - An older hub's 422 drops the field first; it is said once and not sent again in that process.
+  - nodes.py keeps the well-formed entries in the node's info, and DROPS a malformed one rather than refusing the
+    hello: the field is advisory, and a checkout path the hub cannot show must not cut the node off.
+  - A hosted session's view gains `held_by_node: {checkout, reason, final}` when its node holds a launch of that
+    session; otherwise there is no such key.
+- **The session side (R7).** A held checkout admits nothing (the C3-2b-1 reservation; `_start_blocked`), so a
+  session's queued message waits: no process, nothing replayed. Once the release lifts the fence, the next pass starts
+  a new process by ordinary admission.
+
+### R1 to R7, as built
+
+- **R1:** `shimjournal.restore` stays the first statement after the registry. Nothing is admitted in a restored
+  checkout until its launch is released. `test_the_restore_is_the_first_thing_after_the_registry_exists_and_before_any_admission`
+  is unchanged; `fenced(...)` right after each restart pins it on a real restart.
+- **R2:** a verified attestation, taken by the loop in time, authorizes the removal. The record is removed and
+  synced on a worker, retried until durable, then THAT token's fence is lifted on the loop, through `try_lift`, with
+  no waiting. This is the same shape as the live release (`remove_record`, then the lift).
+- **R3:** a launch whose supervisor may still be running is WATCHED. Its marker is polled off the loop, up to its
+  bound. No pid is probed or signalled; the shim's pid is shown to a person as diagnostic only.
+- **R4:** with no proof by the bound, a bad proof, a legacy record, or another boot, the launch stays HELD, for a
+  person, with its reason, in `board node-held`, on the hub and in the node's log (once each). NO timeout releases.
+  The action is `board node-release` (above).
+- **R5: a reboot is not proof.** `kern.bootsessionuuid` changing says the machine restarted. It is not authenticated
+  by anything the launch holds, and it is unforgeable only against processes that cannot write the journal, which a
+  same-user process can. A record of another boot is handed to a person at once (REBOOTED), with or without a valid
+  attestation, and never watched (corrected after Sol's review, finding 1: a valid marker from before the reboot
+  used to release). A reboot-based proof rule is left to a separately reviewed PR (Sol's #3).
+- **R6:** a completion applies only to a launch still pending here; a request only to a launch held here, then
+  rechecked against the journal. A record's verifier binds its own launch id and boot, so another launch's marker,
+  or another incarnation's, cannot satisfy it.
+- **R7:** above. The hub shows `held_by_node`; queued messages wait; a new process starts only after the release.
+
+### Pins
+
+- **tests/test_shim_restart.py** (REAL supervisors):
+  - the supervisor finished after the node died;
+  - the supervisor still in its grace (watched, then released, its member gone);
+  - killed, with no proof (held at the bound; no timeout releases it; a release for another checkout does nothing;
+    the person's release does);
+  - forged, damaged and legacy proofs;
+  - an empty journal (no watch, no boot read);
+  - a stalled removal and a stalled proof read (steps under 0.1 s; the other launch released; the fence kept);
+  - a failed removal (the fence kept; asked again);
+  - a stale completion; a crash between removal and lift; held across two restarts;
+  - **a REAL node process** (this test's child) launching through `shimlaunch` and SIGKILLed through its own handle,
+    then a new node over the same directories, in both the finished case and the still-in-grace case;
+  - (Sol's review) `test_sol_1_a_valid_proof_from_before_a_reboot_does_not_release`;
+    `test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing` (more stalled reads than read
+    workers; all expire; a person's release goes through meanwhile; the late proofs authorize nothing);
+    `test_sol_2_a_proof_taken_after_the_deadline_authorizes_nothing_even_in_the_step_that_expires`;
+    `test_sol_2_a_removal_authorized_in_time_completes_after_the_deadline`;
+    `test_sol_3_a_replaced_record_refuses_the_persons_release`;
+    `test_sol_3_a_persons_release_whose_sync_fails_once_after_the_unlink_completes_on_the_retry`.
+- **tests/test_shim_held.py** (the real Node, the hub and the CLI, with fake processes):
+  - R7 end to end (the hub's view, the waiting message, the CLI's refusals, no timeout release, the person's release,
+    then a new process);
+  - R6 requests (another launch, an unconfirmed request, another checkout);
+  - R5 (another boot: REBOOTED at once);
+  - an empty journal's hello as on main;
+  - the hub dropping malformed entries;
+  - an older hub's 422.
+- **Found while pinning:** tests/test_shim_restore.py's `BOOT` constant is this machine's current boot session id.
+  The R5 pin uses a boot id that cannot be any machine's.
+
+### Mutation rows
+
+scripts/mutation_rows_c3_3.py: 25 rows, one per decision, each run against its file's C3-3 pins (`ONLY`). They cover:
+
+- the attestation's outcome binding;
+- the living reader's check;
+- the verifiers and the session in the record;
+- legacy, no-proof and bad-proof answers;
+- the record's load checks;
+- expiry holding (a timeout that releases is a row);
+- the reboot hand-over;
+- stale completions;
+- a worker failure keeping the fence;
+- the person's identity recheck;
+- the empty journal's None;
+- the inbox's status;
+- the request's confirmation and consumption;
+- the CLI's two refusals;
+- the hub's dropping and storing;
+- the hello's field and its 422 order;
+- the session view.
+
+Applied by hand (`steering-mutation-check.py . "<the 25 names>"`): 25 CAUGHT, none stale, broken or missed.
+
+After Sol's review (findings 1 to 3), the rows on the watch were re-anchored and rows added: the whole-record
+check, the authorization kept across a failed sync, the loop's own deadline, a proof taken after it, a removal
+authorized in time completing after it, the separate pools, and a stalled read never holding its own launch's action.
+Checked in parallel by hand (`-n auto`, on tests/test_shim_restart.py and tests/test_shim_held.py), each applied alone:
+11 caught. The stale-completion row is retired as an equivalent mutant: each kind in `_apply` now checks its own
+eligibility, so the `pending` check is defence only. The rows now number 31.
+
+After Sol's second review, five rows were added: the exact-record check at the removal, a missing record counted
+only as this removal's own unlink, the unlink remembered across a failed sync, and the slot and the inbox undone
+when a thread cannot start. Checked in parallel by hand, in the same way: 5 caught. The rows now number 36.
+
+Pins: `test_sol_r2_1_a_record_replaced_after_a_persons_authorization_is_not_removed`,
+`test_sol_r2_1_a_record_replaced_after_its_proof_authorized_the_removal_is_not_removed`,
+`test_sol_r2_1_a_record_gone_before_a_removal_that_never_unlinked_it_lifts_nothing`,
+`test_sol_r2_2_an_action_whose_thread_cannot_start_is_asked_again`,
+`test_sol_r2_2_an_inbox_whose_thread_cannot_start_reads_the_persons_requests_later`.
+
+After Sol's third review: one row re-anchored (a missing record is no removal) and five added:
+
+- the sync-only retry refuses a reappeared record;
+- the sync-only retry never unlinks;
+- "unlinked" only from this call's own unlink;
+- a record gone before this call's unlink is not this removal;
+- the journal's sync-only call never unlinks.
+
+Checked in parallel by hand, in the same way: all 6 (the re-anchored one and the five new) caught. The rows now
+number 41.
+
+Pins:
+
+- `test_sol_r3_a_record_that_reappears_before_the_sync_only_retry_is_refused_and_never_unlinked`;
+- `test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read`;
+- `test_sol_r3_a_record_gone_just_before_this_calls_unlink_is_not_this_removal`;
+- `test_sol_r3_unlinked_is_recorded_only_from_this_workers_own_unlink`;
+- `test_c3_3_remove_says_whether_it_unlinked_and_a_sync_only_call_never_unlinks`;
+- the sync-failure pin now drives the REAL removal, whose directory sync fails once.
+
+After Sol's fourth review, three rows were added: the post-sync check itself, and its call on each of the two paths.
+Checked in parallel by hand, in the same way: 3 caught. The rows now number 44.
+
+Pins:
+
+- `test_sol_r4_a_record_restored_during_a_blocked_sync_keeps_its_entry_and_fence[unlink-and-sync | sync-only-retry]`;
+- `test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_read` now expects REAPPEARED (it first
+  expected a release in exactly the window Sol named).
+
+After the independent review and the Codex review:
+
+- **S6:** the row "Sol second review 1 the removal checks the exact record at its own boundary" was STALE. The third
+  review had split its text, so the earlier "all caught" covered 43 live rows, not 44. It is re-anchored on
+  `if current != r: return _VOID, REPLACED`, with the same mutant.
+- **A new test, tests/test_c3_3_rows.py,** checks every C3-3 row the way tests/test_delivery_d1_rows.py checks
+  delivery's: its anchor occurs once, its mutant differs and parses, its name is unique, its test files exist, and the
+  script loads the module. It lists every stale anchor at once.
+- **Three more rows re-anchored** on the reworked code: the inbox's take rollback, its publish job, and the CLI's "holds
+  that launch for that checkout" check (its mutant now matches on the launch id alone).
+- **Fourteen rows added:**
+  - the publish rollback;
+  - S1: the watch's refusal, the CLI's final check, the CLI's liveness refusal, the liveness hint's match;
+  - S4: the watch's record of it, the node's log line;
+  - S5: the reset at start, the consumer lock taken, the lock let go, the CLI's refusal when no node reads;
+  - the fair reads;
+  - the first-step deadline;
+  - the separate take.
+
+  NRL and CL3 now also run tests/test_shim_restart.py, where S1's real-supervisor pins are.
+- **Checked in parallel by hand** (`-n auto`, on tests/test_shim_restart.py and tests/test_shim_held.py), each applied
+  alone: all 17 new and re-anchored rows caught, plus the S6 row. The rows now number 58.
+
+After Sol's fifth review:
+
+- **Blocker: a release token per final entry.** Each time a launch becomes final (one `_finalize`, for every site:
+  the start's REBOOTED, a bad proof, the deadline, a person's refused check, a voided removal), it gets a FRESH
+  release token. The token is published in the held view (`release_token`; never sent to the hub). A request,
+  version 2, must carry it (`board node-release` takes it from the entry it checked), and the node compares it, in
+  constant time, with the CURRENT final entry's. So a request queued while the launch was still being proved, made
+  against an earlier final entry, or left over, is refused whenever it is read. This is no authentication either: any
+  process of this user can read the view (S2).
+- **Should: the fair reads are not a promise** (above): a launch never read is HELD at the deadline as UNREAD.
+- **Should: private files are written whole.** `_write_private` continues short writes until every byte is written.
+  A write that takes nothing, or any failure, raises and removes the temporary file, so the held view or a request is
+  never replaced by a truncated one.
+- **Pins:**
+  - `test_sol_r5_a_request_queued_before_expiry_and_consumed_after_it_is_refused`: the take stalls past the
+    deadline; it failed before the fix, which accepted the request;
+  - `test_sol_r5_each_final_entry_gets_a_fresh_token_and_an_earlier_ones_request_is_refused`;
+  - `test_sol_r5_a_private_file_is_written_whole_or_not_at_all`;
+  - the deadline pin now tells the expired launches from the never-read ones.
+- **Rows:** two re-anchored (the expiry, S1's watch refusal) and five added (the UNREAD reason, the fresh token, the
+  token check, the CLI's token, the whole write). Checked in parallel by hand, each applied alone: all 7 caught. The
+  rows now number 63.
+
+After the orchestrator's checks on ccf6504:
+
+- **A whole-suite run in one process** failed both cases of the launching-process pin, with "filedescriptor out of
+  range in select()". The fault was the pin's own `select.select` on its child's stdout (test code; the product waits
+  with `poll`): earlier tests had left over a thousand descriptors open. It now polls, and it runs with descriptors
+  numbered low and above FD_SETSIZE (an `fds` fixture, as tests/test_supervised_facts.py's, skipped under a low soft
+  limit). With `select.select` put back, the high-descriptor cases fail with that exact error.
+- **Three rows the serial mutation run missed:**
+  - "Sol finding 3 a person's release checks the WHOLE restored record". The removal's own exact-record check (Sol's
+    second review) voids a replaced record with the same reason, so the pin could not tell. It now also asserts that
+    no removal is ever authorized or attempted for a replaced record. Hand-applied: caught, for that reason.
+  - "C3-3 a request needs the person's confirmation that the group is gone". The pin's request was still version 1,
+    so it was refused before that clause. It is now a valid version-2 request (the current token, the right
+    checkout) with `group_gone: false`, and the pin asserts it never reaches the person's release. Hand-applied:
+    caught.
+  - "Sol finding 3 a person's authorized removal is kept across a failed sync": RETIRED as an equivalent mutant. Since
+    Sol's third review, an unlink whose sync failed comes back `_UNLINKED`, never `_RETRY`, and its retry only syncs.
+    Three rows pin that path: "Sol second review 1 an unlink whose sync failed is remembered", "Sol third review
+    unlinked is recorded only from this call's own unlink" and "Sol third review the sync-only retry never unlinks".
+    On any other `_RETRY` the mutant's fresh check ends where the kept authorization does (allowed and removed; or
+    refused, REPLACED or GONE, as the removal's own check voids it). Hand-applied: not caught, as that predicts.
+
+  The rows now number 62.
+
+Pins (independent review and Codex):
+
+- `test_review_s1_a_release_asked_while_the_launch_is_still_being_proved_is_refused` (the reviewer's reproduction,
+  with the shim tests' TERM-ignoring stand-in, the node dying once it is up);
+- `test_review_s1_once_final_a_cli_still_running_in_the_checkout_refuses_the_persons_release`;
+- `test_review_s1_when_the_liveness_hint_cannot_be_told_the_cli_says_so_and_asks`;
+- `test_review_s3_known_limit_a_same_user_writer_can_forge_a_release_without_the_key` (a KNOWN LIMIT);
+- `test_review_s4_a_persons_release_is_logged_as_a_persons_with_its_identity`;
+- `test_review_s5_the_node_clears_a_stale_view_and_the_cli_says_when_no_node_reads`;
+- `test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held`;
+- `test_codex_reads_are_fair_a_fifth_launch_with_a_proof_is_released_before_the_deadline`;
+- `test_review_nit_the_deadline_starts_at_the_first_step_not_at_the_watchs_construction`;
+- `test_review_nit_a_publish_stalled_on_disk_never_stops_the_persons_requests`.
+
+Changes to earlier pins:
+
+- The two "still in its grace" pins now use the shim tests' TERM-ignoring stand-in and wait until it is up. A
+  shell's `trap '' TERM` could still be starting when the node's death sent the TERM, so the CLI died at once and the
+  grace was never shown.
+- The real-process pin is renamed `test_a_launching_process_killed_mid_launch_and_a_restore_over_the_same_directories`:
+  its launching process is a bare script around `shimlaunch.launch`, not `Node` (nit).
+- The inbox thread-failure pin also forces a publish.
+
+Other nits:
+
+- **A misdirected request.** A request naming the wrong checkout made a WATCHED launch final. With S1 a request is
+  refused unless the launch is already final, so that can no longer happen.
+- **The hub's session view** now reads its node's hello once, for both the account folder and the held launches, so
+  there is no extra SELECT per view. The output is unchanged; this has no row, since there is no behaviour to mutate.
+- **Rollback.** A version-2 record (written by this PR's launches) makes main's journal loader refuse the whole
+  journal, which closes admission for the whole node. This matters only once supervision is enabled; a rollback past
+  this PR then needs the journal's records removed by hand, after their launches are checked gone.
+
+### Runs
+
+The new and changed files, both supervised files, the shim files, `test_shutdown_latch`, the session host, node and
+hosted-session files (the e2e included), `test_read_path`, `test_structured_results`, `test_account_pools`,
+`test_access_routing` and `test_hostlog`, in parallel (`-n 8`): 1174 passed. The three serial chunks were not run
+(as the brief says).

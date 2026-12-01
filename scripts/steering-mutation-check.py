@@ -353,7 +353,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('GS', 'C3-1 absence is required after the reap', '        if after is None or after != ():', '        if False:'),
     ('GS', 'C3-1 a failed post-reap listing is unproved', '        if after is None or after != ():', '        if after is not None and after != ():'),
     ('GS', "C3-1 the marker is bound to this launch (re-anchored: C3-2a, its MAC under the launch secret)", '        record["mac"] = marker_mac(self.key, record)', '        record["mac"] = marker_mac(bytes(KEY_BYTES), record)'),
-    ('GS', 'C3-1 the marker carries this boot (re-anchored: C3-2a)', '"leader_exit": self.leader_code,\n                  "boot": self.boot}', '"leader_exit": self.leader_code,\n                  "boot": "00000000-0000-4000-8000-000000000000"}'),
+    ('GS', 'C3-1 the marker carries this boot (re-anchored: C3-2a)', '"leader_exit": self.leader_code,\n                  "boot": self.boot, "restart": restart_value(self.key, outcome)}', '"leader_exit": self.leader_code,\n                  "boot": "00000000-0000-4000-8000-000000000000", "restart": restart_value(self.key, outcome)}'),   # (re-anchored again: C3-3 added `restart` after `boot`)
     ('GS', 'C3-1 a partial GO never starts (re-anchored: C3-2a, the one frame reader)', '                    raise fail("partial" if self.buf else "eof")', '                    if self.buf:\n                        line, self.buf = self.buf, b""\n                        return line\n                    raise fail("eof")'),
     ('GS', 'C3-1 the event pipe is non-blocking', '        for fd in (shim.cmd_fd, shim.event_fd):\n            os.fstat(fd)\n            os.set_inheritable(fd, False)\n            os.set_blocking(fd, False)', '        for fd in (shim.cmd_fd, shim.event_fd):\n            os.fstat(fd)\n            os.set_inheritable(fd, False)\n            os.set_blocking(fd, fd == shim.event_fd)'),
     ('GS', 'C3-1 the CLI leads its own session', '        os.setsid()\n        os.write(hs_w, b"S")', '        os.write(hs_w, b"S")'),
@@ -428,7 +428,7 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('GR', 'C3-2b-1 closed admission refuses every start', '            if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)\n                return False, None', '            if False:     # (C3-2b-1: admission closed for the whole node)\n                return False, None'),
     ('GR', 'C3-2b-1 closed admission blocks every directory', '            if self.closed is not None:     # (C3-2b-1: admission closed: every directory)\n                return True', '            if False:     # (C3-2b-1: admission closed: every directory)\n                return True'),
     ('GR', 'C3-2b-1 a restored reservation is HELD', '                self.entries.setdefault(k, {})[token] = [self.HELD, cwd]\n            self.held.add(token)', '                self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]'),
-    ('NR', 'C3-2b-1 restore precedes admission (the restore at node start)', '        closed = shimjournal.restore(self.groups, log_dir)\n', '        closed = None\n'),
+    ('NR', 'C3-2b-1 restore precedes admission (the restore at node start)', '        closed = shimjournal.restore(self.groups, log_dir, restored)\n', '        closed = None\n'),   # (re-anchored: C3-3 passes the restored records out for the restore watch)
     ('SL', 'C3-2b-1 the record is committed before GO (re-anchored: C3-2b-1 r1, C3-2b-2)', '        journal.commit(out.record)\n        out.committed = True', '        pass\n        out.committed = True'),
     ('SL', 'C3-2b-1 no registry entry before the commit (re-anchored: C3-2b-1 r2)', '    if groups.blocked(cwd):\n        out.outcome = NOT_ADMITTED\n', '    if not groups.start(cwd, out.token, lambda: None, k=k)[0]:\n        out.outcome = NOT_ADMITTED\n'),
     ('SL', 'C3-2b-1 a failure before the commit reaps the shim (re-anchored: C3-2b-1 r1)', '        if handle is None or handle.abandon_before_go(ABANDON_SECONDS) is not None:\n            owners.unpark(out)', '        if True:\n            owners.unpark(out)'),
@@ -855,6 +855,10 @@ def main() -> int:
     FILES.update(final_reads.FILES)
     ONLY.update(final_reads.ONLY)
     ROWS.extend(final_reads.ROWS)
+    import mutation_rows_c3_3 as c3_3       # (Ownership C3-3) restore after restart
+    FILES.update(c3_3.FILES)
+    ONLY.update(c3_3.ONLY)
+    ROWS.extend(c3_3.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

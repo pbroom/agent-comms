@@ -246,7 +246,10 @@ def _human_view(board: Board, r: dict) -> dict:
     out |= {"reply": r.get("reply"), "reply_for": r.get("reply_for"),
             "node_live": board.now() - _node_seen(board.conn, r["node"]) <= nodes.NODE_STALE_SECONDS,
             "transcript": f"data/node-logs/sessions/{r['session_id']}.jsonl on node {r['node']}"}
-    home = account_home(board.conn, r)
+    # (C3-3, independent review nit) the node's latest hello read ONCE for this view: its account folders and its held
+    # launches both come from it (no second SELECT per session view)
+    info = _get(board.conn, nodes.NODE_PREFIX + str(r.get("node")))
+    home = account_home(board.conn, r, info=info)
     if home is not None:        # the account folder its node says this agent's runner uses (agent_accounts.py)
         out["account_home"] = home
     from . import hosted_steer
@@ -255,15 +258,19 @@ def _human_view(board: Board, r: dict) -> dict:
         out["steer_unsettled"] = {"into": steering["into"]}
     if isinstance(r.get("pool"), dict):     # the pool its agent was chosen from, and why (account_pools.py)
         out["pool"] = {"name": r["pool"].get("name"), "why": r["pool"].get("why")}
+    held = nodes.held_for_session(board.conn, r.get("node"), r.get("session_id"), info=info)
+    if held is not None:    # (C3-3) its node restored a supervised launch of it and holds it: no process starts there
+        out["held_by_node"] = held      # until it is proved gone or a person releases it (board node-release there)
     from . import hosted_tree
     return out | hosted_tree.view(r)        # parent, access and the rest; nothing for a session from before trees
 
 
-def account_home(conn, r: dict) -> str | None:
+def account_home(conn, r: dict, info: Any = None) -> str | None:
     """The account folder ([dispatch.runner_homes]) the session's node says its agent's runner uses, from that
     node's latest hello: a path, never anything read from inside it. None: the runner has none, or the node does not
-    say (one from before account folders)."""
-    info = _get(conn, nodes.NODE_PREFIX + str(r.get("node")))
+    say (one from before account folders). `info`: that hello, when the caller has read it already."""
+    if info is None:
+        info = _get(conn, nodes.NODE_PREFIX + str(r.get("node")))
     homes = info.get("homes") if isinstance(info, dict) else None
     if not isinstance(homes, dict):
         return None

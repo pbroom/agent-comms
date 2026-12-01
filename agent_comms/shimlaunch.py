@@ -179,7 +179,7 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
            argv: list[str], env: dict[str, str], kill_grace: float, log: str, stderr_log: str, piped: bool = True,
            python: str | None = None, go_timeout: float = 5.0, start_of: Callable[[int], Any] = process_start,
            test_gate: str | None = None, pause: Callable[[str, Launch], None] | None = None,
-           proceed: Callable[[Launch], bool] | None = None) -> Launch:
+           proceed: Callable[[Launch], bool] | None = None, session: str | None = None) -> Launch:
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
     0. (The trust boundary's cheap checks, DESIGN_NOTES "The supervisor's trust boundary") `shimtrust.require`, before
@@ -244,8 +244,11 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
             start = start_of(out.handle.pid)
         except Exception:
             start = None
+        # (C3-3) the record's restart verifiers (one-way commitments to the shim's restart attestation, from the launch
+        # secret, which stays in the handle) and the owning session: durable before GO, like the record itself
         out.record = Record(launch_id=lid, checkout_key=k, cwd=cwd, boot=out.handle.boot, marker=out.handle.marker,
-                            shim_pid=out.handle.pid, shim_start=start if isinstance(start, str) else None)
+                            shim_pid=out.handle.pid, shim_start=start if isinstance(start, str) else None,
+                            verifiers=restart_verifiers(lid, out.handle), session=session)
         step = _COMMITTING
         journal.commit(out.record)
         out.committed = True    # (Part 0.2: the one fact `release` reads for "has a record")
@@ -320,6 +323,46 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
     groups.restore_held(out.token, [out.key], out.cwd)
     if handle is not None:
         handle.close_commands()
+
+
+# (C3-3) What a RESTARTED node finds for one restored record (`restart_proof`), in words a person reads.
+RESTART_LEGACY = "its record was written before restart evidence existed (it has no verifier)"
+RESTART_NO_PROOF = "its supervisor has left no proof yet"
+RESTART_BAD_PROOF = "its supervisor's proof does not verify"
+
+
+def restart_verifiers(launch_id: str, handle: ShimChild) -> dict:
+    """(C3-3) The launch's restart verifiers for its record: per releasing outcome, the one-way commitment
+    (shimjournal `verifier_of`) to the attestation the shim will publish (its handle's `restart_attestations`)."""
+    return {o: shimjournal.verifier_of(launch_id, handle.boot, o, a)
+            for o, a in handle.restart_attestations(shimjournal.RELEASING_OUTCOMES).items()}
+
+
+def restart_proof(record: Record) -> tuple[str | None, str]:
+    """(C3-3; the reads it makes are a restore worker's, never the loop's) For a restored record: (the outcome its
+    marker PROVES, "") when the marker is a version-3 record whose outcome is a releasing one, whose boot is the
+    record's, and whose restart attestation, with the RECORD's launch id and boot, matches the record's verifier for
+    that outcome (compared in constant time); else (None, why): RESTART_LEGACY (no verifier: a version-1 record, or
+    one written without), RESTART_NO_PROOF (nothing at the marker path), RESTART_BAD_PROOF (anything else: a partial,
+    forged, swapped or other-boot marker). Nothing here can be satisfied by another launch's marker: the launch id and
+    boot hashed are the record's own."""
+    import hmac as _hmac
+    if record.verifiers is None:
+        return None, RESTART_LEGACY
+    state, rec = shimchild.peek_marker(record.marker)
+    if state == shimchild.MARKER_ABSENT:
+        return None, RESTART_NO_PROOF
+    if state != shimchild.MARKER_PRESENT:
+        return None, RESTART_BAD_PROOF
+    outcome, restart = rec.get("outcome"), rec.get("restart")
+    if (outcome not in shimjournal.RELEASING_OUTCOMES or rec.get("boot") != record.boot or type(restart) is not str
+            or len(restart) != 64 or not set(restart) <= set("0123456789abcdef")):
+        return None, RESTART_BAD_PROOF
+    want = record.verifiers[outcome]
+    got = shimjournal.verifier_of(record.launch_id, record.boot, outcome, restart)
+    if not _hmac.compare_digest(want, got):
+        return None, RESTART_BAD_PROOF
+    return outcome, ""
 
 
 REFUSED_EVIDENCE = "refused"    # (C3-2b-4a, R2) `release`'s evidence: the shim's observed refusal (its status alone)

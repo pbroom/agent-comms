@@ -4527,7 +4527,7 @@ class SessionHost:
                 groups=self.groups, journal=sup.journal, owners=sup.owners, marker_dir=sup.marker_dir, cwd=a.cwd,
                 argv=a.argv, env=a.env, kill_grace=self.kill_grace, log=a.log, stderr_log=a.stderr_log, piped=True,
                 python=sup.python, go_timeout=sup.go_timeout, test_gate=sup.test_gate, pause=sup.pause,
-                proceed=a.proceed)
+                proceed=a.proceed, session=a.session_id)    # (C3-3: the owning session, kept in the record)
         except Exception as e:
             a.error = e
         finally:

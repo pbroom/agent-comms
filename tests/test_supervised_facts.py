@@ -5420,4 +5420,5 @@ def test_ps1_golden_a_supervised_sessions_multi_frame_turns_are_reported_and_kep
            "transcript": uuid4.sub("<uuid4>", w.host.transcript_path(SID).read_text()),
            "state": json.loads(state)}
     assert first == "1"
-    golden_compare(request, golden_path, "supervised", json.loads(json.dumps(got, default=list)))
+    golden_compare(request, golden_path, "supervised", json.loads(json.dumps(got, default=list)),
+                   base="0e84952874f6c993eab601e1aed02e8263a8a5ee")     # (C3-3 T1: the commit it was recorded at)

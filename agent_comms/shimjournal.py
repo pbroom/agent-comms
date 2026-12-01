@@ -42,7 +42,12 @@ from typing import Any, Hashable
 from . import node_groups
 from .node_groups import SUPERVISED
 
-RECORD_VERSION = 1
+# (C3-3) 2 adds `verifiers` (per releasing outcome, a one-way commitment to the shim's restart attestation, so a
+# RESTARTED node can verify the marker without the launch secret) and `session` (the owning session's id). A version-1
+# record (written before C3-3) still loads: it carries no verifier, so a restarted node holds it for a person.
+RECORD_VERSION = 2
+RELEASING_OUTCOMES = ("empty", "never_started")     # the marker outcomes that prove the group gone (or never made)
+VERIFIER_DOMAIN = b"agent-comms shim-journal restart verifier v1\0"
 JOURNAL_DIR = "shim-journal"        # under the node's data directory (its log directory), beside node-sessions.json
 RECORD_MAX = 64 * 1024              # bytes a record may have (they are about 400)
 # (C3-2b-2, Part 0.5) macOS Finder writes this file into any directory a person merely looked at: `load` ignores
@@ -51,7 +56,19 @@ RECORD_MAX = 64 * 1024              # bytes a record may have (they are about 40
 FINDER_FILE = ".DS_Store"
 _ID = re.compile(r"[0-9a-f]{32}")
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
-_KEYS = frozenset({"v", "launch_id", "token", "checkout_key", "cwd", "boot", "marker", "shim_pid", "shim_start"})
+_KEYS_V1 = frozenset({"v", "launch_id", "token", "checkout_key", "cwd", "boot", "marker", "shim_pid", "shim_start"})
+_KEYS = _KEYS_V1 | {"verifiers", "session"}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def verifier_of(launch_id: str, boot: str, outcome: str, restart: str) -> str:
+    """(C3-3) The one-way verifier a record keeps for one releasing outcome: SHA-256 over a domain tag, the launch id,
+    its boot, the outcome and the shim's restart attestation for it (groupshim `restart_value`), as 64 lowercase hex
+    digits. The node computes it from the launch secret before the commit; a restarted node recomputes it from the
+    record and the marker's `restart`. Nothing that reads the record can turn it back into the attestation."""
+    import hashlib
+    data = "\0".join((launch_id, boot, outcome, restart)).encode("ascii")
+    return hashlib.sha256(VERIFIER_DOMAIN + data).hexdigest()
 
 
 class JournalUnreadable(Exception):
@@ -60,6 +77,15 @@ class JournalUnreadable(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class SyncFailed(OSError):
+    """(C3-3, Sol's third review) `Journal.remove`'s directory sync failed; `unlinked`: whether that call had unlinked
+    the record first (so its retry must sync only, and never unlink again)."""
+
+    def __init__(self, unlinked: bool, cause: OSError):
+        super().__init__(cause.errno, f"the journal directory's sync failed: {cause.strerror or cause}")
+        self.unlinked = unlinked
 
 
 def new_launch_id() -> str:
@@ -100,15 +126,23 @@ class Record:
     marker: str
     shim_pid: int | None            # diagnostic only
     shim_start: str | None          # diagnostic only
+    # (C3-3) outcome -> verifier, for each of RELEASING_OUTCOMES (None: a version-1 record, written before C3-3)
+    verifiers: dict | None = None
+    session: str | None = None      # the owning session's id (None: none given, or a version-1 record)
+    version: int = RECORD_VERSION
 
     @property
     def token(self) -> tuple:
         return token_of(self.launch_id)
 
     def to_json(self) -> dict:
-        return {"v": RECORD_VERSION, "launch_id": self.launch_id, "token": list(self.token),
-                "checkout_key": list(self.checkout_key), "cwd": self.cwd, "boot": self.boot, "marker": self.marker,
-                "shim_pid": self.shim_pid, "shim_start": self.shim_start}
+        rec = {"v": self.version, "launch_id": self.launch_id, "token": list(self.token),
+               "checkout_key": list(self.checkout_key), "cwd": self.cwd, "boot": self.boot, "marker": self.marker,
+               "shim_pid": self.shim_pid, "shim_start": self.shim_start}
+        if self.version >= 2:
+            rec["verifiers"] = dict(self.verifiers) if self.verifiers is not None else None
+            rec["session"] = self.session
+        return rec
 
     def check(self) -> None:
         """Raise ValueError unless every field is what `load` accepts (so a commit never writes what load refuses)."""
@@ -121,10 +155,24 @@ def _from_json(rec: Any, name: str) -> Record:
     m = _NAME.fullmatch(name)
     if m is None:
         raise bad("not a record's name")
-    if type(rec) is not dict or set(rec) != _KEYS:
+    if type(rec) is not dict or type(rec.get("v")) is not int:
         raise bad("not a record (its fields)")
-    if type(rec["v"]) is not int or rec["v"] != RECORD_VERSION:
+    version = rec["v"]
+    if version not in (1, RECORD_VERSION):
         raise bad("an unknown record version")
+    if set(rec) != (_KEYS_V1 if version == 1 else _KEYS):
+        raise bad("not a record (its fields)")
+    verifiers, session = None, None
+    if version == 2:
+        # (C3-3) one verifier per releasing outcome, each 64 lowercase hex digits (or null: no restart evidence, held for
+        # a person after a restart as a version-1 record is); the owning session's id or null
+        verifiers = rec["verifiers"]
+        if verifiers is not None and (type(verifiers) is not dict or set(verifiers) != set(RELEASING_OUTCOMES)
+                                      or not all(type(v) is str and _HEX64.fullmatch(v) for v in verifiers.values())):
+            raise bad("its verifiers are malformed")
+        session = rec["session"]
+        if not (session is None or _uuid_shaped(session)):
+            raise bad("its session id is malformed")
     launch_id = rec["launch_id"]
     if type(launch_id) is not str or not _ID.fullmatch(launch_id) or launch_id != m.group(1):
         raise bad("its launch id is not its name's")
@@ -145,7 +193,8 @@ def _from_json(rec: Any, name: str) -> Record:
     if not (start is None or type(start) is str):
         raise bad("its shim start time is malformed")
     return Record(launch_id=launch_id, checkout_key=k, cwd=rec["cwd"], boot=rec["boot"], marker=rec["marker"],
-                  shim_pid=pid, shim_start=start)
+                  shim_pid=pid, shim_start=start, verifiers=dict(verifiers) if verifiers is not None else None,
+                  session=session, version=version)
 
 
 def _fullsync(fd: int) -> None:
@@ -257,22 +306,32 @@ class Journal:
             return True
         return True
 
-    def remove(self, launch_id: str) -> None:
+    def remove(self, launch_id: str, unlink: bool = True) -> bool:
         """Remove a record: unlink, then sync the directory. A record already gone is no error (the directory is
         synced all the same, so a removal whose sync failed is completed by a retry), and so is one whose journal
         directory does not exist (C3-2b-2, Part 0.2: nothing to sync). Raises OSError otherwise. Called
-        only after the launch's proof (shimlaunch.release): the only unlink in this module."""
+        only after the launch's proof (shimlaunch.release): the only unlink in this module.
+
+        (C3-3, Sol's third review) Returns whether THIS call unlinked the record. `unlink=False`: the directory's sync
+        only, never an unlink (the retry of a removal whose own unlink succeeded and whose sync failed). A failed sync
+        raises `SyncFailed` (an OSError), saying whether this call had unlinked the record first."""
         path = self._path(launch_id)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        unlinked = False
+        if unlink:
+            try:
+                os.unlink(path)
+                unlinked = True
+            except FileNotFoundError:
+                pass
         try:
             _sync_dir(self.directory)
         except FileNotFoundError:
             # (C3-2b-2, Part 0.2) No journal directory at all: no record of it was ever made durable (a commit that
             # failed before it created anything), so it is already gone, and there is nothing to sync.
-            return
+            return unlinked
+        except OSError as e:
+            raise SyncFailed(unlinked, e) from e
+        return unlinked
 
     def load(self) -> list[Record]:
         """Every record, or JournalUnreadable. Absent directory: []. The directory must be this user's private one,
@@ -334,13 +393,14 @@ def journal_for(data_dir: Any) -> Journal:
     return Journal(os.path.join(os.fspath(data_dir), JOURNAL_DIR))
 
 
-def restore(groups: "node_groups.Groups", data_dir: Any) -> str | None:
+def restore(groups: "node_groups.Groups", data_dir: Any, records_out: list | None = None) -> str | None:
     """(C3-2b-1) The node's start-up restore: the journal loaded, and for every record a HELD reservation installed in
     the shared registry under its supervised token, under the checkout's recorded key AND its key now (a checkout
     replaced since is fenced too), so that neither a hosted session nor a dispatched run is admitted there. Called by
     `Node.__init__` before any thread starts, any hub contact and any admission, whether or not hosting or
     supervision is on. Nothing is released (a restored reservation stays for the life of the process). Unreadable:
-    admission is closed for the WHOLE node and the reason is returned (the caller logs it once); else None."""
+    admission is closed for the WHOLE node and the reason is returned (the caller logs it once); else None. (C3-3)
+    `records_out`: given, the records restored are appended to it, for the node's restore watch (`shimrestore`)."""
     try:
         records = journal_for(data_dir).load()
     except JournalUnreadable as e:
@@ -352,4 +412,6 @@ def restore(groups: "node_groups.Groups", data_dir: Any) -> str | None:
         if now != r.checkout_key:
             keys.append(now)
         groups.restore_held(r.token, keys, r.cwd)
+        if records_out is not None:
+            records_out.append(r)
     return None

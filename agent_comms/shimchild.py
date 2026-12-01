@@ -217,7 +217,7 @@ def wait_writable(fd: int, timeout: float) -> None:
     p.poll(max(0, int(timeout * 1000)))
 
 
-_MARKER_KEYS = frozenset({"v", "outcome", "cli_pid", "leader_exit", "boot", "mac"})
+_MARKER_KEYS = frozenset({"v", "outcome", "cli_pid", "leader_exit", "boot", "restart", "mac"})    # (C3-3: v3)
 _HEX = frozenset("0123456789abcdef")
 # (C3-2a, F1.4) The release pairs: the shim's own terminal exit status, and the outcome of the authenticated marker
 # that belongs with it. Every other pair proves nothing.
@@ -292,6 +292,42 @@ def _new_marker_name() -> str:
     return f"{secrets.token_hex(16)}.marker"
 
 
+MARKER_ABSENT, MARKER_INVALID, MARKER_PRESENT = "absent", "invalid", "present"
+
+
+def peek_marker(path: str) -> tuple[str, dict | None]:
+    """(C3-3) The marker at `path` for a RESTARTED node, which holds no launch secret: (MARKER_ABSENT, None) when
+    nothing is at the path; (MARKER_INVALID, None) when something is but it is not one complete record with exactly a
+    version-3 marker's fields (a special file, over-size, a partial or doubled line, another shape); else
+    (MARKER_PRESENT, the record). The same file discipline as `read_marker` (lstat first, a regular file only, opened
+    O_NONBLOCK | O_NOFOLLOW and the same file confirmed, at most MARKER_MAX bytes); never an exception. It authenticates
+    NOTHING: the caller checks the restart attestation against the record's verifier (shimlaunch `restart_proof`)."""
+    try:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return MARKER_ABSENT, None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MARKER_MAX:
+            return MARKER_INVALID, None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            got = os.fstat(fd)
+            if not stat.S_ISREG(got.st_mode) or (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+                return MARKER_INVALID, None
+            data = os.read(fd, MARKER_MAX + 1)
+        finally:
+            os.close(fd)
+        if len(data) > MARKER_MAX or not data.endswith(b"\n") or data.count(b"\n") != 1:
+            return MARKER_INVALID, None
+        rec = json.loads(data.decode("utf-8"))
+        if type(rec) is not dict or set(rec) != _MARKER_KEYS or type(rec["v"]) is not int \
+                or rec["v"] != groupshim.MARKER_VERSION:
+            return MARKER_INVALID, None
+        return MARKER_PRESENT, rec
+    except Exception:
+        return MARKER_INVALID, None
+
+
 def read_marker(path: str, key: bytes, boot: str) -> dict | None:
     """THE one marker reader: the marker at `path` when it is an AUTHENTIC record of the launch whose secret is `key`,
     on boot `boot`; else None, never an exception. It is half of the proof only: `ShimChild.empty()` also needs the
@@ -343,6 +379,10 @@ def read_marker(path: str, key: bytes, boot: str) -> dict | None:
                 return None
         else:
             return None
+        restart = rec["restart"]        # (C3-3) the restart attestation: this launch's, for this outcome
+        if (type(restart) is not str or len(restart) != 64 or not set(restart) <= _HEX
+                or not hmac.compare_digest(groupshim.restart_value(key, rec["outcome"]), restart)):
+            return None
         mac = rec["mac"]
         if type(mac) is not str or len(mac) != 64 or not set(mac) <= _HEX:
             return None
@@ -376,6 +416,12 @@ _OWNED = _HandleOwnsStatus()
 
 
 class ShimChild:
+    def restart_attestations(self, outcomes) -> dict:
+        """(C3-3) The shim's restart attestation for each of `outcomes` (groupshim `restart_value`, under the launch
+        secret this handle holds), for the node to commit their one-way verifiers in the launch's record before GO
+        (shimlaunch). The secret itself never leaves the handle."""
+        return {o: groupshim.restart_value(self._key, o) for o in outcomes}
+
     def __init__(self, proc: subprocess.Popen, cmd_w: int, evt_r: int, *, key: bytes, boot: str, marker: str):
         proc.returncode = _OWNED        # (R3: before anything else can poll it; see `_HandleOwnsStatus`)
         self._popen = proc              # (for its stdio pipes only; never polled, waited on or signalled)

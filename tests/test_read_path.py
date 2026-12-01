@@ -853,21 +853,32 @@ def _claude_run(henv, monkeypatch) -> dict:
 
 
 def _codex_run(henv) -> dict:
+    """(C3-3 Part 0, T2) A Codex session whose turn ENDS: the handshake's answer, the thread's start (the turn
+    written on that pass), then the whole turn in ONE read (its start, a commentary, the answer and its completion),
+    then the next message written. The native end is asserted before anything is compared."""
     host, s = codex_host(henv)
     mid = host.send(SID, "the message")
     events = host.tick()
     [child] = henv.spawner.children
     child.emit(cx.reply(1, cx.INIT_RESULT))
     events += host.tick()
-    child.emit(cx.reply(2, cx.THREAD_RESULT), cx.THREAD_STARTED, cx.reply(3, cx.TURN_REPLY), cx.TURN_STARTED,
-               cx.message("a note", phase="commentary"), cx.message("the answer"), cx.completed())
+    child.emit(cx.reply(2, cx.THREAD_RESULT), cx.THREAD_STARTED)
     events += host.tick()
-    host.send(SID, "second")
+    assert ("delivered", mid) in [(e.kind, e.message_id) for e in events], "the turn written"
+    second = host.send(SID, "second")
+    child.emit(cx.reply(3, cx.TURN_REPLY), cx.TURN_STARTED, cx.message("a note", phase="commentary"),
+               cx.message("the answer"), cx.completed())
     events += host.tick()
+    ends = [e for e in events if e.kind == "turn_ended"]
+    assert [(e.message_id, e.ok, e.text, e.answered) for e in ends] == [(mid, True, "the answer", True)], \
+        "the turn ended natively, with its answer"
+    assert ("delivered", second) in [(e.kind, e.message_id) for e in events], "the next message written"
     return _canonical(host, henv.work, child, events)
 
 
 MAIN_E1 = "e1edde39fb805406d438e49477e5a6cb049ec270"    # (PS1b, A3) main, with PS1: the verified cases' baseline
+MAIN_0E = "0e84952874f6c993eab601e1aed02e8263a8a5ee"    # (C3-3 T1) the Claude and supervised goldens' baseline
+MAIN_58 = "58e8081f587a0451c6ddeeddf8e10f50466f5fb6"    # (C3-3 T2) the Codex golden's, re-recorded
 ANY_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -973,9 +984,13 @@ def test_a_missing_golden_fails_unless_recording_is_asked_for_explicitly(tmp_pat
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider, request):
-    """When nothing raises, a multi-frame batch (two turns' frames in one read; a whole handshake, turn and answer in
-    one read) writes, reports and saves exactly what main did: the recording (tests/fixtures/
-    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (0e84952). (PS1b, A2) A
-    missing recording FAILS; one is written only with the explicit opt-in `--record-goldens` (conftest)."""
+    """When nothing raises, a multi-frame batch writes, reports and saves exactly what main did. Claude: two turns'
+    frames in one read. Codex (since C3-3 Part 0 T2): the thread's start in its own read, then the whole turn in one
+    read (its start, a commentary, the answer and its completion). The recording (tests/fixtures/
+    read_path_multiframe_main.json) was made by THIS test run against origin/main's package (Claude: 0e84952; Codex,
+    re-recorded with a turn that ends by C3-3 Part 0 T2: 58e8081). (PS1b, A2) A missing recording FAILS; one is
+    written only with the explicit opt-in `--record-goldens` (conftest), and (C3-3 Part 0, T1) only from main's own
+    package at the recording's commit (`base`)."""
     got = _claude_run(henv, monkeypatch) if provider == "claude" else _codex_run(henv)
-    golden_compare(request, GOLDEN, provider, json.loads(json.dumps(got, default=list)))
+    golden_compare(request, GOLDEN, provider, json.loads(json.dumps(got, default=list)),
+                   base=MAIN_0E if provider == "claude" else MAIN_58)
