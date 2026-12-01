@@ -103,6 +103,31 @@ def test_sol_89c_an_old_root_that_cannot_be_read_keeps_admission_closed(tmp_path
     assert r.refusal is not None and str(old) in r.refusal
 
 
+def test_r3_a_hosted_launch_never_carries_the_nodes_supervisor_state_setting(tmp_path, monkeypatch):
+    """(The orchestrator's ruling) AGENT_COMMS_SUPERVISOR_STATE is the node's own setting: with it in the node's
+    environment (as its LaunchAgent sets it) and even named in a runner's `env` list, a hosted session's CLI is started
+    without it; the Codex hooks classify it REFUSED."""
+    from agent_comms import codex_hooks, dispatch
+    from agent_comms.dispatch import DispatchConfig
+    from conftest import PROJECT
+    from test_hosted_sessions import P2, P3, SHIPPED, make_node, session_env, start, tick
+    monkeypatch.setenv(ENV, str(tmp_path / "state"))
+    assert ENV in codex_hooks.REFUSED
+    env = session_env(tmp_path)
+    base = {"runners": {"claude-code": SHIPPED}, "worktrees": {p: str(env.work) for p in (PROJECT, P2, P3)},
+            "timeout_minutes": 30, "kill_grace_seconds": 10, "sessions": {"enabled": True}}
+    with pytest.raises(ValueError, match="AGENT_COMMS_"):
+        DispatchConfig.from_dict(base | {"env": {"claude-code": [ENV, "LANG"]}})   # (refused at load)
+    config = DispatchConfig.from_dict(base | {"env": {"claude-code": ["LANG"]}})
+    assert ENV not in dispatch.child_env("claude", config, runtime="claude-code")
+    env.node = node = make_node(env, config=config, log_dir=env.tmp / "laptop-logs")
+    node.hello()
+    start(env, "first")
+    tick(env)
+    [call] = node.session_spawner.calls
+    assert ENV not in call["env"] and not any(k == ENV or str(tmp_path / "state") == v for k, v in call["env"].items())
+
+
 @pytest.mark.parametrize("value", ["", "relative/state"])
 def test_r3_an_unusable_value_closes_admission_and_is_never_replaced_by_the_default(tmp_path, value):
     s = resolve(tmp_path / "data", environ={ENV: value})
