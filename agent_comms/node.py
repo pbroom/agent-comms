@@ -46,6 +46,7 @@ DISPATCH_LOG = hostlog.get("agent_comms.dispatch")
 
 HELLO_SECONDS = 10.0
 MAX_HELD_CHECKOUTS = 50     # (R2) the hub keeps at most this many (nodes.MAX_ITEMS)
+STATUS_JOIN_SECONDS = 2.0   # (R5 S4) the bound on joining each status thread at the node's shutdown
 
 
 def _fence_reason(state: str, supervised: bool) -> str:
@@ -161,8 +162,10 @@ class Node:
         # (tests) `tick` steps it, as before
         self.status_snapshot: dict = {"held_launches": [], "held_checkouts": [], "admission_closed": None}
         self._status_thread: threading.Thread | None = None
+        # (A threading.Event: its own lock is held only inside set/is_set/wait; nothing is logged, no I/O and no other
+        # lock is taken under it. DESIGN_NOTES "Supervisor review fixes", the status owner's threads and event)
         self._status_stop = threading.Event()
-        self._status_lock = threading.Lock()
+        self._status_writer: threading.Thread | None = None     # (the one `node-status-publish` write in flight)
         self._status_publishing = False
         self._status_published: dict | None = None
         self.running: dict[str, _Local] = {}
@@ -315,10 +318,9 @@ class Node:
         # (Ownership C3-3) the supervised launches restored at the start and still held, with why: only while there
         # are any (a node with an empty journal sends exactly what it sent before), for the human's view on the hub
         # (Sol's plan check, point 4) from the status owner's snapshot (memory only, no release token); without the
-        # owner's thread (tests), taken now, without stepping the watch
+        # owner's thread (tests), taken now, without stepping the watch, on this same loop thread (the owner then)
         if self._status_thread is None:
-            with self._status_lock:
-                self.status_snapshot = self._snapshot()
+            self.status_snapshot = self._snapshot()
         snap = self.status_snapshot
         held = snap["held_launches"] if not self._held_refused else []
         if held:
@@ -347,12 +349,15 @@ class Node:
                 body.pop(field)
             if field in ("admission_closed", "held_checkouts"):
                 # (R2, R5 S1) a hub from before the review fixes: what is held here is still held, said in this
-                # node's log and by `board node-held`; only the hub's view lacks it, and it is not sent again
-                log.warning("the hub refused this node's %s: it runs an older version of agent-comms. board node-held "
-                            "on this machine shows it", field.replace("_", " "))
+                # node's log and by `board node-held`; only the hub's view lacks it, and it is not sent again. (Nothing is
+                # formatted at a log call: one fixed line per field)
                 if field == "admission_closed":
+                    log.warning("the hub refused this node's closed admission: it runs an older version of "
+                                "agent-comms. board node-held on this machine shows it")
                     self._closed_refused = True
                 else:
+                    log.warning("the hub refused this node's held checkouts: it runs an older version of agent-comms. "
+                                "board node-held on this machine shows it")
                     self._checkouts_refused = True
             elif field == "held_launches":
                 # A hub from before C3-3: the held launches stay held here, said in this node's log and by
@@ -433,33 +438,45 @@ class Node:
         """(Supervisor review fixes, R5 S4; Sol's plan check, point 4) The status owner on its own thread, every
         shimrestore.POLL_SECONDS of wall time: the restore watch's steps (its deadline, proofs and the person's
         requests) never wait behind a hub call, and `tick` steps it no more."""
-        if self._status_thread is not None:
-            return
-        from . import shimrestore
+        if self._status_thread is not None or self._status_stop.is_set():
+            return      # (started once; never again once stopped)
+        self._status_thread = threading.Thread(target=self._status_loop, name="node-status", daemon=True)
+        self._status_thread.start()
 
-        def loop() -> None:
+    def _status_loop(self) -> None:
+        """(The `node-status` thread) A lifecycle thread: it never waits for the log writer, makes no hub call, and
+        ends at `stop_status` (its one wait is the stop event's, bounded by the poll interval)."""
+        from . import shimrestore
+        with hostlog.enqueue_only():
             while not self._status_stop.is_set():
                 self.status_step()
                 self._status_stop.wait(shimrestore.POLL_SECONDS)
-        self._status_thread = threading.Thread(target=loop, name="node-status", daemon=True)
-        self._status_thread.start()
 
-    def stop_status(self) -> None:
+    def stop_status(self, timeout: float = STATUS_JOIN_SECONDS) -> None:
+        """(Node shutdown) The status owner and its writer stopped and joined, each within `timeout`: no hub call is
+        ever made on either, so a hung hub call cannot hold this up; a write stalled on disk is waited for no longer
+        than the bound (both threads are daemons: neither can keep the process alive)."""
         self._status_stop.set()
+        for t in (self._status_thread, self._status_writer):
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout)
 
     def status_step(self) -> None:
-        """ONE step of the status owner (serialized: one at a time, whoever calls): the restore watch stepped and its
-        transitions said, then the snapshot of what this node holds (memory only), then the person's view written by a
-        worker when it changed. Never raises."""
-        with self._status_lock:
-            try:
-                if self.restored is not None:
-                    self._restore_step()
-                snap = self._snapshot()
-                self.status_snapshot = snap
-                self._publish_status(snap)
-            except Exception:
-                log.exception("the node's status could not take a step; the next one tries again")
+        """ONE step of the status owner: the restore watch stepped and its transitions said, then the snapshot of what
+        this node holds (memory only), then the person's view written by a worker when it changed. Never raises. ONE
+        owner by construction, so no lock: once the `node-status` thread runs, only it steps (a call from any other
+        thread does nothing); before that, the node's loop thread (`_run`'s first step, and `tick` while no thread
+        exists)."""
+        if self._status_thread is not None and threading.current_thread() is not self._status_thread:
+            return
+        try:
+            if self.restored is not None:
+                self._restore_step()
+            snap = self._snapshot()
+            self.status_snapshot = snap
+            self._publish_status(snap)
+        except Exception:
+            log.exception("the node's status could not take a step; the next one tries again")
 
     def _snapshot(self) -> dict:
         """What this node holds now, memory only: no file read, no release token."""
@@ -536,9 +553,20 @@ class Node:
             return
         if self._status_published is None and not extra["checkouts"] and extra["closed"] is None:
             return      # (nothing ever said: nothing is written, as before)
+        if self._status_stop.is_set():
+            return      # (the node is stopping: no new writer)
         self._status_publishing = True
+        try:
+            self._status_writer = threading.Thread(target=self._status_publish, args=(extra,),
+                                                   name="node-status-publish", daemon=True)
+            self._status_writer.start()
+        except Exception:
+            self._status_publishing = False
 
-        def write() -> None:
+    def _status_publish(self, extra: dict) -> None:
+        """(The `node-status-publish` thread) One write of the person's view: a lifecycle thread (it never waits for the
+        log writer, makes no hub call, logs nothing), at most one at a time, joined (bounded) by `stop_status`."""
+        with hostlog.enqueue_only():
             ok = False
             try:
                 node_release.publish(self.log_dir, [], **extra)
@@ -549,10 +577,6 @@ class Node:
                 if ok:
                     self._status_published = extra
                 self._status_publishing = False
-        try:
-            threading.Thread(target=write, name="node-status-publish", daemon=True).start()
-        except Exception:
-            self._status_publishing = False
 
     def _restore_step(self) -> None:
         """(Ownership C3-3) One step of the restore watch (never waits; its reads are its workers'), and each release
@@ -867,6 +891,9 @@ def shut_down(node: Node) -> None:
 
     stopped = False
     watched: list = []
+    # (Supervisor review fixes, R5 S4) the status owner's threads first: stopped and joined within their bound (they
+    # make no hub call, so none can hold this up), before anything of the shutdown proper
+    quietly(node.stop_status)
     try:
         node.signal_runs()
         deadline = node.clock() + node.config.kill_grace_seconds
@@ -1096,6 +1123,10 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
             shut_down(node)
         except BaseException:
             latch.latch()       # (an ordinary exception out of the loop: no signal raises in its cleanup either)
+            try:
+                node.stop_status()      # (R5 S4: its threads joined, bounded, whatever ends the loop)
+            except Exception:
+                pass
             if node.sessions is not None:
                 node.sessions.shutdown()    # whatever ends this loop, no session process is left running behind it
             raise

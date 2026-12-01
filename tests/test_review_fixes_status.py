@@ -260,6 +260,54 @@ def test_r5_s4_the_watch_steps_on_its_own_thread_while_a_hub_call_hangs(nenv):
         node.stop_status()
 
 
+def test_r5_s4_the_status_threads_stop_within_their_bound_at_shutdown_while_a_hub_call_hangs(nenv, monkeypatch):
+    """(The lifecycle of the `node-status` and `node-status-publish` threads) While the node's loop is stuck in a hub
+    call and the view's writer is stuck on disk, `shut_down` still stops: the status owner is joined, the stuck writer
+    is waited for no longer than its bound, both are daemons (neither keeps the process alive), and the owner is
+    started once only."""
+    import time as _time
+    from agent_comms import node as node_mod
+    node = nenv.node
+    _held_live(node, nenv.node_dir)                    # (something to publish: a writer will be started)
+    hub, disk = threading.Event(), threading.Event()
+    real_call = node._call
+    monkeypatch.setattr(node, "_call", lambda method, path, **kw: hub.wait(60) and real_call(method, path, **kw))
+    monkeypatch.setattr(node_release, "publish", lambda *a, **k: disk.wait(60))
+    monkeypatch.setattr(node_mod, "STATUS_JOIN_SECONDS", 0.5)
+    try:
+        node.start_status()
+        assert node._status_thread.daemon and node._status_thread.is_alive()
+        first = node._status_thread
+        node.start_status()
+        assert node._status_thread is first, "started once"
+        stuck = threading.Thread(target=node.tick, daemon=True)
+        stuck.start()                                   # (the loop, stuck in a hub call)
+        deadline = _time.monotonic() + 10
+        while node._status_writer is None and _time.monotonic() < deadline:
+            _time.sleep(0.02)
+        assert node._status_writer is not None and node._status_writer.daemon, "a writer stuck on disk"
+        began = _time.monotonic()
+        node.stop_status(0.5)
+        took = _time.monotonic() - began
+        assert not first.is_alive(), "the owner joined"
+        assert took < 0.5 + 0.5 + 1.5, f"within its bound, whatever the hub and the disk do ({took:.2f} s)"
+        node.start_status()
+        assert node._status_thread is first, "never started again once stopped"
+        assert stuck.is_alive(), "(the hub call still hangs: nothing waited for it)"
+    finally:
+        hub.set()
+        disk.set()
+
+
+def test_r5_s4_shut_down_stops_the_status_threads_first(nenv, monkeypatch):
+    from agent_comms import node as node_mod
+    order = []
+    monkeypatch.setattr(nenv.node, "stop_status", lambda *a: order.append("status"))
+    monkeypatch.setattr(nenv.node, "signal_runs", lambda: order.append("runs"))
+    node_mod.shut_down(nenv.node)
+    assert order[:2] == ["status", "runs"], order
+
+
 def test_r5_s4_readers_get_a_snapshot_without_release_tokens(nenv):
     r = record_for(nenv.node_dir, boot=OTHER_BOOT)      # (a person's at once: it has a release token)
     journal_of(nenv.node.log_dir).commit(r)

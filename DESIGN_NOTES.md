@@ -4900,6 +4900,11 @@ both installers.
     interactive thread's board tools must not carry a hosted binding (spawn tools, review round 8 rebase).
   - `AGENT_COMMS_HOSTED_KEY`: the key that proves that binding (an HMAC the hub derives). Refused, forwarded or
     written, for the same reason.
+  - `AGENT_COMMS_SUPERVISOR_STATE` (supervisor review fixes, R3): where the NODE keeps its supervision state, set in
+    the node's own LaunchAgent. Refused, forwarded or written: it is the node's setting, never a CLI's. A hosted CLI
+    and its children never carry it (child_env forwards no `AGENT_COMMS_*` name from the node's environment or a
+    runner's `env` list; the supervisor itself is started with a fixed environment); pinned in
+    tests/test_review_fixes_storage.py.
   - `AGENT_COMMS_MANAGED`: the waiter's "never wait" flag (child_env). Harmless.
   - `AGENT_COMMS_CHANNEL`: turns MCP channel notifications on. Harmless.
   - `AGENT_COMMS_ALLOW_MIGRATE`: lets a checkout migrate its own local database. No board, hub or identity: harmless.
@@ -24641,6 +24646,22 @@ PR and must use the shared resolver below.
   - Pinned: steps keep coming while a hub call hangs.
   - The watch's deadline is now counted from the node's start-up (its first step comes before the first hello), not
     from behind the hub.
+  - **The status owner's threads and event** (the host-side logging review's lock and thread pins):
+    - `node-status` (`Node._status_loop`) and `node-status-publish` (`Node._status_publish`, one write of the
+      person's view, at most one at a time) are LIFECYCLE threads: each body runs inside `hostlog.enqueue_only()`
+      (never waits for the log writer), neither makes a hub call, both are daemons (neither keeps the process alive).
+      The owner is started once in the process's life (`start_status`; never again once stopped). `shut_down` calls
+      `stop_status` FIRST (and `_run`'s error path does too): the stop event is set and each thread is joined within
+      `STATUS_JOIN_SECONDS` (2 s). A hub call that hangs cannot hold that up (neither thread makes one), and a write
+      stalled on disk is waited for no longer than the bound. Pinned: with the loop stuck in a hub call and the writer
+      stuck on disk, the stop returns within its bound and the owner is joined.
+    - `_status_stop` is a `threading.Event`: the pin counts it among the locks because an Event is built on a lock.
+      That lock is held only inside `set`, `is_set` and `wait` (the loop's bounded wait, and `stop_status`): nothing
+      is logged, no I/O is done and no other lock is taken under it. Registered beside node_sessions' `_Stopping`.
+    - The first form also had a `_status_lock` around each step. It guarded nothing: `status_step` has ONE owner by
+      construction (the `node-status` thread once it runs; before that, the node's loop thread, which makes `_run`'s
+      first step and, in tests with no thread, `tick`'s), so it was removed, and a call from any other thread is now a
+      no-op in code. That lock was entered without `hostlog.BOUNDARY` and logged under it; nothing like it remains.
 
 ### R4: a stop signal to the supervisor itself (area A, S2; Sol 3)
 
