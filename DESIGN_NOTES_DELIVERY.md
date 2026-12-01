@@ -1142,7 +1142,7 @@ a person's view and discard"); agent_comms/session_host.py and agent_comms/node_
 | E3 | the node SIGKILLed with the terminal report held at the proxy before forwarding | the held bytes are the journal's attempt byte for byte; no receipt; exit -9; a second message sent while no node runs; a new node over the same directories delivers the end under the SAME id once (`applied`, not LOST), then runs the second message; the killed node's session process is stopped by the new node's recovery; the end never went under another id | 5.6 s (5.6) |
 | E4 | forwarded, the hub's answer withheld, the node SIGKILLed | the hub's receipt is committed (`applied`) before the kill; the new node resends the SAME bytes; the hub answers `replayed`; one result row, one receipt, the end under one id | 5.1 s (5.8) |
 | E5 | A's reports answered 429, then 500 for as long as the fault stands; B started only after both | while A is STILL refused (every A send a 429 or 500, no receipt, not done): B's result stored and listings answered 200 since A's first refusal; only then is the fault lifted; A stored, its refused report sent again under the same id with the same bytes; one receipt per id | 6.5 s (6.9) |
-| E6 | the report carrying turn 1's end answered 409, repeatedly; a person's path | quarantined in `report-journal-status.json`; the other session done; no receipt for it, not done at the hub; after a graceful node restart still quarantined, the attempt kept whole, never resent; `board report-held` (as a person on the node's machine) lists it: session, report, `409`, `turn_ended #1`, no reply text; the human's close meanwhile WAITS (the hub's record `idle`, `stop='close'`; `board report-held` shows `ended` waiting behind it) and the agent cannot start another session in that checkout; `board report-discard` refuses without `--confirm-loss`, then asks; the close goes through and the hub ends the session; the node's status keeps a `discarded` diagnostic naming turn 1's end and why it was held; `board report-held` no longer lists it; turn 1 is `failed`, nothing ignored as settled; the agent starts a new session there and it runs | 9.6 s (11.5) |
+| E6 | a REAL hub 409 for the report carrying turn 1's end (the script first sends the hub its own report under that id with other bytes, which it applies and keeps a receipt for; the node's own report is then refused by the hub itself); a person's path | the hub's answer is 409 `report_conflict`; quarantined in `report-journal-status.json`; the other session done; turn 1 not done at the hub; after a graceful node restart still quarantined, the attempt kept whole, never resent; `board report-held` (as a person on the node's machine) lists it: session, report, `409`, `turn_ended #1`, no reply text; the human's close meanwhile WAITS (the hub's record `idle`, `stop='close'`; `board report-held` shows `ended` waiting behind it) and the agent cannot start another session in that checkout; `board report-discard` refuses without `--confirm-loss`, then asks; the close goes through and the hub ends the session; the node's status keeps a `discarded` diagnostic naming turn 1's end and why it was held; `board report-held` no longer lists it; turn 1 is `failed` with the detail "its result was discarded on the node by a person (the report was held: 409)", nothing ignored as settled; the agent starts a new session there and it runs | 10.1 s |
 | E7 | one session's reports dropped unanswered (a short outage) | the status file shows it waiting (tries, `waiting_seconds`); after the outage delivered once; the dropped id resent byte for byte; one receipt per id | 13.4 s (14.4) |
 | E8 | a child's terminal report held before forwarding; the node SIGKILLed | the child's end is the journal's attempt and the parent has no result yet; after a new node: the child done, ONE result row for the parent (`delivered`), its carrier message done, the parent's process given it once (its wrapper's stdin log) | 6.2 s (8.0) |
 | E9 | turn 1's end refused (503) so turn 2's end queues behind it; the node SIGTERMed | exit 0 (graceful, not a kill); both ends in the journal in order, neither done at the hub; after a restart both delivered in order [1, 2] | 5.1 s (5.5) |
@@ -1192,7 +1192,14 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   pinned past the boundary (256 rows of 5000 events: all listed, "5000 event(s), not listed here", a discard asked).
 - **`board report-discard <session> <report> --confirm-loss`**: asks the running node to give up that ONE report.
   Refused (nothing asked) without `--confirm-loss`, for ids that are not ids, when no running node reads requests (its
-  consumer lock), or when the node's view does not list that report as that session's held one.
+  consumer lock), or when the node's view does not list that report as that session's held one. A request that cannot
+  be written is said by its exception's type and errno, never its message (which carries the path; N2).
+- **Its wording is its own, and every row module was checked** (the independent review of 3585ba6, B1: the first
+  version repeated `board node-release`'s line "if not reading: raise SystemExit("not asked: no running node", which
+  the older row module scripts/mutation_rows_c3_3.py anchors on: its CL3 row matched twice, and the full gate's
+  tests/test_c3_3_rows.py failed). This PR was the first to add text that an OLDER row module anchors on: a new string
+  in agent_comms/ must be checked against EVERY row module's anchors (tests/test_c3_3_rows.py,
+  tests/test_shim_mutation_rows.py, tests/test_delivery_d1_rows.py), not only its own.
 - **The files** (the node's log directory, 0700; each 0600, never a link): `report-held.json` (the view the running
   node publishes), `report-discard/<report id>.json` (one per request, consumed when read; one under another name, or
   malformed, is removed and never applied), `report-discard.lock` (the consumer lock). A node's start removes what an
@@ -1203,7 +1210,11 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
 - **Where it runs.** Only in the delivery module (report_delivery.py), which exists only with the switch on:
   `Delivery.persons()`, called from the loop's report step (`flush`) when the node is driven pass by pass, and by the
   status thread (woken by that step, or once a second) when the threads run. It takes the requests, applies each
-  (`_discard`), and publishes the view when it changed. No line of session_host.py or node_sessions.py changed. With
+  (`_discard`), and publishes the view when it changed: the view carries when each report was first sent and when it
+  was held, never an age (the independent review, S2: an age made it change, and be rewritten and synced, every
+  second while anything was held); `board report-held` computes how long it has waited. Pinned: five idle passes, a
+  second apart, publish nothing. A request for a session that holds no such report is refused from memory first,
+  never waiting for that session's send guard (N1). No line of session_host.py or node_sessions.py changed. With
   the switch OFF nothing of it is imported, runs, publishes or creates a file (pinned in a fresh interpreter, and
   by E10).
 - **Applying a discard, re-checked.** Under the session's completion guard (no send of it under way), the journal's
@@ -1234,9 +1245,31 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
 - **The order within a session stays strict.** A close never gets past a held report by itself (option B was not
   built): while it is held the close waits, the hub keeps the session open (`stop='close'`) and its agent cannot start
   another root session in that checkout. A person's discard is the way through.
-- **What the discard costs.** The turn whose end was given up never gets its result at the hub: the session's later
-  `ended` fails it there (E6: `failed`). With a real 409 the hub may already have applied that end from its first send
-  (that is what its receipt means); the hub's settled-message guards then keep one result.
+- **What the discard costs, and what the hub is told** (the independent review of 3585ba6, S1: before this, the node
+  dropped the report's events and its listing reconciliation then made a LOST end for turn 1, "the node restarted
+  while this turn was in flight", after turn 2's end; on the close path the hub's reason was "session ended: closed by
+  the human"; neither was the truth). Now, in the discarded report's place, at the head of the session, under its
+  events' own keys and in their order, the journal puts what tells the hub the truth without the discarded result
+  (report_journal `_in_place_of`), sent as a NEW report under a new id by the ordinary path; the runner's mirror takes
+  the same, so the reconciliation sees each end on its way and makes no LOST. Kind by kind:
+  - `turn_ended` (each one): a FAILED end for that message, detail "its result was discarded on the node by a person
+    (the report was held: <reason>)", fixed wording; no reply, denials, meta or steer; `delivered` as the node had it.
+    The turn's result never reaches the hub (this is not the ruled-out "resend as new": nothing of the result is sent).
+    The hub settles the message `failed` for that reason, in order: before any later turn's end. If the hub HAD
+    applied the first send (what a real 409's receipt may mean), the message is settled already: the hub answers this
+    end as ignored (`settled`) and the real result stays.
+  - `delivered`, `turn_started`: the same fact again, kind and message only (no result in them). The hub moves a
+    message forward only, so a repeat changes nothing; without them a message whose end comes later would stay queued
+    at the hub, and the provider's session would not be known to exist (`resume`).
+  - `ended`: again, its node-made detail only: without it the session could never end at the hub.
+    `worktree_removed`: again, its kind only.
+  - `approval_requested`: nothing. Its denials are part of the discarded turn's result; the failed end sets the
+    session's denials (to none) in its place.
+  - anything else: nothing (no other kind is sent by a node).
+  Pinned: an open session (turn 1 `failed` for that reason, settled before turn 2, which is `done`; the last result
+  and reply turn 2's; no LOST); a hub that had applied the first send (the end ignored as settled, the real result
+  kept, turn 2 done); the close path (turn 1 `failed` for that reason, not "session ended"); each kind; E6 end to
+  end on a real hub 409.
 - **Pins** (tests/test_report_held.py; a real hub app and a real node driven pass by pass): the whole path (seen,
   private, no payload; the close waiting with `ended` behind; the root still taken; the CLI's refusals; discarded; the
   session ended; the queue's mirror emptied; the diagnostic; one log line; a new session); the node's re-check
@@ -1249,7 +1282,11 @@ it, the session's `ended` (its close) included. The person's path, in agent_comm
   up', 'F1 the held view lists only held reports', 'F1 the held view carries no payload', 'F1 the held view shows what
   waits behind', 'F1 an earlier processes view and requests are removed at start', 'F1 requests are read only while
   this process reads them', 'F1 the held view is published', 'F1 the mirror loses what was given up', 'F1 a discard is
-  logged as a persons', 'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread
+  logged as a persons' (the independent review of 3585ba6 added: 'S1 a discarded turn end becomes a failed end with
+  why', 'S1 the result-free facts come again', 'S1 the session end comes again', 'S1 the replacement takes the
+  discarded reports place', 'S1 the mirror takes the replacement' (replacing 'F1 the mirror loses what was given
+  up'), 'N1 a request is first looked at without the sessions guard', 'S2 the held view carries when it was first
+  sent, not an age', 'N2 a request not written is said by its type, never its path'; each hand-checked), 'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread
   applies requests when the threads run' (against the end-to-end group), 'F1 a request is named by its report', 'F1
   discard asks only with --confirm-loss', 'F1 discard asks only for a listed held report', 'F1 discard asks only while
   a node reads requests'. After Sol's review of dcffa87: 'F1b the held view samples what waits behind', 'F1b a kind
