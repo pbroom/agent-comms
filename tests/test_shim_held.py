@@ -47,6 +47,19 @@ def cmd(log_dir, name, **kw):
     return cli._node_held(SimpleNamespace(cmd=name, **kw), None, data_dir=log_dir)
 
 
+def test_review_s5_from_the_nodes_construction_it_reads_release_requests(tmp_path):
+    """(Independent review S5; the supervisor review fixes' check of its row) A node that restored launches holds the
+    CONSUMER lock from its construction: before its first step, before any of its threads and before its first hello,
+    `board node-release` already sees a node that reads requests (the retry of R8 N4 only covers a lock that could not
+    be taken then). Without it, a person who asks at once would be told no node reads requests."""
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "laptop-logs"
+    journal_of(log_dir).commit(record_for(env.work))
+    env.node = node = make_node(env, log_dir=log_dir)
+    assert node.restored is not None and node.restored.deadline is None, "not one step taken yet"
+    assert node_release.consuming(log_dir), "a node reads requests from its construction"
+
+
 def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_release_starts_a_process(
         tmp_path, capsys):
     env, node, sid, r, log_dir = held_node(tmp_path)
