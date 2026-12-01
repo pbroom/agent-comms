@@ -89,6 +89,44 @@ def test_k1_on_the_runners_host_supervises_at_the_nodes_journal_and_registry(tmp
     assert node.groups is node.sessions.host.groups, "the node's shared registry"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
+def test_k1_a_launch_from_the_production_parts_is_restored_and_proved_by_a_node_over_the_same_directories(tmp_path):
+    """(An independent reviewer of the restart code) The journal the production supervision writes is the SAME directory
+    a restarted node's restore reads (`shimjournal.journal_for(log_dir)`), and its marker directory survives the
+    restart: a REAL supervised launch made with the parts of the one construction point; its node dies (the command
+    pipe ends) and the supervisor leaves its proof; a second construction over the same log directory gets the same
+    marker directory; the restore finds the record (restored HELD), and its marker proves it (`restart_proof`)."""
+    from agent_comms import node_groups, shimrestore
+    from test_groupshim import ENV, Kit, shim_exit
+    kit = Kit(tmp_path)
+    try:
+        log_dir = tmp_path / "node-logs"
+        cfg = SessionsConfig.from_dict({"enabled": True, "supervisor": True})
+        sup = session_host.node_supervision(type("C", (), {"sessions": cfg})(), log_dir)
+        assert sup is not None and sup.refusal is None, sup and sup.refusal
+        launch = shimlaunch.launch(groups=node_groups.Groups(), journal=sup.journal, owners=sup.owners,
+                                   marker_dir=sup.marker_dir, cwd=str(kit.work), argv=["/bin/sh", "-c", "sleep 30"],
+                                   env=ENV, kill_grace=1.0, log=str(tmp_path / "shim.log"),
+                                   stderr_log=str(tmp_path / "stderr.log"))
+        launch.handle.gate_dir = None           # (the kit's cleanup reaps it through its handle)
+        kit.children.append(launch.handle)
+        assert launch.outcome == shimlaunch.STARTED
+        assert os.path.dirname(launch.record.marker) == sup.marker_dir
+        launch.handle.close_commands()          # (the node dies)
+        assert shim_exit(launch.handle) == 0, "its supervisor stopped the group and left its proof"
+        again = session_host.node_supervision(type("C", (), {"sessions": cfg})(), log_dir)
+        assert again.marker_dir == sup.marker_dir and os.path.isdir(again.marker_dir), "the marker directory survives"
+        groups, restored = node_groups.Groups(), []
+        assert shimjournal.restore(groups, log_dir, restored) is None
+        assert [r.launch_id for r in restored] == [launch.launch_id], "restored from the same journal directory"
+        assert groups.state(restored[0].token) == groups.HELD
+        assert shimlaunch.restart_proof(restored[0]) == ("empty", ""), "its marker is read and proves it"
+        watch = shimrestore.watch_from_start(groups, log_dir, restored, lambda: 0.0, 1.0)
+        assert watch is not None
+    finally:
+        kit.cleanup()
+
+
 def test_k2_on_with_a_refusing_machine_says_so_once_and_never_starts_unsupervised(tmp_path, monkeypatch, caplog):
     """(K2) On, but the machine-wide readiness fails (here: the runtime's trust checks): the node says so ONCE, at its
     start; each hosted start is then refused with that reason (the session ends, "could not start"), and nothing is
