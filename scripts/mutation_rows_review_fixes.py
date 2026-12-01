@@ -12,14 +12,16 @@ FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py"
          "NGRF": "agent_comms/node_groups.py", "NSRF": "agent_comms/node_sessions.py",
          "RSRF": "agent_comms/shimrestore.py", "NDRF": "agent_comms/nodes.py", "HSRF": "agent_comms/hosted.py",
          "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py",
-         "GSRF": "agent_comms/groupshim.py", "SHRF": "agent_comms/session_host.py"}
+         "GSRF": "agent_comms/groupshim.py", "SHRF": "agent_comms/session_host.py",
+         "SCRF": "agent_comms/shimchild.py"}
 
 ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
         "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS,
         "NSRF": _WORKTREES + ["tests/test_review_fixes_turns.py"],
         "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py"],
         "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
-        "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"]}
+        "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"],
+        "SCRF": ["tests/test_review_fixes_signals.py"]}
 
 ROWS = [
     # R3 (ii): one location, never silently abandoned
@@ -168,6 +170,9 @@ ROWS = [
      '                kq.control([select.kevent(self.wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)\n'
      '            while True:',
      '                pass\n            while True:'),
+    # R8 (area A N1): no secret in a repr
+    ('SCRF', "R8 the proof snapshot's repr never shows the launch secret",
+     '    key: bytes = field(repr=False)', '    key: bytes'),
     # R6: outcomes at their boundaries
     ('SHRF', 'R6 S1 a message popped with none of it staged is never delivered',
      '        if s.writing is not None and s.busy_since is None:\n            # (Supervisor review fixes, R6; area B S1)',

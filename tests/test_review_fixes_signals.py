@@ -77,3 +77,14 @@ def test_r4_a_stop_signal_before_go_launches_nothing_and_says_so(kit, sig):
         pass
     time.sleep(0.2)
     assert not os.path.exists(started), "the CLI never started"
+
+
+def test_r8_the_proof_snapshot_and_its_read_never_show_the_launch_secret(tmp_path):
+    """(Area A, N1) A future `log.debug("%r", read)` or a test failure message prints no key."""
+    from agent_comms import shimchild
+    key = b"\x5a" * groupshim.KEY_BYTES
+    snap = shimchild.ProofSnapshot(str(tmp_path / "m"), key, "boot", 0)
+    read = shimchild.ProofRead(snap, "lost", None)
+    for text in (repr(snap), repr(read), str(read)):
+        assert repr(key) not in text and key.hex() not in text and "key" not in text, text
+    assert snap.key == key, "still there to authenticate the marker"
