@@ -224,10 +224,12 @@ def _held_launches(value: Any) -> list[dict]:
     return [dict(h) for h in value[:MAX_ITEMS] if good(h)]
 
 
-def held_for_session(conn, node: Any, session_id: Any) -> dict | None:
+def held_for_session(conn, node: Any, session_id: Any, info: Any = None) -> dict | None:
     """(C3-3) The held launch the session's node says belongs to this session, from that node's latest hello: its
-    checkout and why it is held. None: nothing of it is held (or the node does not say)."""
-    info = _get(conn, NODE_PREFIX + str(node))
+    checkout and why it is held. None: nothing of it is held (or the node does not say). `info`: that hello, when the
+    caller has read it already (a session's view reads it once)."""
+    if info is None:
+        info = _get(conn, NODE_PREFIX + str(node))
     held = info.get("held_launches") if isinstance(info, dict) else None
     for h in held if isinstance(held, list) else ():
         if isinstance(h, dict) and session_id is not None and h.get("session") == session_id:

@@ -984,8 +984,9 @@ def test_a_missing_golden_fails_unless_recording_is_asked_for_explicitly(tmp_pat
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_golden_a_multi_frame_batch_with_nothing_raising_is_byte_for_byte_mains(henv, monkeypatch, provider, request):
-    """When nothing raises, a multi-frame batch (two turns' frames in one read; a whole handshake, turn and answer in
-    one read) writes, reports and saves exactly what main did: the recording (tests/fixtures/
+    """When nothing raises, a multi-frame batch writes, reports and saves exactly what main did. Claude: two turns'
+    frames in one read. Codex (since C3-3 Part 0 T2): the thread's start in its own read, then the whole turn in one
+    read (its start, a commentary, the answer and its completion). The recording (tests/fixtures/
     read_path_multiframe_main.json) was made by THIS test run against origin/main's package (Claude: 0e84952; Codex,
     re-recorded with a turn that ends by C3-3 Part 0 T2: 58e8081). (PS1b, A2) A missing recording FAILS; one is
     written only with the explicit opt-in `--record-goldens` (conftest), and (C3-3 Part 0, T1) only from main's own
