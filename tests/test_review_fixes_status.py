@@ -273,11 +273,13 @@ def test_r8_a_refused_request_is_shown_and_left_for_the_node_to_log(tmp_path):
 
 def test_r8_a_watch_without_the_consumer_lock_takes_nothing_and_takes_the_lock_again(tmp_path, monkeypatch):
     r, w = _final_watch(tmp_path, consumer=None)
-    tries, real = [], node_release.hold
-    monkeypatch.setattr(node_release, "hold", lambda d: tries.append(1) or (None if len(tries) < 3 else real(d)))
+    tries, real, allow = [], node_release.hold, threading.Event()
+    monkeypatch.setattr(node_release, "hold", lambda d: tries.append(1) or (real(d) if allow.is_set() else None))
     asked = node_release.ask(tmp_path / "logs", r.launch_id, r.cwd, w.token_of(r.launch_id))
     assert _step_until(w, lambda: len(tries) >= 2)
+    time.sleep(0.5)                             # (no step meanwhile: the last take job, without the lock, finishes)
     assert asked.exists() and w._consumer is None, "nothing taken without the lock"
+    allow.set()                                 # (the lock can be taken now)
     assert _step_until(w, lambda: r.launch_id in w.released)
     assert w._consumer is not None or w.pending == {}
 
