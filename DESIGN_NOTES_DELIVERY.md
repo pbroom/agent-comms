@@ -1097,8 +1097,9 @@ mirror'. Each re-applied by hand, caught (the first only after the pin with a ho
 ## Delivery end to end: the switch on
 
 The step between the merged delivery line and turning `report_journal` on for a real node: real `board` processes,
-the switch on, real kills, evidence from the hub's stored rows and the node's journal directory. No product code
-changed (agent_comms/ is untouched by this work).
+the switch on, real kills, evidence from the hub's stored rows and the node's journal directory. The one product
+change is the owner's decision on F1 (option A): a person's view and discard of a held report, below ("Held reports:
+a person's view and discard"); agent_comms/session_host.py and agent_comms/node_sessions.py are untouched.
 
 ### How it runs
 
@@ -1124,45 +1125,43 @@ changed (agent_comms/ is untouched by this work).
 - **Processes:** the node is killed with SIGKILL by its own `Popen` handle and stopped with SIGTERM the same way; the
   hub likewise. At the end the script checks that no session process is left. The hub keeps one open ROOT session
   per agent and checkout, so each scenario closes its sessions and waits until the hub records them ended.
-- **The verdict.** A problem a scenario reproduces that needs the owner's decision is an OPEN FINDING: the scenario
-  says so, the other scenarios still run and check, and the script ends `FAIL: N open finding(s) awaiting a
-  decision` (exit 1). Today that is F1 (below), so the group is NOT rollout evidence yet.
-- `tests/test_delivery_e2e.py` runs both stand-in forms, each under a 180 s limit (measured 64-74 s for Claude,
-  about 86 s for Codex; the limit allows a loaded parallel run), and pins the verdict exactly: every check passes,
-  F1 is reproduced and is the only open finding, FAIL. Any other failed check, or F1 no longer reproducing, fails
-  the test. On the limit: SIGTERM to the script (it stops its own processes), then SIGKILL. A third test: a binary
-  for the provider not chosen is refused.
+- **The verdict.** Every check passes, or the script ends `FAIL: <the check>` (exit 1). (Between Sol's review of
+  9ad0ddb and the owner's decision the group ended FAIL on open finding F1, E6's stuck close; with F1 built (option
+  A) E6 checks the person's path whole and that outcome is gone.)
+- `tests/test_delivery_e2e.py` runs both stand-in forms, each under a 180 s limit (measured about 60-70 s each, run
+  two at a time; the limit allows a loaded parallel run), and asserts PASS (exit 0), every scenario run, no process
+  left, and E6's person's path. On the limit: SIGTERM to the script (it stops its own processes), then SIGKILL. A
+  third test: a binary for the provider not chosen is refused.
 
-### The scenarios (times from the Claude stand-in run, after the review fixes; Codex in brackets)
+### The scenarios (times from the last stand-in run; Claude, Codex in brackets)
 
 | | what it does | what it checks (hub rows, journal, proxy bytes) | time |
 |---|---|---|---|
-| E1 | two turns of one session | both messages done once with their replies; journal holds no pending, in-flight or quarantined work; every ordinary report POST carried a report id (8 POSTs; `held` checkpoints counted separately, unkeyed); one receipt per id; each end reported once, nothing ignored as settled; the journal directory 0700, its files 0600, the node's user | 1.2 s |
-| E2 | message 2's first report (no end) held at the proxy; the hub SIGTERMed; the hold let go; turn 2 ends while the hub is down; the hub started again | before the outage that report is the journal's attempt, byte for byte; port closed; during the outage the attempt is STILL that id and those bytes and turn 2's end waits behind it, in no report (it gets its id at its first claim); after the restart the spanning report reaches the hub under the same id with the same bytes (every send identical, receipt `applied`); the end goes under one id first claimed after the restart, stored once; one receipt per id | 8.8 s (7.4) |
-| E3 | the node SIGKILLed with the terminal report held at the proxy before forwarding | the held bytes are the journal's attempt byte for byte; no receipt; exit -9; a second message sent while no node runs; a new node over the same directories delivers the end under the SAME id once (`applied`, not LOST), then runs the second message; the killed node's session process is stopped by the new node's recovery; the end never went under another id | 4.8 s |
-| E4 | forwarded, the hub's answer withheld, the node SIGKILLed | the hub's receipt is committed (`applied`) before the kill; the new node resends the SAME bytes; the hub answers `replayed`; one result row, one receipt, the end under one id | 4.9 s |
-| E5 | A's reports answered 429, then 500 for as long as the fault stands; B started only after both | while A is STILL refused (every A send a 429 or 500, no receipt, not done): B's result stored and listings answered 200 since A's first refusal; only then is the fault lifted; A stored, its refused report sent again under the same id with the same bytes; one receipt per id | 6.2 s (12.7) |
-| E6 | one session's reports answered 409, repeatedly; then the human closes it | quarantined in `report-journal-status.json`; the other session done; no receipt, not done at the hub; after a graceful node restart still quarantined with the attempt kept whole; never resent. The close: OPEN FINDING F1 | 9.9 s (22.2) |
-| E7 | one session's reports dropped unanswered (a short outage) | the status file shows it waiting (tries, `waiting_seconds`); after the outage delivered once; the dropped id resent byte for byte; one receipt per id | 13.0 s |
-| E8 | a child's terminal report held before forwarding; the node SIGKILLed | the child's end is the journal's attempt and the parent has no result yet; after a new node: the child done, ONE result row for the parent (`delivered`), its carrier message done, the parent's process given it once (stand-in stdin log) | 5.7 s |
-| E9 | turn 1's end refused (503) so turn 2's end queues behind it; the node SIGTERMed | exit 0 (graceful, not a kill); both ends in the journal in order, neither done at the hub; after a restart both delivered in order [1, 2] | 5.0 s |
-| E10 | the switch OFF on a FRESH node directory, same run | the result stored; none of its report POSTs carried an id; no journal directory and no status file; no receipt | 1.0 s |
+| E1 | two turns of one session | both messages done once with their replies; journal holds no pending, in-flight or quarantined work; every ordinary report POST carried a report id (8 POSTs; `held` checkpoints counted separately, unkeyed); one receipt per id; each end reported once, nothing ignored as settled; the journal directory 0700, its files 0600, the node's user | 1.5 s (2.0) |
+| E2 | message 2's first report (no end) held at the proxy; the hub SIGTERMed; the hold let go; turn 2 ends while the hub is down; the hub started again | before the outage that report is the journal's attempt, byte for byte; port closed; during the outage the attempt is STILL that id and those bytes and turn 2's end waits behind it, in no report (it gets its id at its first claim); after the restart the spanning report reaches the hub under the same id with the same bytes (every send identical, receipt `applied`); the end goes under one id first claimed after the restart, stored once; one receipt per id | 6.8 s (7.3) |
+| E3 | the node SIGKILLed with the terminal report held at the proxy before forwarding | the held bytes are the journal's attempt byte for byte; no receipt; exit -9; a second message sent while no node runs; a new node over the same directories delivers the end under the SAME id once (`applied`, not LOST), then runs the second message; the killed node's session process is stopped by the new node's recovery; the end never went under another id | 5.6 s (5.6) |
+| E4 | forwarded, the hub's answer withheld, the node SIGKILLed | the hub's receipt is committed (`applied`) before the kill; the new node resends the SAME bytes; the hub answers `replayed`; one result row, one receipt, the end under one id | 5.1 s (5.8) |
+| E5 | A's reports answered 429, then 500 for as long as the fault stands; B started only after both | while A is STILL refused (every A send a 429 or 500, no receipt, not done): B's result stored and listings answered 200 since A's first refusal; only then is the fault lifted; A stored, its refused report sent again under the same id with the same bytes; one receipt per id | 6.5 s (6.9) |
+| E6 | the report carrying turn 1's end answered 409, repeatedly; a person's path | quarantined in `report-journal-status.json`; the other session done; no receipt for it, not done at the hub; after a graceful node restart still quarantined, the attempt kept whole, never resent; `board report-held` (as a person on the node's machine) lists it: session, report, `409`, `turn_ended #1`, no reply text; the human's close meanwhile WAITS (the hub's record `idle`, `stop='close'`; `board report-held` shows `ended` waiting behind it) and the agent cannot start another session in that checkout; `board report-discard` refuses without `--confirm-loss`, then asks; the close goes through and the hub ends the session; the node's status keeps a `discarded` diagnostic naming turn 1's end and why it was held; `board report-held` no longer lists it; turn 1 is `failed`, nothing ignored as settled; the agent starts a new session there and it runs | 9.6 s (11.5) |
+| E7 | one session's reports dropped unanswered (a short outage) | the status file shows it waiting (tries, `waiting_seconds`); after the outage delivered once; the dropped id resent byte for byte; one receipt per id | 13.4 s (14.4) |
+| E8 | a child's terminal report held before forwarding; the node SIGKILLed | the child's end is the journal's attempt and the parent has no result yet; after a new node: the child done, ONE result row for the parent (`delivered`), its carrier message done, the parent's process given it once (its wrapper's stdin log) | 6.2 s (8.0) |
+| E9 | turn 1's end refused (503) so turn 2's end queues behind it; the node SIGTERMed | exit 0 (graceful, not a kill); both ends in the journal in order, neither done at the hub; after a restart both delivered in order [1, 2] | 5.1 s (5.5) |
+| E10 | the switch OFF on a FRESH node directory, same run | the result stored; none of its report POSTs carried an id; no journal directory and no status file; no receipt; no held-report view, request directory or consumer lock, and `board report-held` there says no node with the journal on publishes | 1.2 s (2.1) |
 
-### What the scenarios found (one open finding awaiting a decision; three things to know)
+### What the scenarios found (F1, decided and built; three things to know)
 
-1. **OPEN FINDING F1: a quarantined session cannot be closed at the hub (E6, reproduced every run).** Its `ended`
-   is queued behind the quarantined report (FIFO, as D2a designed: later events wait until a person calls
-   `discard`). 15 s after the human's close the hub's record is still `state='idle', stop='close'`, and the hub's
-   one-root-per-agent-and-checkout rule keeps that agent out of that checkout. `Journal.discard()` is internal:
-   there is no supported command for a person on this base, and a node over another directory (E10, below) ends the
-   hub's record only by abandoning the journal. A first review called this a rollout gap and let the group PASS;
-   Sol's review of 9ad0ddb rightly held that it needs the owner's decision first. Fixing it means product code
-   (a supported discard, or a close that is not queued behind a quarantine), which this work may not change.
-2. **Work in a journal is sent only by a node with the switch on over THAT directory (E10 after E6).** The node on
-   the fresh directory ended E6's closed session at the hub itself (`ended_by='node'`: it does not host it), while the
-   old directory still held the rejected report and its six events. Switched OFF, a node never opens the journal
-   (D2b "The switch"), so pending work there is neither sent nor shown. What main's recovery then makes of those
-   turns (LOST, most likely) was not run here.
+1. **F1: a quarantined session could not be closed at the hub (E6).** Its `ended` is queued behind the quarantined
+   report (FIFO, as D2a designed: later events wait until a person calls `discard`); 15 s after the human's close the
+   hub's record was still `state='idle', stop='close'`, and the hub's one-root-per-agent-and-checkout rule kept that
+   agent out of that checkout, with no supported command for a person (`Journal.discard()` was internal). A first
+   review called it a rollout gap and let the group PASS; Sol's review of 9ad0ddb held that it needed the owner's
+   decision, and the group ended FAIL on it until then. The owner chose OPTION A: a supported view and discard
+   (below). The waiting close is now the EXPECTED state while a report is held, and E6 checks the whole path.
+2. **Work in a journal is sent only by a node with the switch on over THAT directory.** Measured before F1 was built
+   (E10 after E6): a node on a fresh directory ended E6's closed session at the hub itself (`ended_by='node'`: it does
+   not host it), while the old directory still held the rejected report. Switched OFF, a node never opens the journal
+   (D2b "The switch"), so pending work there is neither sent nor shown, nor offered to `board report-held` (no node
+   with the journal on publishes). What main's recovery then makes of those turns (LOST, most likely) was not run.
 3. **An end committed during a hub outage gets its id at its first claim (E2).** A session has one report out at a
    time and the node claims only while a listing says the hub takes ids; the report out across the outage keeps its
    id and bytes (checked before, during and after), and the end, waiting behind it, goes out after the return under
@@ -1170,6 +1169,69 @@ changed (agent_comms/ is untouched by this work).
 4. **The node polls the listing about once a second while a session's status is unreported (E7: 5 fetches
    without waiting in a 5.9 s outage)** rather than long-polling. The same rule as with the switch off; for a long
    per-session refusal under `keep` that is a steady load on the hub.
+
+### Held reports: a person's view and discard (F1, the owner's option A)
+
+A report is HELD when the journal will not send it again by itself: quarantined (a 409; a 400, 404 or 422 past its
+fallbacks) or, under `report_retry = "stop_after_24h"`, past its limits. It holds its session's later events behind
+it, the session's `ended` (its close) included. The person's path, in agent_comms/report_held.py, in the pattern of
+`board node-held` / `board node-release` (node_release.py):
+
+- **`board report-held`** (no arguments; on the node's machine, its `AGENT_COMMS_HOME`): per held report, the session,
+  the report id, why it is held (`409`, ...; "refused by the hub" or "set aside past its limits"), how long it has
+  waited from its first send and over how many tries, then `carries:` and `waiting behind it:` as event kinds with
+  message numbers (`turn_ended #1`, `ended`). NO payload: no text, detail, meta or bytes. Changes nothing. It says when
+  no node with the journal on publishes here, and when the view is from a node that has stopped.
+- **`board report-discard <session> <report> --confirm-loss`**: asks the running node to give up that ONE report.
+  Refused (nothing asked) without `--confirm-loss`, for ids that are not ids, when no running node reads requests (its
+  consumer lock), or when the node's view does not list that report as that session's held one.
+- **The files** (the node's log directory, 0700; each 0600, never a link): `report-held.json` (the view the running
+  node publishes), `report-discard/<report id>.json` (one per request, consumed when read; one under another name, or
+  malformed, is removed and never applied), `report-discard.lock` (the consumer lock). A node's start removes what an
+  earlier process left (its view and unread requests) and takes the lock; its shutdown's last pass lets it go.
+- **NOT authentication; the same-user limit.** A request is a file any process of this user can write, and
+  `--confirm-loss` is a flag any such process can pass (the hosted CLIs have a shell). This adds no power that user
+  lacks (it can edit the journal itself), but makes a "helpful" discard easier than hand-editing it.
+- **Where it runs.** Only in the delivery module (report_delivery.py), which exists only with the switch on:
+  `Delivery.persons()`, called from the loop's report step (`flush`) when the node is driven pass by pass, and by the
+  status thread (woken by that step, or once a second) when the threads run. It takes the requests, applies each
+  (`_discard`), and publishes the view when it changed. No line of session_host.py or node_sessions.py changed. With
+  the switch OFF nothing of it is imported, runs, publishes or creates a file (pinned in a fresh interpreter, and
+  by E10).
+- **Applying a discard, re-checked.** Under the session's completion guard (no send of it under way), the journal's
+  `give_up` re-checks, under the session's write lock, that the report is the session's report out, HELD, and not
+  claimed; anything else is refused and logged as a refused request (session and report id only), and nothing is
+  given up. Done: the report and its events are given up, the runner's queue (the journal's mirror) loses exactly
+  those events (the session's oldest), and the session's later events go in order, its close included.
+- **Logged and visible afterwards.** One WARNING: the session, the report id and why it was held; nothing else. The
+  journal keeps a diagnostic (`outcome` "discarded") naming each event given up by kind and message number with "why"
+  "discarded by a person (held: <reason>)", shown in `report-journal-status.json`; the loss stays visible.
+- **No resend under a new id.** Not offered, by the owner's decision: after a 409 the hub holds a receipt for THAT id
+  with OTHER bytes, so whether the report's first send was applied is not known to the node; sending its events again
+  as a new report could apply a turn's end twice.
+- **The order within a session stays strict.** A close never gets past a held report by itself (option B was not
+  built): while it is held the close waits, the hub keeps the session open (`stop='close'`) and its agent cannot start
+  another root session in that checkout. A person's discard is the way through.
+- **What the discard costs.** The turn whose end was given up never gets its result at the hub: the session's later
+  `ended` fails it there (E6: `failed`). With a real 409 the hub may already have applied that end from its first send
+  (that is what its receipt means); the hub's settled-message guards then keep one result.
+- **Pins** (tests/test_report_held.py; a real hub app and a real node driven pass by pass): the whole path (seen,
+  private, no payload; the close waiting with `ended` behind; the root still taken; the CLI's refusals; discarded; the
+  session ended; the queue's mirror emptied; the diagnostic; one log line; a new session); the node's re-check
+  (another session's report, a report that is not held, a malformed file, a file under another name: all refused);
+  give_up refuses a second time; a restart removes the old view and requests and lists the held report again; no
+  reading node: the CLI asks nothing and a request written anyway is never applied; a report only being retried is
+  not held; the switch off: nothing imported or created (fresh interpreter); only the delivery and the CLI import it.
+- **Mutation rows** (scripts/mutation_rows_delivery.py, keys RJH, DLH, DLT, RH, CLH; D2a J5 retargeted to
+  `give_up`): 'F1 give_up re-checks the report is the sessions own', 'F1 the discard diagnostic names what was given
+  up', 'F1 the held view lists only held reports', 'F1 the held view carries no payload', 'F1 the held view shows what
+  waits behind', 'F1 an earlier processes view and requests are removed at start', 'F1 requests are read only while
+  this process reads them', 'F1 the held view is published', 'F1 the mirror loses what was given up', 'F1 a discard is
+  logged as a persons', 'F1 the loops report step applies requests when driven pass by pass', 'F1 the status thread
+  applies requests when the threads run' (against the end-to-end group), 'F1 a request is named by its report', 'F1
+  discard asks only with --confirm-loss', 'F1 discard asks only for a listed held report', 'F1 discard asks only while
+  a node reads requests'. Each hand-checked: applied on disk, its test files run with parallel workers, caught, then
+  restored; the mutation script itself was not run.
 
 ### E7: more than 24 hours
 
@@ -1214,8 +1276,8 @@ may batch events differently, so report counts differ; every boundary is still a
 
 ### Before turning report_journal on for a real node
 
-0. **F1 decided first.** The group ends FAIL while open finding F1 stands; it is not rollout evidence until the
-   owner has decided it (and any fix has been made and the group re-run).
+0. **This PR's own gate first.** It changes product code (the held-report view and discard): its independent review
+   and the full gate pass before the group counts as rollout evidence.
 1. **Not verified until checked on that machine:** the group against each real provider CLI the node hosts
    (`--claude-bin`; `--delivery-provider codex --codex-bin`), and the real node's ownership: `<board
    home>/data/node-logs` owned by the node's user, and no `report-journal` there yet or one that is 0700 and that
@@ -1223,11 +1285,13 @@ may batch events differently, so report counts differ; every boundary is still a
 2. **The hub:** running a build with report receipts (D1, #133, with D3's follow-ups #135; its listing says it takes
    `report_id`). Against a hub whose listing does not, the node claims nothing (D2a, `takes_ids`): every end waits in
    the journal and no turn is done at the hub until it does (E2's mechanism, while the hub was down).
-3. **Quarantine has no supported way out** (F1). A 409, or a refusal under `stop_after_24h`, holds the session's
-   later events and its close. Until F1 is decided, watch `report-journal-status.json`.
+3. **A held report waits for a person.** A 409, or a refusal under `stop_after_24h`, holds the session's later
+   events and its close. Decide who watches `board report-held` on that machine and who may run `board report-discard
+   --confirm-loss` (it gives up a turn's result; any process of the node's user can run it: not authentication).
 4. **Stopping or rolling back.** Stop the node with SIGTERM (launchctl), never SIGKILL by choice. Before switching
-   OFF: read `report-journal-status.json`; any session with pending events, a report out, or a quarantined one must be
-   delivered first (start with the switch on until it settles) or written down, because a node with the switch off
-   will not send or show it (finding 2). Keep the journal directory; do not edit or delete its files.
+   OFF: run `board report-held` and read `report-journal-status.json`; any session with pending events or a report
+   out must be delivered first (leave the switch on until it settles), and each held one discarded by a person or
+   written down, because a node with the switch off will not send, show or offer it (finding 2). Keep the journal
+   directory; do not edit or delete its files.
 5. **Load:** a session whose reports keep failing keeps the node fetching the listing once a second (finding 4).
 6. **`report_retry`:** `keep` (the default) retries forever; past 48 hours a retry is applied as new at the hub.
