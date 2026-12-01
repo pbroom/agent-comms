@@ -465,7 +465,8 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('SL', 'C3-2b-1 r3 R8 the sweep takes ABANDONED launches only', '        if launch.lifecycle == Launch.ABANDONED:\n            return release(', '        if True:\n            return release('),
     ('N', 'LATCH the first signal latches before it raises', '        self.latched = True\n        raise KeyboardInterrupt', '        raise KeyboardInterrupt\n        self.latched = True'),
     ('N', 'LATCH a later signal only counts: it does not raise', '            self.further += 1\n            return\n', '            self.further += 1\n'),
-    ('N', 'LATCH the exception route out of the loop latches', '        except BaseException:\n            latch.latch()', '        except BaseException:\n            pass'),
+    # (re-anchored, supervisor review fixes: the start's own cleanup boundary repeats the bare two lines)
+    ('N', 'LATCH the exception route out of the loop latches', '        except BaseException:\n            latch.latch()       # (an ordinary exception out of the loop', '        except BaseException:\n            pass       # (an ordinary exception out of the loop'),
     ('N', 'LATCH an interrupt raised directly latches', '        except KeyboardInterrupt:\n            latch.latch()', '        except KeyboardInterrupt:\n            pass'),
     ('N', "LATCH run's exception exit latches", '        except BaseException as e:\n            latch.latch()', '        except BaseException as e:\n            pass'),
     ('N', 'LATCH the latch is not cleared before the final wait', '        latch.latch()\n        latch.say()\n        _exit_if_stalled(0)', '        latch.latched = False\n        latch.say()\n        _exit_if_stalled(0)'),

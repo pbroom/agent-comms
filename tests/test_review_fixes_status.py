@@ -299,13 +299,87 @@ def test_r5_s4_the_status_threads_stop_within_their_bound_at_shutdown_while_a_hu
         disk.set()
 
 
-def test_r5_s4_shut_down_stops_the_status_threads_first(nenv, monkeypatch):
+def test_r5_s4_shut_down_asks_the_status_threads_to_stop_first_and_joins_them_last(nenv, monkeypatch):
+    """(Sol's review of 16d6c16, finding 1: restated) the status threads are only ASKED to stop before the first TERM
+    (never a wait there); they are joined at the very end, within what is left of the shutdown's grace."""
     from agent_comms import node as node_mod
     order = []
-    monkeypatch.setattr(nenv.node, "stop_status", lambda *a: order.append("status"))
-    monkeypatch.setattr(nenv.node, "signal_runs", lambda: order.append("runs"))
+    monkeypatch.setattr(nenv.node, "request_status_stop", lambda: order.append("ask"))
+    monkeypatch.setattr(nenv.node, "join_status", lambda timeout: order.append(("join", timeout)))
+    monkeypatch.setattr(nenv.node, "signal_runs", lambda: order.append("TERM"))
     node_mod.shut_down(nenv.node)
-    assert order[:2] == ["status", "runs"], order
+    assert order[:2] == ["ask", "TERM"] and order[-1][0] == "join", order
+    assert 0 <= order[-1][1] <= node_mod.STATUS_JOIN_SECONDS
+
+
+def test_r5_s4_a_blocked_status_writer_never_delays_the_first_term(nenv, monkeypatch):
+    """(Sol's review of 16d6c16, finding 1) With the status owner running and its writer stuck on disk, the shutdown's
+    first TERM goes at once, and the whole shutdown is longer by at most the status threads' bound."""
+    import time as _time
+    from agent_comms import node as node_mod
+    node = nenv.node
+    _held_live(node, nenv.node_dir)
+    disk = threading.Event()
+    monkeypatch.setattr(node_release, "publish", lambda *a, **k: disk.wait(60))
+    try:
+        node.start_status()
+        deadline = _time.monotonic() + 10
+        while not (node._status_writer is not None and node._status_writer.is_alive()) and \
+                _time.monotonic() < deadline:
+            _time.sleep(0.02)
+        assert node._status_writer is not None and node._status_writer.is_alive(), "a writer stuck on disk"
+        term = []
+        real_signal = node.signal_runs
+        monkeypatch.setattr(node, "signal_runs", lambda: (term.append(_time.monotonic()), real_signal())[1])
+        began = _time.monotonic()
+        node_mod.shut_down(node)
+        took = _time.monotonic() - began
+        assert term and term[0] - began < 0.3, f"the first TERM went at once ({term[0] - began:.2f} s)"
+        assert took < node_mod.STATUS_JOIN_SECONDS + 2.0, f"longer by at most the bound ({took:.2f} s)"
+        assert not node._status_thread.is_alive(), "the owner joined"
+    finally:
+        disk.set()
+
+
+def test_r5_s4_a_failed_first_hello_stops_the_status_threads(tmp_path, monkeypatch):
+    """(Sol's review of 16d6c16, finding 2) The status thread starts before the first hello; a hello that fails stops
+    and joins it (bounded) before the exception goes on, as it went before."""
+    from agent_comms import config as config_mod
+    from agent_comms import node as node_mod
+    calls = []
+
+    class Fake:
+        sessions = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def recover(self):
+            calls.append("recover")
+
+        def status_step(self):
+            calls.append("step")
+
+        def start_status(self):
+            calls.append("start")
+
+        def hello(self):
+            raise httpx.ConnectError("hub unreachable")
+
+        def stop_status(self, timeout=None):
+            calls.append("stop")
+    monkeypatch.setattr(config_mod, "home", lambda: tmp_path)
+    monkeypatch.setattr(config_mod.Settings, "load", classmethod(lambda cls: type("S", (), {"dispatch": {}})()))
+    monkeypatch.setattr(node_mod.DispatchConfig, "from_dict", staticmethod(lambda d, settings=None: object()))
+    monkeypatch.setattr(node_mod, "log_to_stderr", lambda: None)
+    monkeypatch.setattr(node_mod.signal, "signal", lambda *a: None)     # (no handler installed in the test process)
+    from agent_comms import supervisor_state
+    monkeypatch.setattr(supervisor_state, "take", lambda d, environ=None: (supervisor_state.resolve(d, environ={}),
+                                                                          supervisor_state.Ownership(())))
+    monkeypatch.setattr(node_mod, "Node", Fake)
+    with pytest.raises(httpx.ConnectError):
+        node_mod._run("http://hub", "t", latch=node_mod.ShutdownLatch())
+    assert calls == ["recover", "step", "start", "stop"], calls
 
 
 def test_r5_s4_readers_get_a_snapshot_without_release_tokens(nenv):

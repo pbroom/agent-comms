@@ -452,14 +452,25 @@ class Node:
                 self.status_step()
                 self._status_stop.wait(shimrestore.POLL_SECONDS)
 
-    def stop_status(self, timeout: float = STATUS_JOIN_SECONDS) -> None:
-        """(Node shutdown) The status owner and its writer stopped and joined, each within `timeout`: no hub call is
-        ever made on either, so a hung hub call cannot hold this up; a write stalled on disk is waited for no longer
-        than the bound (both threads are daemons: neither can keep the process alive)."""
+    def request_status_stop(self) -> None:
+        """(Node shutdown, first) The status owner asked to stop, and no new writer started: NEVER a wait, so nothing
+        of the shutdown proper (its first TERM) is delayed by it (Sol's review of 16d6c16, finding 1)."""
         self._status_stop.set()
+
+    def join_status(self, timeout: float) -> None:
+        """(Node shutdown, once its processes are being stopped) The status owner and its writer joined, both within
+        ONE `timeout` (0: not waited for at all). Neither makes a hub call, so a hung hub call cannot hold this up; a
+        write stalled on disk is waited for no longer than the bound (both are daemons: neither can keep the process
+        alive)."""
+        end = time.monotonic() + max(0.0, timeout)
         for t in (self._status_thread, self._status_writer):
             if t is not None and t is not threading.current_thread():
-                t.join(timeout)
+                t.join(max(0.0, end - time.monotonic()))
+
+    def stop_status(self, timeout: float = STATUS_JOIN_SECONDS) -> None:
+        """Both steps at once, for a path with no processes to stop first (a failed start, `_run`'s error path)."""
+        self.request_status_stop()
+        self.join_status(timeout)
 
     def status_step(self) -> None:
         """ONE step of the status owner: the restore watch stepped and its transitions said, then the snapshot of what
@@ -891,9 +902,11 @@ def shut_down(node: Node) -> None:
 
     stopped = False
     watched: list = []
-    # (Supervisor review fixes, R5 S4) the status owner's threads first: stopped and joined within their bound (they
-    # make no hub call, so none can hold this up), before anything of the shutdown proper
-    quietly(node.stop_status)
+    # (Supervisor review fixes, R5 S4; Sol's review of 16d6c16, finding 1) the status owner is only ASKED to stop here
+    # (never a wait: the first TERM is not delayed by it); its threads are joined at the end, within what is left of the
+    # shutdown's own grace (never extending it)
+    quietly(node.request_status_stop)
+    status_until = node.clock() + node.config.kill_grace_seconds
     try:
         node.signal_runs()
         deadline = node.clock() + node.config.kill_grace_seconds
@@ -931,10 +944,15 @@ def shut_down(node: Node) -> None:
             else:
                 node.stop_all()
         finally:
-            if sessions is not None:
-                # its processes are gone: the bookkeeping, then its reports; the host's own watch shares the one
-                # deadline of the node's (R13.3: a group that cannot be proved gone spends the window once)
-                sessions.shutdown(watched_until=watched[0] if watched else None)
+            try:
+                if sessions is not None:
+                    # its processes are gone: the bookkeeping, then its reports; the host's own watch shares the one
+                    # deadline of the node's (R13.3: a group that cannot be proved gone spends the window once)
+                    sessions.shutdown(watched_until=watched[0] if watched else None)
+            finally:
+                # (R5 S4; Sol's review of 16d6c16, finding 1) the status threads, asked to stop at the start, joined
+                # within what is left of the shutdown's grace and of their own bound: by now usually long gone
+                quietly(lambda: node.join_status(min(STATUS_JOIN_SECONDS, max(0.0, status_until - node.clock()))))
 
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -1104,13 +1122,24 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
         # its own thread, so the restore watch never waits behind a hub call
         node.status_step()
         node.start_status()
-        me = node.hello()
-        print(f"node {me['node']} connected to {hub}: {len(me['projects'])} project(s), runners "
-              f"{', '.join(me['runners']) or 'none'}"
-              + (f", hosting up to {config.sessions.max_live} session(s)" if node.sessions is not None else ""),
-              flush=True)
-        if node.sessions is not None:
-            node.sessions.start()   # their own loop: a message starts a turn without waiting for poll_seconds
+        try:
+            # (Sol's review of 16d6c16, finding 2) from the status thread's start, every step of the start is under a
+            # cleanup boundary: a first hello that fails (or anything after it) stops and joins the status threads
+            # (bounded) before the exception goes on, exactly as it went before
+            me = node.hello()
+            print(f"node {me['node']} connected to {hub}: {len(me['projects'])} project(s), runners "
+                  f"{', '.join(me['runners']) or 'none'}"
+                  + (f", hosting up to {config.sessions.max_live} session(s)" if node.sessions is not None else ""),
+                  flush=True)
+            if node.sessions is not None:
+                node.sessions.start()   # their own loop: a message starts a turn without waiting for poll_seconds
+        except BaseException:
+            latch.latch()       # (no signal raises in this cleanup either)
+            try:
+                node.stop_status()
+            except Exception:
+                pass
+            raise
         try:
             while True:
                 try:

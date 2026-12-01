@@ -24650,11 +24650,15 @@ PR and must use the shared resolver below.
     - `node-status` (`Node._status_loop`) and `node-status-publish` (`Node._status_publish`, one write of the
       person's view, at most one at a time) are LIFECYCLE threads: each body runs inside `hostlog.enqueue_only()`
       (never waits for the log writer), neither makes a hub call, both are daemons (neither keeps the process alive).
-      The owner is started once in the process's life (`start_status`; never again once stopped). `shut_down` calls
-      `stop_status` FIRST (and `_run`'s error path does too): the stop event is set and each thread is joined within
-      `STATUS_JOIN_SECONDS` (2 s). A hub call that hangs cannot hold that up (neither thread makes one), and a write
-      stalled on disk is waited for no longer than the bound. Pinned: with the loop stuck in a hub call and the writer
-      stuck on disk, the stop returns within its bound and the owner is joined.
+      The owner is started once in the process's life (`start_status`; never again once stopped). (Sol's review of
+      16d6c16, finding 1) `shut_down` only ASKS them to stop at its start (`request_status_stop`: the event set, never a
+      wait), so the first TERM is never delayed; it JOINS them at its very end (`join_status`), within what is left of
+      its own grace and of `STATUS_JOIN_SECONDS` (2 s), so it never extends the shutdown's budget. A hub call that hangs
+      cannot hold that up (neither thread makes one), and a write stalled on disk is waited for no longer than the bound.
+      (Finding 2) From the status thread's start in `_run`, the rest of the start (the first hello, the sessions' start)
+      is under a cleanup boundary: one that fails stops and joins the status threads, bounded, and the exception goes on
+      as before. Pinned: the first TERM goes at once with the writer stuck on disk; the stop is bounded with the loop
+      stuck in a hub call; a failed first hello stops the threads.
     - `_status_stop` is a `threading.Event`: the pin counts it among the locks because an Event is built on a lock.
       That lock is held only inside `set`, `is_set` and `wait` (the loop's bounded wait, and `stop_status`): nothing
       is logged, no I/O is done and no other lock is taken under it. Registered beside node_sessions' `_Stopping`.
