@@ -1613,9 +1613,10 @@ class SessionRunner:
             # results are that child's turns, which need that parent's live process).
             top = self._full_above(s.session_id)
             own = self.parent_of.get(top) if top is not None else None
-            # (C3-2b-3, R2: never a supervised process: its stop is C3-2b-4's, and picking it would starve the asker)
+            # (Supervisor review fixes, R6; area B S3) a supervised process too: `park` stops it by command, and its
+            # slot stays counted (its child attached, stopping) until its release, so the asker waits for the proof
             idle = [x for x in live if x.child is not None and not x.busy and not x.inbox and not x.ended
-                    and not self.host._supervised(x) and not self.host.holding(x) and x.session_id != own
+                    and not self.host.holding(x) and x.session_id != own
                     and not self._lends_full(x.session_id, waiting=False)]
             spared = [x for x in idle if not self._lends_full(x.session_id)]
             if spared or idle:
@@ -1652,8 +1653,9 @@ class SessionRunner:
             self.last_busy[sid] = now
 
     def _park(self, sid: str) -> bool:
-        """`SessionHost.park`; (C3-2b-3, R2) a supervised process refuses (its stop is C3-2b-4's): kept for the end of
-        the pass, loudly, after every other session was served."""
+        """`SessionHost.park` (a supervised process is stopped by command, C3-2b-4b-1). A route that still refuses a
+        supervised session (`SupervisedRouteUnfinished`) is kept for the end of the pass, loudly, after every other
+        session was served."""
         try:
             return self.host.park(sid)
         except SupervisedRouteUnfinished as e:

@@ -1171,6 +1171,9 @@ class Session:
     # (Review 3, finding 1) the id of the message that reason belongs to (the turn in flight or being written, else
     # the starting message at the head of the inbox, when it was kept): it fails THAT message only, never a later one
     sup_stop_for: str | None = None
+    # (Supervisor review fixes, R6) whether that reason is a broken pipe's (retried after a refused launch) rather than
+    # a route's decision (failed once, a refused launch included)
+    sup_stop_retry: bool = False
     # (Review, findings 2 and 3) a stop asked whose fence met a BUSY registry: kept, and retried by `_kill_if_due` on
     # every pass of the loop and of the deadline watchdog, whatever the hub's contact; its stdin is cut off meanwhile
     sup_stop_wanted: bool = False
@@ -3624,14 +3627,18 @@ class SessionHost:
         return False
 
     @staticmethod
-    def _sup_keep_reason(s: Session, reason: str) -> None:
+    def _sup_keep_reason(s: Session, reason: str, retry: bool = False) -> None:
         """(C3-2b-4b-1, review 3, finding 1) Keep the reason a stop's route did not settle with, BOUND to its message:
         the turn in flight or being written, else the starting message at the head of the inbox. The first kept reason
         stands. The settlement applies it to that message only, so a turn that ended natively meanwhile, or a later
-        message, is never failed with it."""
+        message, is never failed with it. (Supervisor review fixes, R6; area B S2) Its KIND is kept with it: `retry`
+        only for a broken pipe (a refused launch's CLI never started, which is why it broke: the turn is put back and
+        retried, L5); a route's decision (a cancel, a timeout, a withdrawn turn, a shutdown) fails its message once,
+        a refused launch included."""
         if s.sup_stop_reason is None:
             m = s.in_flight or s.writing or (s.inbox[0] if s.inbox else None)
             s.sup_stop_reason, s.sup_stop_for = reason[:300], (m.id if m is not None else None)
+            s.sup_stop_retry = retry
 
     def _sup_deliver(self, s: Session, now: float) -> None:
         """(C3-2b-4b-1, S1 and S3) ONE attempt to deliver the command still owed (`sup_cmd`) through the capability,
@@ -4448,8 +4455,10 @@ class SessionHost:
         each refuses ANY supervised session; the "only while its CLI runs" clause was removed as dead (an over CLI never
         reaches these routes), so none of them can ever pass a supervised session on to its numeric preparation."""
         if self._supervised(s):
-            raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} of a supervised process is not built "
-                                            f"yet (C3-2b-4)")
+            # (Supervisor review fixes, R8: the text no longer says supervised stops are unbuilt; these routes stay
+            # refused by design)
+            raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} is never taken for a supervised process "
+                                            f"(steering's and the shutdown's stops refuse it)")
 
     def _over(self, s: Session) -> bool:
         """(C3-2b-3b, C) A supervised process whose CLI is over (its exit, or a proof result, applied to its view): it
@@ -5162,6 +5171,16 @@ class SessionHost:
             s.in_flight = s.writing = None
             s.outbuf.clear()
             s.busy_since = None
+            if s.sup_stop_reason is not None and not s.sup_stop_retry:
+                # (Supervisor review fixes, R6; area B S2) a ROUTE's kept decision (a cancel, a timeout, a withdrawn
+                # turn) for one of these messages: it fails once, as never delivered (its CLI never started), and is
+                # never put back to run; only a broken pipe's reason is retried (L5)
+                kept = next((m for m in s.inbox if m.id == s.sup_stop_for), None)
+                if kept is not None:
+                    s.inbox.remove(kept)
+                    s.writing = kept
+                    self._fail(s, s.sup_stop_reason, out)
+                s.sup_stop_reason = None
             if s.sup_end_wanted is not None and not s.ended:
                 # (C3-2b-4b-1, PR review) a session END kept while its stop met a busy registry, the refusal come
                 # first: made now (its CLI never started, so its stop is a no-op), answering every message once; nothing
@@ -5397,6 +5416,11 @@ class SessionHost:
             if s.turn_at is not None:
                 s.turn_len = len(s.outbuf) - s.turn_at
             self._save_state()      # the turn is on record before its first byte is written
+        if s.writing is not None and s.busy_since is None:
+            # (Supervisor review fixes, R6; area B S1) a message a KEPT stop popped (`_held`, the no-progress budget:
+            # the registry was BUSY), none of it staged: it is never written and never `delivered`; the stop's
+            # settlement fails it as not written
+            return
         if s.writing is not None and s.unbound:
             # The binding changed between two writes of one turn (a pipe can take a turn in pieces, over several
             # passes): the rest never goes to the process started with the old one. As for the turn gate below: the
@@ -5446,7 +5470,7 @@ class SessionHost:
                 # end is applied: with this route's reason for an exit or a loss (`sup_stop_reason`), while a launch
                 # its supervisor REFUSED (it never started a CLI, which is why the pipe is broken) has the turn put back
                 # and retried (L5), never failed here
-                self._sup_keep_reason(s, detail)
+                self._sup_keep_reason(s, detail, retry=True)    # (R6: a broken pipe's kind: retried if refused)
                 self._sup_stop(s, now)
                 return
             if steered is not None and self._reserves(s, CAUSE_STEER_BYTES):

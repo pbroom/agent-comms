@@ -12,10 +12,12 @@ FILES = {"SSRF": "agent_comms/supervisor_state.py", "NRF": "agent_comms/node.py"
          "NGRF": "agent_comms/node_groups.py", "NSRF": "agent_comms/node_sessions.py",
          "RSRF": "agent_comms/shimrestore.py", "NDRF": "agent_comms/nodes.py", "HSRF": "agent_comms/hosted.py",
          "DPRF": "agent_comms/dispatch.py", "NLRF": "agent_comms/node_release.py", "CLRF": "agent_comms/cli.py",
-         "GSRF": "agent_comms/groupshim.py"}
+         "GSRF": "agent_comms/groupshim.py", "SHRF": "agent_comms/session_host.py"}
 
 ONLY = {"SSRF": _STORAGE, "NRF": _STORAGE + _STATUS, "TRF": _STORAGE, "SLRF": _STORAGE,
-        "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS, "NSRF": _WORKTREES,
+        "ILRF": ["tests/test_launchagents_installer.py"], "NGRF": _WORKTREES + _STATUS,
+        "NSRF": _WORKTREES + ["tests/test_review_fixes_turns.py"],
+        "SHRF": ["tests/test_review_fixes_turns.py", "tests/test_supervised_facts.py"],
         "RSRF": _STATUS + ["tests/test_shim_restart.py"], "NDRF": _STATUS, "HSRF": _STATUS, "DPRF": _STATUS,
         "NLRF": _STATUS, "CLRF": _STATUS, "GSRF": ["tests/test_review_fixes_signals.py"]}
 
@@ -166,6 +168,19 @@ ROWS = [
      '                kq.control([select.kevent(self.wake_r, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)\n'
      '            while True:',
      '                pass\n            while True:'),
+    # R6: outcomes at their boundaries
+    ('SHRF', 'R6 S1 a message popped with none of it staged is never delivered',
+     '        if s.writing is not None and s.busy_since is None:\n            # (Supervisor review fixes, R6; area B S1)',
+     '        if False:\n            # (Supervisor review fixes, R6; area B S1)'),
+    ('SHRF', "R6 S2 a broken pipe's kept reason is retried after a refusal",
+     'self._sup_keep_reason(s, detail, retry=True)', 'self._sup_keep_reason(s, detail)'),
+    ('SHRF', "R6 S2 a route's kept reason fails its message once after a refusal",
+     '            if s.sup_stop_reason is not None and not s.sup_stop_retry:', '            if False:'),
+    ('SHRF', "R6 S2 a kept reason keeps its kind", '            s.sup_stop_retry = retry',
+     '            s.sup_stop_retry = True'),
+    ('NSRF', 'R6 S3 max_live parks an idle supervised process too',
+     '                    and not self.host.holding(x) and x.session_id != own',
+     '                    and not self.host._supervised(x) and not self.host.holding(x) and x.session_id != own'),
     ('GSRF', "R4 a stop signal wakes the loop's wait",
      '            if self.wake_r is not None:     # (R4: a stop signal wakes the loop\'s wait)\n'
      '                self.kq.control(',
