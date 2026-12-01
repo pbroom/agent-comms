@@ -84,7 +84,40 @@ FORGOTTEN_WHY = "the hub does not know the session (404)"
 DISCARDED_WHY = "discarded by a person"     # (`give_up`) the diagnostic's word for each event given up
 
 
-HELD_BEHIND_SHOWN = 20     # (`held`) the events waiting behind a held report shown by kind; the rest counted
+DISCARDED_DETAIL = "its result was discarded on the node by a person"     # (`_in_place_of`) fixed wording
+
+
+def _in_place_of(event: dict, reason: str) -> dict | None:
+    """(Independent review S1) What a discarded report's event becomes, so that the hub is told the truth without
+    the discarded result (never a resend of it):
+    - `turn_ended`: a FAILED end for that message, its detail DISCARDED_DETAIL and why the report was held; no reply,
+      no denials, no meta, no steer, nothing the provider said; `delivered` as the node had it (whether the turn
+      reached its process). If the hub had applied the first send after all, it settles nothing twice: it answers
+      this end as ignored (already settled), and the real result stays.
+    - `delivered`, `turn_started`: the same fact again, its kind and message only (they carry no result). The hub
+      moves a message forward only, so a repeat changes nothing; without it, a message whose end is later would stay
+      queued at the hub, and the provider's session would not be known to exist (`resume`).
+    - `ended`: the session's end again, its node-made detail (at most 300 characters): without it the session could
+      never end at the hub. `worktree_removed`: again, its kind only (no fields).
+    - `approval_requested`: nothing. Its denials are part of the discarded turn's result; the failed end above sets
+      the session's denials (to none) in its place.
+    - anything else: nothing (no kind the node sends; never guessed at)."""
+    kind, n = event.get("kind"), event.get("message")
+    if kind == "turn_ended" and type(n) is int:
+        return {"kind": "turn_ended", "message": n, "ok": False, "delivered": event.get("delivered") is not False,
+                "detail": f"{DISCARDED_DETAIL} (the report was held: {reason})"[:300], "denials": [], "meta": {},
+                "text": ""}
+    if kind in ("delivered", "turn_started") and type(n) is int:
+        return {"kind": kind, "message": n}
+    if kind == "ended":
+        detail = event.get("detail")
+        return {"kind": "ended", "detail": detail[:300] if type(detail) is str else ""}
+    if kind == "worktree_removed":
+        return {"kind": "worktree_removed"}
+    return None
+
+
+HELD_BEHIND_SHOWN = 20    # (`held`) the events waiting behind a held report shown by kind; the rest counted
 HELD_TEXT_MAX = 40         # (`held`) an event's kind cut to a bound (the node's kinds are at most 18); a reason to 200
 
 
@@ -1103,7 +1136,8 @@ class Journal:
         "discarded") naming, for each event given up, its kind and message number (no payload), with why it was held,
         so the loss stays visible. Returns {"events": the number given up (the session's oldest), "reason": why it
         was held, "synced": False when its write was installed but a sync after its rename failed (owed; repair pays
-        it)}, or None: nothing done (no such report, not held, or claimed). Raises only when NOTHING changed."""
+        it), "replacement": the events put in its place (`_in_place_of`), in order}, or None: nothing done (no such
+        report, not held, or claimed). Raises only when NOTHING changed."""
         name = _name(session_id)
         with self._session_lock(name):
             with self._lock:
@@ -1120,8 +1154,15 @@ class Journal:
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
                                    "ignored": given[:IGNORED_MAX], "more": max(0, len(given) - IGNORED_MAX)}])
                 dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
-                new = _Session(s.sid, s.events[n:], None, diag[-DIAG_MAX:], dropped,
-                               s.event_bytes - sum(e["size"] for e in s.events[:n]))
+                # (Independent review S1) In the report's place, at the head of the session, under the same keys and in
+                # the same order: what tells the hub the truth without the discarded result (`_in_place_of`); sent
+                # as a NEW report, under a new id, by the ordinary path
+                repl = [{"key": e["key"], "event": r, "size": len(_dumps(r))}
+                        for e in s.events[:n] if (r := _in_place_of(e["event"], reason)) is not None]
+                rest = s.events[n:]
+                new = _Session(s.sid, repl + rest, None, diag[-DIAG_MAX:], dropped,
+                               sum(e["size"] for e in repl) + sum(e["size"] for e in rest))
+                replacement = [json.loads(_dumps(e["event"])) for e in repl]
             try:
                 self._write(name, s, new)
             except Exception:
@@ -1133,8 +1174,18 @@ class Journal:
                     installed = self._sessions.get(name) is new
                 if not installed:
                     raise
-                return {"events": n, "reason": reason, "synced": False}
-            return {"events": n, "reason": reason, "synced": True}
+                return {"events": n, "reason": reason, "synced": False, "replacement": replacement}
+            return {"events": n, "reason": reason, "synced": True, "replacement": replacement}
+
+    def holds(self, session_id: str, report_id: str) -> bool:
+        """(Independent review N1) Whether `report_id` is the session's report out and HELD now: memory only, no I/O,
+        no session lock. A cheap first look (`give_up` re-checks under the session's write lock)."""
+        name = _name(session_id)
+        with self._lock:
+            s = self._sessions.get(name)
+            a = s.attempt if s is not None else None
+            return (a is not None and a["id"] == report_id
+                    and (a["quarantine"] is not None or _expired(a, self.clock(), self.stops) is not None))
 
     def held(self) -> list[dict]:
         """(`board report-held`, through report_held.py) Every session's HELD report: quarantined (the hub refused it,

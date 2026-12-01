@@ -28,6 +28,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:You should not use the 'timeout'
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "agent_comms"
 SECRET = "SECRET-REPLY-TEXT"
+DISCARDED_409 = "its result was discarded on the node by a person (the report was held: 409)"
 
 
 def logs(env) -> Path:
@@ -89,9 +90,11 @@ def test_a_held_report_is_seen_its_close_waits_and_a_persons_discard_lets_the_se
     discard(jenv, a, h["report_id"])
     assert "asked:" in capsys.readouterr().out
     jtick(jenv, times=3)
-    # the close went through: the hub ended the session; the turn whose end was given up is not done
+    # the close went through: the hub ended the session; the turn whose result was given up is FAILED, for its true
+    # reason (its result discarded on the node by a person, and why it was held), never "session ended"
     assert show(jenv, a)["state"] == "ended"
-    assert msg(jenv, a, 1)["state"] != "done"
+    m1 = msg(jenv, a, 1)
+    assert m1["state"] == "failed" and m1["detail"] == DISCARDED_409, m1
     assert not any(x == a for x, _ in jenv.node.sessions.pending), "the runner's queue lost what was given up"
     assert report_held.held(logs(jenv)) == [] and "no session report is held" in listing(jenv, capsys)
     # visible afterwards: the journal's diagnostic names what was given up and why it was held
@@ -110,6 +113,108 @@ def test_a_held_report_is_seen_its_close_waits_and_a_persons_discard_lets_the_se
     # and the agent starts a new session in that checkout
     r = jenv.human.post("/api/hosted-sessions", json={"project": PROJECT, "message": "again"})
     assert r.status_code == 200, r.text
+
+
+# ------------------------------------------------------------ (independent review S1) a truthful outcome, in order
+
+
+def _ends_1(body) -> bool:
+    return isinstance(body, dict) and any(e.get("kind") == "turn_ended" and e.get("message") == 1
+                                          for e in body.get("events", []) if isinstance(e, dict))
+
+
+def _open_session_turn2_behind_held_turn1(jenv, plan_kind):
+    """A's report carrying turn 1's end is refused 409 (`plan_kind` "refused": by a hub that never applied it;
+    "applied": by a hub that applied the first send and then holds that id for other bytes), only that report; turn
+    2 then runs and its events wait behind it. Returns (a, by, report id, the wire)."""
+    import httpx
+    from test_delivery_d2b import Wire
+    from test_hosted_sessions import send
+    a, b, by = two_sessions(jenv)
+    runner = jenv.node.sessions
+    state = {"on": True, "rid": None}
+
+    class Hub(Wire):
+        def request(self, method, path, **kw):
+            body = json.loads(kw["content"]) if method == "POST" and kw.get("content") is not None else None
+            if state["on"] and path.endswith(a) and _ends_1(body):
+                state["rid"] = state["rid"] or body.get("report_id")
+                if plan_kind == "applied" and body.get("report_id") == state["rid"] and not state.get("sent"):
+                    state["sent"] = True
+                    self.hub.request(method, path, **kw)        # the hub applies the first send...
+                return httpx.Response(409, json={"error": "report_conflict", "message": "x"},
+                                      request=httpx.Request(method, "http://hub" + path))
+            return super().request(method, path, **kw)
+    runner.client = Hub(runner.client)
+    by[a].emit(init(a), result(a, text="for a"))
+    jtick(jenv, times=2)
+    send(jenv, a, "second")
+    jtick(jenv, times=2)
+    by[a].emit(result(a, text="for a, two"))
+    jtick(jenv, times=2)
+    [h] = report_held.held(logs(jenv))
+    assert h["report_id"] == state["rid"] and {"kind": "turn_ended", "message": 2} in h["behind"]
+    state["on"] = False
+    return a, by, h["report_id"]
+
+
+def test_a_discard_on_an_open_session_tells_the_hub_the_truth_in_order(jenv, caplog):
+    """(Independent review S1) The hub never applied the refused report. After the person's discard the node sends, in
+    its place and under a new id, a FAILED end for message 1 with why (its result discarded on the node by a person,
+    the report held: 409), then turn 2's events: message 1 `failed` for that reason (never LOST: the node did not
+    restart), settled BEFORE message 2, which is `done`; the session's last result and reply are message 2's."""
+    a, by, rid = _open_session_turn2_behind_held_turn1(jenv, "refused")
+    report_held.ask(logs(jenv), a, rid)
+    caplog.set_level(logging.INFO)
+    jtick(jenv, times=3)
+    m1, m2, s = msg(jenv, a, 1), msg(jenv, a, 2), show(jenv, a)
+    assert (m1["state"], m1["detail"]) == ("failed", DISCARDED_409), m1
+    assert m2["state"] == "done" and m1["ended_at"] <= m2["ended_at"]
+    assert s["reply_for"] == 2 and s["reply"] == "for a, two" and s["last_result"]["message"] == 2
+    assert not any("restarted" in r.getMessage() for r in caplog.records)
+    receipts = [json.loads(v) for (v,) in jenv.board.conn.execute(
+        "SELECT value FROM board_state WHERE key LIKE ?", (f"host.report.{a}.%",))]
+    assert rid not in {r["report_id"] for r in receipts}, "the discarded report itself was never sent again"
+    assert not [i for r in receipts for i in (r.get("answer") or {}).get("ignored", [])], "nothing ignored"
+
+
+def test_a_discard_after_a_hub_that_had_applied_the_first_send_settles_nothing_twice(jenv):
+    """(Independent review S1) The hub DID apply the report's first send (it then holds that id for other bytes: its
+    409). The person discards it; the node's failed end for message 1 reaches a message already settled: the hub
+    answers it as ignored (already settled) and the real result stays; turn 2 goes on, done."""
+    a, by, rid = _open_session_turn2_behind_held_turn1(jenv, "applied")
+    assert msg(jenv, a, 1)["state"] == "done", "the hub applied the first send"
+    report_held.ask(logs(jenv), a, rid)
+    jtick(jenv, times=3)
+    m1, m2 = msg(jenv, a, 1), msg(jenv, a, 2)
+    assert m1["state"] == "done" and m1["detail"] != DISCARDED_409, "the real result stays"
+    assert m2["state"] == "done"
+    receipts = [json.loads(v) for (v,) in jenv.board.conn.execute(
+        "SELECT value FROM board_state WHERE key LIKE ?", (f"host.report.{a}.%",))]
+    ignored = [i for r in receipts for i in (r.get("answer") or {}).get("ignored", [])]
+    assert [(i["kind"], i["message"], i["why"]) for i in ignored] == [("turn_ended", 1, "settled")]
+
+
+def test_what_a_discarded_report_becomes_for_each_kind():
+    """(Independent review S1) `_in_place_of`, kind by kind: a turn's end becomes a failed end with the fixed wording
+    and why; the result-free facts come again, their kind and message (or node-made detail) only; an approval
+    request and anything unknown, nothing. No payload in any of it."""
+    from agent_comms import report_journal as rj
+    full = {"kind": "turn_ended", "message": 3, "ok": True, "delivered": True, "detail": "x", "text": SECRET,
+            "denials": [{"tool": "Bash"}], "meta": {"cost": 1}, "answered": True, "steer": {"outcome": "x"},
+            "restarted_by": 4}
+    assert rj._in_place_of(full, "409") == {
+        "kind": "turn_ended", "message": 3, "ok": False, "delivered": True, "denials": [], "meta": {}, "text": "",
+        "detail": "its result was discarded on the node by a person (the report was held: 409)"}
+    assert rj._in_place_of(full | {"delivered": False}, "409")["delivered"] is False
+    assert rj._in_place_of({"kind": "delivered", "message": 3, "x": SECRET}, "409") == {"kind": "delivered",
+                                                                                         "message": 3}
+    assert rj._in_place_of({"kind": "turn_started", "message": 3}, "409") == {"kind": "turn_started", "message": 3}
+    assert rj._in_place_of({"kind": "ended", "detail": "closed by the human"}, "409") == {
+        "kind": "ended", "detail": "closed by the human"}
+    assert rj._in_place_of({"kind": "worktree_removed"}, "409") == {"kind": "worktree_removed"}
+    assert rj._in_place_of({"kind": "approval_requested", "message": 3, "denials": [SECRET]}, "409") is None
+    assert rj._in_place_of({"kind": "something_new", "message": 3}, "409") is None
 
 
 def test_while_nothing_changes_the_view_is_never_rewritten_and_the_command_computes_the_age(jenv, monkeypatch,
@@ -172,7 +277,8 @@ def test_a_discard_of_a_report_no_longer_held_is_refused_by_the_node(jenv):
     a, b, by, refuse = held_a(jenv)
     [h] = report_held.held(logs(jenv))
     j = jenv.node.sessions.delivery.journal
-    assert j.give_up(a, h["report_id"]) == {"events": len(h["events"]), "reason": "409", "synced": True}
+    done = j.give_up(a, h["report_id"])
+    assert (done["events"], done["reason"], done["synced"]) == (len(h["events"]), "409", True)
     assert j.give_up(a, h["report_id"]) is None and not j.discard(a, h["report_id"])
 
 
@@ -267,6 +373,35 @@ def both_held(jenv):
     assert set(held) == {a, b}
     refuse[0] = False
     return a, b, held
+
+
+def test_a_request_for_a_session_holding_nothing_never_waits_behind_its_send(jenv, caplog):
+    """(Independent review N1) A request file written by hand names a session that holds no such report while that
+    session's send is under way (its completion guard taken). The node refuses it from memory at once, without
+    waiting for that guard: the status thread is never held up by it."""
+    import threading
+    import time as _time
+    a, b, by, refuse = held_a(jenv)
+    d = jenv.node.sessions.delivery
+    taken, let_go = threading.Event(), threading.Event()
+
+    def sending():
+        with d._guard(b):
+            taken.set()
+            let_go.wait(10)
+    t = threading.Thread(target=sending, daemon=True)
+    t.start()
+    try:
+        assert taken.wait(5)
+        report_held.ask(logs(jenv), b, str(uuid.uuid4()))
+        caplog.set_level(logging.INFO)
+        t0 = _time.monotonic()
+        d.persons()
+        assert _time.monotonic() - t0 < 2, "refused without waiting for the session's guard"
+        assert any("was refused" in r.getMessage() for r in caplog.records)
+    finally:
+        let_go.set()
+        t.join(5)
 
 
 def test_a_discard_that_raises_leaves_its_report_held_and_never_keeps_another_request_from_being_applied(
