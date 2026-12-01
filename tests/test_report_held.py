@@ -218,6 +218,87 @@ def test_only_the_delivery_and_the_cli_import_it():
     assert set(users) == {("report_delivery.py", ("Delivery", "__init__")), ("cli.py", ("_report_held",))}
 
 
+# ------------------------------------------------------------ (Sol's review of dcffa87) one request's failure
+
+
+def both_held(jenv):
+    """A and B each hold a report refused 409; the refusals then end (the hub would take a NEW id)."""
+    a, b, by = two_sessions(jenv)
+    refuse = [True]
+    wire(jenv, lambda m, path, body: 409 if refuse[0] and (path.endswith(a) or path.endswith(b)) else None)
+    by[a].emit(init(a), result(a, text="for a"))
+    by[b].emit(init(b), result(b, text="for b"))
+    jtick(jenv, times=2)
+    held = {h["session_id"]: h["report_id"] for h in report_held.held(logs(jenv))}
+    assert set(held) == {a, b}
+    refuse[0] = False
+    return a, b, held
+
+
+def test_a_discard_that_raises_leaves_its_report_held_and_never_keeps_another_request_from_being_applied(
+        jenv, monkeypatch, caplog):
+    """Two requests taken in one pass; the first one's journal write raises before anything is stored. That report
+    stays held and the failure is said (by its type); the second request, already taken with it, is applied."""
+    a, b, held = both_held(jenv)
+    j = jenv.node.sessions.delivery.journal
+    real, calls = j.give_up, []
+
+    def give_up(sid, rid):
+        calls.append(sid)
+        if len(calls) == 1:
+            raise OSError(28, "No space left on device")
+        return real(sid, rid)
+    monkeypatch.setattr(j, "give_up", give_up)
+    for sid, rid in held.items():
+        report_held.ask(logs(jenv), sid, rid)
+    caplog.set_level(logging.INFO)
+    jtick(jenv)
+    failed, applied = calls
+    assert os.listdir(logs(jenv) / report_held.REQUESTS) == []
+    assert j.blocked(failed) and not j.blocked(applied), "the second request was applied, the first left held"
+    said = [r.getMessage() for r in caplog.records if "could not be applied" in r.getMessage()]
+    assert len(said) == 1 and held[failed] in said[0] and "(OSError)" in said[0] and "No space" not in said[0]
+    assert [x for x, _ in jenv.node.sessions.pending if x == failed], "the held one's events stay in the mirror"
+
+
+def test_a_discard_whose_directory_sync_fails_after_its_rename_is_given_up_and_the_mirror_follows(jenv, monkeypatch,
+                                                                                                    caplog):
+    """The journal's write renamed the new state into place and then its directory sync failed: the state is
+    installed (its sync owed, repair pays it), so the report IS given up although give_up raised. The runner's
+    mirror loses those events too, and the discard is logged as done."""
+    from agent_comms import report_journal as rj
+    a, b, held = both_held(jenv)
+    j = jenv.node.sessions.delivery.journal
+    real_give_up, real_sync, inside, raised = j.give_up, rj._sync_dir, [], []
+
+    def give_up(sid, rid):
+        inside.append(sid)
+        try:
+            return real_give_up(sid, rid)
+        except OSError as e:
+            raised.append(e)
+            raise
+        finally:
+            inside.clear()
+
+    def sync_dir(path):
+        if inside:
+            raise OSError(5, "Input/output error")
+        return real_sync(path)
+    monkeypatch.setattr(j, "give_up", give_up)
+    monkeypatch.setattr(rj, "_sync_dir", sync_dir)
+    report_held.ask(logs(jenv), a, held[a])
+    caplog.set_level(logging.INFO)
+    jtick(jenv)
+    assert len(raised) == 1, "give_up raised: its rename was done, its directory sync failed"
+    assert not j.blocked(a), "given up all the same"
+    assert not [e for x, e in jenv.node.sessions.pending if x == a and e.get("message") == 1], "the mirror followed"
+    assert any("was discarded at a person's request" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(rj, "_sync_dir", real_sync)
+    jtick(jenv, times=2)
+    assert not j.view()["sync_owed"], "repair paid it"
+
+
 # ------------------------------------------------------------ (Sol's review of dcffa87) the view's size bound
 
 

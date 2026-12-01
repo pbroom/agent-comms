@@ -715,8 +715,14 @@ class Delivery:
         try:
             d = self.r.log_dir
             if self._consumer is not None:
+                # (Sol's review of dcffa87) every request taken is tried on its own: one that raises is said (the
+                # report stays held; its asker asks again) and never keeps the others, already taken, from theirs
                 for sid, rid in self._held_mod.take(d):
-                    self._discard(sid, rid)
+                    try:
+                        self._discard(sid, rid)
+                    except Exception as e:
+                        log.warning("a person's request to discard report %s of session %s could not be applied "
+                                    "(%s); the report stays held: ask again", rid, sid, type(e).__name__)
             held = self.journal.held()
             if held != self._last_held:
                 self._held_mod.publish(d, held)
@@ -733,7 +739,16 @@ class Delivery:
         those events (the session's oldest), the session's later events go in order, its close included. Logged as
         a person's discard: the session, the report id, why it was held; nothing else."""
         with self._guard(sid):
-            done = self.journal.give_up(sid, rid)
+            before = next((h for h in self.journal.held() if h["session_id"] == sid and h["report_id"] == rid), None)
+            try:
+                done = self.journal.give_up(sid, rid)
+            except Exception:
+                # A write that failed after its rename installed the new state, its sync owed (`_write`; repair pays
+                # it): the report is given up all the same, and the mirror must lose those events. Otherwise nothing
+                # changed: the caller says so and the report stays held.
+                if before is None or any(h["report_id"] == rid for h in self.journal.held()):
+                    raise
+                done = {"events": before["events_total"], "reason": before["reason"]}
             if done is None:
                 log.warning("a person's request to discard report %s of session %s was refused: it is not that "
                             "session's held report", rid, sid)

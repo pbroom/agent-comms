@@ -966,6 +966,15 @@ ROWS = [
     ('RJH', 'F1b a kind is cut to its bound',
      '"kind": ev.get("kind")[:HELD_TEXT_MAX] if',
      '"kind": ev.get("kind") if'),
+    # (Sol's review of dcffa87) one request's failure never consumes another's; a discard installed despite its
+    # failed directory sync is done, and the mirror follows
+    ('DLH', 'F1b one requests failure never keeps another from being applied',
+     '                    try:\n                        self._discard(sid, rid)\n                    except Exception as e:\n',
+     '                    if True:\n                        self._discard(sid, rid)\n                    if False:\n'),
+    ('DLH', 'F1b a discard installed despite its failed sync is done',
+     '                if before is None or any(h["report_id"] == rid for h in self.journal.held()):\n'
+     '                    raise\n',
+     '                raise\n'),
     ('RH', 'F1b the view is never written past its bound',
      '    if len(data) <= MAX_STATUS_BYTES:\n        return data\n',
      '    return data\n'),
