@@ -946,13 +946,27 @@ def test_r1_lost_bookkeeping_that_raises_keeps_the_checkout_held_and_fails_the_t
 def test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_same_apply(sup, tmp_path):
     """R1, across sessions: two supervised sessions (A first, B after it, each in its own checkout) both exit mid-turn
     before one proof pass observes them. A's settlement raises once. In that SAME apply, B's exit is still fenced and
-    settled (one session's fault skips no other); A's fence is kept, and a later pass settles A once and releases it."""
+    settled (one session's fault skips no other); A's fence is kept, and a later pass settles A once and releases it.
+    (Part 0, P1) Both CLIs exit before ready, so each settlement needs its stderr text (the start-mode correction),
+    read off the lock. A settlement whose text is not in memory yet WAITS for a later pass (not a skip), which made
+    this pin fail once in a serial run. Both texts are now in memory before the first apply (the same read the
+    settlement submits), and B's read is made slow on purpose, so the race is certain without that step."""
     other = tmp_path / "b-checkout"
     other.mkdir()
     config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
     sup.supervision.select = lambda s: s.session_id in (SID, SIB)
     host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
     runner = SessionRunner(None, config, sup.log_dir, host=host)
+    # (The serial run's failure, made certain) B's stderr read, made off the lock for its start-mode correction, is
+    # SLOW: in the apply in which A's settlement raises, B's text would not be in memory yet, so B would be seen and
+    # fenced but its settlement would wait for a later pass (it is not skipped: it waits for its text)
+    fr, real_read = host.final_reads, host.final_reads._read
+
+    def slow_for_b(key, *args, **kw):
+        if key[0] == SIB:
+            time.sleep(1.0)
+        return real_read(key, *args, **kw)
+    fr._read = slow_for_b
     host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
     host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
     host.send(SID, "crash", message_id="1")
@@ -975,6 +989,17 @@ def test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_s
                              la_a.handle.leader_code is not None and la_b.handle.leader_code is not None)[-1]), \
         "both CLIs exited, neither yet applied"
     assert a.sup_seen is None and b.sup_seen is None
+
+    def text_in_memory(s) -> bool:
+        # the read the settlement would submit (the same key and file), made now and waited for off the lock
+        key = host._stderr_key(s)
+        fr.submit(key, s.session_id, host.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
+        fr.start()
+        fr.wait_for(key, 0.2)
+        return fr.result(key) is not None
+    assert host._stderr_due(a) and host._stderr_due(b)
+    assert wait_for(lambda: text_in_memory(a) and text_in_memory(b)), \
+        "both start-mode texts in memory: neither settlement can wait for its text in the apply below"
     fault = {"n": 0}
     real_went = host._went_by_itself
 
