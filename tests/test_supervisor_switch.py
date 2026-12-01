@@ -282,6 +282,61 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
         assert "supervisor" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop"), bad
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
+def test_k4_a_stale_steer_offered_after_the_node_is_switched_on_installs_nothing(tmp_path, monkeypatch):
+    """(K4; Sol's plan check 3) After a node is switched ON (its runner built with `supervisor = true` and nothing
+    else: the one production construction point), a session's turn runs SUPERVISED (the real stand-in CLI, its turn
+    held). A steer offered into it, authorized, as a hub with a stale view (from before the switch, when the session's
+    process steered) would offer it, installs NO slot and writes nothing: refused as for a CLI that cannot steer. The
+    session reports no steering, so a fresh hub refuses a steer up front."""
+    import time
+    from agent_comms import hosted, providers
+    from agent_comms.node_sessions import SessionRunner
+    from test_dispatch import FakeSpawner
+    from test_session_host import FakeSessionChild
+    from test_supervised_launch import install_stand_in
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
+                      runners={"claude-code": install_stand_in(tmp_path / "bin")}, kill_grace_seconds=1)
+    runner = SessionRunner(env.laptop, cfg, tmp_path / "switched-on", long_poll=0, sync_seconds=0,
+                           spawner=FakeSpawner(child=FakeSessionChild))
+    host = runner.host
+    assert host.supervision is not None and host.supervision.refusal is None, "switched on, ready"
+    hold = tmp_path / "hold"
+    sid = start(env, f"hold {hold}")["session_id"]
+    real = providers.modes
+    monkeypatch.setattr(providers, "modes",
+                        lambda p: ("steer", "held") if (s := host.sessions.get(sid)) and p is s.provider else real(p))
+    try:
+        deadline = time.monotonic() + 30
+        while not (sid in host.sessions and host.sessions[sid].supervised and host.sessions[sid].in_flight):
+            assert time.monotonic() < deadline, "its turn runs, supervised"
+            runner.pass_once()
+            time.sleep(0.02)
+        s = host.sessions[sid]
+        turn = s.in_flight.id
+        steer = "5e7e7e7e-0000-4000-8000-0000000000c5"
+        assert host.steer_offer(sid, turn, steer, "change of plan", authorized=True) is None
+        runner.pass_once()
+        assert s.steer is None and steer not in s.steered and s.held is None, "no slot, nothing written"
+        assert not ({"steer", "held"} & set(host.modes(sid))), "it reports no steering"
+        runner.pass_once()
+        assert "steer" not in (hosted._session(env.board.conn, sid).get("modes") or [])
+    finally:
+        hold.write_text("")
+        for s in list(host.sessions.values()):
+            la = getattr(s, "launch", None)
+            if la is not None and la.handle is not None:
+                la.handle.close_commands()
+                deadline = time.monotonic() + 15
+                while la.handle.shim_poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                la.handle.close()
+            if s.transcript_fd is not None:
+                os.close(s.transcript_fd)
+                s.transcript_fd = None
+
+
 def test_k1_the_key_is_a_boolean_off_by_default():
     assert SessionsConfig().supervisor is False and SessionsConfig.from_dict({}).supervisor is False
     with pytest.raises(ValueError, match="supervisor must be true or false"):
