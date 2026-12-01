@@ -196,15 +196,30 @@ class Groups:
         self.closed: str | None = None
         # (Supervisor review fixes, R1; Sol's review of 3ef583c, finding 1) maintenance reservations by PATH as well:
         # token -> the reserved directory, normalized. A directory git is creating or removing changes identity
-        # (`key`: a path key while absent, an inode key once it exists), so every admission also honours these by path
+        # (`key`: a path key while absent, an inode key once it exists), so every admission also honours these by path.
+        # (Sol's review of 65ffc8a, finding 1) Both sides RESOLVED (`os.path.realpath`, before the lock), so another
+        # spelling of the same directory (a symlinked parent) matches too
         self.maintaining: dict[Hashable, str] = {}
 
-    def _maintained(self, cwd: Any) -> bool:
-        """(Under the lock; no I/O) `cwd` is a directory under maintenance, or inside or around one, by path."""
+    def _resolved(self, cwd: Any) -> str | None:
+        """(Before the registry lock: it reads the file system) `cwd` resolved as the kernel resolves it, only while a
+        maintenance is under way (None otherwise: no I/O for a node that maintains nothing); "" when it cannot be."""
+        if not self.maintaining or not isinstance(cwd, str):
+            return None
+        try:
+            return os.path.realpath(cwd)
+        except (OSError, ValueError):
+            return ""
+
+    def _maintained(self, cwd: Any, real: str | None) -> bool:
+        """(Under the lock; no I/O) `cwd` (resolved before the lock: `real`, from `_resolved`) is a directory under
+        maintenance, or inside or around one. A maintenance begun after `real` was taken (None), or a path that could
+        not be resolved (""), is refused this once: the start is asked again (never let past a maintenance unseen)."""
         if not self.maintaining or not isinstance(cwd, str):
             return False
-        mine = os.path.normpath(os.path.abspath(cwd))
-        return any(m == mine or mine.startswith(m.rstrip("/") + "/") or m.startswith(mine.rstrip("/") + "/")
+        if not real:
+            return True
+        return any(m == real or real.startswith(m.rstrip("/") + "/") or m.startswith(real.rstrip("/") + "/")
                    for m in self.maintaining.values())
 
     def start(self, cwd: Any, token: Hashable, spawn: Callable[[], Any], k: Hashable | None = None) -> tuple[bool, Any]:
@@ -213,12 +228,13 @@ class Groups:
         returned). A spawn that raises records nothing. `k`: the directory's key, computed once by the caller (who
         keeps it with the process: session_host `_spawn`, review round 1 of the enabling PR, A3); else computed here."""
         k = key(cwd) if k is None else k
+        real = self._resolved(cwd)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed for the whole node)
                 return False, None
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
                 return False, None
-            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
                 return False, None
             self.entries.setdefault(k, {})[token] = [self.LIVE, cwd]
             try:
@@ -237,12 +253,13 @@ class Groups:
         if not (isinstance(token, tuple) and len(token) == 2 and token[0] == SUPERVISED and isinstance(token[1], str)):
             raise ValueError("a provisional admission takes a supervised token")
         k = key(cwd) if k is None else k
+        real = self._resolved(cwd)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:
                 return False
             if any(state in self._FENCE for state, _ in self.entries.get(k, {}).values()):
                 return False
-            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
                 return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, cwd]
             return True
@@ -515,10 +532,11 @@ class Groups:
     def blocked(self, cwd: Any) -> bool:
         """A group being stopped, HELD, FENCED (a release under way) or PROVISIONAL (a supervised launch before its
         GO is confirmed) is in this directory, or admission is closed (C3-2b-1: then every directory is blocked)."""
+        real = self._resolved(cwd)
         with hostlog.BOUNDARY, self.lock:
             if self.closed is not None:     # (C3-2b-1: admission closed: every directory)
                 return True
-            if self._maintained(cwd):       # (R1: a worktree being made or removed, by path)
+            if self._maintained(cwd, real):     # (R1: a worktree being made or removed, by resolved path)
                 return True
             return any(state in self._FENCE for state, _ in self.entries.get(key(cwd), {}).values())
 
@@ -578,21 +596,23 @@ class Groups:
         identity is read before the lock (no I/O under it); the recorded directories are compared as normalized
         absolute paths."""
         k = key(path)
-        mine = os.path.normpath(os.path.abspath(path))
+        # (Sol's review of 65ffc8a, finding 1) resolved before the lock, as every admission resolves its own path
+        real = os.path.realpath(path)
+        spellings = {os.path.normpath(os.path.abspath(path)), real}
         with hostlog.BOUNDARY, self.lock:
-            if self.closed is not None or self.entries.get(k) or self._maintained(path):
+            if self.closed is not None or self.entries.get(k) or self._maintained(path, real):
                 return False
             for groups in self.entries.values():
                 for _, cwd in groups.values():
                     if isinstance(cwd, str):
                         theirs = os.path.normpath(os.path.abspath(cwd))
-                        if (theirs == mine or theirs.startswith(mine.rstrip("/") + "/")
-                                or mine.startswith(theirs.rstrip("/") + "/")):
+                        if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/")
+                               or mine.startswith(theirs.rstrip("/") + "/") for mine in spellings):
                             return False
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
-            # (Sol's review of 3ef583c, finding 1) and by path: honoured by every admission whatever the directory's
-            # identity becomes while git makes or removes it
-            self.maintaining[token] = mine
+            # (Sol's review of 3ef583c, finding 1) and by resolved path: honoured by every admission whatever the
+            # directory's identity becomes while git makes or removes it, through any spelling of it
+            self.maintaining[token] = real
             return True
 
     def end_maintenance(self, token: Hashable) -> None:

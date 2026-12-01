@@ -130,6 +130,32 @@ def test_sol_f1_admission_stays_fenced_after_git_makes_the_directory_and_before_
     assert groups.maintaining == {} and not groups.blocked(path), "and free once maintenance returned"
 
 
+def test_sol_65f_f1_admission_through_a_symlinked_parent_stays_fenced_while_the_worktree_is_made(wtenv,
+                                                                                                 monkeypatch):
+    """(Sol's review of 65ffc8a, finding 1) While the worktree is MADE, a start and a supervised admission that name it
+    through a symlink to its parent directory (another spelling, and once git made it, its new inode key) are refused
+    until maintenance returns: both sides are resolved."""
+    _child_with_worktree(wtenv)                 # (the worktrees' parent directory exists from here)
+    runner, groups = wtenv.node.sessions, wtenv.node.groups
+    sid = "0b3e3f0e-2a3c-4f4a-9d4e-222222222222"
+    checkout = str(wtenv.work)
+    path = session_worktrees.path_for(wtenv.node.config, checkout, sid)
+    alias = wtenv.tmp / "alias-of-the-worktrees"
+    alias.symlink_to(os.path.dirname(path))
+    through = str(alias / os.path.basename(path))
+    seen, real = [], session_worktrees.ensure
+
+    def made(config, co, s):
+        out = real(config, co, s)
+        assert os.path.isdir(through), "git made it; the alias names it"
+        seen.append(_admitted_from_another_thread(groups, through))
+        return out
+    monkeypatch.setattr(session_worktrees, "ensure", made)
+    assert runner._ensure_worktree(checkout, sid, path) == path
+    assert seen == [{"start": (False, None), "provisional": False, "blocked": True}], seen
+    assert groups.maintaining == {} and not groups.blocked(through)
+
+
 def test_sol_f1_admission_stays_fenced_after_git_removes_the_directory_and_before_maintenance_returns(wtenv,
                                                                                                      monkeypatch):
     """(Sol's review of 3ef583c, finding 1) The inverse: once git has REMOVED the directory, its identity is a path key
@@ -197,3 +223,15 @@ def test_r1_the_reservation_refuses_any_entry_at_or_around_the_directory(tmp_pat
     g4 = node_groups.Groups()
     assert g4.start(str(alias), ("run", "4"), lambda: 1)[0]
     assert not g4.reserve_maintenance(str(wt), ("worktree", "f")), "refused by the directory's identity"
+    # (Sol's review of 65ffc8a, finding 1) an admission that looked before a maintenance began (its path not resolved:
+    # None), or whose path could not be resolved (""), is refused this once, never let past it unseen
+    g5 = node_groups.Groups()
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    assert g5.reserve_maintenance(str(wt), ("worktree", "g"))
+    for unseen in (None, ""):
+        g5._resolved = lambda cwd, v=unseen: v
+        assert g5.start(str(other), ("run", "5"), lambda: 1) == (False, None), unseen
+        assert g5.blocked(str(other)), unseen
+    del g5._resolved
+    assert g5.start(str(other), ("run", "6"), lambda: 1)[0], "resolved, and not under the maintenance: admitted"
