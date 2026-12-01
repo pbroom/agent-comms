@@ -8,11 +8,16 @@ admitted (unchanged, R1). This module then PROVES each restored launch gone, or 
 - a record of another boot (the machine restarted since its launch) is handed to a person at once, before anything is
   read: a reboot is no proof in this PR, whatever its marker says (R5);
 - a record of this boot is WATCHED until the watch's deadline (the supervisor's own bound: its grace, repeated, plus a
-  margin): a READ worker checks its proof (shimlaunch `restart_proof`: the shim's restart attestation against the
-  record's verifier) and answers. A proof is applied only if the launch is still watched when the loop takes the
-  answer: it AUTHORIZES the removal. An answer that comes after the deadline is ignored (the watch is over);
+  margin, counted from the loop's FIRST step, so the node's start-up work does not use it up): a READ worker checks its
+  proof (shimlaunch `restart_proof`: the shim's restart attestation against the record's verifier) and answers, the
+  launch read longest ago first (every watched launch is read before the deadline, however many). A proof is applied
+  only if the launch is still watched when the loop takes the answer: it AUTHORIZES the removal. An answer that comes
+  after the deadline is ignored (the watch is over);
 - the DEADLINE is the loop's own: at it every launch still watched is handed to a person (EXPIRED), whether or not any
   read has come back (a stalled read holds nothing but its own slot, and can no longer authorize anything);
+- what the attestation protects against: accidents, and another launch's or another boot's marker. NOT against a
+  hostile process of this user that can write the node's data directory: it can rewrite a record's verifiers and write
+  a matching marker without the key (the same-user limit; tests/test_shim_restart.py pins it as a known limit);
 - an AUTHORIZED removal (by a proof in time, or by a person's request that passed its check) is retried by an ACTION
   worker until it is durable (unlink, then the directory's sync; a retry after an unlink whose sync failed completes
   it), after the deadline too. Only then does the loop lift THAT record's token's fence, without waiting
@@ -20,14 +25,16 @@ admitted (unchanged, R1). This module then PROVES each restored launch gone, or 
 - anything else stays HELD, for a person, with a stated reason (`held`). NO timeout ever releases (R4); only a
   verified attestation in time, or a person's explicit release (`release_by_person`), does;
 - the person's view and release are node-local files (node_release.py: `board node-held`, `board node-release`): the
-  INBOX worker (one at a time) writes the held view and takes the person's requests, which the loop hands to
-  `release_by_person`. A request for a launch not held here acts on nothing (R6). A person's request is checked by an
-  action worker against the WHOLE restored record (a replaced record, or one gone, is refused); passing, it is an
-  authorized removal like any other.
+  INBOX is two jobs, each one at a time, PUBLISH (the held view) and TAKE (the requests, which the loop hands to
+  `release_by_person`), so a publish stalled on disk never stops the requests being read. A request is refused unless
+  its launch is HANDED TO A PERSON (final): never while it is still being proved (independent review, S1), nor for a
+  launch not held here (R6). A request that passes is checked by an action worker against the WHOLE restored record (a
+  replaced record, or one gone, is refused); passing, it is an authorized removal like any other. NOTHING shows that a
+  person asked: any process of this user can write a request (node_release.py, the same-user limit).
 
 Reads and actions have their own bounded worker pools (JOBS_MAX each), so stalled reads never hold up a person's
 release. Nothing here signals, stops or probes any process (a record's pid and start time are diagnostic only, R6),
-and it never logs (the node logs the transitions it reads from `held`).
+and it never logs (the node logs the transitions it reads from `held` and `by_person`).
 """
 from __future__ import annotations
 
