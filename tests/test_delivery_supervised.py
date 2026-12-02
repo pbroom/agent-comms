@@ -251,6 +251,38 @@ def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup):
     assert not _quarantined(delivery)
 
 
+def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_under_a_new_id(jsup):
+    """(Sol's review of e7420b5, finding 2) The journal's safeguards hold for the rung without `supervised`: a report
+    whose first send got no answer (it may have committed at the hub) and that is then refused (422) for the field is
+    QUARANTINED, as for any rung, never sent again under a new id, with or without the field."""
+    import httpx
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hello_took_supervisor(True)
+    real = runner.client.request
+    sent, unanswered = [], [True]
+
+    def older_hub(method, path, **kw):
+        if method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            body = json.loads(kw["content"])
+            if "supervised" in body or sent:
+                sent.append(body)
+            if "supervised" in body:
+                if unanswered and unanswered.pop():
+                    raise httpx.ReadTimeout("no answer", request=httpx.Request(method, "http://hub" + path))
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    runner.client = type("C", (), {"request": staticmethod(older_hub)})()
+    sid = start(senv, "hello")["session_id"]
+    jsup.chosen.add(sid)
+    assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), _quarantined(delivery))[2], 40), \
+        (sent, delivery.journal.view())
+    first = sent[0]["report_id"]
+    assert len(sent) >= 2 and all(b["report_id"] == first for b in sent), \
+        ("the doubtful report was only ever sent as itself: no new id", [b["report_id"] for b in sent])
+    assert all("supervised" in b for b in sent)
+
+
 def test_c3_2b5_a_replayed_report_never_relabels_a_newer_status(jsup):
     """(C3-2b-5, c) A journalled report is resent byte for byte, so a replay after a node restart carries the status
     it was built with: its pid and its flag TOGETHER, the same process's. The hub takes a status only when its `seq` is

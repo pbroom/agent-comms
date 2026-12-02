@@ -25369,7 +25369,11 @@ merged in as unions (da3adea).
   clear was unconditional), and now reads the generation before `_post_report` and clears through
   `refused_supervised` too.
 - **Finding 2**: the "never quarantined" wording is gone; (b) above says when the new-id rung is allowed (the
-  journal's own `_decide`, unchanged).
+  journal's own `_decide`, unchanged). Pinned: a supervised report whose first send got no answer, then refused for
+  the field, is quarantined and only ever sent as itself
+  (`test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_under_a_new_id`; the existing row "D2a
+  J2 a fallback needs a definitive refusal", applied by hand, fails it). The last rung's refusal is logged once (the
+  supervised line), not also as a general rung.
 - **Finding 3**: the hub's `_supervisor` keeps `{"on": true}` when the cleaning leaves no text (as the node sends it),
   never dropping the valid capability.
 - Pins: tests/test_delivery_supervised.py `test_c3_2b5_review_a_hub_refusing_only_the_modes_keeps_supervised_and_its_label`,

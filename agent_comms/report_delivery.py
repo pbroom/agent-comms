@@ -626,7 +626,8 @@ class Delivery:
                     r.refused_supervised(sgen)
                     log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
                                 "an older version now; sending it again without it", sid)
-                if fallback is not None:
+                    r.last_sync = float("-inf")
+                elif fallback is not None:
                     log.warning("the hub refused the report for session %s (%s): sending it again as it takes it",
                                 sid, status_code)
                     r.last_sync = float("-inf")
