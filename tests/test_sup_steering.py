@@ -494,6 +494,9 @@ def test_q2_a_cancel_of_a_held_n_on_a_busy_registry_settles_nothing_and_after_th
         assert s.held.decided is None, "after the latch a cancel decides nothing"
     finally:
         busy.free()
+    with sw.runner.lock:
+        assert sw.host.cancel(SID, "1", "cancelled, the registry free") == []
+    assert s.held.decided is None and s.stopping_since is None, "after the latch, nothing even with the registry free"
     events = sw.host.stop_turns("the node is stopping")
     assert len([e for e in events if e.kind == "turn_ended" and e.message_id == "1"]) == 1
     hold.write_text("")

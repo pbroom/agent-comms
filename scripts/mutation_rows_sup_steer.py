@@ -7,13 +7,15 @@ _WORKTREES = ["tests/test_review_fixes_worktrees.py"]
 _STORAGE = ["tests/test_review_fixes_storage.py"]
 
 _STATUS = ["tests/test_review_fixes_status.py"]
+_STEER = ["tests/test_sup_steering.py", "tests/test_supervised_facts.py"]
 
 FILES = {"SSNG": "agent_comms/node_groups.py", "SSNS": "agent_comms/node_sessions.py",
          "SSST": "agent_comms/supervisor_state.py", "SSND": "agent_comms/node.py", "SSNH": "agent_comms/nodes.py",
-         "SSAP": "agent_comms/api.py", "SSCL": "agent_comms/cli.py", "SSNR": "agent_comms/node_release.py"}
+         "SSAP": "agent_comms/api.py", "SSCL": "agent_comms/cli.py", "SSNR": "agent_comms/node_release.py",
+         "SSSH": "agent_comms/session_host.py"}
 
 ONLY = {"SSNG": _WORKTREES, "SSNS": _WORKTREES, "SSST": _STORAGE, "SSND": _STATUS, "SSNH": _STATUS, "SSAP": _STATUS,
-        "SSCL": _STATUS, "SSNR": _STATUS}
+        "SSCL": _STATUS, "SSNR": _STATUS, "SSSH": _STEER}
 
 ROWS = [
     # Part 0, P2: creating a worktree under a checkout whose group is being stopped or held is made, as on main
@@ -50,4 +52,41 @@ ROWS = [
      ' for c in checkouts]'),
     ('SSCL', 'P4 node-held says the count',
      '                  + (f"  (and {cut} more waiting, not listed)" if cut else ""))', '                  )'),
+    # Q1 and Q2: the supervised steering stop, and each route that takes it
+    ('SSSH', 'Q2 a supervised steering route stops by command before it decides',
+     '            if s.stopping_since is None and not self._sup_stop(s, now):\n                n = s.held.end',
+     '            if False:\n                n = s.held.end'),
+    ('SSSH', 'Q2 busy keeps the decision keyed to the launch, N and S',
+     '                s.sup_steer = (s.launch, n, slot.uuid if slot is not None else None, kind, why)',
+     '                s.sup_steer = None'),
+    ('SSSH', 'Q2 the kept decision is made once the kept stop commits',
+     '                    self._sup_steer_kept(s)     # (C3-2b-6, Q2', '                    pass     # (C3-2b-6, Q2'),
+    ('SSSH', 'Q2 a kept decision keyed to another launch is dropped',
+     '        if (launch is not s.launch or n is None or current != n', '        if (n is None or current != n'),
+    ('SSSH', 'Q2 a kept decision is not made after the latch',
+     '            if self.steer_stopped or (s.steer is not None and s.steer.stopping):\n                return\n'
+     '            self._claimer = threading.get_ident()\n            try:\n                self._sup_steer_commit(s, kind',
+     '            if False:\n                return\n'
+     '            self._claimer = threading.get_ident()\n            try:\n                self._sup_steer_commit(s, kind'),
+    ('SSSH', 'Q2 a supervised steering route is not taken after the latch',
+     '            if self.steer_stopped or (slot is not None and slot.stopping):\n                return False\n'
+     '            if s.stopping_since is None and not self._sup_stop(s, now):',
+     '            if False:\n                return False\n'
+     '            if s.stopping_since is None and not self._sup_stop(s, now):'),
+    ('SSSH', 'Q1 the steer cut of a supervised session is by command',
+     '        if self._supervised(s):\n            # (C3-2b-6, Q1 and Q2) the supervised steering stop: what',
+     '        if False:\n            # (C3-2b-6, Q1 and Q2) the supervised steering stop: what'),
+    ('SSSH', 'Q1 the cutoff stop of a supervised session is by command',
+     '        if self._supervised(s):\n            # (C3-2b-6, Q2) before `_reserves`',
+     '        if False:\n            # (C3-2b-6, Q2) before `_reserves`'),
+    ('SSSH', 'Q1 a cancel of a steering turn stops by command first',
+     '            if self._supervised(s) and (drained or self._steering(s)):', '            if False:'),
+    ('SSSH', "Q1 a failed steer write stops by command, N failed at the commit",
+     '            if self._supervised(s) and steered is not None:', '            if False:'),
+    ('SSSH', 'Q1 a supervised stop dated at the signal is not refused',
+     "            if reserved or shutdown:\n                # (the reserved stop is C1's",
+     "            if reserved or shutdown or at_signal:\n                # (the reserved stop is C1's"),
+    ('SSSH', "Q1 the cut's decision fails N with STEER_CUT",
+     '                self._fail(s, STEER_CUT, out)\n            s.steer = None\n            return',
+     '                pass\n            s.steer = None\n            return'),
 ]
