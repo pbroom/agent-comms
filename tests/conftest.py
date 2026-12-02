@@ -90,18 +90,24 @@ def _hostlog_fresh(monkeypatch):
 
 
 SUPERVISOR_LEFT_SECONDS = 15.0     # (P7) how long a supervisor still running at a test's end gets to stop its group
+_SHIM_INIT: list = []              # (review of #147, R2) `ShimChild.__init__` as the module defines it, taken once
 
 
 @pytest.fixture(autouse=True)
-def _no_supervisor_left(request):
+def _no_supervisor_left(request, monkeypatch):
     """(C3-2b-5, Part 0, P7, from the deploy of 4d09c3a: supervisors left behind by suite runs, parent pid 1) Every
     process-group supervisor a test starts (each `shimchild.ShimChild` made in it: this test process's own child) is
     GONE when the test ends. Torn down after the test's own fixtures (an autouse fixture of the conftest), it looks at
     each one through its own handle only: still running, it is continued (a test may have paused it with SIGSTOP, and
     a stopped process never reads its command pipe's end), its command pipe is closed (it then stops its own group,
-    TERM, the grace, KILL, and exits) and it is waited for, up to SUPERVISOR_LEFT_SECONDS; one still running then is
-    killed through its handle and the test ERRORS, naming it. Nothing is listed or signalled that this test did not
-    start."""
+    TERM, the grace, KILL, and exits) and it is waited for, up to SUPERVISOR_LEFT_SECONDS, then killed through its handle
+    if it still runs. (Review of #147, R3) EITHER WAY the test ERRORS, naming it: a test must leave no supervisor
+    running, whether or not this guard's own stop then worked. Nothing is listed or signalled that this test did not
+    start.
+    (Review of #147, R2) The recorder is set through the SHARED `monkeypatch`, so its undo is in order with a test's
+    own patch of `ShimChild.__init__` (the test's first, then this one's): the class always gets its original back, and
+    each setup checks it has it (a leaked wrapper errors the next test). A test that calls `monkeypatch.undo()` itself
+    stops the recording from then on (its later supervisors are its own fixtures' to reap)."""
     import signal as _signal
     import time as _time
     try:
@@ -109,17 +115,17 @@ def _no_supervisor_left(request):
     except Exception:       # (a module that cannot import it starts no supervisor)
         yield
         return
+    if not _SHIM_INIT:
+        _SHIM_INIT.append(shimchild.ShimChild.__init__)
+    assert shimchild.ShimChild.__init__ is _SHIM_INIT[0], "ShimChild.__init__ was left patched by an earlier test"
     made: dict = {}         # shim pid -> the LAST handle made for it (a test may cut one's making and make another)
     real = shimchild.ShimChild.__init__
 
     def init(self, *args, **kw):
         real(self, *args, **kw)
         made[self.pid] = self
-    shimchild.ShimChild.__init__ = init
-    try:
-        yield
-    finally:
-        shimchild.ShimChild.__init__ = real
+    monkeypatch.setattr(shimchild.ShimChild, "__init__", init)
+    yield
     left, stopped = [], []
     for h in made.values():
         try:
@@ -137,11 +143,9 @@ def _no_supervisor_left(request):
                 h.shim_poll()
         except Exception as e:      # (a handle a test made with a fake process, or closed: said, never hidden)
             left.append(f"{getattr(h, 'pid', '?')} ({type(e).__name__})")
-    if stopped:
-        import warnings
-        warnings.warn(f"SUPERVISOR-LEFT {request.node.nodeid}: {len(stopped)} still running at its end, stopped by "
-                      f"the conftest", stacklevel=1)
-    assert not left, f"supervisors still running at the test's end (killed through their handles): {left}"
+    assert not stopped and not left, (f"{request.node.nodeid}: supervisors still running at the test's end: "
+                                      f"{stopped} (stopped by the conftest), of which not stopped in "
+                                      f"{SUPERVISOR_LEFT_SECONDS:g} s and killed through their handles: {left}")
 
 
 @pytest.fixture(autouse=True)
