@@ -585,6 +585,7 @@ class Delivery:
                 attempt = None
                 return
             gen = r.features_gen
+            sgen = r.supervised_gen     # (the hello generation this send goes under: Sol's review of e7420b5)
             sent = r.clock()
             status_code, answer = None, None
             try:
@@ -610,18 +611,21 @@ class Delivery:
                 # the paused report (no try spent, due at once) would be sent again and again while the listing
                 # stalls; its siblings are not held
                 self.waiting[sid] = r.features_gen
-            elif status_code == 422 and "supervised" in (refused := json.loads(attempt.data)):
-                # (C3-2b-5) refused again, carrying `supervised` (a hub rolled back since its hello took `supervisor`):
-                # as the ordinary path, the field is not sent to this hub again, and the report goes again without it
-                # as its fallback (a new id, the existing rung mechanism): never quarantined for the field
-                r.hub_takes_supervised = False
-                fallback = {k: v for k, v in refused.items() if k not in ("report_id", "supervised")}
-                log.warning("the hub refused the report for session %s with its supervised status (422): it runs an "
-                            "older version now; sending it again without it", sid)
-                r.last_sync = float("-inf")
             elif status_code in (400, 422):
                 rungs = r._rungs({k: v for k, v in json.loads(attempt.data).items() if k != "report_id"})
                 fallback = rungs[1] if len(rungs) > 1 else None
+                if fallback is None and status_code == 422 and "supervised" in rungs[0]:
+                    # (C3-2b-5; Sol's review of e7420b5, finding 1) refused as its last mode rung too (every rung
+                    # keeps `supervised`: a refusal of the modes never costs the hub its label), still carrying it:
+                    # a hub rolled back since its hello took `supervisor`. As the ordinary path, the report's next
+                    # rung is the body without it, and the field is not sent again until a hello's `supervisor` is
+                    # taken, cleared only under the hello this send went under (`refused_supervised`). The rung is
+                    # the journal's (a new id) only where it allows one: within the report's limits and with no
+                    # earlier send of this id that may have committed; otherwise it quarantines as for any rung
+                    fallback = {k: v for k, v in rungs[0].items() if k != "supervised"}
+                    r.refused_supervised(sgen)
+                    log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
+                                "an older version now; sending it again without it", sid)
                 if fallback is not None:
                     log.warning("the hub refused the report for session %s (%s): sending it again as it takes it",
                                 sid, status_code)

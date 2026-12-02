@@ -485,6 +485,74 @@ def test_k4_a_hub_rolled_back_since_the_hello_refuses_supervised_and_no_event_is
     assert "supervised" not in show(env, sid)
 
 
+def _ordinary_supervised(tmp_path, modes=None):
+    """A session on the ordinary path whose status says a supervised process (`modes`: its adapter's, if given), to
+    a hub whose hello took `supervisor`; its status not yet reported."""
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    runner = env.node.sessions
+    tick(env, times=2)
+    st = runner.status[sid]
+    runner.status[sid] = st[:4] + (st[4] if modes is None else modes, True)
+    runner.reported.pop(sid, None)
+    runner.hello_took_supervisor(True)
+    return env, sid, runner
+
+
+def test_k4_review_ordinary_a_late_refusal_never_clears_a_newer_hellos_answer(tmp_path):
+    """(Sol's review of e7420b5, finding 1, the ordinary path) A report carrying `supervised` refused (422) as every
+    rung AFTER a newer hello took `supervisor` (it answered while the report was in flight): that rejection says
+    nothing of the hub the newer hello reached, so `hub_takes_supervised` stands; the report goes again. Refused again
+    under the same hello, the field is cleared as before."""
+    import httpx
+    from types import SimpleNamespace
+    env, sid, runner = _ordinary_supervised(tmp_path)
+    real, bodies, hello_during = runner.client.request, [], [True]
+
+    def rolled_back(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == f"/api/nodes/sessions/{sid}" and method == "POST":
+            bodies.append(dict(body))
+            if "supervised" in body:
+                if hello_during and hello_during.pop():
+                    runner.hello_took_supervisor(True)      # a newer hello, answered during this send
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    runner.client = SimpleNamespace(request=rolled_back)
+    assert runner._post_pending() is False
+    assert bodies and runner.hub_takes_supervised is True, "the newer hello's answer stands"
+    assert runner._post_pending() is False and runner.hub_takes_supervised is False, "refused under its own hello"
+    runner._post_pending()
+    assert "supervised" not in bodies[-1] and runner.reported.get(sid) == runner.status[sid]
+
+
+def test_k4_review_ordinary_a_hub_refusing_only_the_modes_keeps_supervised(tmp_path):
+    """(Sol's review of e7420b5, finding 1, the ordinary path) The hub takes `supervised` but refuses the report's
+    original modes (a Claude session's `steer`/`held` pair): `_post_report`'s mode rung is tried with `supervised`
+    intact and taken; the hub's capability is kept and the flag reaches the hub."""
+    import httpx
+    from types import SimpleNamespace
+    env, sid, runner = _ordinary_supervised(tmp_path, modes=("restart", "steer", "held"))
+    real, bodies, taken = runner.client.request, [], []
+
+    def modes_refused(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == f"/api/nodes/sessions/{sid}" and method == "POST":
+            bodies.append(dict(body))
+            if "held" in (body.get("modes") or []):
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+            out = real(method, path, **kw)
+            taken.append(dict(body))
+            return out
+        return real(method, path, **kw)
+    runner.client = SimpleNamespace(request=modes_refused)
+    runner._post_pending()
+    assert bodies and "held" in bodies[0]["modes"] and bodies[0].get("supervised") is True, "the original modes"
+    assert taken and taken[-1].get("supervised") is True and "held" not in taken[-1]["modes"], \
+        "a mode rung taken, the flag intact"
+    assert runner.hub_takes_supervised is True and runner.reported.get(sid) == runner.status[sid]
+
+
 def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch, caplog):
     """(K4) A NEW node and an OLD hub: the hub refuses the unknown field (422); the hello goes again without it, the
     node says so once and sends it no more (its sessions stay supervised). A NEW hub and an OLD node: no field, nothing
@@ -511,8 +579,7 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
     assert seen == [True, False, False]
     assert len([r for r in caplog.records if "refused this node's supervisor status" in r.getMessage()]) == 1
     assert node.sessions.host.supervision is not None, "still supervising"
-    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": "\n\x85‮"},
-                {"on": True, "refused": 7}, "on"):
+    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": 7}, "on"):
         r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
                                                      "supervisor": bad})
         assert r.status_code == 200, r.text
@@ -540,7 +607,28 @@ def test_k4_review_r4_the_refusal_text_is_cleaned_on_both_sides(tmp_path, monkey
             "the hub's side, whatever the node sent"
 
 
-NEWER = ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches")
+def test_k4_review_a_refusal_cleaned_to_nothing_keeps_the_capability_on_both_sides(tmp_path, monkeypatch):
+    """(Sol's review of e7420b5, finding 3) A refusal whose text the cleaning removes ENTIRELY is no reason: the node
+    says {"on": true} (Node.hello), and the hub keeps {"on": true} too, never dropping the valid capability, whether
+    the node cleaned it or sent it raw (or sent an empty text)."""
+    from agent_comms import nodes
+    nothing = "\n\x85‮\x9b\t"
+    env = session_env(tmp_path)
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: nothing)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "empty-node")
+    bodies = _hello_bodies(node)
+    node.hello()
+    assert bodies[-1]["supervisor"] == {"on": True}, "the node's side"
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True}, "the hub agrees"
+    for raw in (nothing, ""):
+        r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
+                                                     "supervisor": {"on": True, "refused": raw}})
+        assert r.status_code == 200, r.text
+        assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True}, \
+            ("the hub keeps the capability, without a reason", raw)
+
+
+NEWER =("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches")
 
 
 @pytest.mark.parametrize("hub_knows", [0, 1, 5], ids=["older-than-all", "before-the-switch", "current"])

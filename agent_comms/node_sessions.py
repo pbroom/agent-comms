@@ -227,6 +227,10 @@ class SessionRunner:
         self.config = config
         # (C3-2b-5) the hub takes `supervised` in a report: set by the node's hello (its `supervisor` field accepted)
         self.hub_takes_supervised = False
+        # (Sol's review of e7420b5, finding 1) which hello's answer `hub_takes_supervised` is: a report refused for the
+        # field clears it only under the hello it was sent under (`refused_supervised`), never a newer hello's
+        self.supervised_gen = 0
+        self._supervised_lock = threading.Lock()
         if host is None and "supervision" not in host_kw:
             # (Ownership C3-2b-5, the switch) the node's ONE production construction point: None unless
             # `[dispatch.sessions] supervisor = true` (then nothing of it is built or read: main's runner). Its location
@@ -696,6 +700,24 @@ class SessionRunner:
             return {"supervised": True}
         return {}
 
+    def hello_took_supervisor(self, took: bool) -> None:
+        """(C3-2b-5) The node's hello's answer: the hub took its `supervisor` field (`took`), so it takes `supervised`
+        in a report. A new hello generation (Sol's review of e7420b5, finding 1)."""
+        with self._supervised_lock:
+            self.hub_takes_supervised = took
+            self.supervised_gen += 1
+
+    def refused_supervised(self, gen: int) -> bool:
+        """(C3-2b-5; Sol's review of e7420b5, finding 1) A report carrying `supervised`, sent under hello generation
+        `gen`, refused (422) in every other way it may go: the hub runs an older version now, and the field is not
+        sent to it again until a hello's `supervisor` is taken. Only while no hello answered since that send (a
+        rejection that arrives after a newer hello says nothing of the hub that hello reached). True when cleared."""
+        with self._supervised_lock:
+            if gen != self.supervised_gen:
+                return False
+            self.hub_takes_supervised = False
+            return True
+
     @staticmethod
     def _reported_pid(s) -> int | None:
         """The pid the hub is told (for the human's view only: the hub never signals). Main's: the process's. (C3-2b-5,
@@ -905,6 +927,7 @@ class SessionRunner:
                     body["modes"] = self._modes_for(status[4], self.hub_features)
                 body |= self._supervised_field(status, self.hub_takes_supervised)
             named = bool(self.hub_features)     # (a failed call forgets them: `_call`)
+            sgen = self.supervised_gen          # (the hello generation this report is sent under)
             try:
                 sent, answer, taken = self._post_report(sid, body, events)
                 self._ack_report(sid, sent, answer)
@@ -918,8 +941,11 @@ class SessionRunner:
                     return False
                 if code == 422 and "supervised" in body:
                     # (C3-2b-5) a hub rolled back since its hello took `supervisor`: nothing is dropped; the report
-                    # goes again without the field, which is not sent again until a hello's `supervisor` is taken
-                    self.hub_takes_supervised = False
+                    # goes again without the field, which is not sent again until a hello's `supervisor` is taken.
+                    # Refused as every rung (`_post_report`: its modes' rungs all keep the field). (Sol's review of
+                    # e7420b5, finding 1) cleared only under the hello it was sent under: after a newer hello the
+                    # report goes again as that hello says
+                    self.refused_supervised(sgen)
                     log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
                                 "an older version now; reporting again without it", sid)
                     self._drop_sent(sent_items)

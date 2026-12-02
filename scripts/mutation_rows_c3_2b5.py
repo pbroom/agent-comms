@@ -77,6 +77,10 @@ ROWS = [
     ('ND5', 'C3-2b-5 K4 the hub drops a malformed capability',
      '    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:',
      '    if not isinstance(value, dict):'),
+    # (Sol's review of e7420b5, finding 3) a refusal cleaned to nothing keeps the capability, as the node says it
+    ('ND5', 'C3-2b-5 review a refusal cleaned to nothing keeps the capability on the hub too',
+     '    return {"on": True} | ({"refused": why} if why else {})',
+     '    return None if why == "" else {"on": True} | ({"refused": why} if why else {})'),
     ('ND5', 'C3-2b-5 K4 the hub keeps the capability only when given',
      '    if supervisor is not None:\n        info["supervisor"] = supervisor',
      '    if True:\n        info["supervisor"] = supervisor'),
@@ -91,11 +95,20 @@ ROWS = [
     ('NS5', 'C3-2b-5 K4 a report carries supervised only to a hub that took the hello',
      '        if takes and len(status) > 5 and status[5]:', '        if len(status) > 5 and status[5]:'),
     ('NS5', 'C3-2b-5 K4 a hub that refuses supervised in a report gets it no more, and the report goes again',
-     '                    self.hub_takes_supervised = False\n                    log.warning(',
-     '                    self.hub_takes_supervised = True\n                    log.warning('),
+     # (re-anchored: Sol's review of e7420b5, finding 1)
+     '                    self.refused_supervised(sgen)\n                    log.warning(',
+     '                    pass\n                    log.warning('),
+    # (Sol's review of e7420b5, finding 1, the ordinary path) the clear scoped to the send's hello generation
+    ('NS5', "C3-2b-5 review an ordinary refusal clears the flag only under the hello it was sent under",
+     '                    self.refused_supervised(sgen)', '                    self.hub_takes_supervised = False'),
+    ('NS5', "C3-2b-5 review a refusal under an older hello leaves a newer hello's answer",
+     '            if gen != self.supervised_gen:\n                return False', '            if False:\n                return False'),
+    ('NS5', "C3-2b-5 review every hello is a new generation",
+     '            self.supervised_gen += 1', '            pass'),
     ('N5', "C3-2b-5 K4 the hub takes supervised only after it took the hello's supervisor",
-     '            self.sessions.hub_takes_supervised = "supervisor" in body',
-     '            self.sessions.hub_takes_supervised = True'),
+     # (re-anchored: Sol's review of e7420b5, finding 1, the hello's answer a new generation)
+     '            self.sessions.hello_took_supervisor("supervisor" in body)',
+     '            self.sessions.hello_took_supervisor(True)'),
     ('AP5', "C3-2b-5 K4 the route passes supervised only when sent (main's call otherwise)",
      # (re-anchored: the route's call is main's again, `supervised` added to `extra` only when sent)
      '        if body.supervised is not None:\n            extra["supervised"] = body.supervised',
@@ -115,12 +128,20 @@ ROWS = [
      '            body |= r._supervised_field(status, r.hub_takes_supervised)', '            pass'),
     ('RD5', 'C3-2b-5 P2 a journalled report carries it only to a hub that took the hello',
      'r._supervised_field(status, r.hub_takes_supervised)', 'r._supervised_field(status, True)'),
-    ('RD5', 'C3-2b-5 P2 a journalled report refused for it goes again without it, never quarantined',
-     '            elif status_code == 422 and "supervised" in (refused := json.loads(attempt.data)):',
-     '            elif False and "supervised" in (refused := json.loads(attempt.data)):'),
+    # (re-anchored: Sol's review of e7420b5, findings 1 and 2) its last rung, after the mode rungs, within the
+    # journal's own limits
+    ('RD5', 'C3-2b-5 P2 a journalled report refused for it as its last mode rung goes again without it',
+     '                if fallback is None and status_code == 422 and "supervised" in rungs[0]:',
+     '                if False and "supervised" in rungs[0]:'),
     ('RD5', 'C3-2b-5 P2 a journalled refusal of it stops it for this hub',
-     '                r.hub_takes_supervised = False\n                fallback = {k: v for k, v in refused.items()',
-     '                pass\n                fallback = {k: v for k, v in refused.items()'),
+     '                    r.refused_supervised(sgen)\n                    log.warning(',
+     '                    pass\n                    log.warning('),
+    # (Sol's review of e7420b5, finding 1) the mode rungs first, `supervised` intact; the clear scoped to the hello
+    ('RD5', "C3-2b-5 review a journalled report's mode rungs go first, the flag intact",
+     '                fallback = rungs[1] if len(rungs) > 1 else None\n                if fallback is None and status_code',
+     '                fallback = None\n                if fallback is None and status_code'),
+    ('RD5', "C3-2b-5 review a journalled refusal clears the flag only under the hello it was sent under",
+     '                    r.refused_supervised(sgen)', '                    r.hub_takes_supervised = False'),
     # (review of #147, R9) `board session show` says supervision in one line
     ('CL5', 'C3-2b-5 review R9 session show says supervision in one plain line',
      '    if s.get("supervised") is True or isinstance(sup, dict):', '    if False:'),

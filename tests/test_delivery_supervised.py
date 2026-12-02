@@ -132,12 +132,14 @@ def test_c3_2b5_a_journalled_report_carries_supervised_with_the_status_as_the_or
 def test_c3_2b5_a_hub_refusing_supervised_in_a_journalled_report_gets_it_without_never_quarantined(jsup, tmp_path):
     """(C3-2b-5, b) The hub took the hello's `supervisor`, then was rolled back: it answers 422 to any report carrying
     `supervised`. The journal path first asks the hub again (its existing rule: no try spent, the session held back
-    until a newer listing); refused again, the report goes again WITHOUT the field as its fallback (a new id), never
-    quarantined, and `hub_takes_supervised` is cleared so no later report carries it. The turn is delivered."""
+    until a newer listing); refused again, its mode rungs (each keeping the field), then, refused as its last one too,
+    the report goes again WITHOUT the field as its next rung (a new id): within its limits and with no doubtful send,
+    not quarantined (Sol's review of e7420b5, finding 2: the journal's own safeguards still apply), and
+    `hub_takes_supervised` is cleared (no newer hello since) so no later report carries it. The turn is delivered."""
     import httpx
     runner, senv = jsup.runner, jsup.senv
     delivery = runner.delivery
-    runner.hub_takes_supervised = True
+    runner.hello_took_supervisor(True)
     real = runner.client.request
     refused, sent = [], []
 
@@ -160,10 +162,93 @@ def test_c3_2b5_a_hub_refusing_supervised_in_a_journalled_report_gets_it_without
     assert later and not any("supervised" in b for b in later), "every report after the refusal goes without it"
     assert len(refused) >= 2 and refused[0] == refused[1], \
         "the first refusal asked the hub again (the same report, the same id, sent again) before its fallback"
-    assert not any((row.get("report") or {}).get("quarantined") for row in delivery.journal.view()["sessions"]), \
-        "nothing quarantined for the field"
+    assert not _quarantined(delivery), "nothing quarantined for the field"
     assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), _settled(jsup, sid))[2], 20), \
         ("the journal holds nothing pending for it", delivery.journal.view())
+
+
+def _quarantined(delivery) -> bool:
+    return any((row.get("report") or {}).get("quarantined") for row in delivery.journal.view()["sessions"])
+
+
+def test_c3_2b5_review_a_hub_refusing_only_the_modes_keeps_supervised_and_its_label(jsup, tmp_path, monkeypatch):
+    """(Sol's review of e7420b5, finding 1) The hub takes `supervised` but refuses the report's ORIGINAL modes (here a
+    422 for any body whose modes name `held`, the Claude pair; the live process's modes are said to include the pair,
+    as a Claude CLI whose `init` says it holds). The journal path's existing mode rungs go first, each with
+    `supervised` intact: the rung without the pair is taken WITH the flag, the hub's view says supervised, and
+    `hub_takes_supervised` stays; nothing quarantined."""
+    import httpx
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hello_took_supervisor(True)
+    own = runner.host.modes
+    monkeypatch.setattr(runner.host, "modes", lambda s: tuple(dict.fromkeys(own(s) + ("restart", "steer", "held")))
+                        if own(s) else ())
+    real = runner.client.request
+    refused, taken = [], []
+
+    def modes_refused(method, path, **kw):
+        if method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            body = json.loads(kw["content"])
+            if "held" in (body.get("modes") or []):
+                refused.append(body)
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+            out = real(method, path, **kw)
+            if out.status_code == 200:
+                taken.append(body)
+            return out
+        return real(method, path, **kw)
+    runner.client = type("C", (), {"request": staticmethod(modes_refused)})()
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    jsup.chosen.add(sid)
+
+    def step():
+        runner.pass_once()
+        delivery.send_once()
+    def rung_taken():
+        return any(b.get("modes") and "held" not in b["modes"] for b in taken)
+    assert wait_for(lambda: (step(), bool(refused) and rung_taken())[1], 30), \
+        (show(senv, sid), refused, taken, delivery.journal.view())
+    assert all(b.get("supervised") is True for b in refused), "the original modes refused, with the flag"
+    assert all(b.get("supervised") is True for b in taken if b.get("modes")), "every mode rung taken with the flag"
+    assert wait_for(lambda: (step(), show(senv, sid).get("supervised") is True)[1], 20), \
+        ("the hub's view says supervised (a status with its pid, taken as a mode rung)", show(senv, sid))
+    assert all(b.get("supervised") is True for b in taken if b.get("modes")), "every mode rung taken with the flag"
+    assert runner.hub_takes_supervised is True, "the hub's capability kept"
+    assert not _quarantined(delivery)
+    hold.write_text("")
+    assert senv.human.post(f"/api/hosted-sessions/{sid}/close").status_code == 200
+    assert wait_for(lambda: (step(), show(senv, sid)["state"] == "ended")[1], 30)
+
+
+def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup):
+    """(Sol's review of e7420b5, finding 1) A journalled report carrying `supervised`, refused as every rung, each
+    refusal arriving after a NEWER hello took `supervisor` (one answered while the report was in flight): the
+    rejection says nothing of the hub that hello reached, so `hub_takes_supervised` is never cleared by it. The report
+    itself still goes without the field as its last rung; the turn is delivered, nothing quarantined."""
+    import httpx
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hello_took_supervisor(True)
+    real = runner.client.request
+    refused = []
+
+    def older_hub(method, path, **kw):
+        if method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            body = json.loads(kw["content"])
+            if "supervised" in body:
+                refused.append(body["report_id"])
+                runner.hello_took_supervisor(True)      # a newer hello, answered during this send
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    runner.client = type("C", (), {"request": staticmethod(older_hub)})()
+    sid = start(senv, "hello")["session_id"]
+    jsup.chosen.add(sid)
+    assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), msg(senv, sid, 1)["state"] == "done")[2], 40), \
+        (msg(senv, sid, 1), delivery.journal.view())
+    assert refused and runner.hub_takes_supervised is True, "the newer hello's answer stands"
+    assert not _quarantined(delivery)
 
 
 def test_c3_2b5_a_replayed_report_never_relabels_a_newer_status(jsup):
