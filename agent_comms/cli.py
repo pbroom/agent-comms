@@ -541,9 +541,12 @@ def _node_held(a, out, data_dir=None) -> None:
                 print(f"    the last release request was not acted on: {h['request']}")
         for c in status["checkouts"]:
             waiting = list(c.get("waiting_sessions") or []) + [f"run {r}" for r in c.get("waiting_runs") or []]
+            # (C3-2b-6, Part 0, P4) the lists are cut to the protocol's limit: how many were left out is said
+            cut = c.get("waiting_cut") if type(c.get("waiting_cut")) is int and c["waiting_cut"] > 0 else 0
             print(f"held in the live node: {c['checkout']}: {c.get('reason')}"
                   + (f"  (session {c['session']})" if c.get("session") else "")
-                  + (f"  (waiting: {', '.join(waiting)})" if waiting else ""))
+                  + (f"  (waiting: {', '.join(waiting)})" if waiting else "")
+                  + (f"  (and {cut} more waiting, not listed)" if cut else ""))
         # (The independent reviewer's nit 6) whenever the view is stale, whatever it shows: its node no longer runs
         if not node_release.node_running(d) and not reading:
             print("(no running node reads release requests here now: this view is from a node that has stopped)")

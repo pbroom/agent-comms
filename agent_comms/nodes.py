@@ -95,7 +95,8 @@ def _access_levels() -> tuple[str, ...]:
 def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurrent: Any,
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
-          held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None) -> dict:
+          held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None,
+          held_checkouts_cut: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -115,10 +116,13 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     the human's view only (`board node-held` and `board node-release` act on that machine): the hub never acts on it.
     `held_checkouts` (Supervisor review fixes, R2): the checkouts the LIVE node holds or is stopping now, each
     {checkout, reason, session, waiting_sessions, waiting_runs}; `admission_closed` (R5 S1): why the node admits no work
-    at all. Each sent only while there is one; for the human's view only; what is not one is dropped."""
+    at all. Each sent only while there is one; for the human's view only; what is not one is dropped.
+    `held_checkouts_cut` (C3-2b-6, Part 0, P4): for a held checkout whose waiter lists the node cut to MAX_ITEMS, how
+    many it left out, each {checkout, waiting_cut}; kept on the held checkout of that path as `waiting_cut`. Optional
+    both ways: an older node never sends it, an older hub refuses it once (422) and the node sends it no more."""
     _require_node(board, p)
     held_launches = _held_launches(held_launches)
-    held_checkouts = _held_checkouts(held_checkouts)
+    held_checkouts = _with_cut(_held_checkouts(held_checkouts), held_checkouts_cut)
     admission_closed = admission_closed if _text(admission_closed, 600) else None
     projects = _strings(projects, "projects", lambda v: v.startswith("/"))
     runners = _strings(runners, "runners", lambda v: _NAME.fullmatch(v) is not None)
@@ -261,6 +265,19 @@ def _held_checkouts(value: Any) -> list[dict]:
     if not isinstance(value, list):
         return []
     return [cut(c) for c in value[:MAX_ITEMS] if good(c)]
+
+
+def _with_cut(checkouts: list[dict], value: Any) -> list[dict]:
+    """(C3-2b-6, Part 0, P4) The node's count of waiters cut from each held checkout's lists, put on the held checkout
+    of that path (`waiting_cut`, a positive int); what is not one, or names no held checkout, is dropped."""
+    if not isinstance(value, list):
+        return checkouts
+    cut = {}
+    for c in value[:MAX_ITEMS]:
+        if (isinstance(c, dict) and set(c) == {"checkout", "waiting_cut"} and _text(c["checkout"], 1024)
+                and type(c["waiting_cut"]) is int and 0 < c["waiting_cut"] <= 1_000_000):
+            cut[c["checkout"]] = c["waiting_cut"]
+    return [dict(h) | ({"waiting_cut": cut[h["checkout"]]} if h["checkout"] in cut else {}) for h in checkouts]
 
 
 def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiting: bool = False) -> dict | None:

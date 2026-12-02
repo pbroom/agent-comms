@@ -29,6 +29,7 @@ import errno
 import fcntl
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -139,6 +140,14 @@ def _facts(e: OSError) -> str:
     return f"{type(e).__name__} {name}"
 
 
+# (Supervised steering, Part 0, P3) How long a contended lock is asked for again before the start is refused. A reader
+# that only LOOKS (`node_release.node_running`, `consuming`: a shared flock taken and let go at once, as flock cannot
+# be tested without taking it) holds it for an instant; a running node holds it for its life, so a second node is
+# still refused, this much later.
+CONTENDED_RETRY_SECONDS = 0.5
+CONTENDED_STEP_SECONDS = 0.01
+
+
 def _lock(directory: str, what: str) -> int:
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -146,7 +155,15 @@ def _lock(directory: str, what: str) -> int:
     except OSError as e:
         raise LockUnusable(_facts(e)) from None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        give_up = time.monotonic() + CONTENDED_RETRY_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES) or time.monotonic() >= give_up:
+                    raise
+                time.sleep(CONTENDED_STEP_SECONDS)     # (P3: a reader's instant; asked again)
     except OSError as e:
         try:
             holder = os.pread(fd, 64, 0).decode("ascii", "replace").strip()

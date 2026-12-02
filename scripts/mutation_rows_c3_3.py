@@ -200,9 +200,9 @@ ROWS = [
     ('N3', 'C3-3 the hello carries held launches only while there are any',
      '        if held:\n            body["held_launches"]', '        if True:\n            body["held_launches"]'),
     ('N3', "C3-3 an older hub's 422 drops the held launches first",
-     # (re-anchored, review fixes R2 and R5 S1: two newer optional fields come before it)
-     'optional = [k for k in ("admission_closed", "held_checkouts", "held_launches", "usage", "homes")',
-     'optional = [k for k in ("admission_closed", "held_checkouts", "usage", "homes")'),
+     # (re-anchored, review fixes R2 and R5 S1: two newer optional fields come before it; again, C3-2b-6 P4: a third)
+     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches", "usage",',
+     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "usage",'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]

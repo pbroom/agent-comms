@@ -21489,10 +21489,10 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     launch restored at a node's start; a LIVE node's held and stopping checkouts now reach the hub too
     (`held_checkouts`, with the work waiting on each: a session's and a run's `waiting_on_node`), and `board node-held`
     lists them (see "Supervisor review fixes (before the switch)");
-  - **supervised steering** (offer, write, cut, held end) is refused until it is built: since C3-2b-4a (L2) a
-    supervised session advertises neither `steer` nor `held`, so the hub refuses a steer up front, and the node's
-    offer guard stays for a stale hub view; C3-2b-4b or 2b-5 must build and pin it, or keep the refusal (review round
-    3, R8; this replaced review round 1's "a supervised steering pin", limit (iii));
+  - *Removed by C3-2b-6:* **supervised steering** (offer, write, cut, held end), refused until then (C3-2b-4a L2's
+    mode filter, review round 3 R8's offer guard; this replaced review round 1's "a supervised steering pin", limit
+    (iii)): built and pinned for both providers, the filter and the guard removed (see "Ownership C3-2b-6: supervised
+    steering (test-driven only)");
   - *Removed by PS1:* the shared read path's unprocessed frames (review round 2, R4), for ALL sessions: built (see
     "The shared read path keeps a batch's unprocessed frames (all sessions)");
   - *Removed by #142 ("The deadline watchdog no longer waits without limit behind a process's final file reads, all
@@ -21656,7 +21656,7 @@ observed, applied and fenced by the first observation after the read returns.
 - **(ii) Accepted:** `Launch.state_lock` is owned by the single loop thread (the attach under the runner lock;
   `release` off it, on the same thread). This must be revisited before any other caller of the proof phase is added.
 - **(iii)** A supervised steering pin is required before the switch is enabled. It is listed under "To land before
-  the switch is enabled".
+  the switch is enabled". (Settled by C3-2b-6: supervised steering is built and pinned for both providers.)
 - **(iv) Accepted:** `full_confirmed` stays False for a supervised session, so its children see a workspace
   ceiling: conservative, accepted for this slice.
 - **(v) Not accepted as equivalent:** the settlement guard is kept and pinned (R3).
@@ -21928,7 +21928,11 @@ then found R7, judged valid.
 
 #### Addendum: R8, N5, N6, N7 (the independent reviewer on 82dbe17: "OK to merge", one should, three nits)
 
-- **R8: supervised steering is refused at the offer.**
+- **R8: supervised steering is refused at the offer.** *(Status since C3-2b-6: edit 1's guard is REMOVED, with its
+  pin and its row; supervised steering is built. Edit 2's per-session catch stays, for the numeric routes that still
+  refuse. Edit 3 stays, its meaning now "never refuses": a supervised held end's cut is made by command. The second
+  pin was replaced by `test_c3_2b_6_the_watchdog_cuts_a_supervised_held_end_by_command_and_serves_the_ordinary_sibling`.
+  See "Ownership C3-2b-6: supervised steering (test-driven only)".)*
   - *The finding:* now that a supervised session takes turns, a steer offered to it got a slot and its frame was
     written through the view. Then three things went wrong:
     - `_steer_deadlines` had no per-session catch, so a supervised refusal skipped every later session on the
@@ -22088,6 +22092,13 @@ first (or by putting the old code back through its row's mutant), with real shim
 
 ### L2: no advertised steering for a supervised session
 
+*(Status since C3-2b-6: the filter is REMOVED, with its row "C3-2b-4a L2 a supervised session advertises no
+steering"; a supervised session advertises what its CLI says. Its pins were replaced by
+`test_q4_a_supervised_session_advertises_what_its_cli_says_and_nothing_before_attachment` and, for the hub's up-front
+refusal where the CLI cannot steer,
+`test_q5_the_hub_refuses_a_steer_up_front_for_a_supervised_session_whose_cli_cannot_steer`. See "Ownership C3-2b-6:
+supervised steering (test-driven only)".)*
+
 - **The fix:** `SessionHost.modes` leaves out `steer` and `held` for an attached supervised session, and for any
   session the seam selects (`supervision.selects(s)`). Before attachment a reserved or pending start has no process,
   so it has no mode at all.
@@ -22208,7 +22219,7 @@ first (or by putting the old code back through its row's mutant), with real shim
 Sol's rulings for it are with the orchestrator. From this PR's side:
 - stops by command (`request_term`/`request_kill`) at every site that still refuses, for a running supervised CLI,
   including shutdown;
-- supervised steering's stops (or keeping the refusal);
+- supervised steering's stops (or keeping the refusal) (built by C3-2b-6);
 - and, for a proof-pending launch, what a person does with a HELD checkout (C3-3's restore and the trust-boundary PR).
 
 ### Rows (HSF/NSF)
@@ -22216,7 +22227,7 @@ Sol's rulings for it are with the orchestrator. From this PR's side:
 - **New (15):**
   - L1: "C3-2b-4a L1 a failed start's lost settlement takes no handshake branch", "… exit settlement takes no
     handshake branch", "C3-2b-4a L1 a supervised start that failed is recorded";
-  - L2: "C3-2b-4a L2 a supervised session advertises no steering";
+  - L2: "C3-2b-4a L2 a supervised session advertises no steering" (retired by C3-2b-6 with its filter);
   - L3: "C3-2b-4a L3 a settled LOST session is ended, its checkout held";
   - L4: "C3-2b-4a L4 the watchdog enforces the proof-pending deadline", "… the deadline is the shutdown budget",
     "… the deadline counts from the first observation, never reset", "… an expired launch is HELD", "… an expired
@@ -22841,8 +22852,8 @@ is kept, renamed "(re-pinned: a zip package root)".
 ## Ownership C3-2b-4b-1: a running supervised CLI is stopped by command (test-driven only)
 
 Every route that stops a running supervised CLI now sends a command to its supervisor, except the node's shutdown
-(C3-2b-4b-2) and the steering stops (supervised steering stays refused at the offer). The seam is still test-only: no
-config key selects supervision. Part 0 first, from the independent reviews of #132 and #131.
+(C3-2b-4b-2) and the steering stops (supervised steering stays refused at the offer; built since by C3-2b-6). The seam
+is still test-only: no config key selects supervision. Part 0 first, from the independent reviews of #132 and #131.
 
 ### Part 0
 
@@ -22914,7 +22925,7 @@ Line numbers are at this PR's head, in agent_comms/session_host.py unless said.
 | a host error's end (`_host_error`, then `_end`) | built |
 | the self-stop when the hub is lost (`stop_turns`, the loop's and the watchdog's) | built; on the watchdog the registry is only tried |
 | the KILL after the grace (`_kill_if_due`, `kill_due`) | built, as a KILL command |
-| a steer's cut, a held end's cut, the cutoff stop, the reserved stop | still refused (`_unfinished`): supervised steering is refused at the offer (C3-2b-4a, L2), so these are unreachable; `_stop` refuses `reserved`, `at_signal` and `shutdown` for a supervised session before anything changes, and `_reserved_stop`'s numeric preparation stays unreachable |
+| a steer's cut, a held end's cut, the cutoff stop, the reserved stop | (C3-2b-6) BY COMMAND: `_steer_cut`, `_cutoff_stop` (a held end's cut, a timeout, a broken pipe), a cancel of a steering turn and a broken steer frame's write take the supervised steering stop (`_sup_steering_stop`: the registry tried on the launch's token, fence, intent clock, stdin cut, TERM by command, then the route's decision once; BUSY kept, keyed to launch, N and S). `_stop` refuses only `reserved` and `shutdown` for a supervised session (`at_signal` dates a SIGTERM, which a supervised stop never sends), and `_reserved_stop`'s numeric preparation stays unreachable. (Before C3-2b-6: still refused, supervised steering refused at the offer) |
 | C1's release (`_release`, `_never_c1`) | never taken (a numeric proof, not a stop) |
 | the node's shutdown (`stop_all`; node_sessions.py `signal`, `alive`, `kill`, `unproved`) | still refused: C3-2b-4b-2 |
 
@@ -23119,7 +23130,8 @@ Each was missed in a parallel shard and again alone. Each is now caught, or reti
     failed as "exited before it was ready"; main keeps it for the next process.
 - **"C3-2b-3b D a stop is refused only while the supervised CLI runs": retired with its clause.**
   - Since this PR, `_unfinished` is called only by routes no supervised session reaches: steering's stops, and a
-    steering or shutdown `_stop`. `stop_all` leaves supervised sessions out of `live`, and the node refuses first.
+    steering or shutdown `_stop`. (C3-2b-6: steering's stops are built by command; only a reserved or shutdown
+    `_stop` still calls it.) `stop_all` leaves supervised sessions out of `live`, and the node refuses first.
   - So the "only while its CLI runs" clause was dead, and was removed. Those routes now refuse any supervised session,
     which never passes an over session on to steering's numeric preparation.
 - **"C3-2b-3 R2 the pass serves every other session before the refusal".**
@@ -23611,7 +23623,10 @@ ordinary session behaves as on main; tests/test_shim_static.py passes.
 - **A hung classifier crossing its deadline:** `test_l4_a_classifier_that_hangs_is_bounded_and_its_late_result_changes_nothing`,
   and through a real hub `test_rr1_r2_1_a_hung_marker_read_never_keeps_the_hub_waiting`.
 - **The hub refusing a supervised steer, the terminal reason, the retained checkout:**
-  `test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session` (the refusal at the hub) and
+  `test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session` (the refusal at the hub; since C3-2b-6
+  `test_q5_the_hub_refuses_a_steer_up_front_for_a_supervised_session_whose_cli_cannot_steer`, the refusal only where
+  the capability is absent, and `test_q7_through_the_hub_a_supervised_claude_steer_is_checkpointed_then_settled_next_turn`,
+  a successful one) and
   `test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held` (the terminal reason at the hub; the
   checkout HELD in the node's registry and its journal record kept). Hub visibility of held checkouts is a
   pre-switch follow-up (above).
@@ -24585,9 +24600,13 @@ PR and must use the shared resolver below.
   AROUND the path counts only in a blocking state (held, stopping, fenced, provisional). The first form counted every
   state: with `[dispatch] worktree_dir` inside a checkout the parent session (always live there when it starts a
   child) refused the child's worktree, and finished worktrees were kept while anything lived in the checkout, which
-  main never did. So main's behaviour with supervision off is restored, and pinned with the reviewer's reproduction
-  (`worktree_dir = <work>/.worktrees`: the child starts, its worktree is made, and removed when it finishes while the
-  parent lives) and the home-folder case. Still refused, and pinned: a blocking ancestor; any entry at or inside. The
+  main never did. That restored main's behaviour for a LIVE ancestor only, and is pinned with the reviewer's
+  reproduction (`worktree_dir = <work>/.worktrees`: the child starts, its worktree is made, and removed when it
+  finishes while the parent lives) and the home-folder case. It did NOT restore main for a BLOCKING ancestor at
+  creation: a child opened while a sibling in the same checkout was in its kill grace was ended with a Conflict,
+  where main made its worktree at once and left it `starting`. That was fixed in "Ownership C3-2b-6", Part 0, P2:
+  creation skips the ancestor rule. Still refused, and pinned: a blocking ancestor for a REMOVAL; any entry at or
+  inside, for both. The
   refusal says what was found: "a process of this node runs at or inside it", or "a process group at, in or above it
   is being stopped, or was not proved gone" (never "a supervised launch" when none is involved), in the creation's
   Conflict and the drop's log line. The other R1 sites re-read for the same mistake:
@@ -24810,3 +24829,171 @@ SIGTERM and SIGHUP to the shim are handled as EOF on its command pipe.
     it.
   - "For the switch PR" (C): `Supervision.journal` must be the resolver's journal, and the marker directory its
     markers. The switch must pin both; its K1 already pins the directory the restore reads.
+
+## Ownership C3-2b-6: supervised steering (test-driven only)
+
+The owner decided that steering must work for supervised sessions before the supervisor is turned on, and Sol ruled
+that it lands BEFORE the switch (C3-2b-5 stays parked). Still unreachable in production: there is no config key, and
+supervision is selectable only through the constructor seam the tests use (`SessionHost(supervision=...)`).
+
+### Part 0: four fixes from the review of #145, first
+
+- **P1.** `test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_same_apply` failed once in a
+  serial run. Both stand-in CLIs exit before they are ready, so each settlement needs its stderr text (the start-mode
+  correction), read off the lock. When B's read had not returned in the apply where A's settlement raised, B was seen
+  but its settlement waited for a later pass. That is a wait, not a skip. The pin now reads both texts into memory
+  before the first apply (the read the settlement would submit), and slows B's read on purpose, so the race it guards
+  against is certain without that step. What it proves is unchanged.
+- **P2.** A child's worktree was refused for good (the child ENDED with a Conflict) when a group above it was only
+  being stopped. Main 5c10797, measured on a check worktree at that commit, made the worktree at once and left the
+  child `starting`. `reserve_maintenance(..., creating=True)` (used by `_ensure_worktree`) now skips only the
+  blocking-ancestor rule. Creating a new path under a checkout whose group is stopping or held removes and reuses
+  nothing there. Every removal refusal stays: the reviewer's matrix (held, stopping, fenced, provisional,
+  restored-held; at, inside, around, around through an alias) is pinned cell by cell, for removal (all refused) and
+  creation (refused at and inside, made only around).
+- **P3.** `node_release.node_running` and `consuming` can only look at an flock by taking it shared for an instant
+  (`F_GETLK` reports fcntl record locks, not flocks). A node starting in that instant was refused, naming the dead
+  previous node's pid. `supervisor_state._lock` now asks again for up to `CONTENDED_RETRY_SECONDS` (0.5 s) on
+  contention. A node that really runs is still refused, that much later.
+- **P4.** Waiters past the hub's limit (200) on one checkout got no reason at the hub, and nothing said the list was
+  cut. The node counts what it cut (`waiting_cut` on its own entry) and `board node-held` prints "(and N more
+  waiting, not listed)". The hello carries the count in a new optional top-level field, `held_checkouts_cut`, never
+  inside the held checkout, whose five keys every hub requires exactly. An older hub answers 422 once and the node
+  sends it no more (one log line); an older node never sends it; the hub stores it as `waiting_cut` on the matching
+  held checkout and drops a malformed one. Both directions are pinned.
+
+### Part 1: every steering step of an ordinary session, and its supervised form
+
+| Step | Where (file, function) | Ordinary session | Supervised form, as built here |
+|---|---|---|---|
+| The offer and its slot | session_host `steer_offer` | A slot for the turn in flight, of a provider that steers, for a steer never taken; a repeated offer only adds authority | The same slot, the same rules. R8's guard (a supervised session answered as a CLI that cannot steer) was removed LAST (Q4); a stale offer whose CLI cannot steer takes no slot by the rule every session has (Q5) |
+| The frame's write | session_host `_steer_pass`, `_steer_write`, `_steer_gate_locked`; the providers' `steer`/`steer_named` | Through the one write boundary, under the attempt's lock, every gate asked at the write | Unchanged. The bytes go through `SupervisedView.write` into the shim's stdin pipe, which the CLI inherits; once a stop is committed or asked the view writes nothing (`cut_writes`) |
+| The partial-frame limit | `_steer_gate_locked` (`STEER_PARTIAL_SECONDS`, 5 s) | A frame taken in part must be finished within 5 s of its first byte, else it is cut | Unchanged |
+| The cut | session_host `_steer_cut` | Drain, then (Claude) the reserved stop or (Codex) N failed STEER_CUT and the process stopped | The supervised steering stop (below): under the cutoff latch, the registry tried without waiting on the launch's token, stdin cut, TERM asked by command; then N failed STEER_CUT once |
+| The held end | `_hold`, `_steer_adjudicate`, `_finalize_hold`, `_hold_fence`, `_hold_deadline` | Claude only: N's native end held while S is unresolved; published with S's outcome, or by the finalizer | Unchanged: the same checkpoint (`held`), the same evidence rules. The finalizer's publication bound (2 x kill grace) runs from the supervised stop's commit, so a shim that never reports terminal status still gets a visible held outcome |
+| The held end's cut | `_hold_cut` | Contact ran out, authority gone, or `lost`: drain, then `_cutoff_stop` | The same decision, then `_cutoff_stop`'s supervised branch |
+| The cutoff stop | `_cutoff_stop` | `_reserves` true: `_reserved_stop`; else claimed, failed, `_stop_from` | Supervised branch before `_reserves`: the supervised steering stop with N's failure as its commit |
+| The reserved stop | `_reserved_stop`, `_stop(reserved=True, at_signal=True)` | Probe, registry tried, SIGTERM dated at the signal, then commit | Never reached for a supervised session: every caller branches first, and `_reserved_stop` still refuses one (`_never_c1`) |
+| The deadline watchdog | `steer_deadlines` / `_steer_deadlines`; `kill_due` | Cuts due partial frames and held ends while the loop is stalled; KILL when due | The same calls reach the supervised steering stop, which is memory-only plus non-blocking calls (registry try, the command capability). A stop kept on a busy registry, and its steering intent, are retried by `kill_due` |
+| Modes advertised | `SessionHost.modes` | What the live process's adapter says (`steer`, `held`) | L2's filter removed LAST (Q4): a supervised session advertises what its CLI says; nothing before its view is attached (no process). Codex never says `held` |
+| The hub's steer handling | hosted_steer `settle`, `checkpoint`, `extension` | N's end carries S's outcome; the hub supplies a fallback (`unconfirmed`/`not_delivered`) when the node's word is missing | Unchanged and not touched: no hub change |
+| Cancel | `cancel` | A held N: reserved stop; a steering session: claimed then main's stop | For a live steer attempt or a held N: the supervised steering stop with the cancel's failure as its commit (busy: nothing settled; the hub lists the cancel again). Any other supervised cancel: C3-2b-4b-1's fence-first route, unchanged |
+| A broken pipe | `_write` (the steer frame's own write) | Claude: the reserved stop, N failed with the write's reason at its commit | The supervised steering stop, N failed at its commit (not at the CLI's exit) |
+| Timeout | `_hold_to_timeout` | A held N or a live attempt: `_cutoff_stop` | `_cutoff_stop`'s supervised branch |
+| Close | `close` -> `_end` | Drained, claimed, stopped dated at the signal | `_sup_fence_first` (already) then the claim; the stop is the supervised one (no signal dating: the shim dates its own TERM) |
+| Shutdown | `steer_stopping`, `stop_turns`, `stop_all`, `_sup_shutdown_stop` | The latch, then every turn failed and stopped; held ends published at once | Unchanged: the latch marks a supervised slot too, `stop_turns` commits the supervised stop then fails the turn (a held end published at once), and `stop_all`'s supervised stop keeps the shutdown's reason for the settlement |
+
+### Sol's Q1: steering semantics kept, process control replaced
+
+- **One stop for every steering route:** `_sup_steering_stop` (session_host). `_steer_cut`, `_cutoff_stop` (a held
+  end's cut, a timeout, a broken pipe while writing), a cancel of a steering turn and a broken steer frame's write
+  branch to it for a supervised session BEFORE `_reserves` or any numeric preparation. Its decision
+  (`_sup_steer_commit`) is the ordinary route's: a cut fails N with STEER_CUT and lets the slot go; every other route
+  fails N with its reason (`_fail`, which hands a held N to the finalizer). S is decided by the existing evidence
+  rules; N and S are published through the existing `hosted_steer.settle` contract. No hub change.
+- **Stop intent cuts stdin**, a frame written in part included: the view writes nothing once a stop is committed or
+  kept (`cut_writes`).
+- **Close and shutdown** keep their routes: a close is fence-first (`_sup_fence_first`), then claimed; `_stop` no
+  longer refuses `at_signal` for a supervised session (it only dates a SIGTERM; the shim dates its own TERM).
+  `stop_turns` commits the supervised stop then fails the turn (a held end published at once); after the latch a
+  kept decision is never made (the bulk stop owns the session).
+- **LOST:** N, if it still needs an outcome, is published once with any native result already accepted; the checkout
+  stays HELD and the session's end says why, apart from N.
+- **Replacement:** the next message's process starts only after the cut launch is released on proof, its journal
+  record removed, in the same session.
+- **Codex** keeps its own correlation and outcome rules and never gains `held`.
+
+### Sol's Q2: reserved by launch token
+
+- Under the cutoff latch (`_steer_stop_lock`; after it, nothing), `_sup_stop` TRIES the registry on the launch's token
+  (`try_stopping`). Committed: the checkout fenced (STOPPING), the stop-intent clock set (escalation armed), stdin cut,
+  TERM asked by command; THEN the decision, once.
+- BUSY: stdin cut at once, the stop kept (`sup_stop_wanted`), the decision kept in `Session.sup_steer`, KEYED to
+  (launch, N, S's uuid, kind, reason), and the reason bound to N for the exit's settlement (`_sup_keep_reason`).
+  `_kill_if_due` (loop and watchdog) retries the stop; once it commits, `_sup_steer_kept` makes the decision once,
+  only if the same launch is attached, N is still in flight or held and S's slot is the one kept; else it is dropped
+  (N ended natively meanwhile; a replacement launch). The detach clears it too.
+- Siblings keep their own ownership and deadlines; a reservation blocks new work on that checkout only.
+
+### Sol's Q3: publication, escalation and release apart
+
+- Unchanged: the 5 s partial-frame limit, the 75 s contact authority, the held publication bound (2 x kill grace)
+  from the fence (`held.fenced_at`, set at the decision's commit, which follows the stop's commit).
+- The watchdog (`steer_deadlines`, `kill_due`) commits or retries due cuts and publishes due held ends while the loop
+  is stalled, with memory and non-blocking calls only (the registry tried; the command capability, which never waits).
+  (Sol's review of 1a256be, finding 1) A supervised partial frame, Claude's included, is cut on the watchdog too,
+  with NO drain (what was read so far decides, as for a held end's cut on the watchdog) and by command; an ordinary
+  Claude frame still waits for the loop's next pass (ruling W), its call unchanged.
+- Escalation: KILL is owed once the grace from the stop intent is over; the shim sends none before its own TERM attempt
+  plus the grace (measured). N's held outcome is published within its bound whatever the shim does; that ends
+  neither the session nor the checkout. (Finding 2) The stop intent itself is bounded too (`_bound_since`): L4's
+  proof deadline counts from the first observed terminal status, or, while the shim has reported none (its command
+  pipe full, every command PENDING; or KILL queued to a wedged shim), from the end of the kill grace after the stop
+  intent. At the deadline the session is ended with STOP_EXPIRED and its reservation promoted to HELD, the journal
+  record kept (an ENDED session: promoted, no second end). No deadline lifts a fence.
+- (Finding 3) One authoritative decision per launch, N and S: the first route kept on a busy registry stands (a cancel
+  is never replaced by the frame's later cut); only a decision kept for another key is replaced. (Sol's review of
+  cf4b4a5) That holds on whichever call commits the stop: when a later route's own call commits it (the registry freed
+  after `kill_due`'s retry met it busy), the decision kept for the same key is the one made, never that route's.
+
+### Q4 and Q5: offers and modes last; stale offers
+
+- Built last: `Supervision.steers` (a test-seam flag the first builder added) is gone with R8's offer guard and L2's
+  mode filter. Through the seam a supervised session takes offers and advertises what its CLI says.
+- A stale offer is refused where the capability is absent (a CLI that cannot steer: no slot, no modes, the hub refuses
+  up front, `cli`) or the authority is absent (an offer without it, or the node's own authority gone: nothing written,
+  S `not_delivered`).
+
+### Ordinary sessions with the seam unused
+
+- `steer_offer`, `modes`: the removed guard and filter were taken only for a supervised (or seam-selected) session;
+  with no seam both return what they returned.
+- `_steer_cut`, `_hold_cut`, `_cutoff_stop`: the removed `_unfinished` calls were no-ops for an ordinary session; the
+  new branches are taken only when `_supervised(s)`.
+- `cancel`, the broken-pipe write, `_stop`'s refusal, `_kill_if_due`, the detach's `sup_steer` reset: inside
+  supervised-only branches or on a field only a supervised session sets.
+- Part 0 changes every node (P2 restores main's creation; P3 retries a contended lock for 0.5 s; P4 adds an optional
+  hello field). tests/test_shim_static.py, the steering and correlation files pass unchanged.
+
+### Pins (tests/test_sup_steering.py unless said; real shims, the stand-in CLIs)
+
+- Native outcomes: Claude `in_turn`, `next_turn` with N held and checkpointed, `s_only`; Codex in-turn (no `held`).
+- The watchdog's held-end cut with the loop stalled, the shim's TERM-to-KILL grace measured, the group's disappearance
+  seen independently; a partial frame cut, the next turn only after the release; LOST; command PENDING and CLOSED;
+  registry BUSY with repeated observations; shutdown racing a reservation; a partial cut on a busy registry; cancel
+  and close of a held N; a cancel on a busy registry and after the latch; a broken pipe on the frame; a native end
+  racing a kept cut; a stale intent after respawn; a stalled proof read or journal sync after a cut.
+- Sol's review of 1a256be: the watchdog's cut of a partial Claude frame with the loop stalled (no drain); a shim
+  that never reports an end (pipe full; wedged after KILL) ended HELD at the stop intent's bound, and a closed
+  session's checkout promoted HELD there; a cancel kept on a busy registry not replaced by the frame's later cut.
+- Q5: an offer without authority (the offer's, the node's); a CLI that cannot steer (node; and in
+  test_supervised_facts.py, beside a steering ordinary sibling and at the hub).
+- test_supervised_facts.py: the hub's checkpoint then outcome, through a real hub
+  (`test_q7_through_the_hub_...`), and a held end cut by a DELAYED stop (busy registry) settling S once with N
+  (`test_q7_through_the_hub_a_held_end_cut_by_a_delayed_stop_settles_s_once_with_n`); the watchdog cutting a supervised held end and serving the ordinary sibling's
+  deadline (`test_c3_2b_6_...`); the modes before and after attachment (`test_q4_...`).
+
+### Rows
+
+- scripts/mutation_rows_sup_steer.py: Part 0 (12) and the steering stop's decisions (15), each hand-checked; from
+  Sol's review of 1a256be, 8 more ("Sol 1a2 f1 …" three, "Sol 1a2 f2 …" four, "Sol 1a2 f3 …" one) and "Q2 busy keeps
+  the decision keyed to the launch, N and S" re-anchored. In steering-mutation-check.py re-anchored with the same
+  meaning: "W no Claude partial cut on the watchdog" and four L4 rows ("C3-2b-4a L4 an expired launch's unsettled
+  turn is failed", "C3-2b-4b-1 P2 the proof deadline runs until the release is applied", "C3-2b-4a r1 a handshake's
+  starting message fails once at the expiry", "C3-2b-4b-1 rv4 an ended session's attached launch is still bounded").
+- Retired: "C3-2b-3b R8 no steer slot for a supervised session", "C3-2b-3b R8 the watchdog's steer deadlines serve
+  every other session before a refusal", "C3-2b-4a L2 a supervised session advertises no steering". Kept: "C3-2b-3b R8
+  a held end's cut refuses only once a cut is due" (meaning now "never refuses").
+- No row for the detach's `sup_steer` reset: an equivalent mutant while `_sup_steer_kept` checks the launch's identity.
+
+### Limits
+
+- Stand-in CLIs only; no real `claude` or `codex` run. Codex is pinned at the node, not through a hub.
+- A steering route that meets a CLI already over but not yet settled still stops by command (fence, TERM to the shim):
+  the same as a stop committed just before an exit. Not pinned on its own.
+
+### What the switch PR (C3-2b-5) must now do
+
+Its end-to-end group replaces the blanket steer-refusal scenario with successful supervised steering for BOTH
+providers (Claude held and checkpointed, Codex in-turn), plus a stale offer refused where authority or capability is
+absent.

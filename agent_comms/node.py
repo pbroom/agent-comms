@@ -158,6 +158,7 @@ class Node:
         # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
         # hello: not sent again
         self._checkouts_refused = self._closed_refused = False
+        self._cut_refused = False       # (Part 0, P4) this hub refused the count of cut waiters: not sent again
         # (R2, R5 S1, R5 S4; Sol's plan check, point 4) THE status owner: one step (`status_step`) applies the restore
         # watch and computes what is held now; hello and status readers take its memory-only snapshot (no release
         # tokens). Production runs it on its own thread (`start_status`), never behind hub calls; without that thread
@@ -331,11 +332,18 @@ class Node:
         # that held each and the work waiting on it; (R5 S1) a closed admission, with its reason. Only while there is
         # something to say: a node with nothing held sends exactly what it sent before
         if snap["held_checkouts"] and not self._checkouts_refused:
-            body["held_checkouts"] = [dict(h) for h in snap["held_checkouts"]]
+            checkouts = [dict(h) for h in snap["held_checkouts"]]
+            # (Part 0, P4) the count of waiters cut from a list, apart from the entries (their keys are exact for every
+            # hub); sent only when some were cut, so a node with short lists sends exactly what it sent before
+            cut = [{"checkout": h["checkout"], "waiting_cut": h.pop("waiting_cut")} for h in checkouts
+                   if "waiting_cut" in h]
+            body["held_checkouts"] = checkouts
+            if cut and not self._cut_refused:
+                body["held_checkouts_cut"] = cut
         if snap["admission_closed"] is not None and not self._closed_refused:
             body["admission_closed"] = snap["admission_closed"]
-        optional = [k for k in ("admission_closed", "held_checkouts", "held_launches", "usage", "homes")
-                    if k in body]    # newest first: an older hub's 422
+        optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches", "usage",
+                                "homes") if k in body]    # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -349,7 +357,13 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field in ("admission_closed", "held_checkouts"):
+            if field == "held_checkouts_cut":
+                # (Part 0, P4) a hub from before it: the held checkouts are sent as before; the count is said by
+                # `board node-held` here and not sent to this process's hub again
+                log.warning("the hub refused this node's count of waiters cut from a held checkout's list: it runs an "
+                            "older version of agent-comms. board node-held on this machine shows it")
+                self._cut_refused = True
+            elif field in ("admission_closed", "held_checkouts"):
                 # (R2, R5 S1) a hub from before the review fixes: what is held here is still held, said in this
                 # node's log and by `board node-held`; only the hub's view lacks it, and it is not sent again. (Nothing is
                 # formatted at a log call: one fixed line per field)
@@ -556,9 +570,14 @@ class Node:
         for e in unique:
             # (The Codex review bot's finding) each waiter list cut to the protocol's limit, in this node's own order
             # (sessions as it opened them, runs as they were assigned): the hub keeps the held checkout and the first
-            # MAX_WAITERS waiters' reason; the rest show none there
+            # MAX_WAITERS waiters' reason; the rest show none there. (Supervised steering, Part 0, P4) How many were
+            # cut is kept with the entry (`waiting_cut`, only when some were): `board node-held` says it, and the hello
+            # sends it apart from the entry (`held_checkouts_cut`), whose keys an older hub requires exactly
+            cut = max(0, len(e["waiting_sessions"]) - MAX_WAITERS) + max(0, len(e["waiting_runs"]) - MAX_WAITERS)
             e["waiting_sessions"] = e["waiting_sessions"][:MAX_WAITERS]
             e["waiting_runs"] = e["waiting_runs"][:MAX_WAITERS]
+            if cut:
+                e["waiting_cut"] = cut
         return sorted(unique, key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
 
     def _publish_status(self, snap: dict) -> None:

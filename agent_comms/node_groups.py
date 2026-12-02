@@ -658,7 +658,7 @@ class Groups:
     MAINTENANCE_BLOCKED = "blocked"     # a group held, being stopped, fenced or provisional at, in or above the path
     MAINTENANCE_PROCESS = "process"     # a live process at or inside the path (or a maintenance there already)
 
-    def reserve_maintenance(self, path: str, token: Hashable, why: list | None = None) -> bool:
+    def reserve_maintenance(self, path: str, token: Hashable, why: list | None = None, creating: bool = False) -> bool:
         """(Supervisor review fixes, R1; Sol's plan check, point 1) Reserve a directory for maintenance (a session
         worktree's removal or creation) under the registry's lock, in one step with admission: refused (False, nothing
         changed) while admission is closed, while ANY entry is at the directory's identity (live, stopping, held,
@@ -670,7 +670,12 @@ class Groups:
         `end_maintenance`. The caller runs git OUTSIDE this lock and ends the reservation in `finally`. The directory's
         identity is read before the lock (no I/O under it); the recorded directories are compared as normalized
         absolute paths, and (Sol's review of 07fb81c, finding 2) as each entry's directory resolved when it was
-        installed (`resolved_dirs`), so an entry recorded through a symlink is compared by its canonical path too."""
+        installed (`resolved_dirs`), so an entry recorded through a symlink is compared by its canonical path too.
+        (Supervised steering, Part 0, P2) `creating`: the reservation is for MAKING a new worktree at `path`. Then an
+        ancestor in a blocking state does not refuse. Creating a new path under a checkout whose group is being stopped
+        or held removes and reuses nothing there, and main made such a worktree at once (a child under a sibling in its
+        kill grace was not ended). Everything else refuses as for a removal: closed admission, a maintenance under way,
+        an entry at the path's identity, and an entry recorded at or inside the path."""
         k = key(path)
         # (Sol's review of 65ffc8a, finding 1) resolved before the lock, as every admission resolves its own path
         real = os.path.realpath(path)
@@ -704,8 +709,8 @@ class Groups:
                         if any(theirs == mine or theirs.startswith(mine.rstrip("/") + "/") for mine in spellings):
                             return refused(self.MAINTENANCE_BLOCKED if state in self._FENCE
                                            else self.MAINTENANCE_PROCESS)
-                        if state in self._FENCE and any(mine.startswith(theirs.rstrip("/") + "/")
-                                                        for mine in spellings):
+                        if not creating and state in self._FENCE and any(mine.startswith(theirs.rstrip("/") + "/")
+                                                                         for mine in spellings):
                             return refused(self.MAINTENANCE_BLOCKED)
             self.entries.setdefault(k, {})[token] = [self.PROVISIONAL, path]
             # (Sol's review of 3ef583c, finding 1) and by resolved path: honoured by every admission whatever the

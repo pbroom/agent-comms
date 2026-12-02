@@ -202,6 +202,86 @@ def test_b1_a_worktree_dir_inside_the_checkout_makes_and_removes_child_worktrees
     assert show(env, sid)["state"] != "ended"
 
 
+def test_p2_a_child_worktree_under_a_checkout_whose_sibling_is_being_stopped_is_made_as_on_main(tmp_path):
+    """(Supervised steering, Part 0, P2; the independent review of #145) `worktree_dir` INSIDE the checkout, a root
+    session, and a sibling in the same checkout in its kill grace (a STOPPING entry at the checkout). A worktree child
+    opened then is NOT ended: its worktree is made, as on main 5c10797 (which made it with no reservation). Creating a
+    new path under an ancestor that is being stopped removes nothing. Then the child's process starts in its own
+    directory, and the sibling's stop is untouched."""
+    from agent_comms.node_groups import Groups
+    env = session_env(tmp_path, dispatch=TREE, config=_inside_config)
+    sid = root(env)
+    groups, work = env.node.groups, str(env.work)
+    sibling = ("run", "in-its-kill-grace")
+    assert groups.try_stopping(sibling, barrier=(node_groups.key(work), work),
+                               resolved=node_groups.resolve_dir(work)) == Groups.RESERVED
+    kid = child(env, sid, "w", isolation="worktree")["session_id"]
+    tick(env)
+    view = show(env, kid)
+    # main 5c10797's outcome for this shape (measured on a check worktree at that commit): "starting", with its
+    # worktree made at once
+    assert view["state"] == "starting", (view["state"], view.get("error"))
+    path = view["worktree"]
+    assert path.startswith(os.path.realpath(env.work / ".worktrees") + os.sep) and os.path.isdir(path)
+    assert groups.state(sibling) == Groups.STOPPING, "the sibling's stop is untouched"
+    assert groups.blocked(work) and not groups.blocked(path)
+    # REMOVAL under that same stopping ancestor is still refused (B1, unchanged): a directory with nothing at it
+    other = env.work / ".worktrees" / "nothing-runs-here"
+    other.mkdir()
+    why: list = []
+    assert not groups.reserve_maintenance(str(other), ("worktree", "removal"), why), "removal refused"
+    assert why == [Groups.MAINTENANCE_BLOCKED], why
+    assert groups.reserve_maintenance(str(other / "new"), ("worktree", "made"), creating=True), "creation is not"
+
+
+@pytest.mark.parametrize("where", ["at", "inside", "around", "around through an alias"])
+@pytest.mark.parametrize("state", ["held", "stopping", "fenced", "provisional", "restored-held"])
+def test_p2_the_reviewers_matrix_stays_refused_for_removal_and_creation_skips_only_the_ancestor(tmp_path, state,
+                                                                                                where):
+    """(Part 0, P2) The independent reviewer's matrix: an entry in every blocking state, at, inside, around and around
+    through a symlink alias of the worktree path. REMOVAL is refused in every cell, as before. CREATION (`creating`)
+    is refused at and inside the path too, and only an ancestor no longer refuses it (main made it there)."""
+    from agent_comms.node_groups import SUPERVISED, Groups
+    home = tmp_path / "checkout"
+    wt = home / ".worktrees" / "session-x"
+    wt.mkdir(parents=True)
+    (wt / "deep").mkdir()
+    alias = tmp_path / "alias-of-the-checkout"
+    alias.symlink_to(home)
+    cwd = {"at": str(wt), "inside": str(wt / "deep"), "around": str(home), "around through an alias": str(alias)}[where]
+    g = Groups()
+    token = (SUPERVISED, "a" * 32) if state in ("provisional", "restored-held") else ("run", "r")
+    seen: dict = {}
+
+    def check() -> None:
+        why: list = []
+        seen["removal"] = (g.reserve_maintenance(str(wt), ("worktree", "rm"), why), why)
+        made = g.reserve_maintenance(str(wt), ("worktree", "mk"), creating=True)
+        if made:
+            g.end_maintenance(("worktree", "mk"))
+        seen["creation"] = made
+    if state == "restored-held":
+        g.restore_held(token, [node_groups.key(cwd)], cwd)
+    elif state == "provisional":
+        assert g.admit_provisional(cwd, token)
+    else:
+        assert g.start(cwd, token, lambda: 1)[0]
+        if state == "stopping":
+            g.stopping(token)
+        elif state == "held":
+            assert not g.release(token, lambda: False, lambda: None)
+    if state == "fenced":
+        # FENCED lasts only while the release's proof runs: looked at from inside it
+        assert not g.release(token, lambda: (check(), g.state(token) == Groups.FENCED)[1] and False, lambda: None)
+    else:
+        assert g.state(token) == {"held": Groups.HELD, "stopping": Groups.STOPPING, "provisional": Groups.PROVISIONAL,
+                                  "restored-held": Groups.HELD}[state]
+        check()
+    removed, why = seen["removal"]
+    assert not removed and why == [Groups.MAINTENANCE_BLOCKED], (state, where, why)
+    assert seen["creation"] is (where.startswith("around")), (state, where, seen)
+
+
 def test_b1_a_live_session_in_an_ancestor_never_refuses_maintenance_and_a_blocking_one_does(tmp_path):
     """(Ruling B1) An entry counts against maintenance of P when it is AT or INSIDE P (any state), or an ANCESTOR of P
     in a blocking state (held, stopping, fenced, provisional). A LIVE ancestor (a session in the home folder above the
