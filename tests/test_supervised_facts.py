@@ -1696,6 +1696,78 @@ def test_q7_through_the_hub_a_supervised_claude_steer_is_checkpointed_then_settl
         hold.write_text("")
 
 
+def test_q7_through_the_hub_a_held_end_cut_by_a_delayed_stop_settles_s_once_with_n(rsup, tmp_path, monkeypatch):
+    """(C3-2b-6, Q7; Sol's review of 1a256be, finding 4) Through a real hub: a supervised Claude N is held and its
+    checkpoint is at the hub while S's own turn runs. The node's write authority then goes, so the held end's cut is
+    due, but the stop is DELAYED: the registry is held for several passes. Meanwhile nothing is settled at the hub: N
+    stays in flight with its checkpoint, S has no outcome. Once the registry frees, the stop commits by command and N
+    is reported with its native result and S `next_turn` (its own turn cut): the hub settles S ONCE, with N, and the
+    checkpoint is cleared; later passes settle nothing again."""
+    import threading
+    from agent_comms import hosted, hosted_steer
+    from agent_comms.providers import claude
+    from test_hosted_sessions import msg, show, start
+    from test_sup_steering import STAND_IN_VERSION
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
+    monkeypatch.setattr(claude, "STEER_MODES", {STAND_IN_VERSION: claude.NEXT_TURN})
+    settled: list = []
+    real_settle = hosted_steer.settle
+
+    def settle(c, r, n, ext, now):
+        settled.append((r.get("session_id"), n, None if ext is None else ext.get("outcome")))
+        return real_settle(c, r, n, ext, now)
+    monkeypatch.setattr(hosted_steer, "settle", settle)
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "s-hold"
+    sid = start(senv, "think 1.5 n")["session_id"]
+    rsup.chosen.add(sid)
+    got, go = threading.Event(), threading.Event()
+
+    def busy():
+        with host.groups.lock:
+            got.set()
+            go.wait(WAIT)
+    t = None
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None
+                                 and "steer" in host.modes(sid))[1]), "N runs, supervised, its CLI steers"
+        assert wait_for(lambda: (runner.pass_once(), {"steer", "held"}
+                                 <= set(hosted._session(senv.board.conn, sid).get("modes") or []))[1])
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": f"hold {hold} s",
+                                                                          "mode": "steer"})
+        assert r.status_code == 200, r.text
+        key = hosted._msg_key(sid, 1)
+        s = host.sessions[sid]
+        assert wait_for(lambda: (runner.pass_once(), "held" in (hosted._get(senv.board.conn, key) or {})
+                                 and s.held is not None and s.held.s_turn)[1]), "the checkpoint; S's turn runs"
+        t = threading.Thread(target=busy, daemon=True)
+        t.start()
+        assert got.wait(WAIT)
+        host.steer_authority = lambda sess: False       # (the cut is due from now on)
+        for _ in range(4):
+            runner.pass_once()
+            time.sleep(0.05)
+        assert s.stopping_since is None and s.sup_steer is not None and s.child.cut, "the stop delayed; stdin cut"
+        m = hosted._get(senv.board.conn, key)
+        assert m["state"] == "delivered" and "held" in m and show(senv, sid)["in_flight"] == 1, "nothing settled"
+        assert (hosted_steer.get(senv.board.conn, sid, 1) or {}).get("outcome") is None
+        assert [x for x in settled if x[:2] == (sid, 1)] == []
+        go.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, sid, 1)["state"] == "done")[1]), "N settled"
+        rec = hosted_steer.get(senv.board.conn, sid, 1)
+        assert rec["outcome"] == "next_turn", rec
+        assert "held" not in hosted._get(senv.board.conn, key), "the checkpoint cleared with N's settlement"
+        for _ in range(3):
+            runner.pass_once()
+        assert [x for x in settled if x[:2] == (sid, 1)] == [(sid, 1, "next_turn")], settled
+        assert hosted_steer.get(senv.board.conn, sid, 1) == rec, "settled once"
+    finally:
+        go.set()
+        hold.write_text("")
+
+
 def test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held(rsup, tmp_path):
     """L3, through the hub's own handling: a supervised session's turn runs and a second message waits behind it; the
     shim is killed through its handle (LOST). The session is ENDED with a stated reason through the existing terminal
