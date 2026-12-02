@@ -186,3 +186,87 @@ def test_q3_the_watchdog_cuts_a_held_end_while_the_loop_stalls_and_the_shim_give
     assert time.monotonic() - committed <= 2 * sw.grace + 1.0, "published within 2 x kill grace of the commit"
     assert sw.numeric == [], sw.numeric
     hold.write_text("")
+
+
+class _Busy:
+    """The registry's lock held by another thread (as an ordinary spawn holds it across process creation), until
+    `free()`."""
+
+    def __init__(self, groups):
+        import threading
+        self.got, self.go = threading.Event(), threading.Event()
+        self.t = threading.Thread(target=self._hold, args=(groups,), daemon=True)
+        self.t.start()
+        assert self.got.wait(WAIT)
+
+    def _hold(self, groups):
+        with groups.lock:
+            self.got.set()
+            self.go.wait(WAIT)
+
+    def free(self):
+        self.go.set()
+        self.t.join(WAIT)
+
+
+def _held_with_s_running(sw, tmp_path, n_text="think 1 n"):
+    hold = tmp_path / "s-hold"
+    sw.send(n_text)
+    sw.in_turn("1")
+    sw.offer("1", text=f"hold {hold} s")
+    assert sw.until(lambda: sw.checkpoints and sw.s.held is not None and sw.s.held.s_turn), "N held; S's turn runs"
+    return hold
+
+
+def test_q2_a_busy_registry_cuts_stdin_keeps_the_intent_and_commits_it_once_when_free(sw, tmp_path):
+    """(Q2, Q7: registry BUSY, repeated observations) The held end's cut is due while the registry is held: nothing is
+    fenced or decided, stdin is cut off at once, and the stop and the decision are KEPT, keyed to the launch, N and S.
+    Asked again while still busy (the watchdog's calls, repeatedly): nothing more. Once the registry is free, the
+    watchdog's `kill_due` commits the kept stop, then the kept decision, ONCE; N is published once."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    sw.host.steer_authority = lambda sess: False
+    busy = _Busy(sw.host.groups)
+    out: list = []
+    try:
+        for _ in range(3):
+            sw.host.steer_deadlines(into=out, watchdog=True)
+            sw.host.kill_due()
+            assert s.stopping_since is None and s.child.cut and s.sup_stop_wanted, "stdin cut; the stop kept"
+            assert s.sup_steer is not None and s.sup_steer[:3] == (la, "1", S), s.sup_steer
+            assert s.held is not None and s.held.decided is None and s.held.fenced_at is None, "nothing decided"
+            assert not [e for e in out if e.kind == "turn_ended"]
+    finally:
+        busy.free()
+    sw.host.kill_due()
+    assert s.stopping_since is not None and sw.host.groups.state(la.token) == STOPPING, "the kept stop committed"
+    assert s.sup_steer is None and s.held.decided["why"] == "own_turn_cut", "the kept decision committed once"
+    hold.write_text("")
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N published"
+    assert sw.until(lambda: sw.s.launch is not la), "released on proof"
+    assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+
+
+def test_q2_a_native_end_racing_a_kept_cut_wins_and_the_stale_intent_is_dropped(sw, tmp_path):
+    """(Q2, Q6: stale intent; Q7: native completion racing a cut) The cut is kept on a busy registry (stdin cut off);
+    S's own turn then ends natively, so N is published by the evidence (`next_turn`, `own_turn`) before the stop
+    commits. When the registry frees, the kept STOP commits (stdin is cut, so the process must go), but the kept
+    DECISION no longer matches (N is no longer held or in flight): it is dropped, and N is never published twice."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    sw.host.steer_authority = lambda sess: False
+    busy = _Busy(sw.host.groups)
+    try:
+        sw.host.steer_deadlines(into=[], watchdog=True)
+        assert s.sup_steer is not None and s.child.cut
+        sw.host.steer_authority = lambda sess: True     # (authority back: no new cut is due meanwhile)
+        hold.write_text("")                             # S's own turn ends natively
+        assert sw.until(lambda: sw.reported("turn_ended", 1)), "N published by the evidence"
+    finally:
+        busy.free()
+    [end] = sw.reported("turn_ended", 1)
+    assert end["steer"]["outcome"] == "next_turn" and end["steer"]["why"] == "own_turn", end
+    sw.host.kill_due()
+    assert s.sup_steer is None and s.stopping_since is not None, "the stop committed, the stale decision dropped"
+    assert sw.until(lambda: sw.s.launch is not la), "released on proof"
+    assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
