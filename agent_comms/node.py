@@ -20,6 +20,7 @@ import shutil
 import signal
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -352,9 +353,11 @@ class Node:
         sup = self.sessions.host.supervision if self.sessions is not None else None
         if sup is not None and not self._supervisor_refused:
             # (the takeover's merge review) the refusal as the hub takes it: at most 300 characters, no control
-            # character (a resolver's reason names paths), so a long one is cut, never the whole capability dropped
+            # character (a resolver's reason names paths), so a long one is cut, never the whole capability dropped.
+            # (Review of #147, R4) every character of Unicode category C* dropped: C0 and C1 controls, format characters
+            # (bidi overrides included), surrogates, private use, unassigned
             said = None if sup.refusal is None else "".join(
-                c if 32 <= ord(c) != 127 else " " for c in sup.refusal)[:300]
+                c for c in sup.refusal if not unicodedata.category(c).startswith("C"))[:300]
             body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
         optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
                                 "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422

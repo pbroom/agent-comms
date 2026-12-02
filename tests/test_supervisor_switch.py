@@ -511,11 +511,33 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
     assert seen == [True, False, False]
     assert len([r for r in caplog.records if "refused this node's supervisor status" in r.getMessage()]) == 1
     assert node.sessions.host.supervision is not None, "still supervising"
-    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": "a\nb"}, "on"):
+    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": "\n\x85‮"},
+                {"on": True, "refused": 7}, "on"):
         r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
                                                      "supervisor": bad})
         assert r.status_code == 200, r.text
         assert "supervisor" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop"), bad
+
+
+def test_k4_review_r4_the_refusal_text_is_cleaned_on_both_sides(tmp_path, monkeypatch):
+    """(Review of #147, R4) Every character of Unicode category C* is dropped from the refusal's text, then it is cut to
+    300: on the NODE's side before its hello, and on the HUB's side whatever a node sent (the hub never trusts the
+    node's cleaning). Here a C1 control (CSI, \\x9b), NEL (\\x85) and a bidi override (U+202E), beside C0 ones."""
+    from agent_comms import nodes
+    dirty = "boot \x9bidentity\x85 is ‮reversed‬\n\tend"
+    clean = "boot identity is reversedend"
+    env = session_env(tmp_path)
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: dirty)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "r4-node")
+    bodies = _hello_bodies(node)
+    node.hello()
+    assert bodies[-1]["supervisor"] == {"on": True, "refused": clean}, "the node's side"
+    for raw, kept in ((dirty, clean), (dirty + "x" * 400, (clean + "x" * 400)[:300])):
+        r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
+                                                     "supervisor": {"on": True, "refused": raw}})
+        assert r.status_code == 200, r.text
+        assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": kept}, \
+            "the hub's side, whatever the node sent"
 
 
 NEWER = ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches")

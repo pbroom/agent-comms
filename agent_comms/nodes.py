@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 from . import access as _access, db
@@ -304,13 +305,19 @@ def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiti
 
 def _supervisor(value: Any) -> dict | None:
     """(C3-2b-5, K4) A node's supervision capability: exactly {"on": true} or {"on": true, "refused": why (text)}. For
-    the human's view only, so anything else is DROPPED (None), never a refusal of the hello."""
+    the human's view only, so anything else is DROPPED (None), never a refusal of the hello. (Review of #147, R4) The
+    refusal's text is cleaned HERE, whatever the node did: every character of Unicode category C* dropped (C0 and C1
+    controls, format characters such as bidi overrides, surrogates, private use, unassigned), then cut to 300; one
+    left empty is no text (the capability is dropped, as one without a string is)."""
     if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:
         return None
     why = value.get("refused")
-    if why is not None and not (isinstance(why, str) and 0 < len(why) <= 300
-                                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in why)):
-        return None
+    if why is not None:
+        if not isinstance(why, str):
+            return None
+        why = "".join(c for c in why if not unicodedata.category(c).startswith("C"))[:300]
+        if not why:
+            return None
     return {"on": True} | ({"refused": why} if why is not None else {})
 
 
