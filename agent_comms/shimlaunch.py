@@ -335,23 +335,32 @@ RESTART_NO_PROOF = "its supervisor has left no proof yet"
 RESTART_BAD_PROOF = "its supervisor's proof does not verify"
 
 
-MARKER_DIR = "supervisor-markers"       # (C3-2b-5) the node's private marker directory, in its log directory
+SUP_STATE_UNOWNED = ("this node does not own its supervision state's location (its lock could not be taken): "
+                     "supervised starts are refused until that is fixed and the node restarted")
 
 
-def node_supervision_parts(log_dir: Any, python: str | None = None) -> tuple[Journal, "Owners", str | None, str | None]:
-    """(Ownership C3-2b-5, the switch) What a node with `[dispatch.sessions] supervisor = true` supervises with: its
-    journal at the node's OWN journal location (`shimjournal.journal_for(log_dir)`, the one `shimjournal.restore`
-    restored at the node's start), fresh owners, and its private marker directory (`MARKER_DIR` in its log directory,
-    created mode 0700 and checked, `shimchild.make_marker_dir`), with the machine-wide readiness judged once
-    (`shimchild.preflight`). Returns (journal, owners, marker directory or None, None or the reason every supervised
-    start is refused). Nothing is launched here."""
-    journal, owners = shimjournal.journal_for(log_dir), Owners()
-    refusal = shimchild.preflight(python)
+def node_supervision_parts(state: Any, python: str | None = None) -> tuple[Journal, "Owners", str | None, str | None]:
+    """(Ownership C3-2b-5, the switch) What a node with `[dispatch.sessions] supervisor = true` supervises with, at the
+    location `supervisor_state.resolve` decided for the node (`state`, a `supervisor_state.State`: the ONE place that
+    decides it, the same one the node's restore read at its start; nothing here decides a location): its journal at
+    `state.root` (`shimjournal.journal_for`, so its directory is `state.journal`), fresh owners, and its private marker
+    directory `state.markers` (created mode 0700 and checked, `shimchild.make_marker_dir`), with the machine-wide
+    readiness judged once. Refused, with a reason every supervised start then gives: a location the resolver refused
+    (`state.refusal`: the node admits no work then anyway), a root this node does not own (`state.root_owned`), the
+    readiness check (`shimchild.preflight`), or the marker directory. Returns (journal, owners, marker directory or
+    None, None or the reason). Nothing is launched here."""
+    journal, owners = shimjournal.journal_for(state.root), Owners()
+    if state.refusal is not None:
+        refusal = f"the node's supervision state has no usable location: {state.refusal}"
+    elif not state.root_owned:
+        refusal = SUP_STATE_UNOWNED
+    else:
+        refusal = shimchild.preflight(python)
     marker = None
     if refusal is None:
         try:
-            os.makedirs(log_dir, mode=0o700, exist_ok=True)
-            marker = shimchild.make_marker_dir(os.path.join(str(log_dir), MARKER_DIR))
+            os.makedirs(state.root, mode=0o700, exist_ok=True)
+            marker = shimchild.make_marker_dir(state.markers)
         except Exception as e:
             refusal = f"the supervisor's marker directory is refused: {type(e).__name__}"
     return journal, owners, marker, refusal

@@ -17,7 +17,7 @@ import sys
 
 import pytest
 
-from agent_comms import session_host, shimchild, shimjournal, shimlaunch, shimtrust
+from agent_comms import session_host, shimchild, shimjournal, shimlaunch, shimtrust, supervisor_state
 from agent_comms.dispatch import SessionsConfig
 
 from conftest import PROJECT
@@ -44,7 +44,7 @@ def test_k1_off_builds_nothing_and_the_host_is_mains(tmp_path, monkeypatch, sess
     start(env, "first")
     tick(env)
     assert len(node.session_spawner.calls) == 1, "started by main's spawn"
-    assert journal_of(log_dir).load() == [] and not (log_dir / shimlaunch.MARKER_DIR).exists()
+    assert journal_of(log_dir).load() == [] and not (log_dir / supervisor_state.MARKER_DIR).exists()
 
 
 def test_k2_off_over_a_journal_with_records_still_restores_holds_and_watches(tmp_path):
@@ -83,10 +83,72 @@ def test_k1_on_the_runners_host_supervises_at_the_nodes_journal_and_registry(tmp
     env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=log_dir)
     sup = node.sessions.host.supervision
     assert isinstance(sup, session_host.Supervision) and sup.refusal is None and sup.select is None
-    assert sup.journal.directory == shimjournal.journal_for(log_dir).directory
-    assert sup.marker_dir == str(log_dir / shimlaunch.MARKER_DIR)
+    assert sup.journal.directory == shimjournal.journal_for(log_dir).directory == node.state.journal
+    assert sup.marker_dir == node.state.markers == os.path.join(os.path.realpath(log_dir), supervisor_state.MARKER_DIR)
     assert (os.stat(sup.marker_dir).st_mode & 0o777) == 0o700
     assert node.groups is node.sessions.host.groups, "the node's shared registry"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
+def test_k1_on_with_an_external_state_root_journals_and_marks_where_the_resolver_says(tmp_path, monkeypatch):
+    """(K1, the brief's C3-2b-5 takeover: one resolver) With `AGENT_COMMS_SUPERVISOR_STATE` set (as the installer sets it
+    for the node's LaunchAgent), the supervision's journal and marker directory are at THAT root, the one the node's
+    restore read (`node.state`), never in the log directory: the switch decides no location of its own. A record its
+    journal commits is what a node over the same root restores."""
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    ext = tmp_path / "sup-state"
+    monkeypatch.setenv(supervisor_state.ENV, str(ext))
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "ext-logs"
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=log_dir)
+    sup = node.sessions.host.supervision
+    assert node.state.external and node.state.refusal is None and sup.refusal is None, (node.state, sup.refusal)
+    assert sup.journal.directory == node.state.journal == shimjournal.journal_for(os.path.realpath(ext)).directory
+    assert sup.marker_dir == node.state.markers == os.path.join(os.path.realpath(ext), supervisor_state.MARKER_DIR)
+    assert not (log_dir / supervisor_state.MARKER_DIR).exists() and journal_of(log_dir).load() == []
+    r = record_for(env.work)
+    sup.journal.commit(r)
+    from agent_comms import node_groups
+    groups, restored = node_groups.Groups(), []
+    assert shimjournal.restore(groups, node.state.root, restored) is None
+    assert [x.launch_id for x in restored] == [r.launch_id], "restored from the root the resolver decided"
+
+
+def test_k1_the_node_hands_its_runner_the_state_its_start_took(tmp_path, monkeypatch):
+    """(K1) The node's runner gets the node's OWN state (the one `_run` took with its locks and passed in, which its
+    restore read), never a second resolution: a state whose external root the node could not lock (`root_owned`
+    False, which only `supervisor_state.take` can know) refuses supervised starts."""
+    import dataclasses
+    from agent_comms.node import Node
+    from test_hosted_sessions import client
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "taken-logs"
+    taken = dataclasses.replace(supervisor_state.resolve(log_dir), root_owned=False)
+    node = Node(client(env, "laptop"), config_with(env, supervisor=True), log_dir, state=taken)
+    assert node.state is taken
+    assert node.sessions.host.supervision.refusal == shimlaunch.SUP_STATE_UNOWNED
+
+
+@pytest.mark.parametrize("why", ["location-refused", "root-not-owned"])
+def test_k1_on_with_an_unusable_state_location_refuses_supervised_starts_never_unsupervised(tmp_path, monkeypatch,
+                                                                                             why):
+    """(K1/K2) The resolver's location cannot be used: refused (an unusable value, records at another location) or an
+    external root this node could not lock (`root_owned` False). The supervision is built with a refusal naming it,
+    nothing of it is created, and a hosted start is refused, never started unsupervised."""
+    import dataclasses
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env = session_env(tmp_path)
+    log_dir = env.tmp / "bad-logs"
+    state = supervisor_state.resolve(log_dir)
+    state = (dataclasses.replace(state, refusal="records left at another location") if why == "location-refused"
+             else dataclasses.replace(state, root_owned=False))
+    cfg = SessionsConfig.from_dict({"enabled": True, "supervisor": True})
+    sup = session_host.node_supervision(type("C", (), {"sessions": cfg})(), state)
+    assert sup is not None and sup.refusal is not None and sup.marker_dir == ""
+    assert ("records left at another location" in sup.refusal if why == "location-refused"
+            else sup.refusal == shimlaunch.SUP_STATE_UNOWNED), sup.refusal
+    assert not os.path.exists(state.markers)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
@@ -102,7 +164,7 @@ def test_k1_a_launch_from_the_production_parts_is_restored_and_proved_by_a_node_
     try:
         log_dir = tmp_path / "node-logs"
         cfg = SessionsConfig.from_dict({"enabled": True, "supervisor": True})
-        sup = session_host.node_supervision(type("C", (), {"sessions": cfg})(), log_dir)
+        sup = session_host.node_supervision(type("C", (), {"sessions": cfg})(), supervisor_state.resolve(log_dir))
         assert sup is not None and sup.refusal is None, sup and sup.refusal
         launch = shimlaunch.launch(groups=node_groups.Groups(), journal=sup.journal, owners=sup.owners,
                                    marker_dir=sup.marker_dir, cwd=str(kit.work), argv=["/bin/sh", "-c", "sleep 30"],
@@ -114,7 +176,7 @@ def test_k1_a_launch_from_the_production_parts_is_restored_and_proved_by_a_node_
         assert os.path.dirname(launch.record.marker) == sup.marker_dir
         launch.handle.close_commands()          # (the node dies)
         assert shim_exit(launch.handle) == 0, "its supervisor stopped the group and left its proof"
-        again = session_host.node_supervision(type("C", (), {"sessions": cfg})(), log_dir)
+        again = session_host.node_supervision(type("C", (), {"sessions": cfg})(), supervisor_state.resolve(log_dir))
         assert again.marker_dir == sup.marker_dir and os.path.isdir(again.marker_dir), "the marker directory survives"
         groups, restored = node_groups.Groups(), []
         assert shimjournal.restore(groups, log_dir, restored) is None

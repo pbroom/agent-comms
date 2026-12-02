@@ -222,15 +222,16 @@ class SessionRunner:
     def __init__(self, client: httpx.Client, config: DispatchConfig, log_dir: Path, *, host: SessionHost | None = None,
                  clock: Callable[[], float] = time.monotonic, self_stop_seconds: float = 90.0,
                  long_poll: float = LONG_POLL_SECONDS, sync_seconds: float = SYNC_SECONDS,
-                 watch_seconds: float | None = None, **host_kw):
+                 watch_seconds: float | None = None, supervision_state: Any = None, **host_kw):
         self.client, self.log_dir, self.clock = client, Path(log_dir), clock
         self.config = config
         # (C3-2b-5) the hub takes `supervised` in a report: set by the node's hello (its `supervisor` field accepted)
         self.hub_takes_supervised = False
         if host is None and "supervision" not in host_kw:
             # (Ownership C3-2b-5, the switch) the node's ONE production construction point: None unless
-            # `[dispatch.sessions] supervisor = true` (then nothing of it is built or read: main's runner)
-            host_kw["supervision"] = node_supervision(config, self.log_dir)
+            # `[dispatch.sessions] supervisor = true` (then nothing of it is built or read: main's runner). Its location
+            # is the node's resolved supervision state (`supervision_state`: `Node` passes the one its restore read)
+            host_kw["supervision"] = node_supervision(config, supervision_state, self.log_dir)
         self.host = host or SessionHost(config, self.log_dir, clock=clock, **host_kw)
         sup = self.host.supervision
         if sup is not None and sup.refusal is not None:

@@ -217,15 +217,21 @@ class Supervision:
         return self.select is None or bool(self.select(s))
 
 
-def node_supervision(config: DispatchConfig, log_dir: Any) -> Supervision | None:
+def node_supervision(config: DispatchConfig, state: Any = None, log_dir: Any = None) -> Supervision | None:
     """(Ownership C3-2b-5, the switch) THE production construction point (Sol's plan check 1): the `Supervision` of a
     node's session runner when `[dispatch.sessions] supervisor = true`, else None (and then nothing of it is built,
-    read or created: the node is main's). Its journal is the node's own journal location (the one restored at the
-    node's start, before any admission), its registry the host's own (the node's shared one); its readiness is judged
-    here, once (`shimlaunch.node_supervision_parts`): a refusal is kept on it, for every supervised start to refuse."""
+    read or created: the node is main's). `state`: the node's `supervisor_state.State`, from `supervisor_state.resolve`,
+    the ONE place that decides where supervision state lives; its journal and marker directory are there, the same
+    location the node's restore read before any admission. Its registry is the host's own (the node's shared one); its
+    readiness is judged here, once (`shimlaunch.node_supervision_parts`): a refusal is kept on it, for every supervised
+    start to refuse. A runner built without the node's state (a test's, or a node's that predates it) has the resolver
+    asked here, for its log directory, and only with the key on (off, nothing is read)."""
     if getattr(getattr(config, "sessions", None), "supervisor", False) is not True:
         return None
-    journal, owners, marker, refusal = shimlaunch.node_supervision_parts(log_dir)
+    if state is None:
+        from . import supervisor_state
+        state = supervisor_state.resolve(log_dir)
+    journal, owners, marker, refusal = shimlaunch.node_supervision_parts(state)
     known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
     known |= {f"checkout root {i + 1}": v for i, v in enumerate(getattr(config, "checkout_roots", None) or ())}
     diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()

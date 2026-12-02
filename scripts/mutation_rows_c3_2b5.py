@@ -6,12 +6,14 @@ _SWITCH = ["tests/test_supervisor_switch.py", "tests/test_supervised_launch.py"]
 
 FILES = {"DC5": "agent_comms/dispatch.py", "SH5": "agent_comms/session_host.py", "NS5": "agent_comms/node_sessions.py",
          "SC5": "agent_comms/shimchild.py", "N5": "agent_comms/node.py", "ND5": "agent_comms/nodes.py",
-         "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py"}
+         "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py",
+         "SL5": "agent_comms/shimlaunch.py"}
 
 ONLY = {"DC5": _SWITCH, "SH5": _SWITCH, "NS5": _SWITCH, "SC5": ["tests/test_supervisor_switch.py"],
         "N5": ["tests/test_supervisor_switch.py"], "ND5": ["tests/test_supervisor_switch.py"],
         "IL5": ["tests/test_supervisor_layout.py"], "HS5": ["tests/test_supervisor_switch.py"],
-        "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"]}
+        "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"],
+        "SL5": ["tests/test_supervisor_switch.py"]}
 
 ROWS = [
     # K1: the key and the one construction point
@@ -20,8 +22,22 @@ ROWS = [
      '    if getattr(getattr(config, "sessions", None), "supervisor", False) is not True:\n        return None',
      '    if False:\n        return None'),
     ('NS5', 'C3-2b-5 K1 the runner is the production construction point',
-     '            host_kw["supervision"] = node_supervision(config, self.log_dir)',
+     # (re-anchored: the takeover's K1, the node's resolved state passed in)
+     '            host_kw["supervision"] = node_supervision(config, supervision_state, self.log_dir)',
      '            host_kw["supervision"] = None'),
+    # K1 (the takeover): the location is the one resolver's, never decided by the switch
+    ('N5', "C3-2b-5 K1 the node hands its runner the state its start took",
+     '            supervision_state=self.state,', '            supervision_state=None,'),
+    ('SL5', 'C3-2b-5 K1 the journal is at the resolved root',
+     '    journal, owners = shimjournal.journal_for(state.root), Owners()',
+     '    journal, owners = shimjournal.journal_for(state.data_dir), Owners()'),
+    ('SL5', 'C3-2b-5 K1 the marker directory is the resolved one',
+     '            marker = shimchild.make_marker_dir(state.markers)',
+     '            marker = shimchild.make_marker_dir(os.path.join(state.data_dir, "supervisor-markers"))'),
+    ('SL5', "C3-2b-5 K1 a location the resolver refused refuses supervised starts",
+     '    if state.refusal is not None:\n        refusal = f"the node', '    if False:\n        refusal = f"the node'),
+    ('SL5', 'C3-2b-5 K1 a root this node does not own refuses supervised starts',
+     '    elif not state.root_owned:', '    elif False:'),
     # K2: no half states
     ('SH5', 'C3-2b-5 K2 a refused machine refuses every supervised start, never unsupervised',
      '                if self.supervision.refusal is not None:', '                if False:'),

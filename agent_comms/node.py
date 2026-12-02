@@ -123,6 +123,8 @@ class Node:
         self.sessions: SessionRunner | None = SessionRunner(
             client, config, log_dir, clock=clock, self_stop_seconds=SELF_STOP_SECONDS, spawner=session_spawner,
             probe=probe, start_of=start_of, signal_group=signal_group, sleep=sleep,
+            # (C3-2b-5) supervision's location is the one resolved above, which the restore below reads
+            supervision_state=self.state,
             **({} if session_group_alive is None else {"group_alive": session_group_alive}),
         ) if config.sessions.enabled else None
         # The node's one registry of the process groups it started and has not seen gone (node_groups): its hosted
