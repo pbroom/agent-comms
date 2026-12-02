@@ -99,6 +99,12 @@ ROWS = [
      # (re-anchored: the route's call is main's again, `supervised` added to `extra` only when sent)
      '        if body.supervised is not None:\n            extra["supervised"] = body.supervised',
      '        if True:\n            extra["supervised"] = body.supervised'),
+    ('NS5', "C3-2b-5 review R5 a supervised process's status says so",
+     'self.host.modes(sid), bool(getattr(s, "supervised", False) and s.child is not None))',
+     'self.host.modes(sid), False)'),
+    ('NS5', "C3-2b-5 review R5 an ordinary process's status never says so",
+     'self.host.modes(sid), bool(getattr(s, "supervised", False) and s.child is not None))',
+     'self.host.modes(sid), s.child is not None)'),
     ('NS5', "C3-2b-5 K4 a supervised session reports its CLI's pid",
      '        if pid is None and getattr(s, "supervised", False):', '        if False:'),
     # (the PR's automated review, P2) the journal-backed report carries the flag by the same rule

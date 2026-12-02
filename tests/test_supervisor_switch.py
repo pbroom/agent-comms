@@ -622,6 +622,10 @@ def test_k3_after_the_switch_a_supervised_session_steers_and_a_stale_offer_is_re
     try:
         until(lambda: sid in host.sessions and host.sessions[sid].supervised and host.sessions[sid].begun,
               "its turn runs, supervised")
+        # (Review of #147, R5) the runner's status of a supervised process says so (its sixth element), as built by the
+        # one production construction point: what a report then carries as `supervised`
+        until(lambda: sid in runner.status and len(runner.status[sid]) > 5 and runner.status[sid][5] is True,
+              "its status says supervised")
         until(lambda: (hosted._session(env.board.conn, sid).get("modes") is not None
                        and ("steer" in hosted._session(env.board.conn, sid)["modes"]) == (case != "no-capability")),
               "the hub has the modes its CLI says")
@@ -670,6 +674,17 @@ def test_k4_a_supervised_process_reports_its_clis_pid_while_its_view_carries_non
     assert getattr(s.child, "pid", None) is None and SessionRunner._reported_pid(s) == 4242
     assert SessionRunner._reported_pid(SimpleNamespace(child=SimpleNamespace(pid=7), supervised=False)) == 7
     assert SessionRunner._reported_pid(SimpleNamespace(child=None, supervised=False)) is None
+
+
+def test_k4_review_r5_an_ordinary_sessions_status_never_says_supervised(tmp_path):
+    """(Review of #147, R5) A node with the key off: an ordinary session's process status (the runner's tuple) says it
+    is NOT supervised (its sixth element False), so no report of it carries `supervised`. (The supervised side: the K3
+    pin, through the production construction point.)"""
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    tick(env, times=2)
+    status = env.node.sessions.status[sid]
+    assert status[1] is not None and len(status) > 5 and status[5] is False, status
 
 
 def test_k1_the_key_is_a_boolean_off_by_default():
