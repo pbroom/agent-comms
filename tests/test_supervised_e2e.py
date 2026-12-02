@@ -83,6 +83,7 @@ def test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup(monkeypa
         run = object.__new__(mod.Run)
         run.tmp = tmp_path / f"run-{gone}"
         run.tmp.mkdir()
+        run.node_home, run.env = run.tmp / "node", {}      # (no journal there: nothing journalled)
         run.args = SimpleNamespace(keep=False)
         run.procs, run.pids, run.supervised_run, run.sup_idents = [], set(), True, []
         run.board = lambda *argv, ok=True: (json.dumps({"pid": 4242, "state": "running"}), "", 0.0)
@@ -96,6 +97,50 @@ def test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup(monkeypa
         run.cleanup()
         assert numeric == [], "no numeric probe or signal of a supervised group"
         assert run.tmp.exists() is (not gone), "kept (journal and markers) unless every identity is proved gone"
+
+
+@pytest.mark.parametrize("journal", ["outstanding-record", "unreadable", "empty", "absent"])
+def test_sol_6aa_cleanup_keeps_the_state_while_a_launch_is_journalled_whatever_the_identities(monkeypatch, tmp_path,
+                                                                                             journal, capsys):
+    """(Sol's review of 6aaa824) No identity was ever captured (the node started a launch, the script never saw its
+    status), so every captured identity is "gone": the temp directory, with the node's journal and markers, is still
+    KEPT while the journal holds a launch record or cannot be read; removed only when it is empty or absent. Nothing
+    numeric is probed or signalled."""
+    import json
+    from types import SimpleNamespace
+    from agent_comms import shimjournal, supervisor_state
+    mod = _script()
+    numeric = []
+    monkeypatch.setattr(mod.os, "killpg", lambda *a: numeric.append(("killpg", a)))
+    monkeypatch.setattr(mod.os, "kill", lambda *a: numeric.append(("kill", a)))
+    run = object.__new__(mod.Run)
+    run.tmp = tmp_path / "run"
+    run.node_home = run.tmp / "node"
+    run.env = {}
+    run.args = SimpleNamespace(keep=False)
+    run.procs, run.pids, run.supervised_run, run.sup_idents = [], set(), True, []
+    state = supervisor_state.resolve(run.node_home / "data" / "node-logs", run.env)
+    if journal != "absent":
+        os.makedirs(state.journal)
+    if journal == "outstanding-record":
+        (Path(state.journal) / ("a" * 32 + ".json")).write_text(json.dumps({"launch": "a" * 32}))
+    if journal == "empty":
+        (Path(state.journal) / shimjournal.FINDER_FILE).write_text("")
+    if journal == "unreadable":
+        os.chmod(state.journal, 0)
+    run.tmp.mkdir(exist_ok=True)
+    try:
+        run.cleanup()
+    finally:
+        if os.path.isdir(state.journal):
+            os.chmod(state.journal, 0o700)
+    assert numeric == []
+    said = capsys.readouterr().out
+    assert run.tmp.exists() is (journal in ("outstanding-record", "unreadable")), journal
+    # (an unreadable directory would survive a removal anyway: what cleanup decided is read from what it said)
+    expected = {"outstanding-record": "1 launch record(s) still in the node's journal: kept",
+                "unreadable": "the node's journal cannot be read (PermissionError): kept"}.get(journal)
+    assert (expected in said) if expected else ("kept" not in said), (journal, said)
 
 
 def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
@@ -127,3 +172,6 @@ def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
     assert "N ended normally; S: not delivered, never written" in out
     # (Sol's review of 51e5b5c) the end's proof is by identity, with nothing numeric
     assert "no supervised process is left behind: each of the" in out and "NOT proved gone" not in out
+    # (Sol's review of 6aaa824) and no launch left unproved in the node's journal, whatever was captured
+    assert "no launch is left unproved: the node's journal is empty after its shutdown" in out
+    assert "still in the node's journal: kept" not in out and "journal cannot be read" not in out

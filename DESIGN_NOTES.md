@@ -25158,6 +25158,14 @@ group). The group's end (V12) checks that every captured identity is positively 
 script's cleanup, one not proved gone is said and the temp directory, with the node's journal and markers, is KEPT
 for a person. Pinned by `test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup` (no `kill`/`killpg`;
 kept unless proved gone), which fails both without the identity path in `show()` and without it in `cleanup()`.
+(Sol's review of 6aaa824) Identities cover only what the script captured: a launch whose status it never saw has
+none. So the temp directory is ALSO kept whenever the node's journal (read through the resolver) holds a launch
+record (any entry but Finder's file) or cannot be read, whatever the identities say; and V12 checks the journal is
+empty after the node's shutdown. Neighbouring paths checked: V12 (identities only before: fixed), the cleanup after a
+failed check (the same `cleanup`: fixed), `--keep` (unaffected), the other groups (the key off: no journal). Pinned by
+`test_sol_6aa_cleanup_keeps_the_state_while_a_launch_is_journalled_whatever_the_identities` (no identity captured; an
+outstanding record and an unreadable journal keep it, said; an empty or absent journal lets it go; nothing numeric),
+which fails without the journal check in both kept cases.
 
 **Settlements are counted from the reports** (Sol's review of cf7b718). The group's node reaches its hub through a
 recording proxy in the script (`ReportRecorder`): every request goes on unchanged; each session report the hub

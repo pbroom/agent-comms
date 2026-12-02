@@ -962,6 +962,20 @@ claude_steer = false
         if seen == "present":
             self.sup_idents.append((pid, start))
 
+    def journal_outstanding(self) -> str | None:
+        """(Sol's review of 6aaa824) Why the node's supervision state must be kept: launch records still in its journal
+        (any entry but Finder's file, as the node's own location check counts them), or a journal that cannot be read
+        (its location included); None when it holds nothing. A launch the script never captured is covered too."""
+        try:
+            from agent_comms import shimjournal
+            names = os.listdir(self.sup_state().journal)
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            return f"the node's journal cannot be read ({type(e).__name__})"
+        records = [n for n in names if n != shimjournal.FINDER_FILE]
+        return f"{len(records)} launch record(s) still in the node's journal" if records else None
+
     def sup_leftovers(self, seconds: float = 0.0) -> list[tuple[int, str]]:
         """(Sol's review of 51e5b5c) The supervised group's captured identities (CLIs, tool children, members,
         supervisors) not POSITIVELY gone within `seconds` each: read with `ps` only, never a signal or a numeric probe."""
@@ -5017,6 +5031,13 @@ max_live = 8
                 print(f"supervised processes NOT proved gone: {left}; kept {self.tmp} (the node's journal and "
                       f"markers are there): check them before removing it")
                 keep = True
+            # (Sol's review of 6aaa824) and whatever the identities say: a launch still journalled (one the script never
+            # captured included), or a journal that cannot be read, is unproved: kept, with its markers, for a person
+            outstanding = self.journal_outstanding()
+            if outstanding is not None:
+                print(f"{outstanding}: kept {self.tmp} (the node's journal and markers are there): check them before "
+                      f"removing it")
+                keep = True
         else:
             for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
                 try:
@@ -5215,6 +5236,9 @@ def main() -> int:
                           f"no supervised process is left behind: each of the {len(run.sup_idents)} identities "
                           "captured (CLIs, tool children, members, supervisors) is positively gone, read with ps only; "
                           "no pid of the group went to the numeric cleanup")
+                outstanding = run.journal_outstanding()
+                run.check(outstanding is None, "no launch is left unproved: the node's journal is empty after its "
+                                               f"shutdown ({outstanding or 'readable, no record'})")
                 run.check(run.V5_STEER not in run.log_text("node"), "no steer text in the node's log")
             finally:
                 run.node_verified = run.node_steer_modes = None
