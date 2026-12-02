@@ -56,9 +56,10 @@ ROWS = [
     ('SSSH', 'Q2 a supervised steering route stops by command before it decides',
      '            if s.stopping_since is None and not self._sup_stop(s, now):\n                n = s.held.end',
      '            if False:\n                n = s.held.end'),
-    ('SSSH', 'Q2 busy keeps the decision keyed to the launch, N and S',
-     '                s.sup_steer = (s.launch, n, slot.uuid if slot is not None else None, kind, why)',
-     '                s.sup_steer = None'),
+    ('SSSH', 'Q2 busy keeps the decision keyed to the launch, N and S',     # (re-anchored: Sol's review, finding 3)
+     '                    s.sup_steer = key + (kind, why)', '                    s.sup_steer = None'),
+    ('SSSH', 'Sol 1a2 f3 the first kept decision for a launch, N and S stands',
+     '                if s.sup_steer is None or s.sup_steer[:3] != key:', '                if True:'),
     ('SSSH', 'Q2 the kept decision is made once the kept stop commits',
      '                    self._sup_steer_kept(s)     # (C3-2b-6, Q2', '                    pass     # (C3-2b-6, Q2'),
     ('SSSH', 'Q2 a kept decision keyed to another launch is dropped',

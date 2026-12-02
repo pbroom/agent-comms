@@ -542,6 +542,43 @@ def test_q2_a_partial_frames_cut_on_a_busy_registry_decides_nothing_until_its_st
     assert end["detail"] == session_host.STEER_CUT and end["steer"] == {"outcome": "unconfirmed", "why": "partial"}
 
 
+def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_frames_later_cut(sw, monkeypatch):
+    """(Q2; Sol's review of 1a256be, finding 3) A frame is taken in part; a cancel of N comes while the registry is
+    held: stdin is cut, the stop and the CANCEL's decision are kept. The frame's limit then passes and its cut is due,
+    still on a busy registry: the kept decision stays the cancel's (one decision per launch, N and S). Once the
+    registry frees, N fails ONCE, with the cancel's reason, not STEER_CUT."""
+    from agent_comms import session_host
+    monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.3)
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    view, s = sw.s.child, sw.s
+    real, took = view.write, []
+    view.write = lambda data: took.append(real(data[:10])) or took[-1] if not took else 0
+    sw.offer("1")
+    assert sw.until(lambda: took), "ten bytes of the frame went"
+    busy = _Busy(sw.host.groups)
+    out: list = []
+    try:
+        with sw.runner.lock:
+            assert sw.host.cancel(SID, "1", "cancelled by its sender") == []
+        assert s.sup_steer is not None and s.sup_steer[3:] == (sw.host.SUP_FAIL, "cancelled by its sender")
+        time.sleep(0.4)
+        for _ in range(3):
+            sw.host.steer_deadlines(into=out, watchdog=False)       # (the frame's cut is due, the registry busy)
+        assert s.sup_steer[3:] == (sw.host.SUP_FAIL, "cancelled by its sender"), "the cancel's decision stands"
+        assert s.stopping_since is None and not [e for e in out if e.kind == "turn_ended"]
+    finally:
+        busy.free()
+    sw.host.kill_due()
+    assert s.stopping_since is not None and s.sup_steer is None
+    assert sw.until(lambda: sw.reported("turn_ended", 1))
+    [end] = sw.reported("turn_ended", 1)
+    assert not end["ok"] and end["detail"] == "cancelled by its sender", end
+    for _ in range(3):
+        sw.step()
+    assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+
+
 @pytest.mark.parametrize("route", ["cancel", "close"])
 def test_q1_a_cancel_or_close_of_a_held_n_stops_by_command_then_settles_once(sw, tmp_path, route):
     """(Q1: steering-related cancel and close) N's end is held and S's own turn runs. A CANCEL of N, or a CLOSE of the

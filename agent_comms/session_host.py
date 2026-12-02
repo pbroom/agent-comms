@@ -3639,7 +3639,12 @@ class SessionHost:
             if s.stopping_since is None and not self._sup_stop(s, now):
                 n = s.held.end.message_id if s.held is not None else (
                     slot.into if slot is not None else (s.in_flight or s.writing).id if s.busy else None)
-                s.sup_steer = (s.launch, n, slot.uuid if slot is not None else None, kind, why)
+                key = (s.launch, n, slot.uuid if slot is not None else None)
+                if s.sup_steer is None or s.sup_steer[:3] != key:
+                    # (Sol's review of 1a256be, finding 3) ONE authoritative decision per launch, N and S: the first
+                    # route kept stands (a cancel kept on a busy registry is never replaced by a later cut of the same
+                    # frame); only a stale one, kept for another key, is replaced
+                    s.sup_steer = key + (kind, why)
                 self._sup_keep_reason(s, why)
                 return False
             s.sup_steer = None
