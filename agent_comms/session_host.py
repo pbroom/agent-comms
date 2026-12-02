@@ -205,9 +205,6 @@ class Supervision:
     go_timeout: float = 5.0
     test_gate: str | None = None
     pause: Callable[[str, Any], None] | None = None     # shimlaunch.launch's test-only pauses
-    # (C3-2b-6, Sol's Q4) supervised steering through this seam: a supervised session takes a steer offer and advertises
-    # the modes its CLI says only while this is True. Built in Q4's order: the stops and settlement first, this last
-    steers: bool = False
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
@@ -2093,11 +2090,9 @@ class SessionHost:
         if uuid in s.steered or s.ended or s.in_flight is None or s.in_flight.id != into:
             return
         if "steer" not in providers.modes(s.provider) or not isinstance(text, str):
-            return
-        if self._supervised(s) and not self._sup_steers():
-            # (C3-2b-3b, review round 3, R8; C3-2b-6) no steer slot for a supervised session unless the seam's
-            # supervised steering is on: answered as for a CLI that cannot steer (no slot, nothing written; the hub
-            # settles the steer at N's end, `unconfirmed` or `not_delivered`, as for such a CLI)
+            # (C3-2b-6, Q5) also a supervised session's stale offer: its CLI cannot steer (the capability absent): no
+            # slot, nothing written; the hub settles the steer at N's end. (R8's blanket refusal of a supervised
+            # session is gone: its steering stops are built, so its offer takes a slot as any session's does)
             return
         hook = self.steer_install_hook
         if hook is not None:
@@ -2364,15 +2359,9 @@ class SessionHost:
         s = self._session(session_id)
         if s.child is None or s.stopping_since is not None or s.ended:
             return ()       # (also a supervised start reserved or pending: no process yet, so no mode at all)
-        modes = providers.modes(s.provider)
-        if (self._supervised(s) or (self.supervision is not None and self.supervision.selects(s))) \
-                and not self._sup_steers():
-            # (C3-2b-4a, L2) a supervised session advertises neither `steer` nor `held`, whatever its CLI says, until
-            # C3-2b-4b builds a supervised steer's stops: decided from the attached view AND from the seam's own
-            # selection of this session, so a session the seam supervises never says it can steer; the hub then
-            # refuses a steer up front (`cli`). `steer_offer` keeps its own guard, for a hub's stale view
-            modes = tuple(m for m in modes if m not in ("steer", "held"))
-        return modes
+        # (C3-2b-6, Q4) a supervised session advertises what its CLI says, as any session (L2's filter is gone: its
+        # steering stops are built); one whose CLI cannot steer says so, and the hub refuses a steer up front (`cli`)
+        return providers.modes(s.provider)
 
     def state(self, session_id: str) -> str:
         return self._session(session_id).state
@@ -4557,11 +4546,6 @@ class SessionHost:
     def _supervised(self, s: Session) -> bool:
         """(C3-2b-3, A) THE predicate, at every site: from the attached handle's kind (`Session.supervised`)."""
         return s.supervised
-
-    def _sup_steers(self) -> bool:
-        """(C3-2b-6, Q4) The seam's supervised steering is on (`Supervision.steers`). No seam: False (a host without
-        one has no supervised session at all)."""
-        return self.supervision is not None and self.supervision.steers is True
 
     def _unfinished(self, s: Session, route: str) -> None:
         """(C3-2b-3) Fail closed: a route a supervised session would need that C3-2b-4 builds (its stop by command,

@@ -40,7 +40,6 @@ class SteerWorld:
         monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
         monkeypatch.setattr(claude, "STEER_MODES", {STAND_IN_VERSION: claude.NEXT_TURN})
         self.sup = sup
-        sup.supervision.steers = True
         if provider == "codex":
             import test_providers_codex as cx
             from agent_comms.dispatch import DispatchConfig
@@ -181,6 +180,43 @@ def test_codex_in_turn_the_steer_is_answered_inside_ns_turn_and_codex_gains_no_h
     assert end["ok"] and "STEERED: CHANGE OF PLAN" in end["text"], end
     assert end["steer"] == {"outcome": "in_turn", "why": "answered"}, end
     assert sw.checkpoints == [] and sw.s.stopping_since is None and sw.numeric == []
+
+
+# ---------------------------------------------------------------- Q5: a stale offer, authority or capability absent
+
+
+@pytest.mark.parametrize("absent", ["offer", "node"])
+def test_q5_a_stale_offer_without_authority_writes_nothing_to_a_supervised_session(sw, absent):
+    """(Q4, Q5) A supervised session whose CLI steers takes an offer's slot as any session does, but with the
+    authority absent nothing of S is ever written: an offer that held no authority (`offer`), or the node's own write
+    authority gone (`node`). N runs on and ends natively, S `not_delivered`; nothing is stopped, nothing numeric."""
+    sw.send("sleep 1.5 a long turn")
+    sw.in_turn("1")
+    if absent == "node":
+        sw.host.steer_authority = lambda sess: False
+    assert sw.host.steer_offer(SID, "1", S, "change of plan", authorized=absent != "offer") is None
+    assert sw.s.steer is not None, "a slot, as for any session whose CLI steers"
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+    [end] = sw.reported("turn_ended", 1)
+    assert end["ok"] and "CHANGE OF PLAN" not in end["text"], end
+    assert end["steer"]["outcome"] == "not_delivered", end
+    assert sw.checkpoints == [] and sw.s.stopping_since is None and sw.numeric == []
+
+
+def test_q5_a_stale_offer_to_a_supervised_session_whose_cli_cannot_steer_takes_no_slot(sup, tmp_path, monkeypatch):
+    """(Q4, Q5) The capability absent: the supervised CLI's version is not one that steers (not in STEER_MODES). The
+    session advertises neither `steer` nor `held`, and an offer (a hub's stale view) takes no slot and writes nothing,
+    as for any session whose CLI cannot steer. N ends natively."""
+    sw = SteerWorld(sup, tmp_path, monkeypatch)
+    monkeypatch.setattr(claude, "STEER_MODES", {})
+    sw.send("sleep 1 a long turn")
+    assert sw.until(lambda: sw.s.in_flight is not None and sw.s.supervised and sw.s.begun), "N began (its init)"
+    assert not ({"steer", "held"} & set(sw.host.modes(SID))), sw.host.modes(SID)
+    assert sw.host.steer_offer(SID, "1", S, "change of plan", authorized=True) is None
+    assert sw.s.steer is None and S not in sw.s.steered, "no slot"
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+    [end] = sw.reported("turn_ended", 1)
+    assert end["ok"] and "steer" not in end and sw.numeric == [], end
 
 
 # ---------------------------------------------------------------- Q1 to Q3: a held end's cut, the watchdog, the grace
