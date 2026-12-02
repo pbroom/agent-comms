@@ -262,7 +262,8 @@ def read_proof(snapshot: ProofSnapshot) -> ProofRead:
 
 def check_marker_dir(path: str) -> None:
     """(C3-2a, F3) Raise unless `path` is a trusted marker directory: a real directory (not a symlink), owned by this
-    process's effective user, with no group or other permission bit. Nothing is changed."""
+    process's effective user, with no group or other permission bit, and (C3-2b-5) that its owner can read, write and
+    search. Nothing is changed."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         raise PermissionError(errno.EPERM, "the marker directory is a symlink", path)
@@ -272,6 +273,11 @@ def check_marker_dir(path: str) -> None:
         raise PermissionError(errno.EPERM, "the marker directory is owned by another user", path)
     if stat.S_IMODE(st.st_mode) & 0o077:
         raise PermissionError(errno.EPERM, "the marker directory is open to its group or to others", path)
+    # (C3-2b-5, Sol's review of cf7b718) and USABLE: a supervisor writes its proof there, so a directory its owner
+    # cannot write and search (mode 0500, a read-only volume, an ACL) would let a CLI start whose release can never be
+    # proved. Asked at the node's start (`make_marker_dir`) and again before every launch (`ShimChild.start`)
+    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, "the marker directory cannot be written by its owner", path)
 
 
 def make_marker_dir(path: str) -> str:

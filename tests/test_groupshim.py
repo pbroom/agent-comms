@@ -2282,6 +2282,25 @@ def test_f3_the_marker_directory_is_private_to_this_user(tmp_path, monkeypatch):
             shimchild.make_marker_dir(d)
 
 
+def test_c3_2b5_the_marker_directory_must_be_usable_by_its_owner(tmp_path):
+    """(C3-2b-5, Sol's review of cf7b718) A private marker directory its OWNER cannot read, write and search (0500,
+    0300, 0600) is refused too, at the node's start (`make_marker_dir`) and before a launch (`ShimChild.start`, which
+    then starts nothing), changing nothing: a supervisor could not publish its proof there."""
+    for mode in (0o500, 0o300, 0o600, 0o400, 0o100):
+        p = tmp_path / f"owner-{mode:o}"
+        p.mkdir()
+        os.chmod(p, mode)
+        try:
+            with pytest.raises(PermissionError, match="cannot be written by its owner"):
+                shimchild.make_marker_dir(str(p))
+            assert stat.S_IMODE(os.lstat(p).st_mode) == mode, "left as it was"
+            with pytest.raises(PermissionError, match="cannot be written by its owner"):
+                ShimChild.start(marker_dir=str(p), log=str(tmp_path / "l"), stderr_log=str(tmp_path / "e"))
+        finally:
+            os.chmod(p, 0o700)
+    assert shimchild.make_marker_dir(str(tmp_path / "owner-500")).endswith("owner-500"), "usable again once 0700"
+
+
 def _uuid_shaped(value) -> bool:
     if type(value) is not str or len(value) != 36:
         return False

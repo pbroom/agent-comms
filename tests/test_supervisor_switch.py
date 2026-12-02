@@ -114,6 +114,60 @@ def test_k1_on_with_an_external_state_root_journals_and_marks_where_the_resolver
     assert [x.launch_id for x in restored] == [r.launch_id], "restored from the root the resolver decided"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
+@pytest.mark.parametrize("when", ["at-start", "after-start"])
+def test_k2_an_unwritable_marker_directory_refuses_and_starts_no_cli(tmp_path, monkeypatch, when):
+    """(K2; Sol's review of cf7b718) The marker directory exists, private, but its owner cannot write it (0500): a
+    supervisor could not publish its proof there. `at-start`: the node's readiness refuses (said once; every hosted
+    start refused). `after-start`: the node started ready, then the directory's mode changed; the next launch's own
+    check refuses it before anything is spawned. Either way no supervisor and no CLI is started, nothing is journalled,
+    and nothing starts unsupervised."""
+    import time
+    from agent_comms.node_sessions import SessionRunner
+    from test_dispatch import FakeSpawner
+    from test_hosted_sessions import msg
+    from test_session_host import FakeSessionChild
+    from test_supervised_launch import install_stand_in
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    made = []
+    real_init = shimchild.ShimChild.__init__
+    monkeypatch.setattr(shimchild.ShimChild, "__init__", lambda self, *a, **k: (made.append(1), real_init(self, *a, **k))[1])
+    env = session_env(tmp_path)
+    log_dir = tmp_path / "unwritable"
+    state = supervisor_state.resolve(log_dir)
+    os.makedirs(state.markers, mode=0o700)
+    if when == "at-start":
+        os.chmod(state.markers, 0o500)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
+                      runners={"claude-code": install_stand_in(tmp_path / "bin")}, kill_grace_seconds=1)
+    spawner = FakeSpawner(child=FakeSessionChild)
+    try:
+        runner = SessionRunner(env.laptop, cfg, log_dir, long_poll=0, sync_seconds=0, spawner=spawner,
+                               supervision_state=state)
+        sup = runner.host.supervision
+        if when == "at-start":
+            assert sup.refusal == "the supervisor's marker directory is refused: PermissionError", sup.refusal
+        else:
+            assert sup.refusal is None
+            os.chmod(state.markers, 0o500)
+        sid = start(env, "first")["session_id"]
+        deadline = time.monotonic() + 30
+        while msg(env, sid, 1)["state"] not in ("failed", "done"):
+            assert time.monotonic() < deadline, "the start was refused"
+            runner.pass_once()
+            time.sleep(0.02)
+        m = msg(env, sid, 1)
+        print(f"\n{when}: message 1 {m['state']} {m.get('detail')!r}")
+        assert m["state"] == "failed", m
+        for _ in range(3):
+            runner.pass_once()
+        assert made == [], "no supervisor (so no CLI) was started"
+        assert spawner.calls == [], "nothing started unsupervised"
+        assert journal_of(log_dir).load() == [] and shimjournal.journal_for(state.root).load() == []
+    finally:
+        os.chmod(state.markers, 0o700)
+
+
 def test_k1_the_node_hands_its_runner_the_state_its_start_took(tmp_path, monkeypatch):
     """(K1) The node's runner gets the node's OWN state (the one `_run` took with its locks and passed in, which its
     restore read), never a second resolution: a state whose external root the node could not lock (`root_owned`
