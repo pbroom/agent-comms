@@ -1,6 +1,6 @@
-"""Ownership C3-2b-6: supervised steering, driven only by tests through the session host's test-only seam
-(`SessionHost(supervision=...)`, with `Supervision.steers`). DESIGN_NOTES "Ownership C3-2b-6: supervised steering
-(test-driven only)".
+"""Ownership C3-2b-6: supervised steering, driven by tests through the session host's seam
+(`SessionHost(supervision=...)`); a supervised session steers as any session does. DESIGN_NOTES "Ownership C3-2b-6:
+supervised steering (test-driven only)".
 
 REAL processes and REAL signals (macOS): the shims are this test's own children (through `shimlaunch.launch`); the
 CLI is tests/stand_in_claude.py installed as `claude` (or tests/stand_in_codex.py as `codex`). Nothing is signalled
@@ -663,6 +663,9 @@ def test_q3_the_watchdog_cuts_a_partial_claude_frame_by_command_while_the_loop_s
     ends = [e for e in out if e.kind == "turn_ended" and e.message_id == "1"]
     assert len(ends) == 1 and not ends[0].ok and ends[0].detail == session_host.STEER_CUT, ends
     assert ends[0].steer == {"outcome": "unconfirmed", "why": "partial"}, ends[0].steer
+    # (C3-2b-5, Part 0, P3) the cut's commit lets the slot go at once, as the ordinary cut does, while the launch is
+    # still attached (its CLI in its grace): no steer is live any more, so none is reported to the hub
+    assert s.launch is la and s.steer is None and sw.host.steer_live(SID) is None
     sw.host.steer_deadlines(into=out, watchdog=True)
     sw.host.kill_due()
     assert len([e for e in out if e.kind == "turn_ended"]) == 1 and sw.numeric == []
@@ -698,6 +701,31 @@ def test_p1_a_cancel_kept_on_a_busy_registry_fails_n_with_its_reason_when_the_cl
     for _ in range(5):
         sw.step()
     assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+
+
+def test_p2_a_kept_decision_for_another_n_or_another_s_is_dropped(sw):
+    """(C3-2b-5, Part 0, P2; the independent review of #146) `_sup_steer_kept` makes a kept decision only while its
+    WHOLE key holds: the same launch (pinned by the respawn test), N still the turn in flight, and S's slot still the
+    one it was kept for. Planted directly on the live launch: a decision kept for another N, or for another S, is
+    dropped and decides nothing; one whose key holds fails N with its reason (the control)."""
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    sw.offer("1")
+    s = sw.s
+    assert sw.until(lambda: s.steer is not None and s.steer.mark is None and s.steer.sent > 0), "S written whole"
+    other_s = "5e7e7e7e-0000-4000-8000-0000000000ff"
+    for stale in ((s.launch, "999", S, sw.host.SUP_FAIL, "kept for another N"),
+                  (s.launch, "1", other_s, sw.host.SUP_FAIL, "kept for another S")):
+        s.sup_steer = stale
+        with sw.runner.lock:
+            sw.host._sup_steer_kept(s)
+        assert s.sup_steer is None and s.in_flight is not None and s.in_flight.id == "1", stale[4]
+        assert not [e for e in sw.host._outbox.current() if e.kind == "turn_ended"], stale[4]
+    s.sup_steer = (s.launch, "1", S, sw.host.SUP_FAIL, "kept for this N and S")
+    with sw.runner.lock:
+        sw.host._sup_steer_kept(s)
+    ends = [e for e in sw.host._outbox.current() if e.kind == "turn_ended" and e.message_id == "1"]
+    assert len(ends) == 1 and ends[0].detail == "kept for this N and S", ends
 
 
 @pytest.mark.parametrize("commits", ["kill_due", "the-cut"])
