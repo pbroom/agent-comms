@@ -25110,7 +25110,10 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
     a launch held after a restart keeps saying so in `held_by_node` (C3-3).
 - **One optional report field, `supervised`, kept with the status** (Sol's review, finding 2):
   - The node sends `supervised: true` with the status of a process that runs supervised; an ordinary process's status
-    says nothing new.
+    says nothing new. (Corrected after the PR's automated review, P2: this was true of the ordinary report path only.
+    With `report_journal` on too, the configuration the owner runs, reports went through `report_delivery`'s own body
+    builder, which never added the field, so the hub cleared the flag with every status it took. See "The journal-
+    backed report carries the flag" below.)
   - The hub sets the flag, or clears it, with every status it takes, and keeps it only with a process. So it can never
     outlive the process it was reported for.
   - The route passes it only when sent: a report without it makes main's call exactly.
@@ -25121,6 +25124,33 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
     dropped, and the report goes again without it.
   - The digest (`_digest_v2`) covers the whole body as sent, so a receipt covers the field with no change to
     delivery's code.
+- **The journal-backed report carries the flag** (the PR's automated review, P2). `Delivery._body` adds it by the
+  ordinary path's rule (`SessionRunner._supervised_field`: a supervised process's status, only to a hub whose hello
+  took `supervisor`; nothing for an ordinary process, so an ordinary session's report bytes, and its report id's
+  digest, are unchanged).
+  - (a) The snapshot: the listing features stay the one snapshot its checks and body are built on.
+    `hub_takes_supervised` is NOT a listing feature: it is the node's hello's answer, a plain attribute the hello
+    writes and `_body` reads ONCE, with no lock (a single attribute read); the body is then stored as bytes. A report
+    built before a hello and sent after it may carry the field to a hub that now refuses it: (b) then sends it again
+    without the field, so it can never be refused for good for it.
+  - (b) A 422 to a stored report carrying `supervised`: the journal's existing rule first (the hub asked again, no try
+    spent, the session held back until a newer listing; the row "D2b W4 a 422 asks the hub again before a rung" still
+    holds); refused again, a new branch, before the rungs: `hub_takes_supervised` is cleared (as the ordinary path
+    does) and the report goes again WITHOUT the field as its fallback (a new id, the existing fallback mechanism),
+    never quarantined for it.
+  - (c) A replay: a stored report is resent byte for byte, so after a node restart it carries the status it was built
+    with: its pid and its flag TOGETHER, the same process's, never one attached to another process's pid. The hub
+    takes a status only when its `seq` is newer than the last applied, and a report id it already holds only as a
+    replay, so a replay never labels the session again once a newer status was taken; the restarted node's own next
+    status (a higher `seq`) replaces both.
+  - Pins (tests/test_delivery_supervised.py, a real hub, the journal on, a real shim):
+    `test_c3_2b5_a_journalled_report_carries_supervised_with_the_status_as_the_ordinary_path[hub-took-supervisor|
+    hub-did-not]`, `test_c3_2b5_a_hub_refusing_supervised_in_a_journalled_report_gets_it_without_never_quarantined`,
+    `test_c3_2b5_a_replayed_report_never_relabels_a_newer_status`. Rows: four, key RD5 (report_delivery.py).
+  - Both keys off: `_body` adds nothing (`_supervised_field` gives `{}` when the status says no supervised process,
+    and with the key off no process is supervised; `hub_takes_supervised` stays False, as no hello carries
+    `supervisor`), and the new 422 branch needs a report carrying `supervised`, which none then does. With the
+    journal off, `report_delivery` is not used at all.
 - **The switch-on restart ordering** (Sol's review, finding 2): a node switched on and restarted says
   `supervisor: {on: true}` in its hello BEFORE the old, unsupervised process's status is cleared. That process is not
   labelled. Pinned through the hub's API; a status without the field then clears the label, and so does one with no
