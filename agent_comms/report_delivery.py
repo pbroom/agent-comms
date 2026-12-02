@@ -577,7 +577,8 @@ class Delivery:
                 attempt = self.journal.begin(claim, body)
                 if attempt is not None:
                     self.status_of[sid] = (status, body["seq"])
-                    self.origin[sid] = (body["seq"], body)
+                    if "supervised" in body:    # (only such a report reaches `_unreduced`: Sol's approval of e638b42)
+                        self.origin[sid] = (body["seq"], body)
             else:
                 attempt = self.journal.resend(claim)
             if attempt is None:

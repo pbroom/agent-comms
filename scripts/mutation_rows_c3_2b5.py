@@ -151,6 +151,10 @@ ROWS = [
     # (Sol's review of 32236f0, finding 1) the rung without `supervised` is the report as first built
     ('RD5', "C3-2b-5 review a journalled report's first form is kept from its begin",
      '                    self.origin[sid] = (body["seq"], body)', '                    pass'),
+    # (Sol's approval of e638b42, its should) only a report carrying `supervised` keeps it
+    ('RD5', "C3-2b-5 review only a report carrying supervised keeps its first form",
+     '                    if "supervised" in body:    # (only such a report reaches `_unreduced`',
+     '                    if True:    # (only such a report reaches `_unreduced`'),
     ('RD5', "C3-2b-5 review the rung without supervised is the report as first built",
      '        if first is not None and seq == sent.get("seq"):', '        if False:'),
     ('RD5', "C3-2b-5 review after a restart the rung without supervised takes the journal's own events",

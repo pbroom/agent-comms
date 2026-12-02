@@ -258,6 +258,46 @@ def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup, c
     assert not _quarantined(delivery)
 
 
+class _Kept(dict):
+    """`Delivery.origin`, recording every session a first-built body is kept for."""
+    def __init__(self):
+        super().__init__()
+        self.kept = []
+
+    def __setitem__(self, k, v):
+        self.kept.append(k)
+        super().__setitem__(k, v)
+
+
+@pytest.mark.parametrize("case", ["ordinary", "hub-did-not", "supervised"])
+def test_c3_2b5_review_only_a_report_carrying_supervised_keeps_its_first_form(jsup, case):
+    """(Sol's approval of e638b42, its should) The first-built body is kept (`origin`) only for a report that carries
+    `supervised`, the one kind `_unreduced` serves: an ordinary session's journalled report, and a supervised session's
+    to a hub that did not take the hello's `supervisor`, keep nothing; a supervised one's is kept, and dropped once
+    its report is cleared."""
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hello_took_supervisor(case != "hub-did-not")
+    delivery.origin = _Kept()
+    _record_bodies(jsup)
+    sid = start(senv, "hello")["session_id"]
+    if case != "ordinary":
+        jsup.chosen.add(sid)
+    # (the ordinary session runs this file's fake child: its turn is delivered, its reports journalled, never done)
+    reached = ("delivered", "done") if case == "ordinary" else ("done",)
+    assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), msg(senv, sid, 1)["state"] in reached
+                             and bool(_sent_bodies(jsup, sid)) and _settled(jsup, sid))[2], 30), \
+        (msg(senv, sid, 1), delivery.journal.view())
+    bodies = _sent_bodies(jsup, sid)
+    assert bodies and all("report_id" in b for b in bodies), "journalled reports went"
+    if case == "supervised":
+        assert any(b.get("supervised") is True for b in bodies) and sid in delivery.origin.kept, "kept"
+        assert sid not in delivery.origin, "dropped once its report was cleared"
+    else:
+        assert not any("supervised" in b for b in bodies)
+        assert delivery.origin.kept == [], ("nothing kept for a report without supervised", case)
+
+
 def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, forget_first):
     """A supervised session whose live process says the Claude pair (`steer`, `held`), its status reported; then the
     hub refuses (422) ONLY a body carrying `supervised` (an older hub that steers), and a turn's end with S's
@@ -342,6 +382,7 @@ def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_un
     runner, senv = jsup.runner, jsup.senv
     delivery = runner.delivery
     runner.hello_took_supervisor(True)
+    delivery.origin = _Kept()
     real = runner.client.request
     sent, unanswered = [], [True]
 
@@ -364,6 +405,7 @@ def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_un
     assert len(sent) >= 2 and all(b["report_id"] == first for b in sent), \
         ("the doubtful report was only ever sent as itself: no new id", [b["report_id"] for b in sent])
     assert all("supervised" in b for b in sent)
+    assert sid in delivery.origin.kept and sid not in delivery.origin, "its first form kept, dropped at its quarantine"
     said = _said_supervised(caplog)
     assert said and said[-1].endswith("until a hello's supervisor is taken; the report is not sent again") and not any(
         "goes again" in m for m in said), ("(Sol's review of 32236f0, finding 2) never said to go again", said)
