@@ -786,6 +786,11 @@ class SessionRunner:
                 if any("steer" in x for x in payload["events"]):
                     # (said once per report, as main says it: R8-04)
                     self._say_422(sid, tuple(e for e, x in zip(events, body["events"]) if "steer" in x))
+                elif "supervised" in payload:
+                    # (C3-2b-5; review of #147, R7) a report carrying the supervised status: what this hub refused is
+                    # not known to be the steering modes; the caller says the supervised refusal once, and the report
+                    # goes again without it
+                    pass
                 else:
                     log.warning("the hub refused the report for session %s (%s) with its steering modes: sending it "
                                 "again without them", sid, code)

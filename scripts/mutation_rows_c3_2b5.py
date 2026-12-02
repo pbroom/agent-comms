@@ -99,6 +99,8 @@ ROWS = [
      # (re-anchored: the route's call is main's again, `supervised` added to `extra` only when sent)
      '        if body.supervised is not None:\n            extra["supervised"] = body.supervised',
      '        if True:\n            extra["supervised"] = body.supervised'),
+    ('NS5', "C3-2b-5 review R7 a refused report carrying supervised is not said refused for its steering modes",
+     '                elif "supervised" in payload:\n', '                elif False:\n'),
     ('NS5', "C3-2b-5 review R5 a supervised process's status says so",
      'self.host.modes(sid), bool(getattr(s, "supervised", False) and s.child is not None))',
      'self.host.modes(sid), False)'),

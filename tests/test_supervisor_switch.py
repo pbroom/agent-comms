@@ -734,6 +734,35 @@ def test_k3_review_r6_after_the_switch_a_supervised_codex_session_steers_in_its_
                 s.transcript_fd = None
 
 
+@pytest.mark.parametrize("carries", [True, False], ids=["supervised", "ordinary"])
+def test_k4_review_r7_a_refused_report_with_supervised_is_not_said_refused_for_its_steering_modes(tmp_path, caplog,
+                                                                                                 carries):
+    """(Review of #147, R7) A rolled-back hub refuses (422) every form of a report carrying `supervised` whose modes
+    have Claude's `held` pair (two forms: as built, then without the pair). The runner's ladder does NOT say the
+    report was refused "with its steering modes" for it (that is not what was refused; its caller says the supervised
+    refusal once). A report without `supervised` refused the same way still says it, as before. Neither line carries
+    message or exception text."""
+    import httpx
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    runner = env.node.sessions
+    body = {"events": [], "seq": 1, "state": "running", "pid": 7, "resume": False,
+            "modes": ["steer", "held", "restart"]} | ({"supervised": True} if carries else {})
+    assert len(runner._rungs(body)) >= 2
+
+    def refused(method, path, json=None, **kw):
+        request = httpx.Request(method, "http://hub" + path)
+        raise httpx.HTTPStatusError("EXC-TEXT-7f3", request=request, response=httpx.Response(422, request=request))
+    runner._call = refused
+    caplog.set_level(logging.WARNING, logger="agent_comms.node_sessions")
+    with pytest.raises(httpx.HTTPStatusError):
+        runner._post_report(sid, body, [])
+    said = [r.getMessage() for r in caplog.records if r.name == "agent_comms.node_sessions"]
+    modes_lines = [m for m in said if "with its steering modes" in m]
+    assert (modes_lines == []) if carries else (len(modes_lines) == 1), said
+    assert not any("EXC-TEXT-7f3" in m for m in said), "no exception text in a line"
+
+
 def test_k4_review_r5_an_ordinary_sessions_status_never_says_supervised(tmp_path):
     """(Review of #147, R5) A node with the key off: an ordinary session's process status (the runner's tuple) says it
     is NOT supervised (its sixth element False), so no report of it carries `supervised`. (The supervised side: the K3
