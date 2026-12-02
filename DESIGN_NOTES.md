@@ -25318,3 +25318,11 @@ failed. The failure was `test_shim_trust`'s evidence-6 pin ("exactly one call in
 deliberately: the start-up readiness (B2) and the diagnostics (B1) are the two new calls, neither able to allow a
 launch, and the launch's own `require` is still its first step. After that, `test_shim_trust` and `test_shim_static`
 gave 96 passed. The three serial chunks and the mutation script were not run.
+
+The takeover's runs, in parallel (`-n 8`), on its last code commit: the switch, layout and supervised end-to-end
+files, both supervised files, the supervised steering file, every shim file, the review-fixes files, the installer
+and delivery-supervised files: 790 passed; every steering and correlation file, `test_delivery_d1`,
+`test_structured_results`, `test_read_path`, `test_final_reads`: 1710 passed; the session, node and hosted-session
+files: 685 passed, 3 failed (tests/test_hosted_spawn.py's `r2_s2`, `r2_s20`, `r2_s21`, which fail in a shell that
+is itself a hosted session); `test_dispatch`, the delivery end-to-end and layout files, `test_report_held`,
+`test_report_journal`, `test_hostlog`, `test_shutdown_latch`: 345 passed; every row-anchor test, last.
