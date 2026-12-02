@@ -34,14 +34,14 @@ ROWS = [
      '            if cut:\n                e["waiting_cut"] = cut', '            if False:\n                e["waiting_cut"] = cut'),
     ('SSND', 'P4 the count is sent apart from the entry',
      '"waiting_cut": h.pop("waiting_cut")} for h in checkouts', '"waiting_cut": h.get("waiting_cut")} for h in checkouts'),
-    ('SSND', 'P4 the count is the newest optional field',
-     '("held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches", "usage",',
-     '("admission_closed", "held_checkouts", "held_checkouts_cut", "held_launches", "usage",'),
+    ('SSND', 'P4 the count is the newest optional field',     # (re-anchored: C3-2b-5's supervisor status is newer)
+     '("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
+     '("supervisor", "admission_closed", "held_checkouts", "held_checkouts_cut",'),
     ('SSND', 'P4 a count the hub refused is not sent again',
      '            if cut and not self._cut_refused:', '            if cut:'),
     ('SSAP', 'P4 the hub route takes the count',
-     'admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut)',
-     'admission_closed=body.admission_closed)'),
+     # (re-anchored: C3-2b-5's supervisor follows it)
+     'held_checkouts_cut=body.held_checkouts_cut,\n', '\n'),
     ('SSNH', 'P4 the hub keeps the count on its held checkout',
      '    held_checkouts = _with_cut(_held_checkouts(held_checkouts), held_checkouts_cut)',
      '    held_checkouts = _held_checkouts(held_checkouts)'),
@@ -58,6 +58,10 @@ ROWS = [
      '            if False:\n                if s.sup_steer is None'),
     ('SSSH', 'Q2 busy keeps the decision keyed to the launch, N and S',     # (re-anchored: Sol's review, finding 3)
      '                    s.sup_steer = key + (kind, why)', '                    s.sup_steer = None'),
+    # (C3-2b-5, Part 0, P1; the independent review of #146) the route's reason is kept for the exit's settlement
+    ('SSSH', "P1 a kept steering route's reason is bound to N for the exit's settlement",
+     '                    s.sup_steer = key + (kind, why)\n                self._sup_keep_reason(s, why)',
+     '                    s.sup_steer = key + (kind, why)\n                pass'),
     ('SSSH', 'Sol 1a2 f3 the first kept decision for a launch, N and S stands',
      '                if s.sup_steer is None or s.sup_steer[:3] != key:', '                if True:'),
     ('SSSH', "Sol cf4 the kept decision is made when a later route's call commits the stop",

@@ -45,8 +45,9 @@ ROWS = [
     ('N5', 'C3-2b-5 K4 the hello carries the capability only with the key on',
      '        if sup is not None and not self._supervisor_refused:', '        if False:'),
     ('N5', "C3-2b-5 K4 an older hub's 422 drops the capability first",
-     'optional = [k for k in ("supervisor", "held_launches", "usage", "homes") if k in body]',
-     'optional = [k for k in ("held_launches", "usage", "homes") if k in body]'),
+     # (re-anchored after the merge of main: the list spans two lines, the supervisor status still first)
+     'optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
+     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
     ('ND5', 'C3-2b-5 K4 the hub drops a malformed capability',
      '    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:',
      '    if not isinstance(value, dict):'),
@@ -70,7 +71,9 @@ ROWS = [
      '            self.sessions.hub_takes_supervised = "supervisor" in body',
      '            self.sessions.hub_takes_supervised = True'),
     ('AP5', "C3-2b-5 K4 the route passes supervised only when sent (main's call otherwise)",
-     '**({} if body.supervised is None else {"supervised": body.supervised}))', 'supervised=body.supervised)'),
+     # (re-anchored: the route's call is main's again, `supervised` added to `extra` only when sent)
+     '        if body.supervised is not None:\n            extra["supervised"] = body.supervised',
+     '        if True:\n            extra["supervised"] = body.supervised'),
     ('NS5', "C3-2b-5 K4 a supervised session reports its CLI's pid",
      '        if pid is None and getattr(s, "supervised", False):', '        if False:'),
     # K6: the layout
