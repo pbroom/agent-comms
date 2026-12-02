@@ -60,6 +60,9 @@ class NodeHelloIn(Body):
     homes: dict[str, str] | None = None             # runner key -> its account folder (agent_accounts.py), path only
     usage: Any = None   # runner key -> plan usage seen (account_pools.py): advisory, any shape; what is unusable is dropped
     held_launches: Any = None   # (C3-3) the supervised launches the node restored and holds, with why (nodes.hello)
+    held_checkouts: Any = None  # (review fixes, R2) the checkouts a live node holds or is stopping, with why (nodes.hello)
+    admission_closed: Any = None    # (review fixes, R5 S1) why the node admits no work at all (nodes.hello)
+    held_checkouts_cut: Any = None  # (C3-2b-6, P4) how many waiters a held checkout's lists left out (nodes.hello)
     supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
 
 
@@ -905,7 +908,9 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         return nodes.hello(board, p, body.projects, body.runners, body.max_concurrent,
                            body.headless_browser, body.checkout_roots, body.access, body.sessions,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
-                           held_launches=body.held_launches, supervisor=body.supervisor)
+                           held_launches=body.held_launches, held_checkouts=body.held_checkouts,
+                           admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
+                           supervisor=body.supervisor)
 
     @app.get("/api/nodes/assignments")
     def node_assignments(p: Principal = P):

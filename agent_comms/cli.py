@@ -116,6 +116,23 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--confirm-gone", action="store_true",
                    help="you checked that no process of this launch is left. A statement, not proof and not "
                         "authentication: nothing checks that a person passed it")
+    sub.add_parser("report-held", help="the session reports this machine's node holds for a person (its report journal, "
+                                       "[dispatch.sessions] report_journal): each with why it is held, how long it has "
+                                       "waited, and the kind and message number of its events and of those waiting "
+                                       "behind it (a held report holds its session's later events, its close "
+                                       "included); nothing is changed")
+    s = sub.add_parser("report-discard", help="give up ONE held report of ONE session on this machine (board "
+                                              "report-held lists them), so that the session's later events, its "
+                                              "close included, go in order. The events in it are LOST: a turn's "
+                                              "result in it never reaches the hub. Refused when the report is not "
+                                              "that session's held one (checked here and again by the running node "
+                                              "when it applies it) or when no running node reads requests. NOT "
+                                              "authentication: any process running as this user can run this command")
+    s.add_argument("session", help="the session id, as board report-held lists it")
+    s.add_argument("report", help="the held report's id, as board report-held lists it")
+    s.add_argument("--confirm-loss", action="store_true",
+                   help="you accept that the events in this report are given up. A statement, not authentication: "
+                        "nothing checks that a person passed it")
     s = sub.add_parser("mcp", help="run the MCP server on stdio (token from $AGENT_COMMS_TOKEN or --agent)")
     s.add_argument("--agent", help="load ~/.config/agent-comms/<agent>.token when $AGENT_COMMS_TOKEN is unset")
     s.add_argument("--channel", action="store_true",
@@ -502,16 +519,36 @@ def _node_held(a, out, data_dir=None) -> None:
     held = node_release.held(d)
     reading = node_release.consuming(d)
     if a.cmd == "node-held":
-        if not held:
-            print("no supervised launch is held on this machine"
-                  + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+        # (Supervisor review fixes, R5 S1 and R2) a closed admission first, then the restored launches, then the
+        # checkouts the LIVE node holds or is stopping
+        status = node_release.status(d) or {"held": [], "checkouts": [], "closed": None}
+        if status["closed"] is not None:
+            print(f"admission closed: this node starts no session and no run: {status['closed']}")
+        if not held and not status["checkouts"]:
+            if status["closed"] is None:
+                print("no supervised launch is held on this machine"
+                      + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+            elif not node_release.node_running(d) and not reading:      # (nit 6: a stale closed-only view too)
+                print("(no running node reads release requests here now: this view is from a node that has "
+                      "stopped)")
             return
-        for h in held:
+        for h in held or []:
             print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
                   f"{h.get('reason')}" + (f"  (session {h['session']})" if h.get("session") else "")
                   + (f"  (supervisor pid was {h['shim_pid']}: diagnostic only, it may be reused)"
                      if h.get("shim_pid") else ""))
-        if not reading:
+            if h.get("request"):
+                print(f"    the last release request was not acted on: {h['request']}")
+        for c in status["checkouts"]:
+            waiting = list(c.get("waiting_sessions") or []) + [f"run {r}" for r in c.get("waiting_runs") or []]
+            # (C3-2b-6, Part 0, P4) the lists are cut to the protocol's limit: how many were left out is said
+            cut = c.get("waiting_cut") if type(c.get("waiting_cut")) is int and c["waiting_cut"] > 0 else 0
+            print(f"held in the live node: {c['checkout']}: {c.get('reason')}"
+                  + (f"  (session {c['session']})" if c.get("session") else "")
+                  + (f"  (waiting: {', '.join(waiting)})" if waiting else "")
+                  + (f"  (and {cut} more waiting, not listed)" if cut else ""))
+        # (The independent reviewer's nit 6) whenever the view is stale, whatever it shows: its node no longer runs
+        if not node_release.node_running(d) and not reading:
             print("(no running node reads release requests here now: this view is from a node that has stopped)")
         return
     if not a.confirm_gone:
@@ -532,7 +569,8 @@ def _node_held(a, out, data_dir=None) -> None:
     pids = node_release.processes_in(checkout)
     if pids:
         raise SystemExit(f"not asked: processes still run in this checkout (pids {', '.join(map(str, pids))}). "
-                         "Check whether they are this launch's, stop them yourself if so, then ask again")
+                         "Check whether they are this launch's, stop them yourself if so, then ask again. A shell "
+                         "or an editor of yours open in the checkout counts too: leave it first")
     if pids is None:
         print("(could not check for processes running in the checkout: lsof gave no answer)")
     try:
@@ -541,6 +579,81 @@ def _node_held(a, out, data_dir=None) -> None:
         raise SystemExit(f"not asked: {e}")
     print("asked: the running node rechecks the launch's record and releases it on its next pass; board node-held "
           "no longer lists it once it is released")
+
+
+def _age(seconds: Any) -> str:
+    s = int(seconds) if isinstance(seconds, (int, float)) else 0
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+def _events(items: Any, total: Any = None) -> str:
+    """Events by kind and message number; with the total, how many are not shown (a bounded or trimmed view)."""
+    shown = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    text = ", ".join(f"{i.get('kind')}" + (f" #{i['message']}" if isinstance(i.get("message"), int) else "")
+                     for i in shown)
+    more = total - len(shown) if isinstance(total, int) and total > len(shown) else 0
+    if more:
+        return (text + f", and {more} more" if text else f"{more} event(s), not listed here")
+    return text or "none"
+
+
+def _report_held(a, data_dir=None) -> None:
+    """(Delivery end to end, F1) `board report-held` and `board report-discard`: node-local, through the files the
+    running node's report delivery writes and reads (report_held.py). Never the hub, never the journal's files.
+
+    `board report-discard` asks only when ALL of these hold, else it says why and asks nothing: `--confirm-loss`; a
+    running node reads requests here (its consumer lock); that node's view lists this report as this session's held
+    one. The node then asks its journal, which re-checks it (that session's report out, held, not claimed) before it
+    is given up. NOT authentication: any process of this user can run it (report_held.py)."""
+    # (Independent review B1) This command's wording is its own: no line of it repeats node-release's, whose texts an
+    # older mutation row module (scripts/mutation_rows_c3_3.py) anchors on.
+    from . import report_held
+    d = data_dir if data_dir is not None else report_held.log_dir()
+    held = report_held.held(d)
+    consumer = report_held.consuming(d)
+    stale = "(discard requests have no reader here now: this view is from a node that has stopped)"
+    if a.cmd == "report-held":
+        if not held:
+            print("no session report is held for a person on this machine"
+                  + ("" if consumer or held is not None else
+                     " (no running node with [dispatch.sessions] report_journal on publishes held reports here)"))
+            if held is not None and not consumer:
+                print(stale)
+            return
+        now = time.time()
+        for h in held:
+            # (Independent review S2) the age is computed here, from when the report was first sent: the view itself
+            # is rewritten only when something in it changes
+            first = h.get("first_at")
+            waited = now - first if isinstance(first, (int, float)) else None
+            print(f"session {h['session_id']}  report {h['report_id']}  held: {h.get('reason')}"
+                  + (" (set aside past its limits)" if h.get("expiry") else " (refused by the hub)")
+                  + (f"  waited {_age(waited)}" if waited is not None else "") + f" over {h.get('tries')} tries")
+            print(f"  carries: {_events(h.get('events'), h.get('events_total'))}")
+            print(f"  waiting behind it: {_events(h.get('behind'), h.get('behind_total'))}")
+        if not consumer:
+            print(stale)
+        return
+    if not a.confirm_loss:
+        raise SystemExit("not asked: the events in a discarded report are given up (a turn's result in it never "
+                         "reaches the hub). Run this again with --confirm-loss if that is what you want")
+    if not report_held.is_id(a.session) or not report_held.is_id(a.report):
+        raise SystemExit("not asked: give the session id and the report id as board report-held lists them")
+    if not consumer:
+        raise SystemExit("discard not asked: discard requests have no reader on this machine (the held report waits "
+                         "in its journal; ask again once a node with the journal on runs)")
+    if not any(h["session_id"] == a.session and h["report_id"] == a.report for h in held or []):
+        raise SystemExit("not asked: this machine's node holds no such report for that session (board report-held "
+                         "lists what it holds)")
+    try:
+        report_held.ask(d, a.session, a.report)
+    except ValueError as e:
+        raise SystemExit(f"not asked: {e}")     # (report_held's own wording: no path, no payload)
+    except OSError as e:
+        # (Independent review N2) by its type and errno only: an OSError's message carries the path
+        raise SystemExit(f"not asked: the request could not be written ({type(e).__name__}, errno {e.errno})")
+    print("asked: the running node re-checks that the report is still that session's held one and gives it up on its "
+          "next pass; the session's later events then go, in order. board report-held no longer lists it once done")
 
 
 def _brief(a, out) -> None:
@@ -790,6 +903,8 @@ def _run(a, out) -> None:
         return run_node(a.hub, os.environ.get("AGENT_COMMS_TOKEN") or load_agent_token(a.name))
     if a.cmd in ("node-held", "node-release"):
         return _node_held(a, out)
+    if a.cmd in ("report-held", "report-discard"):
+        return _report_held(a)
     if a.cmd == "mcp":
         from .mcp_server import run_stdio
         if a.agent and not os.environ.get("AGENT_COMMS_TOKEN"):
@@ -1044,6 +1159,10 @@ def _fmt_hosted_detail(s: dict) -> str:
         lines.append(f"  access {_fmt_access(s)}")
     if s.get("pool"):
         lines.append("  " + _fmt_pool(s["pool"]))
+    if isinstance(s.get("waiting_on_node"), dict):      # (review fixes, R2 and R5 S1)
+        w = s["waiting_on_node"]
+        lines.append(f"  waiting on node {s.get('node')}: {w.get('reason')}"
+                     + (f" ({w['checkout']})" if w.get("checkout") else ""))
     if s.get("children"):
         lines.append("  children:")
         lines += ["    " + _fmt_child(k) for k in s["children"]]

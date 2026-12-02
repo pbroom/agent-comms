@@ -52,6 +52,10 @@ INSIDE_PACKAGE_DIR = "checkout-inside-package-dir"
 HOLDS_SHIM_SOURCE = "checkout-holds-shim-source"
 HOLDS_PACKAGE_FILE = "checkout-holds-package-file"
 HOLDS_INTERPRETER = "checkout-holds-interpreter"
+HOLDS_JOURNAL = "checkout-holds-journal"            # (Supervisor review fixes, R3 (i)) the node's own state
+INSIDE_JOURNAL = "checkout-inside-journal"
+HOLDS_MARKERS = "checkout-holds-markers"
+INSIDE_MARKERS = "checkout-inside-markers"
 WRITABLE = "group-or-world-writable"
 LINKED = "linked-elsewhere"         # (review round 5, V3) a package source file with more than one hard link
 UNRESOLVABLE = "unresolvable"
@@ -63,6 +67,8 @@ PACKAGE_DIR = "package directory"
 SHIM_FILE = "shim source"
 INTERPRETER = "interpreter"
 INTERPRETER_TARGET = "interpreter target"
+JOURNAL = "journal directory"
+MARKERS = "marker directory"
 
 StatFn = Callable[[str], os.stat_result]
 
@@ -145,12 +151,26 @@ def runtime_components(package_root: str, interpreter: str) -> list[tuple[str, s
     return out
 
 
+def state_components(journal_dir: str | None, marker_dir: str | None) -> list[tuple[str, str, str, str | None]]:
+    """(Supervisor review fixes, R3 (i)) The node's own supervision state as two more B1 DIRECTORIES, each refused both
+    ways: a checkout that holds the journal or the marker directory (a `git clean -xfd` there would delete a launch's
+    record or its proof), or is inside one. Resolved like the runtime's (a directory not made yet resolves as named)."""
+    out = []
+    if journal_dir is not None:
+        out.append((JOURNAL, resolved(journal_dir), HOLDS_JOURNAL, INSIDE_JOURNAL))
+    if marker_dir is not None:
+        out.append((MARKERS, resolved(marker_dir), HOLDS_MARKERS, INSIDE_MARKERS))
+    return out
+
+
 def shares_checkout(cwd: str, package_root: str, interpreter: str, *,
-                    stat: StatFn = os.stat) -> tuple[str, str] | None:
-    """B1: (reason, what) for the first runtime component the checkout `cwd` holds, or (a directory) is inside;
-    else None."""
+                    stat: StatFn = os.stat, journal_dir: str | None = None,
+                    marker_dir: str | None = None) -> tuple[str, str] | None:
+    """B1: (reason, what) for the first runtime component (or, R3, supervision state directory) the checkout `cwd`
+    holds, or (a directory) is inside; else None."""
     c = resolved(cwd)
-    for what, path, holds, inside in runtime_components(package_root, interpreter):
+    for what, path, holds, inside in (runtime_components(package_root, interpreter)
+                                      + state_components(journal_dir, marker_dir)):
         if within(path, c, stat=stat):
             return holds, what
         if inside is not None and within(c, path, stat=stat):
@@ -190,9 +210,11 @@ def writable_runtime(package_root: str, interpreter: str, *,
     return None
 
 
-def check(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat) -> Untrusted | None:
-    """B1, then B2: the refusal (not raised), or None when the launch may go on."""
-    found = shares_checkout(cwd, package_root, interpreter, stat=stat)
+def check(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat, journal_dir: str | None = None,
+          marker_dir: str | None = None) -> Untrusted | None:
+    """B1, then B2: the refusal (not raised), or None when the launch may go on. `journal_dir`, `marker_dir`: the
+    launch's own supervision state (R3), judged with B1."""
+    found = shares_checkout(cwd, package_root, interpreter, stat=stat, journal_dir=journal_dir, marker_dir=marker_dir)
     if found is not None:
         return SharesCheckout(*found)
     found = writable_runtime(package_root, interpreter, stat=stat)
@@ -202,8 +224,9 @@ def check(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.st
     return None
 
 
-def require(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat) -> None:
+def require(cwd: str, package_root: str, interpreter: str, *, stat: StatFn = os.stat, journal_dir: str | None = None,
+            marker_dir: str | None = None) -> None:
     """`check`, raising its refusal."""
-    refusal = check(cwd, package_root, interpreter, stat=stat)
+    refusal = check(cwd, package_root, interpreter, stat=stat, journal_dir=journal_dir, marker_dir=marker_dir)
     if refusal is not None:
         raise refusal

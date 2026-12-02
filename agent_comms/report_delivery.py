@@ -128,6 +128,15 @@ class Delivery:
         self.taken: dict[str, dict[tuple, float]] = {}
         self._last_view: Any = None
         self._restore()
+        # (Delivery end to end, F1) a person's view of the held reports and their discard requests (report_held.py):
+        # what an earlier node process left is removed, and this process reads requests from now on (its consumer
+        # lock). Only here: with the switch off this module is never imported, so none of it exists.
+        from . import report_held
+        self._held_mod = report_held
+        report_held.reset(runner.log_dir)
+        self._consumer = report_held.hold(runner.log_dir)
+        self._last_held: Any = None
+        self._persons_lock = threading.Lock()
 
     # -------------------------------------------------------- W1: what is durable, seen first
 
@@ -383,7 +392,9 @@ class Delivery:
             if not done.wait(FINAL_SECONDS):
                 log.warning("the shutdown's last report pass is still under way after %g s; what is durable goes at "
                             "the next start", FINAL_SECONDS)
+                self._stop_reading()
                 return False
+            self._stop_reading()
             return bool(box and box[0])
         if self.r.stopping.is_set():
             return False
@@ -393,6 +404,10 @@ class Delivery:
             self.publish()          # (a node driven pass by pass: inline)
             self.journal.repair()
         self._release_checkpoints()
+        if self.status_thread is not None:
+            self.status_wake.set()  # (F1: the status thread applies a person's discards and publishes the held view)
+        else:
+            self.persons()          # (a node driven pass by pass: inline)
         self.wake.set()
         # True: no hub call was made here, so none failed. (The loop reads False as "the hub could not be reached"
         # and holds its listing back: a disk that fails a commit must never hold the listing; it fences its session
@@ -431,11 +446,12 @@ class Delivery:
         """(Second review, finding 4) The status file's own writer: woken by the senders (`_write_status`)."""
         with hostlog.enqueue_only():
             while not self.r.stopping.is_set():
-                if not self.status_wake.wait(IDLE_WAIT):
-                    continue
-                self.status_wake.clear()
-                with self._status_lock:
-                    self._write_status_locked()
+                woken = self.status_wake.wait(IDLE_WAIT)
+                if woken:
+                    self.status_wake.clear()
+                    with self._status_lock:
+                        self._write_status_locked()
+                self.persons()      # (F1: woken or not, at most IDLE_WAIT apart)
 
     def _work(self) -> None:
         with hostlog.enqueue_only():        # (a worker never waits for the log writer)
@@ -687,6 +703,84 @@ class Delivery:
 
     def view(self) -> dict:
         return self.journal.view()
+
+    # -------------------------------------------------------- (F1) a person's held reports and their discards
+
+    def persons(self) -> None:
+        """A person's side of the held reports (report_held.py), one pass at a time: every discard request is taken
+        and applied (`_discard`), then the held view is published when it changed (and once at the start). Never
+        raises: a failure is said once, by its type."""
+        if not self._persons_lock.acquire(blocking=False):
+            return      # (another pass is under way: this one would find nothing more)
+        try:
+            d = self.r.log_dir
+            if self._consumer is not None:
+                # (Sol's review of dcffa87) every request taken is tried on its own: one that raises is said (the
+                # report stays held; its asker asks again) and never keeps the others, already taken, from theirs
+                for sid, rid in self._held_mod.take(d):
+                    try:
+                        self._discard(sid, rid)
+                    except Exception as e:
+                        log.warning("a person's request to discard report %s of session %s could not be applied "
+                                    "(%s); the report stays held: ask again", rid, sid, type(e).__name__)
+            held = self.journal.held()
+            if held != self._last_held:
+                self._held_mod.publish(d, held)
+                self._last_held = held
+        except Exception as e:
+            self._say("", ("held", type(e).__name__), logging.WARNING,
+                      "the held reports' view or a discard request could not be handled (%s)", type(e).__name__)
+        finally:
+            self._persons_lock.release()
+
+    def _discard(self, sid: str, rid: str) -> None:
+        """A person's discard of one held report, under the session's completion guard (no send of it under way):
+        the journal re-checks that it is that session's held report and gives it up; the mirror then loses exactly
+        those events (the session's oldest), the session's later events go in order, its close included. Logged as
+        a person's discard: the session, the report id, why it was held; nothing else.
+        (Independent review S1) In its place the journal puts what tells the hub the truth (`Journal.give_up`: a failed
+        end, with why, for each turn end it carried; the result-free facts again), and the mirror takes the same."""
+        # (Independent review N1) a first look, in memory and without the session's guard: a request for a session that
+        # holds no such report (a file written by hand) never waits behind that session's send in flight
+        if not self.journal.holds(sid, rid):
+            log.warning("a person's request to discard report %s of session %s was refused: it is not that "
+                        "session's held report", rid, sid)
+            return
+        with self._guard(sid):
+            # The journal says whether it was given up (Sol's review of e41a2a6): it raises only when nothing changed
+            # (the caller says so, the report stays held); a write installed with its sync owed is returned as done
+            # (`synced` False; repair pays it), and the mirror then follows
+            done = self.journal.give_up(sid, rid)
+            if done is None:
+                log.warning("a person's request to discard report %s of session %s was refused: it is not that "
+                            "session's held report", rid, sid)
+                return
+            self._replaced(sid, done["events"], done["replacement"])
+            self.status_of.pop(sid, None)
+            self._unsay(sid)
+        log.warning("session %s: report %s, held for a person (%s), was discarded at a person's request; its events "
+                    "are given up and the session's later events go", sid, rid, done["reason"])
+        self._write_status()
+        self.wake.set()
+
+    def _replaced(self, sid: str, n: int, replacement: list) -> None:
+        """(Independent review S1) The mirror follows a discard: the session's `n` oldest events (the journal's, so the
+        mirror's oldest of the session) leave it, and `replacement` takes their place, in order, ahead of the
+        session's later events. The reconciliation then sees each turn's end on its way (the truthful one), so it
+        never makes a LOST for it."""
+        r = self.r
+        with hostlog.BOUNDARY, r.lock:
+            mine = [i for i, (x, _) in enumerate(r.pending) if x == sid]
+            gone = set(mine[:n])
+            at = mine[0] if mine else len(r.pending)
+            kept = [p for i, p in enumerate(r.pending) if i not in gone]
+            r.pending = kept[:at] + [(sid, dict(e)) for e in replacement] + kept[at:]
+
+    def _stop_reading(self) -> None:
+        """(Shutdown) No more discard requests are read: the consumer lock is let go."""
+        fd, self._consumer = self._consumer, None
+        if fd is not None:
+            self._held_mod.let_go(fd)
 
     def _write_status(self, final: bool = False) -> None:
         """The journal's view into STATUS_FILE (private, written whole), when it changed; said once per session

@@ -212,9 +212,9 @@ def test_review_nit_a_publish_stalled_on_disk_never_stops_the_persons_requests(e
     assert step_until(watch, lambda: watch.held()[0]["final"] and not watch._publish_busy)
     gate, real = threading.Event(), node_release.publish
 
-    def publish(data_dir, view):
+    def publish(data_dir, view, **kw):      # (review fixes, R2: the live checkouts and a closed admission ride along)
         assert gate.wait(WAIT * 2)
-        return real(data_dir, view)
+        return real(data_dir, view, **kw)
     monkeypatch.setattr(node_release, "publish", publish)
     try:
         watch._published = None         # (the view to be written again: that write hangs)
@@ -323,10 +323,14 @@ def test_a_supervisor_killed_with_no_proof_stays_held_until_a_persons_release(en
 
 
 @pytest.mark.parametrize("how", ["forged", "damaged", "legacy"])
-def test_a_proof_that_does_not_verify_or_a_record_without_one_stays_held(env, how):
+def test_a_proof_that_does_not_verify_or_a_record_without_one_stays_held(env, how, monkeypatch):
     """A forged proof (an attestation under another key), a damaged one, or a record written before restart evidence
-    existed: HELD for a person at once, with the reason; never released by the watch."""
+    existed: HELD, with the reason; never released by the watch. (Supervisor review fixes, R5 S2: restated
+    deliberately) A record without a verifier is a person's AT ONCE (no marker can ever prove it); a marker that does
+    not verify is NO PROOF YET (it may be half-written): watched, read again, its diagnostic shown, and a person's only
+    at the deadline, with that diagnostic."""
     import json
+    monkeypatch.setattr(shimrestore, "WATCH_MARGIN", 0.5)
     launch = env.launch(["/bin/sh", "-c", "exit 0"])
     assert shim_exit(launch.handle) == groupshim.EXIT_EMPTY
     [r] = env.journal.load()
@@ -344,7 +348,13 @@ def test_a_proof_that_does_not_verify_or_a_record_without_one_stays_held(env, ho
         del rec["verifiers"], rec["session"]
         path.write_text(json.dumps(rec) + "\n")
     groups, watch = restart(env)
-    assert step_until(watch, lambda: watch.held() and watch.held()[0]["final"]), watch.held()
+    if how != "legacy":
+        assert step_until(watch, lambda: "its last read" in watch.held()[0]["reason"]), watch.held()
+        assert not watch.held()[0]["final"] and shimlaunch.RESTART_BAD_PROOF in watch.held()[0]["reason"]
+    assert step_until(watch, lambda: watch.held() and watch.held()[0]["final"],
+                      timeout=watch.watch_seconds + WAIT), watch.held()
+    if how == "legacy":
+        assert watch.clock() < watch.deadline, "a record without a verifier is a person's at once, not at the deadline"
     want = shimlaunch.RESTART_LEGACY if how == "legacy" else shimlaunch.RESTART_BAD_PROOF
     assert watch.held()[0]["reason"] == want and fenced(groups, env.cwd) and env.ids() == [r.launch_id]
 
@@ -449,18 +459,23 @@ def test_sol_2_the_deadline_is_the_loops_own_and_a_late_proof_authorizes_nothing
         expired, unread = (x.format(seconds=watch.watch_seconds) for x in (shimrestore.EXPIRED, shimrestore.UNREAD))
         # (Sol's fifth review) the JOBS_MAX launches whose reads stalled expired; the two never read say so: all HELD
         assert reasons == sorted([expired] * shimrestore.JOBS_MAX + [unread] * 2), reasons
-        first = records[0]
+        # The person releases a launch whose OWN read is still stalled (its read job outstanding): its action is not
+        # held by that read. (Chosen from the stalled reads, not by position: which launches got the read workers
+        # follows the restore's order, so `records[0]` was sometimes one never read, and this was not tested.)
+        first = next(r for r in records if (r.launch_id, "read") in watch._jobs)
         assert person(watch, first.launch_id, first.cwd)
         assert step_until(watch, lambda: first.launch_id in watch.released), "a person's release is not starved"
+        assert (first.launch_id, "read") in watch._jobs, "released while its own read was still stalled"
     finally:
         gate.set()
     time.sleep(0.3)
     for _ in range(10):
         watch.step()
         time.sleep(0.02)
-    assert watch.removing == set() and watch.released == [records[0].launch_id], "late proofs authorize nothing"
-    assert sorted(env.ids()) == sorted(r.launch_id for r in records[1:])
-    assert all(fenced(groups, r.cwd) for r in records[1:])
+    rest = [r for r in records if r is not first]
+    assert watch.removing == set() and watch.released == [first.launch_id], "late proofs authorize nothing"
+    assert sorted(env.ids()) == sorted(r.launch_id for r in rest)
+    assert all(fenced(groups, r.cwd) for r in rest)
 
 
 def test_sol_2_a_proof_taken_after_the_deadline_authorizes_nothing_even_in_the_step_that_expires(env, tmp_path,
@@ -595,13 +610,13 @@ def test_sol_r3_the_sync_only_retry_never_unlinks_even_a_record_back_after_its_r
     _sync_fails_once(watch, monkeypatch)
     assert person(watch, r.launch_id, r.cwd)
     assert step_until(watch, lambda: r.launch_id in watch._unlinked and (r.launch_id, "act") not in watch._jobs)
-    real_load = watch.journal.load
+    real_get = watch.journal.get        # (review fixes, R8: the removal reads this launch's record alone)
 
-    def load():
-        out = real_load()
+    def get(launch_id):
+        out = real_get(launch_id)
         env.journal.commit(r)           # (put back just after this read)
         return out
-    monkeypatch.setattr(watch.journal, "load", load)
+    monkeypatch.setattr(watch.journal, "get", get)
     assert step_until(watch, lambda: watch.held()[0]["reason"] == shimrestore.REAPPEARED)
     assert env.ids() == [r.launch_id], "the sync-only retry unlinked nothing"
     assert fenced(groups, r.cwd) and watch.released == []

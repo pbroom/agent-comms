@@ -57,8 +57,10 @@ def test_c3_2b3b_rows_exist():
     assert len([n for n in names if n.startswith(("C3-2b-3b A ", "C3-2b-3b B ", "C3-2b-3b C "))]) == 11, names
     # (review round 1: R1 three, R2 two, R3 four, D one; decision 1: four more under R2; review round 2: R5, R6;
     # review round 3: R7; its addendum: R8 three; C3-2b-4a review round 1: one retired, an equivalent mutant now;
-    # C3-2b-4b-1: D's "refused only while the supervised CLI runs" retired with its dead clause)
-    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 18, names
+    # C3-2b-4b-1: D's "refused only while the supervised CLI runs" retired with its dead clause; C3-2b-6: R8's "the
+    # watchdog's steer deadlines serve every other session before a refusal" retired, no steering route refusing a
+    # supervised session any more; and R8's "no steer slot for a supervised session" retired with its guard, Q4)
+    assert len([n for n in names if n.startswith(("C3-2b-3b R", "C3-2b-3b D "))]) == 16, names
     assert len([n for n in names if n.startswith(("C3-2b-3b N5 ", "C3-2b-3b N6 "))]) == 3, names
     for key in ("HSF", "NSF", "SCV"):
         assert key in check.FILES and "tests/test_supervised_facts.py" in check.ONLY[key]
@@ -89,8 +91,9 @@ def test_c3_2b4a_rows_exist():
     # (review round 1: 13 new, "r1 ": R1 three, R2 seven, R3 one, the expiry's lane one, the handshake expiry one;
     # 3 of the 15 re-anchored)
     # (review round 2: 2 new, "r2 ": R4, R5; 3 re-anchored)
-    assert len(names) == len(set(names)) == 30, names
-    for prefix, n in (("L1 ", 3), ("L2 ", 1), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1), ("r1 ", 13), ("r2 ", 2)):
+    # (C3-2b-6, Q4: L2's one row retired with its filter: a supervised session advertises what its CLI says)
+    assert len(names) == len(set(names)) == 29, names
+    for prefix, n in (("L1 ", 3), ("L2 ", 0), ("L3 ", 1), ("L4 ", 6), ("L5 ", 3), ("L6 ", 1), ("r1 ", 13), ("r2 ", 2)):
         assert len([x for x in names if x.startswith("C3-2b-4a " + prefix)]) == n, (prefix, names)
     assert all("tests/test_supervised_facts.py" in check.ONLY[r[0]] for r in rows)
     for key in ("SLF", "GF"):

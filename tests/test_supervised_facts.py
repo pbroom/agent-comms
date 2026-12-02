@@ -946,13 +946,27 @@ def test_r1_lost_bookkeeping_that_raises_keeps_the_checkout_held_and_fails_the_t
 def test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_same_apply(sup, tmp_path):
     """R1, across sessions: two supervised sessions (A first, B after it, each in its own checkout) both exit mid-turn
     before one proof pass observes them. A's settlement raises once. In that SAME apply, B's exit is still fenced and
-    settled (one session's fault skips no other); A's fence is kept, and a later pass settles A once and releases it."""
+    settled (one session's fault skips no other); A's fence is kept, and a later pass settles A once and releases it.
+    (Part 0, P1) Both CLIs exit before ready, so each settlement needs its stderr text (the start-mode correction),
+    read off the lock. A settlement whose text is not in memory yet WAITS for a later pass (not a skip), which made
+    this pin fail once in a serial run. Both texts are now in memory before the first apply (the same read the
+    settlement submits), and B's read is made slow on purpose, so the race is certain without that step."""
     other = tmp_path / "b-checkout"
     other.mkdir()
     config = host_config(tmp_path, install_stand_in(tmp_path / "bin"))
     sup.supervision.select = lambda s: s.session_id in (SID, SIB)
     host = SessionHost(config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=1)
     runner = SessionRunner(None, config, sup.log_dir, host=host)
+    # (The serial run's failure, made certain) B's stderr read, made off the lock for its start-mode correction, is
+    # SLOW: in the apply in which A's settlement raises, B's text would not be in memory yet, so B would be seen and
+    # fenced but its settlement would wait for a later pass (it is not skipped: it waits for its text)
+    fr, real_read = host.final_reads, host.final_reads._read
+
+    def slow_for_b(key, *args, **kw):
+        if key[0] == SIB:
+            time.sleep(1.0)
+        return real_read(key, *args, **kw)
+    fr._read = slow_for_b
     host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
     host.open(SIB, agent="claude", runtime="claude-code", project=PROJECT, cwd=str(other))
     host.send(SID, "crash", message_id="1")
@@ -975,6 +989,17 @@ def test_r1_one_sessions_bookkeeping_that_raises_skips_no_other_session_in_the_s
                              la_a.handle.leader_code is not None and la_b.handle.leader_code is not None)[-1]), \
         "both CLIs exited, neither yet applied"
     assert a.sup_seen is None and b.sup_seen is None
+
+    def text_in_memory(s) -> bool:
+        # the read the settlement would submit (the same key and file), made now and waited for off the lock
+        key = host._stderr_key(s)
+        fr.submit(key, s.session_id, host.sessions_dir / f"{s.session_id}.stderr.log", s.stderr_from)
+        fr.start()
+        fr.wait_for(key, 0.2)
+        return fr.result(key) is not None
+    assert host._stderr_due(a) and host._stderr_due(b)
+    assert wait_for(lambda: text_in_memory(a) and text_in_memory(b)), \
+        "both start-mode texts in memory: neither settlement can wait for its text in the apply below"
     fault = {"n": 0}
     real_went = host._went_by_itself
 
@@ -1555,22 +1580,18 @@ def _steering_world(sup, tmp_path, monkeypatch):
     return SimpleNamespace(host=host, runner=runner, sv=sv, od=od, child=child, hold=hold, step=step)
 
 
-def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_ordinary_sibling_steers(
+def test_q5_a_stale_offer_to_a_supervised_session_whose_cli_cannot_steer_installs_no_slot_beside_a_steering_sibling(
         sup, tmp_path, monkeypatch):
-    """R8.1: a steer offered into a supervised session's turn in flight installs NO slot, whatever its CLI says it
-    can do (the CLI here is made to say it steers): it is answered as for a CLI that cannot steer (no slot, nothing
-    written; the hub settles the steer at N's end as `unconfirmed` or `not_delivered`, never silently). In the same
-    host and runner the ordinary sibling's steer is offered, written and its evidence taken as on main."""
-    from agent_comms import providers
+    """(C3-2b-6, Q5; replaces R8.1's blanket refusal, retired with it) A steer offered into a supervised session's turn
+    whose CLI cannot steer (its version is not one that steers: the capability absent, a hub's stale view) installs NO
+    slot and writes nothing, as for any session whose CLI cannot steer; the hub settles the steer at N's end. In the
+    same host and runner the ordinary sibling's steer is offered, written and its evidence taken as on main."""
     w = _steering_world(sup, tmp_path, monkeypatch)
     try:
-        real_modes = providers.modes
-        monkeypatch.setattr(providers, "modes",
-                            lambda p: ("steer", "held") if p is w.sv.provider else real_modes(p))
-        assert "steer" in providers.modes(w.sv.provider), "its CLI says it steers (a hub's stale view could offer)"
+        assert not ({"steer", "held"} & set(w.host.modes(SIB))), "its CLI cannot steer"
         S2 = "5e7e7e7e-0000-4000-8000-0000000000b2"
         assert w.host.steer_offer(SIB, "1", S2, "change of plan", authorized=True) is None
-        assert w.sv.steer is None and S2 not in w.sv.steered, "no slot for a supervised session"
+        assert w.sv.steer is None and S2 not in w.sv.steered, "no slot: the capability is absent"
         w.step()
         assert w.sv.steer is None and w.sv.held is None
         assert w.od.steer is not None and w.od.held is not None, "the ordinary sibling's steer as on main"
@@ -1578,17 +1599,19 @@ def test_r8_a_steer_offered_to_a_supervised_session_installs_no_slot_while_an_or
         w.hold.write_text("")
 
 
-def test_l2_a_supervised_session_advertises_no_steering_before_or_after_attachment(sup, tmp_path, monkeypatch):
-    """L2: a supervised session advertises neither `steer` nor `held`, whatever its CLI says it can do (made to say
-    both here): before its process is attached (a reserved start: no process, no modes) and after (the view
-    attached). The ordinary sibling's modes are as on main."""
+def test_q4_a_supervised_session_advertises_what_its_cli_says_and_nothing_before_attachment(
+        sup, tmp_path, monkeypatch):
+    """(C3-2b-6, Q4; replaces L2's filter, retired) A supervised session advertises what its CLI says it can do, as
+    any session: made to say `steer` and `held` here, it says both once its view is attached; before its process is
+    attached (a reserved start: no process) it says nothing at all. The ordinary sibling's modes are as on main."""
     from agent_comms import providers
     w = _steering_world(sup, tmp_path, monkeypatch)
     try:
         real = providers.modes
+        assert not ({"steer", "held"} & set(w.host.modes(SIB))), "its CLI says nothing of steering"
         monkeypatch.setattr(providers, "modes",
                             lambda p: ("steer", "held") if p is w.sv.provider else real(p))
-        assert w.sv.supervised and not ({"steer", "held"} & set(w.host.modes(SIB))), w.host.modes(SIB)
+        assert w.sv.supervised and {"steer", "held"} <= set(w.host.modes(SIB)), w.host.modes(SIB)
         assert "steer" in w.host.modes(SID), "the ordinary sibling's modes are main's"
         later = "7c1e0d2b-3a4f-4b5c-8d6e-9f0a1b2c3d4e"
         sup.supervision.select = lambda s: s.session_id in (SIB, later)
@@ -1601,31 +1624,24 @@ def test_l2_a_supervised_session_advertises_no_steering_before_or_after_attachme
         with w.runner.lock:
             w.runner._emit(w.host.tick())
         assert w.host.sessions[later].attempt is not None, "its start is reserved, not yet attached"
-        assert not ({"steer", "held"} & set(w.host.modes(later))), w.host.modes(later)
+        assert w.host.modes(later) == (), w.host.modes(later)
     finally:
         w.hold.write_text("")
 
 
-def test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session(rsup, monkeypatch, tmp_path):
-    """L2, at the hub: a supervised session (its CLI made to say it steers) reports modes without `steer` and
-    `held`, so the hub refuses a steer for its running turn UP FRONT (`cli`: the session's modes do not name it),
-    instead of accepting one the node then declines."""
-    from agent_comms import hosted, hosted_steer, providers
+def test_q5_the_hub_refuses_a_steer_up_front_for_a_supervised_session_whose_cli_cannot_steer(rsup, tmp_path):
+    """(C3-2b-6, Q5, at the hub; replaces L2's hub pin) A supervised session whose CLI cannot steer (its version is not
+    one that steers: the capability absent) reports modes without `steer` and `held`, so the hub refuses a steer for
+    its running turn UP FRONT (`cli`: the session's modes do not name it)."""
+    from agent_comms import hosted, hosted_steer
     from test_hosted_sessions import start
     runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
     hold = tmp_path / "hold"
     sid = start(senv, f"hold {hold}")["session_id"]
     rsup.chosen.add(sid)
-    real = providers.modes
-
-    def modes(p):
-        s = host.sessions.get(sid)
-        return ("steer", "held") if s is not None and p is s.provider else real(p)
-    monkeypatch.setattr(providers, "modes", modes)
     try:
         assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
                                  and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
-        assert "steer" in providers.modes(host.sessions[sid].provider), "its CLI says it steers"
         for _ in range(2):
             runner.pass_once()
         reported = hosted._session(senv.board.conn, sid).get("modes") or []
@@ -1633,6 +1649,122 @@ def test_l2_the_hub_refuses_a_steer_up_front_for_a_supervised_session(rsup, monk
         r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change", "mode": "steer"})
         assert hosted_steer.REFUSED["cli"] in r.text, r.text
     finally:
+        hold.write_text("")
+
+
+def test_q7_through_the_hub_a_supervised_claude_steer_is_checkpointed_then_settled_next_turn(
+        rsup, tmp_path, monkeypatch):
+    """(C3-2b-6, Q4, Q5, Q7: the hub's checkpoint and outcome ordering, through a real hub) A supervised Claude session
+    whose CLI steers advertises `steer` and `held`; the human's steer is accepted by the hub, offered to the node and
+    written. N's result names only N, so N's end is HELD: the hub records the checkpoint (`held` on N's record, N still
+    in flight in the view) while S's own turn runs, and only then, once S's turn ends, N settles ONCE: its native
+    result, S `next_turn` with S's own result, the checkpoint cleared. Nothing is stopped."""
+    from agent_comms import hosted, hosted_steer
+    from agent_comms.providers import claude
+    from test_hosted_sessions import msg, show, start
+    from test_sup_steering import STAND_IN_VERSION
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
+    monkeypatch.setattr(claude, "STEER_MODES", {STAND_IN_VERSION: claude.NEXT_TURN})
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "s-hold"
+    sid = start(senv, "think 1.5 n")["session_id"]
+    rsup.chosen.add(sid)
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None
+                                 and "steer" in host.modes(sid))[1]), "N runs, supervised, its CLI steers"
+        assert wait_for(lambda: (runner.pass_once(), {"steer", "held"}
+                                 <= set(hosted._session(senv.board.conn, sid).get("modes") or []))[1]), \
+            "the hub has the modes"
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": f"hold {hold} s",
+                                                                          "mode": "steer"})
+        assert r.status_code == 200, r.text
+        key = hosted._msg_key(sid, 1)
+        assert wait_for(lambda: (runner.pass_once(), "held" in (hosted._get(senv.board.conn, key) or {}))[1]), \
+            "the checkpoint at the hub"
+        m = hosted._get(senv.board.conn, key)
+        assert m["state"] == "delivered" and m["held"]["ok"] is True, m
+        assert show(senv, sid)["in_flight"] == 1 and host.sessions[sid].held is not None, "N held while S runs"
+        assert (hosted_steer.get(senv.board.conn, sid, 1) or {}).get("outcome") is None, "S not settled yet"
+        hold.write_text("")
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, sid, 1)["state"] == "done")[1]), "N settled"
+        rec = hosted_steer.get(senv.board.conn, sid, 1)
+        assert rec["outcome"] == "next_turn" and rec["result"]["ok"] is True, rec
+        assert "held" not in hosted._get(senv.board.conn, key), "the checkpoint cleared with N's settlement"
+        assert host.sessions[sid].stopping_since is None and host.sessions[sid].supervised
+    finally:
+        hold.write_text("")
+
+
+def test_q7_through_the_hub_a_held_end_cut_by_a_delayed_stop_settles_s_once_with_n(rsup, tmp_path, monkeypatch):
+    """(C3-2b-6, Q7; Sol's review of 1a256be, finding 4) Through a real hub: a supervised Claude N is held and its
+    checkpoint is at the hub while S's own turn runs. The node's write authority then goes, so the held end's cut is
+    due, but the stop is DELAYED: the registry is held for several passes. Meanwhile nothing is settled at the hub: N
+    stays in flight with its checkpoint, S has no outcome. Once the registry frees, the stop commits by command and N
+    is reported with its native result and S `next_turn` (its own turn cut): the hub settles S ONCE, with N, and the
+    checkpoint is cleared; later passes settle nothing again."""
+    import threading
+    from agent_comms import hosted, hosted_steer
+    from agent_comms.providers import claude
+    from test_hosted_sessions import msg, show, start
+    from test_sup_steering import STAND_IN_VERSION
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
+    monkeypatch.setattr(claude, "STEER_MODES", {STAND_IN_VERSION: claude.NEXT_TURN})
+    settled: list = []
+    real_settle = hosted_steer.settle
+
+    def settle(c, r, n, ext, now):
+        settled.append((r.get("session_id"), n, None if ext is None else ext.get("outcome")))
+        return real_settle(c, r, n, ext, now)
+    monkeypatch.setattr(hosted_steer, "settle", settle)
+    runner, host, senv = rsup.runner, rsup.runner.host, rsup.senv
+    hold = tmp_path / "s-hold"
+    sid = start(senv, "think 1.5 n")["session_id"]
+    rsup.chosen.add(sid)
+    got, go = threading.Event(), threading.Event()
+
+    def busy():
+        with host.groups.lock:
+            got.set()
+            go.wait(WAIT)
+    t = None
+    try:
+        assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
+                                 and host.sessions[sid].in_flight is not None
+                                 and "steer" in host.modes(sid))[1]), "N runs, supervised, its CLI steers"
+        assert wait_for(lambda: (runner.pass_once(), {"steer", "held"}
+                                 <= set(hosted._session(senv.board.conn, sid).get("modes") or []))[1])
+        r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": f"hold {hold} s",
+                                                                          "mode": "steer"})
+        assert r.status_code == 200, r.text
+        key = hosted._msg_key(sid, 1)
+        s = host.sessions[sid]
+        assert wait_for(lambda: (runner.pass_once(), "held" in (hosted._get(senv.board.conn, key) or {})
+                                 and s.held is not None and s.held.s_turn)[1]), "the checkpoint; S's turn runs"
+        t = threading.Thread(target=busy, daemon=True)
+        t.start()
+        assert got.wait(WAIT)
+        host.steer_authority = lambda sess: False       # (the cut is due from now on)
+        for _ in range(4):
+            runner.pass_once()
+            time.sleep(0.05)
+        assert s.stopping_since is None and s.sup_steer is not None and s.child.cut, "the stop delayed; stdin cut"
+        m = hosted._get(senv.board.conn, key)
+        assert m["state"] == "delivered" and "held" in m and show(senv, sid)["in_flight"] == 1, "nothing settled"
+        assert (hosted_steer.get(senv.board.conn, sid, 1) or {}).get("outcome") is None
+        assert [x for x in settled if x[:2] == (sid, 1)] == []
+        go.set()
+        t.join(WAIT)
+        assert wait_for(lambda: (runner.pass_once(), msg(senv, sid, 1)["state"] == "done")[1]), "N settled"
+        rec = hosted_steer.get(senv.board.conn, sid, 1)
+        assert rec["outcome"] == "next_turn", rec
+        assert "held" not in hosted._get(senv.board.conn, key), "the checkpoint cleared with N's settlement"
+        for _ in range(3):
+            runner.pass_once()
+        assert [x for x in settled if x[:2] == (sid, 1)] == [(sid, 1, "next_turn")], settled
+        assert hosted_steer.get(senv.board.conn, sid, 1) == rec, "settled once"
+    finally:
+        go.set()
         hold.write_text("")
 
 
@@ -1677,23 +1809,34 @@ def test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held(rsu
         hold.write_text("")
 
 
-def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
+def test_c3_2b_6_the_watchdog_cuts_a_supervised_held_end_by_command_and_serves_the_ordinary_sibling(
         sup, tmp_path, monkeypatch):
-    """R8.2: the watchdog's boundary (`steer_deadlines`) meets a supervised session FIRST in the dict whose route
-    refuses (a held end whose cut is due, constructed: R8.1 leaves no steer route to one; a running CLI's stop is
-    C3-2b-4's). The ordinary sibling after it, whose held end's cut is due, is still served in the same call (its
-    cut made, its process stopped); the refusal is raised once, after every other session, as `kill_due` does."""
+    """(C3-2b-6; replaces R8.2's refusal, which this PR's supervised steering stop retires) The watchdog's boundary
+    (`steer_deadlines`) meets a supervised session FIRST in the dict whose held end's cut is due (constructed). Its cut
+    is now MADE, by command, in that same call, with nothing raised: its checkout fenced (STOPPING) on its launch's
+    token, the stop-intent clock set, stdin cut off, TERM asked through the capability (never a number), and N handed
+    to the finalizer, whose publication is bounded from this commit. The ordinary sibling after it is still served."""
     w = _steering_world(sup, tmp_path, monkeypatch)
     try:
         now = w.host.clock()
         w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), now, lost=True)
         w.od.held.lost = True                   # (its cut due: the process could not show S settled)
         out = []
-        with pytest.raises(SupervisedRouteUnfinished) as e:
-            w.host.steer_deadlines(into=out, watchdog=True)
-        assert SIB in str(e.value) and SID not in str(e.value)
+        w.host.steer_deadlines(into=out, watchdog=True)
         assert w.od.stopping_since is not None, "the ordinary sibling's due cut was served in the same call"
-        assert w.sv.stopping_since is None and w.sv.launch is not None, "nothing of the supervised one changed"
+        sv = w.sv
+        assert sv.stopping_since is not None and sv.child.cut, "the supervised cut: intent clock set, stdin cut off"
+        assert w.host.groups.state(sv.launch.token) == STOPPING, "fenced on its launch's token"
+        assert sv.sup_cmd is None, "TERM asked through the capability (delivered or queued, never a number)"
+        assert sv.held is not None and sv.held.decided == {"outcome": "unconfirmed", "why": "turn_cut"}
+        assert sv.held.fenced_at is not None, "its publication is bounded from the commit (2 x kill grace)"
+        # (Q7: the loop still stalled) once the grace is over, the watchdog's `kill_due` serves the ORDINARY sibling's
+        # due SIGKILL on time (by its own handle, as on main) and owes the supervised one's KILL by command
+        od_child = w.od.child
+        time.sleep(w.host.kill_grace + 0.05)
+        killed = dict(w.host.kill_due())
+        assert SID in killed and od_child.killed, "the ordinary sibling's deadline was met while the loop stalled"
+        assert sv.killed or sv.sup_cmd == "KILL", "the supervised one's KILL owed by command, never a number"
     finally:
         w.sv.held = None
         w.hold.write_text("")
@@ -4648,7 +4791,9 @@ def test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_wat
     fake = SimpleNamespace(
         sessions=w.runner, config=SimpleNamespace(kill_grace_seconds=w.host.kill_grace), clock=time.monotonic,
         sleep=sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
-        running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None)
+        running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None,
+        # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
+        request_status_stop=lambda: None, join_status=lambda timeout: None)
     fake.await_kills = lambda others=None, supervised=None: node_mod.Node.await_kills(fake, others, supervised)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
@@ -4713,7 +4858,9 @@ def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_ru
         sleep=time.sleep, signal_runs=lambda: None, runs_alive=runs_alive,
         kill_runs=lambda: seen.setdefault("at_kill", (w.s.sup_cmd, w.s.stopping_since is not None)),
         await_kills=lambda others, supervised=None: time.monotonic(), report_stopped=lambda: None,
-        stop_all=lambda: None)
+        stop_all=lambda: None,
+        # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
+        request_status_stop=lambda: None, join_status=lambda timeout: None)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
         threading.Thread(target=lock, daemon=True).start()

@@ -4713,11 +4713,15 @@ def main() -> int:
                     help="with --codex-bin: the model of the hosted Codex session (default gpt-6-luna, the cheapest "
                          "one codex-cli 0.171.0 lists)")
     ap.add_argument("--only", choices=("claude", "codex", "tree", "steer", "structured", "check", "correlation",
-                                       "steering", "supervised"),
+                                       "steering", "delivery", "supervised"),
                     help="run only that scenario: one agent's, parent and child sessions, the send modes on a "
-                         "running turn, results as data (D1-D8), or the in-turn check alone (D7-D8); supervised: "
-                         "the node with [dispatch.sessions] supervisor = true (C3-2b-5; only when asked for) "
-                         "(default: all but supervised)")
+                         "running turn, results as data (D1-D8), or the in-turn check alone (D7-D8); `delivery`: "
+                         "the report journal switch on, with the node killed (E1-E10, scripts/e2e_delivery.py; only "
+                         "with --only); supervised: the node with [dispatch.sessions] supervisor = true (C3-2b-5; "
+                         "only with --only) (default: all but delivery and supervised)")
+    ap.add_argument("--delivery-provider", choices=("claude", "codex"),
+                    help="with --only delivery: the provider EVERY session of the group runs on (default claude); "
+                         "--codex-bin needs codex here and --claude-bin needs claude")
     ap.add_argument("--max-latency", type=float, default=2.0, metavar="SECONDS",
                     help="most seconds from a message being sent to it being written to the process (default 2)")
     ap.add_argument("--max-wake", type=float, default=3.0, metavar="SECONDS",
@@ -4748,6 +4752,19 @@ def main() -> int:
     steering = args.only in (None, "steering") and not args.with_board     # Q0-Q8: its own hub and node, last
     structured = args.only in (None, "structured") and not args.with_board
     check = args.only == "check"        # the in-turn check's scenarios alone (D7-D8; structured runs them too)
+    delivery = args.only == "delivery"  # E1-E10: its own hub, fault proxy and journal node (scripts/e2e_delivery.py)
+    if args.delivery_provider and not delivery:
+        ap.error("--delivery-provider goes with --only delivery")
+    if delivery:
+        if args.with_board or args.gateway:
+            ap.error("--only delivery reaches the hub through its own fault proxy: no --gateway, no --with-board")
+        args.delivery_provider = args.delivery_provider or "claude"
+        # A binary given for the OTHER provider would not run at all: refused, so a run asked for one provider can
+        # never pass on the other.
+        if args.delivery_provider == "claude" and args.codex_bin:
+            ap.error("--codex-bin with --only delivery needs --delivery-provider codex")
+        if args.delivery_provider == "codex" and args.claude_bin:
+            ap.error("--claude-bin with --only delivery needs --delivery-provider claude")
     supervised = args.only == "supervised" and not args.with_board     # (C3-2b-5) only when asked for
     run = Run(args)
     # (C3-3 Part 0, T3) each scenario's time, said when it is over, so a run near its time limit shows where it went
@@ -4761,11 +4778,15 @@ def main() -> int:
                     print(f"  ({name} took {time.monotonic() - t0:.1f} s)", flush=True)
             return call
         setattr(run, name, timed())
-    if claude or tree or steer or structured or check or correlation or supervised:
+    if delivery:
+        print(f"delivery provider: {args.delivery_provider} (every session of the group)")
+    if claude or tree or steer or structured or check or correlation or supervised or (
+            delivery and args.delivery_provider == "claude"):
         print("agent: " + (f"real Claude Code at {args.claude_bin}, --model haiku" if run.real
                            else "stand-in (tests/stand_in_claude.py), no model")
               + (", with the temp board's MCP tools" if args.with_board else ""))
-    if codex or tree or steer or structured or check or steering or supervised:
+    if codex or tree or steer or structured or check or steering or supervised or (
+            delivery and args.delivery_provider == "codex"):
         print("codex agent: " + (f"real Codex at {args.codex_bin}, --model {args.codex_model}" if run.real_codex
                                  else "stand-in (tests/stand_in_codex.py), no model"))
     print(f"temp directory: {run.tmp}")
@@ -4779,10 +4800,19 @@ def main() -> int:
     try:
         signal.signal(signal.SIGTERM, terminated)
         config_before, claude_before = None, run.claude_settings() if run.real else None
-        if (codex or tree or steer or structured or check or steering or supervised) and run.real_codex:
+        if (codex or tree or steer or structured or check or steering or delivery or supervised) and run.real_codex:
             run.fresh_git_checkout()
             config_before = run.codex_config()      # before Codex is run for anything, `codex mcp list` included
         run.write_settings()
+        if delivery:
+            sys.path.insert(0, str(ROOT / "scripts"))
+            import e2e_delivery
+            e2e_delivery.run_group(run, sys.modules[__name__])
+            print("\n[E] stopping the node (SIGTERM) and the hub")
+            run.stop()
+            run.check(run.leftovers() == [], "no session process is left behind")
+            if run.real_codex:
+                run.check_codex_config(config_before)   # the user's Codex configuration, as before the run
         if codex or claude or args.with_board or steer or structured or check:
             run.start_services()
             if codex:

@@ -81,6 +81,61 @@ RETRY_KEEP, RETRY_STOP = "keep", "stop_after_24h"
 # (D2b, Part 0, F1) `forget`'s one evidence: the hub answered the session's report 404 (it does not know it)
 UNKNOWN_SESSION = "unknown_session"
 FORGOTTEN_WHY = "the hub does not know the session (404)"
+DISCARDED_WHY = "discarded by a person"     # (`give_up`) the diagnostic's word for each event given up
+
+
+DISCARDED_DETAIL = "its result was discarded on the node by a person"     # (`_in_place_of`) fixed wording
+
+
+def _in_place_of(event: dict, reason: str) -> dict | None:
+    """(Independent review S1) What a discarded report's event becomes, so that the hub is told the truth without
+    the discarded result (never a resend of it):
+    - `turn_ended`: a FAILED end for that message, its detail DISCARDED_DETAIL and why the report was held (cut to
+      HELD_REASON_MAX); no reply, no denials, no meta, no steer, no `answered`, nothing the provider said; `delivered`
+      as the node had it (whether the turn reached its process); `restarted_by` as the node had it (a link between
+      messages). Its size, its numbers aside, is at most DISCARD_END_MAX_BYTES. If the hub had applied the first send after all, it settles nothing twice: it answers
+      this end as ignored (already settled), and the real result stays.
+    - `delivered`, `turn_started`: the same fact again, its kind and message only (they carry no result). The hub
+      moves a message forward only, so a repeat changes nothing; without it, a message whose end is later would stay
+      queued at the hub, and the provider's session would not be known to exist (`resume`).
+    - `ended`: the session's end again, its node-made detail (at most 300 characters): without it the session could
+      never end at the hub. `worktree_removed`: again, its kind only (no fields).
+    - `approval_requested`: nothing. Its denials are part of the discarded turn's result; the failed end above sets
+      the session's denials (to none) in its place.
+    - anything else: nothing (no kind the node sends; never guessed at)."""
+    kind, n = event.get("kind"), event.get("message")
+    if kind == "turn_ended" and type(n) is int:
+        out = {"kind": "turn_ended", "message": n, "ok": False, "delivered": event.get("delivered") is not False,
+               # (Sol's review of 1e1e7ac) a bounded reason: the replacement's size has a known maximum
+               "detail": f"{DISCARDED_DETAIL} (the report was held: {reason[:HELD_REASON_MAX]})", "denials": [],
+               "meta": {}, "text": ""}
+        if type(event.get("restarted_by")) is int:
+            # (Round 2, nit a) the link between two messages, not result content: the hub applies it on any turn's
+            # end, failed or not, before it looks at `ok` (hosted._apply)
+            out["restarted_by"] = event["restarted_by"]
+        return out
+    if kind in ("delivered", "turn_started") and type(n) is int:
+        return {"kind": kind, "message": n}
+    if kind == "ended":
+        detail = event.get("detail")
+        return {"kind": "ended", "detail": detail[:300] if type(detail) is str else ""}
+    if kind == "worktree_removed":
+        return {"kind": "worktree_removed"}
+    return None
+
+
+HELD_REASON_MAX = 200       # a hold's reason, as a person's view and a discard's replacement carry it (cut)
+
+
+HELD_BEHIND_SHOWN = 20    # (`held`) the events waiting behind a held report shown by kind; the rest counted
+HELD_TEXT_MAX = 40         # (`held`) an event's kind cut to a bound (the node's kinds are at most 18); a reason to 200
+
+
+def _kind_message(e: dict) -> dict:
+    """An event as a person's view shows it: its kind (cut to HELD_TEXT_MAX) and message number, nothing else."""
+    ev = e["event"]
+    return {"kind": ev.get("kind")[:HELD_TEXT_MAX] if type(ev.get("kind")) is str else None,
+            "message": ev.get("message") if type(ev.get("message")) is int else None}
 
 CLEARED, RETRY, QUARANTINED, PAUSED, FALLBACK, NOT_CURRENT = (
     "cleared", "retry", "quarantined", "paused", "fallback", "not_current")
@@ -160,6 +215,15 @@ def _check_private(path: str) -> None:
 def _dumps(obj: Any) -> str:
     """Canonical-enough, ASCII, no NaN: what is stored and what is sent (a lone surrogate as its escape)."""
     return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+# (Sol's review of 1e1e7ac) The most a discard's replacement turn end can take, its message and restarted_by numbers
+# aside (the end it replaces carried those too): every character of a cut reason escaped at its longest (12 bytes,
+# a surrogate pair). A discard is never refused for size (a person is clearing a blocked session); it may leave the
+# session's events, and the node's, above SESSION_EVENT_BYTES_MAX and TOTAL_EVENT_BYTES_MAX by at most this much per
+# discarded turn end; the next `commit` is judged against the real limits.
+DISCARD_END_MAX_BYTES = len(_dumps(_in_place_of({"kind": "turn_ended", "message": 0, "restarted_by": 0},
+                                                "\U0001F600" * HELD_REASON_MAX)))
 
 
 def _name(sid: str) -> str:
@@ -1080,24 +1144,99 @@ class Journal:
         return RETRY, Decision(RETRY, reason=what, next_at=a["next_at"]), new
 
     def discard(self, session_id: str, report_id: str) -> bool:
-        """A PERSON's decision, never the sender's: the session's quarantined report `report_id` and the events in it
-        are given up, recorded as a diagnostic (`outcome` "discarded"), so that the session's later events can go.
-        False (nothing done): that report is not the session's quarantined one."""
+        """A PERSON's decision, never the sender's: `give_up`, True when it was done."""
+        return self.give_up(session_id, report_id) is not None
+
+    def give_up(self, session_id: str, report_id: str) -> dict | None:
+        """A PERSON's decision, never the sender's (`board report-discard`, through report_held.py): the session's
+        HELD report `report_id` (quarantined, or past its limits under stop_after_24h) and the events in it are given
+        up, so that the session's later events can go, in order. Re-checked here, under the session's write lock: the
+        report must be the session's own report out, held, and not claimed. Recorded as a diagnostic (`outcome`
+        "discarded") naming, for each event given up, its kind and message number (no payload), with why it was held,
+        so the loss stays visible. Returns {"events": the number given up (the session's oldest), "reason": why it
+        was held, "synced": False when its write was installed but a sync after its rename failed (owed; repair pays
+        it), "replacement": the events put in its place (`_in_place_of`), in order}, or None: nothing done (no such
+        report, not held, or claimed). Raises only when NOTHING changed."""
         name = _name(session_id)
         with self._session_lock(name):
             with self._lock:
                 s = self._sessions.get(name)
-                if (s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims
-                        or not (s.quarantined() or _expired(s.attempt, self.clock(), self.stops) is not None)):
-                    return False
-                n = len(s.attempt["keys"])
+                if s is None or s.attempt is None or s.attempt["id"] != report_id or name in self._claims:
+                    return None
+                a = s.attempt
+                reason = a["quarantine"]["reason"] if a["quarantine"] is not None else _expired(a, self.clock(),
+                                                                                                  self.stops)
+                if reason is None:
+                    return None
+                n = len(a["keys"])
+                given = [_kind_message(e) | {"why": f"{DISCARDED_WHY} (held: {reason})"[:200]} for e in s.events[:n]]
                 diag = (s.diag + [{"report_id": report_id, "at": self.clock(), "outcome": "discarded",
-                                   "ignored": [], "more": 0}])[-DIAG_MAX:]
-                dropped = s.diag_dropped + max(0, len(s.diag) + 1 - DIAG_MAX)
-                new = _Session(s.sid, s.events[n:], None, diag, dropped,
-                               s.event_bytes - sum(e["size"] for e in s.events[:n]))
-            self._write(name, s, new)
-            return True
+                                   "ignored": given[:IGNORED_MAX], "more": max(0, len(given) - IGNORED_MAX)}])
+                dropped = s.diag_dropped + max(0, len(diag) - DIAG_MAX)
+                # (Independent review S1) In the report's place, at the head of the session, under the same keys and in
+                # the same order: what tells the hub the truth without the discarded result (`_in_place_of`); sent
+                # as a NEW report, under a new id, by the ordinary path
+                repl = [{"key": e["key"], "event": r, "size": len(_dumps(r))}
+                        for e in s.events[:n] if (r := _in_place_of(e["event"], reason)) is not None]
+                rest = s.events[n:]
+                new = _Session(s.sid, repl + rest, None, diag[-DIAG_MAX:], dropped,
+                               sum(e["size"] for e in repl) + sum(e["size"] for e in rest))
+                replacement = [json.loads(_dumps(e["event"])) for e in repl]
+            try:
+                self._write(name, s, new)
+            except Exception:
+                # (Sol's review of e41a2a6) Whether it was given up is this journal's own fact, never inferred from a
+                # view that moves with the clock: `_write` installs the new state only when its rename was done and
+                # a sync after it failed (its sync owed, repair pays it). Installed: done, said `synced` False.
+                # Otherwise nothing changed: the error goes to the caller and the report stays held.
+                with self._lock:
+                    installed = self._sessions.get(name) is new
+                if not installed:
+                    raise
+                return {"events": n, "reason": reason, "synced": False, "replacement": replacement}
+            return {"events": n, "reason": reason, "synced": True, "replacement": replacement}
+
+    def holds(self, session_id: str, report_id: str) -> bool:
+        """(Independent review N1) Whether `report_id` is the session's report out and HELD now: memory only, no I/O,
+        no session lock. A cheap first look (`give_up` re-checks under the session's write lock)."""
+        name = _name(session_id)
+        with self._lock:
+            s = self._sessions.get(name)
+            a = s.attempt if s is not None else None
+            return (a is not None and a["id"] == report_id
+                    and (a["quarantine"] is not None or _expired(a, self.clock(), self.stops) is not None))
+
+    def held(self) -> list[dict]:
+        """(`board report-held`, through report_held.py) Every session's HELD report: quarantined (the hub refused it,
+        or its file says so) or past its limits under stop_after_24h. Per report: the session, its id, why it is
+        held, since when, how long it has waited from its first send, its tries, the kind and message number of each
+        event it carries (at most BATCH_EVENTS_MAX: a report's bound) and of the first HELD_BEHIND_SHOWN events waiting
+        behind it, with both totals. NO payload: no text, detail, meta or bytes. (Sol's review of dcffa87) Bounded per
+        report: SESSIONS_MAX reports of it stay well under report_held.MAX_STATUS_BYTES, whatever waits behind them."""
+        now = self.clock()
+        out = []
+        with self._lock:
+            for _, s in sorted(self._sessions.items()):
+                a = s.attempt
+                if a is None:
+                    continue
+                if a["quarantine"] is not None:
+                    reason, since = a["quarantine"]["reason"], a["quarantine"]["at"]
+                else:
+                    reason, since = _expired(a, now, self.stops), a["first_at"] + RETRY_FOR_SECONDS
+                    if reason is None:
+                        continue
+                n = len(a["keys"])
+                out.append({"session_id": s.sid, "report_id": a["id"], "reason": reason[:HELD_REASON_MAX],
+                            "expiry": a["quarantine"] is None or a["quarantine"].get("expiry") is True,
+                            # (Independent review S2) no age: the view changes only when what it says changes; the
+                            # command computes how long it has waited from `first_at`
+                            "since": since, "first_at": a["first_at"], "tries": a["tries"],
+                            "events": [_kind_message(e) for e in s.events[:min(n, BATCH_EVENTS_MAX)]],
+                            "events_total": n,
+                            "behind": [_kind_message(e) for e in s.events[n:n + HELD_BEHIND_SHOWN]],
+                            "behind_total": len(s.events) - n})
+        return out
 
     def forget(self, session_id: str, evidence: str) -> int | None:
         """(D2b, Part 0, F1; Sol's plan check, item 3) Drop a session's work for which delivery can no longer

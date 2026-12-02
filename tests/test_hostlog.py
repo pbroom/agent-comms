@@ -266,6 +266,10 @@ NOT_BOUNDARIES = {
     ("node_sessions.py", "self.latch_lock"): "held only for a comparison and an assignment",
     ("node_sessions.py", "self.checkpoint_cond"): "held only to queue, pop or clear checkpoints, and to wait or notify",
     ("node_sessions.py", "class _Stopping"): "an Event: its lock is held only inside set/wait (steer_stopping first)",
+    # (Supervisor review fixes, R5 S4) the status owner's stop event: an Event is built on a lock, which is why it is
+    # counted here; that lock is held only inside set/is_set/wait (nothing logged, no I/O, no other lock under it)
+    ("node.py", "self._status_stop"): "an Event: its lock is held only inside set/is_set/wait (the status loop's "
+                                      "bounded wait, and stop_status)",
     ("hostlog.py", "_LOCK"): "the queue's own lock (raw, entered only as `with _LOCK:`): never held across a handler, "
                              "a log call or foreign code",
     ("hostlog.py", "_cond"): "built on `_LOCK`: the writer's own idle wait and the notifies only",
@@ -1136,7 +1140,11 @@ THREADS = {"hosted-sessions": ("run_forever", "the session loop"),
            "f'proof-reader-{key[2]}'": ("_proof_reader", "a proof reader"),
            # (Ownership C3-2b-4b-2, review 3, finding 1) a worker of the shutdown watch's pools (its reads, its
            # releases), started by the loop before any shutdown
-           "f'{self.name}-{len(self._workers)}'": ("_work", "a shutdown watch worker")}
+           "f'{self.name}-{len(self._workers)}'": ("_work", "a shutdown watch worker"),
+           # (Supervisor review fixes, R5 S4) the node's status owner, and its one writer of the person's view: started
+           # once, joined (bounded) at the node's shutdown, daemons, never a hub call (tests/test_review_fixes_status.py)
+           "node-status": ("_status_loop", "the node's status owner"),
+           "node-status-publish": ("_status_publish", "the status view's writer")}
 
 
 def test_every_thread_the_host_side_modules_start_is_a_lifecycle_thread():

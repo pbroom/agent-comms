@@ -3590,6 +3590,15 @@ def list_runs(board: Board, p: Principal, limit: int = 20) -> list[dict]:
         for k in ("started_at", "ended_at"):
             if isinstance(d.get(k), (int, float)):
                 d[k] = iso(d[k])
+        if isinstance(d.get("node"), str) and isinstance(d.get("run_id"), str) and d.get("ended_at") is None:
+            # (Supervisor review fixes, R2 and R5 S1) a run its node says waits on a held checkout, or a node that
+            # admits no work: why, from the node's latest hello
+            from . import nodes
+            remote = nodes.run(board, d["run_id"]) or {}
+            waiting = nodes.waiting_on_node(nodes._get(board.conn, nodes.NODE_PREFIX + d["node"]),
+                                            run_id=d["run_id"], waiting=remote.get("state") == "assigned")
+            if waiting is not None:
+                d["waiting_on_node"] = waiting
         out.append(d)
     return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
 

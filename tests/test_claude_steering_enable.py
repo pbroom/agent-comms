@@ -608,7 +608,8 @@ def test_r5_a_reap_after_the_latch_registers_its_survivors_and_signals_nothing(h
 
 
 class _NoFilesystem:
-    """`os.stat`, `os.path.realpath` and `node_groups.key` raise (and are recorded) if called inside."""
+    """`os.stat`, `os.path.realpath`, `node_groups.key` and (Sol's review of 1d25b8e) the registry's resolver
+    `node_groups.resolve_dir` raise (and are recorded) if called inside: a lookup that could stall never runs."""
 
     def __init__(self, monkeypatch):
         self.mp, self.calls = monkeypatch, []
@@ -622,7 +623,7 @@ class _NoFilesystem:
                 raise AssertionError(f"{name} called on the reserved path")
             return f
         self.saved = [(os, "stat", os.stat), (os.path, "realpath", os.path.realpath),
-                      (node_groups, "key", node_groups.key)]
+                      (node_groups, "key", node_groups.key), (node_groups, "resolve_dir", node_groups.resolve_dir)]
         for obj, name, real in self.saved:
             setattr(obj, name, trap(name, real))
         return self
@@ -652,6 +653,9 @@ def test_r2_a_reserved_watchdog_cut_makes_no_filesystem_call(henv, monkeypatch, 
     assert fs.calls == [], fs.calls
     assert child.terminated == 1 and s.stopping_since is not None, "the stop completed"
     assert list(henv.host.groups.entries) == [registered], "the barrier is under the key the group was registered under"
+    # (Sol's review of 1d25b8e) and with the directory as resolved at the spawn (cached), never resolved here
+    assert s.group_dir is not None and s.group_dir == node_groups.resolve_dir(s.cwd)
+    assert henv.host.groups.resolved_dirs.get(s.group_token) == s.group_dir
     started, _ = henv.host.groups.start(s.cwd, ("run", 1), lambda: object())
     assert not started, "admission on that checkout is refused"
 

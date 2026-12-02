@@ -26,7 +26,9 @@ from typing import Any, Callable
 
 import httpx
 
-from . import access, hostlog, shimjournal
+import threading
+
+from . import access, hostlog, node_release, shimjournal, supervisor_state
 from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_conflict, headless_browser_overrides,
                        plain_origins, probe_process, process_start, remove_browser_output, render_argv,
                        browser_output_path, make_browser_output,
@@ -43,6 +45,23 @@ log = hostlog.get("agent_comms.node")     # (host-side logging: every line a def
 DISPATCH_LOG = hostlog.get("agent_comms.dispatch")
 
 HELLO_SECONDS = 10.0
+MAX_HELD_CHECKOUTS = 50     # (R2) at most this many held checkouts are sent (the hub keeps up to nodes.MAX_ITEMS)
+MAX_WAITERS = 200           # (the bot's finding) per waiter list: the hub's own limit, nodes.MAX_ITEMS (a test pins it)
+STATUS_JOIN_SECONDS = 2.0   # (R5 S4) the bound on joining each status thread at the node's shutdown
+
+
+def _fence_reason(state: str, supervised: bool) -> str:
+    """(Supervisor review fixes, R2) Why a LIVE node's checkout admits no work now, in a person's words."""
+    if state == "held" and supervised:
+        return ("a supervised session's process group there was not proved gone (its supervisor was lost, or its turn "
+                "expired): restart the node, then see board node-held there")
+    if state == "held":
+        return "a process group there was not proved gone: it stays held for the life of this node process"
+    if state == "fenced":
+        return "a process group there is being released (its proof is being checked)"
+    if state == "provisional":
+        return "a supervised launch is starting there"
+    return "a process group of this node is being stopped there"
 # Without hub contact this long, the node stops its own runs: the hub counts them lost after
 # nodes.NODE_LOST_SECONDS (180 s) and may start a replacement, which must never run beside the original.
 SELF_STOP_SECONDS = 90.0     # leaves room for a hung hub call (CALL_TIMEOUT) and the kill grace before 180 s
@@ -85,8 +104,12 @@ class Node:
                  probe: Callable[[Any, Any], str] = probe_process, start_of: Callable[[int], Any] = process_start,
                  signal_group: Callable[[int, int], None] = _signal_group, sleep: Callable[[float], None] = time.sleep,
                  session_spawner: Callable[..., Any] = spawn_piped,
-                 session_group_alive: Callable[[int], bool] | None = None):
+                 session_group_alive: Callable[[int], bool] | None = None,
+                 state: "supervisor_state.State | None" = None):
         self.client, self.config, self.log_dir, self.spawner, self.clock = client, config, log_dir, spawner, clock
+        # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
+        # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
+        self.state = state if state is not None else supervisor_state.resolve(log_dir)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
         self.session_group_alive = session_group_alive
         from .session_host import group_alive
@@ -107,7 +130,13 @@ class Node:
         from .node_groups import Groups
         restored: list = []     # (C3-3) the records the restore below installs HELD, for the restore watch
         self.groups = self.sessions.host.groups if self.sessions is not None else Groups()
-        closed = shimjournal.restore(self.groups, log_dir, restored)
+        closed = shimjournal.restore(self.groups, self.state.root, restored)
+        if self.state.refusal is not None:
+            # (Supervisor review fixes, R3; ruling S2) an unusable location, or records left at another one: what is at
+            # this one is restored and held all the same, and admission is closed for the whole node with THIS reason
+            # (preferred: a journal that could not be read at an unusable root does not replace it)
+            self.groups.close_admission(self.state.refusal, prefer=True)
+            log.warning("this node admits no work (no session and no run starts): %s", self.state.refusal)
         # (Ownership C3-2b-1) RESTORE AND RESERVE, the first thing once the shared registry exists: before any thread
         # starts, any hub contact and any admission of work (`recover`, the session runner's start, `hello`, `tick`
         # all come after `Node(...)` returns: `_run`), whether or not hosting is on. Every supervised launch in the
@@ -122,12 +151,30 @@ class Node:
         # loop steps (`tick`), whose reads and removals run on its own workers. None with an empty journal: nothing
         # differs from before then (not even the boot identity is read)
         from . import shimrestore
-        self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds)
+        self.restored = shimrestore.watch_from_start(self.groups, log_dir, restored, clock, config.kill_grace_seconds,
+                                                     journal_dir=self.state.root, owned=self.state.root_owned)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
+        # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
+        # hello: not sent again
+        self._checkouts_refused = self._closed_refused = False
+        self._cut_refused = False       # (Part 0, P4) this hub refused the count of cut waiters: not sent again
+        # (R2, R5 S1, R5 S4; Sol's plan check, point 4) THE status owner: one step (`status_step`) applies the restore
+        # watch and computes what is held now; hello and status readers take its memory-only snapshot (no release
+        # tokens). Production runs it on its own thread (`start_status`), never behind hub calls; without that thread
+        # (tests) `tick` steps it, as before
+        self.status_snapshot: dict = {"held_launches": [], "held_checkouts": [], "admission_closed": None}
+        self._status_thread: threading.Thread | None = None
+        # (A threading.Event: its own lock is held only inside set/is_set/wait; nothing is logged, no I/O and no other
+        # lock is taken under it. DESIGN_NOTES "Supervisor review fixes", the status owner's threads and event)
+        self._status_stop = threading.Event()
+        self._status_writer: threading.Thread | None = None     # (the one `node-status-publish` write in flight)
+        self._status_publishing = False
+        self._status_published: dict | None = None
         self._supervisor_refused = False    # (C3-2b-5) this hub refused the supervisor status: not sent again
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
+        self.waiting_runs: dict[str, str] = {}  # (R2) assigned runs waiting on a fenced checkout -> that checkout
         self.report_usage = False       # the hub's last hello answer asked for usage (account_pools.py)
         self.last_hello = float("-inf")
         self.last_contact = clock()
@@ -274,10 +321,28 @@ class Node:
             body["usage"] = usage
         # (Ownership C3-3) the supervised launches restored at the start and still held, with why: only while there
         # are any (a node with an empty journal sends exactly what it sent before), for the human's view on the hub
-        held = self.restored.held() if self.restored is not None and not self._held_refused else []
+        # (Sol's plan check, point 4) from the status owner's snapshot (memory only, no release token); without the
+        # owner's thread (tests), taken now, without stepping the watch, on this same loop thread (the owner then)
+        if self._status_thread is None:
+            self.status_snapshot = self._snapshot()
+        snap = self.status_snapshot
+        held = snap["held_launches"] if not self._held_refused else []
         if held:
-            body["held_launches"] = [{k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
-                                     for h in held]
+            body["held_launches"] = [dict(h) for h in held]
+        # (Supervisor review fixes, R2) the checkouts held or being stopped in this LIVE node, with why, the session
+        # that held each and the work waiting on it; (R5 S1) a closed admission, with its reason. Only while there is
+        # something to say: a node with nothing held sends exactly what it sent before
+        if snap["held_checkouts"] and not self._checkouts_refused:
+            checkouts = [dict(h) for h in snap["held_checkouts"]]
+            # (Part 0, P4) the count of waiters cut from a list, apart from the entries (their keys are exact for every
+            # hub); sent only when some were cut, so a node with short lists sends exactly what it sent before
+            cut = [{"checkout": h["checkout"], "waiting_cut": h.pop("waiting_cut")} for h in checkouts
+                   if "waiting_cut" in h]
+            body["held_checkouts"] = checkouts
+            if cut and not self._cut_refused:
+                body["held_checkouts_cut"] = cut
+        if snap["admission_closed"] is not None and not self._closed_refused:
+            body["admission_closed"] = snap["admission_closed"]
         # (Ownership C3-2b-5, K4) the node's supervision CAPABILITY (`[dispatch.sessions] supervisor = true`): on, or
         # refused machine-wide and why; only with the key on (a node with it off sends exactly main's body). Each
         # session's ACTUAL state is the hub's to label from it (hosted `_human_view`): exact, as there is no
@@ -285,7 +350,8 @@ class Node:
         sup = self.sessions.host.supervision if self.sessions is not None else None
         if sup is not None and not self._supervisor_refused:
             body["supervisor"] = {"on": True} | ({"refused": sup.refusal} if sup.refusal is not None else {})
-        optional = [k for k in ("supervisor", "held_launches", "usage", "homes") if k in body]  # newest first: 422s
+        optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
+                                "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -305,6 +371,24 @@ class Node:
                 log.warning("the hub refused this node's supervisor status: it runs an older version of agent-comms. "
                             "Sessions here are still supervised; only the hub's view lacks it")
                 self._supervisor_refused = True
+            elif field == "held_checkouts_cut":
+                # (Part 0, P4) a hub from before it: the held checkouts are sent as before; the count is said by
+                # `board node-held` here and not sent to this process's hub again
+                log.warning("the hub refused this node's count of waiters cut from a held checkout's list: it runs an "
+                            "older version of agent-comms. board node-held on this machine shows it")
+                self._cut_refused = True
+            elif field in ("admission_closed", "held_checkouts"):
+                # (R2, R5 S1) a hub from before the review fixes: what is held here is still held, said in this
+                # node's log and by `board node-held`; only the hub's view lacks it, and it is not sent again. (Nothing is
+                # formatted at a log call: one fixed line per field)
+                if field == "admission_closed":
+                    log.warning("the hub refused this node's closed admission: it runs an older version of "
+                                "agent-comms. board node-held on this machine shows it")
+                    self._closed_refused = True
+                else:
+                    log.warning("the hub refused this node's held checkouts: it runs an older version of agent-comms. "
+                                "board node-held on this machine shows it")
+                    self._checkouts_refused = True
             elif field == "held_launches":
                 # A hub from before C3-3: the held launches stay held here, said in this node's log and by
                 # `board node-held`; only the hub's view lacks them, and they are not sent to this process's hub again
@@ -351,6 +435,8 @@ class Node:
             runs = self._call("GET", "/api/nodes/assignments").get("runs", [])
             listed = set()
             self.waits_said &= {r.get("run_id") for r in runs if r.get("state") == "assigned"}
+            assigned = {r.get("run_id") for r in runs if r.get("state") == "assigned"}
+            self.waiting_runs = {rid: cwd for rid, cwd in self.waiting_runs.items() if rid in assigned}
             for r in runs:
                 rid = r.get("run_id")
                 if not isinstance(rid, str):
@@ -375,9 +461,178 @@ class Node:
             if self.clock() - self.last_contact >= SELF_STOP_SECONDS:
                 for local in self.running.values():
                     self._stop(local, "terminate")
+            # (Supervisor review fixes, R5 S4) ONE decision of who steps the watch, in `status_step` itself: here a
+            # no-op once the `node-status` thread runs (production); the step itself while no such thread exists (tests)
+            self.status_step()
+            self._reap()
+
+    # ------------------------------------------------------------ the status owner (R2, R5 S1 and S4)
+
+    def start_status(self) -> None:
+        """(Supervisor review fixes, R5 S4; Sol's plan check, point 4) The status owner on its own thread, every
+        shimrestore.POLL_SECONDS of wall time: the restore watch's steps (its deadline, proofs and the person's
+        requests) never wait behind a hub call, and `tick` steps it no more."""
+        if self._status_thread is not None or self._status_stop.is_set():
+            return      # (started once; never again once stopped)
+        self._status_thread = threading.Thread(target=self._status_loop, name="node-status", daemon=True)
+        self._status_thread.start()
+
+    def _status_loop(self) -> None:
+        """(The `node-status` thread) A lifecycle thread: it never waits for the log writer, makes no hub call, and
+        ends at `stop_status` (its one wait is the stop event's, bounded by the poll interval)."""
+        from . import shimrestore
+        with hostlog.enqueue_only():
+            while not self._status_stop.is_set():
+                self.status_step()
+                self._status_stop.wait(shimrestore.POLL_SECONDS)
+
+    def request_status_stop(self) -> None:
+        """(Node shutdown, first) The status owner asked to stop, and no new writer started: NEVER a wait, so nothing
+        of the shutdown proper (its first TERM) is delayed by it (Sol's review of 16d6c16, finding 1)."""
+        self._status_stop.set()
+
+    def join_status(self, timeout: float) -> None:
+        """(Node shutdown, once its processes are being stopped) The status owner and its writer joined, both within
+        ONE `timeout` (0: not waited for at all). Neither makes a hub call, so a hung hub call cannot hold this up; a
+        write stalled on disk is waited for no longer than the bound (both are daemons: neither can keep the process
+        alive)."""
+        end = time.monotonic() + max(0.0, timeout)
+        for t in (self._status_thread, self._status_writer):
+            if t is not None and t is not threading.current_thread():
+                t.join(max(0.0, end - time.monotonic()))
+
+    def stop_status(self, timeout: float = STATUS_JOIN_SECONDS) -> None:
+        """Both steps at once, for a path with no processes to stop first (a failed start, `_run`'s error path)."""
+        self.request_status_stop()
+        self.join_status(timeout)
+
+    def status_step(self) -> None:
+        """ONE step of the status owner: the restore watch stepped and its transitions said, then the snapshot of what
+        this node holds (memory only), then the person's view written by a worker when it changed. Never raises. ONE
+        owner by construction, so no lock: once the `node-status` thread runs, only it steps (a call from any other
+        thread does nothing); before that, the node's loop thread (`_run`'s first step, and `tick` while no thread
+        exists)."""
+        if self._status_thread is not None and threading.current_thread() is not self._status_thread:
+            return
+        try:
             if self.restored is not None:
                 self._restore_step()
-            self._reap()
+            snap = self._snapshot()
+            self.status_snapshot = snap
+            self._publish_status(snap)
+        except Exception:
+            log.exception("the node's status could not take a step; the next one tries again")
+
+    def _snapshot(self) -> dict:
+        """What this node holds now, memory only: no file read, no release token."""
+        return {"held_launches": [] if self.restored is None else [
+                    {k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
+                    for h in self.restored.held()],
+                "held_checkouts": self._held_checkouts(),
+                "admission_closed": self.groups.closed}
+
+    def _held_checkouts(self) -> list[dict]:
+        """(R2) The checkouts a LIVE node's registry fences now (beside the launches restored at its start, which
+        `held_launches` carries), each with why, the session whose process group holds it (when known) and the work
+        waiting on it: sessions without a process whose next start the registry refuses there, and assigned runs
+        waiting there. The registry's own decision (its directory identity) matches them, aliases included."""
+        from .node_groups import SUPERVISED
+        from .node_sessions import WORKTREE_TOKEN
+        # (Sol's review of 3ef583c, finding 3) a launch restored at the start fences its checkout as much as any group:
+        # the work waiting on it is matched here too, with the launch's own reason and session (its own view,
+        # `held_launches`, is kept as it is)
+        restored: dict = {}
+        if self.restored is not None:
+            why = {h["launch"]: h["reason"] for h in self.restored.held()}
+            restored = {r.token: (r.session, why.get(lid)) for lid, r in self.restored.pending.items()}
+        host = self.sessions.host if self.sessions is not None else None
+        owner: dict = {}
+        sessions = list(host.sessions.items()) if host is not None else []
+        for sid, s in sessions:
+            if getattr(s, "group_token", None) is not None:
+                owner[s.group_token] = sid
+        by_key: dict = {}
+        by_token: dict = {}     # (one entry per group, under every key it fences: a restored launch has two)
+        for k, state, token, cwd in self.groups.fenced():
+            if isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,):
+                continue        # (a worktree's maintenance lasts one git call)
+            if token in restored:
+                sid, why_held = restored[token]
+                reason = f"a supervised launch restored at this node's start is held there: {why_held}"[:300]
+            else:
+                supervised = isinstance(token, tuple) and token[:1] == (SUPERVISED,)
+                sid = owner.get(token) or (token[1] if isinstance(token, tuple) and token[:1] == ("session",)
+                                           and len(token) > 1 and isinstance(token[1], str) else None)
+                reason = _fence_reason(state, supervised)
+            entry = by_key.get(k) or by_token.get(token)
+            if entry is None:
+                entry = {"checkout": str(cwd), "reason": reason, "session": sid, "waiting_sessions": [],
+                         "waiting_runs": []}
+            by_key.setdefault(k, entry)
+            by_token.setdefault(token, entry)
+            if entry["session"] is None:
+                entry["session"] = sid
+        if not by_key:
+            return []
+        for sid, s in sessions:
+            if s.child is None and not s.ended and s.inbox:
+                k = key(s.cwd)
+                if k in by_key and sid != by_key[k]["session"] and sid not in by_key[k]["waiting_sessions"]:
+                    by_key[k]["waiting_sessions"].append(sid)
+        for rid, cwd in list(self.waiting_runs.items()):
+            k = key(cwd)
+            if k in by_key and rid not in by_key[k]["waiting_runs"]:
+                by_key[k]["waiting_runs"].append(rid)
+        unique = list({id(e): e for e in by_key.values()}.values())
+        for e in unique:
+            # (The Codex review bot's finding) each waiter list cut to the protocol's limit, in this node's own order
+            # (sessions as it opened them, runs as they were assigned): the hub keeps the held checkout and the first
+            # MAX_WAITERS waiters' reason; the rest show none there. (Supervised steering, Part 0, P4) How many were
+            # cut is kept with the entry (`waiting_cut`, only when some were): `board node-held` says it, and the hello
+            # sends it apart from the entry (`held_checkouts_cut`), whose keys an older hub requires exactly
+            cut = max(0, len(e["waiting_sessions"]) - MAX_WAITERS) + max(0, len(e["waiting_runs"]) - MAX_WAITERS)
+            e["waiting_sessions"] = e["waiting_sessions"][:MAX_WAITERS]
+            e["waiting_runs"] = e["waiting_runs"][:MAX_WAITERS]
+            if cut:
+                e["waiting_cut"] = cut
+        return sorted(unique, key=lambda e: e["checkout"])[:MAX_HELD_CHECKOUTS]
+
+    def _publish_status(self, snap: dict) -> None:
+        """The person's view (`board node-held`): written by a worker, one at a time, when it changed. With a restore
+        watch, the watch writes it (its view with this snapshot's checkouts and closed admission: `extra`); without one,
+        here, and only once there was something to say."""
+        extra = {"checkouts": snap["held_checkouts"], "closed": snap["admission_closed"]}
+        if self.restored is not None:
+            self.restored.extra = extra
+            return
+        if self._status_publishing or extra == self._status_published:
+            return
+        if self._status_published is None and not extra["checkouts"] and extra["closed"] is None:
+            return      # (nothing ever said: nothing is written, as before)
+        if self._status_stop.is_set():
+            return      # (the node is stopping: no new writer)
+        self._status_publishing = True
+        try:
+            self._status_writer = threading.Thread(target=self._status_publish, args=(extra,),
+                                                   name="node-status-publish", daemon=True)
+            self._status_writer.start()
+        except Exception:
+            self._status_publishing = False
+
+    def _status_publish(self, extra: dict) -> None:
+        """(The `node-status-publish` thread) One write of the person's view: a lifecycle thread (it never waits for the
+        log writer, makes no hub call, logs nothing), at most one at a time, joined (bounded) by `stop_status`."""
+        with hostlog.enqueue_only():
+            ok = False
+            try:
+                node_release.publish(self.log_dir, [], **extra)
+                ok = True
+            except Exception:
+                pass
+            finally:
+                if ok:
+                    self._status_published = extra
+                self._status_publishing = False
 
     def _restore_step(self) -> None:
         """(Ownership C3-3) One step of the restore watch (never waits; its reads are its workers'), and each release
@@ -397,8 +652,13 @@ class Node:
                 else:
                     log.info("a supervised launch restored from the journal (%s) is released on its supervisor's "
                              "proof", lid)
+        while self.restored.refusals:
+            # (Supervisor review fixes, R8; area C N1) a person's request not acted on is said, with why
+            asked, why = self.restored.refusals.pop(0)
+            log.warning("a release request for supervised launch %s was not acted on: %s", asked, why)
         for held in self.restored.held():
-            key = "held:" + held["launch"]
+            # (R8; area C N7) said again when its reason changes (another checkout, a replaced record, ...)
+            key = "held:" + held["launch"] + ":" + str(held["reason"])
             if held["final"] and key not in self._restore_said:
                 self._restore_said.add(key)
                 log.warning("a supervised launch restored from the journal (%s) stays held for a person: its "
@@ -419,7 +679,9 @@ class Node:
                 # kill grace or outliving it): the run waits, assigned, and starts on a later pass. (Asked again,
                 # atomically, at the spawn below; this first look only spares the side effects in between.)
                 self._say_wait(rid, "run %s waits: a process group in %s is still being stopped", cwd)
+                self.waiting_runs[rid] = cwd        # (R2: the hub is told why it waits)
                 return
+            self.waiting_runs.pop(rid, None)
             prompt = r.get("prompt")
             if not isinstance(prompt, str) or not prompt:
                 raise ValueError("assignment has no prompt")
@@ -685,6 +947,11 @@ def shut_down(node: Node) -> None:
 
     stopped = False
     watched: list = []
+    # (Supervisor review fixes, R5 S4; Sol's review of 16d6c16, finding 1) the status owner is only ASKED to stop here
+    # (never a wait: the first TERM is not delayed by it); its threads are joined at the end, within what is left of the
+    # shutdown's own grace (never extending it)
+    quietly(node.request_status_stop)
+    status_until = node.clock() + node.config.kill_grace_seconds
     try:
         node.signal_runs()
         deadline = node.clock() + node.config.kill_grace_seconds
@@ -722,10 +989,15 @@ def shut_down(node: Node) -> None:
             else:
                 node.stop_all()
         finally:
-            if sessions is not None:
-                # its processes are gone: the bookkeeping, then its reports; the host's own watch shares the one
-                # deadline of the node's (R13.3: a group that cannot be proved gone spends the window once)
-                sessions.shutdown(watched_until=watched[0] if watched else None)
+            try:
+                if sessions is not None:
+                    # its processes are gone: the bookkeeping, then its reports; the host's own watch shares the one
+                    # deadline of the node's (R13.3: a group that cannot be proved gone spends the window once)
+                    sessions.shutdown(watched_until=watched[0] if watched else None)
+            finally:
+                # (R5 S4; Sol's review of 16d6c16, finding 1) the status threads, asked to stop at the start, joined
+                # within what is left of the shutdown's grace and of their own bound: by now usually long gone
+                quietly(lambda: node.join_status(min(STATUS_JOIN_SECONDS, max(0.0, status_until - node.clock()))))
 
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -865,6 +1137,16 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
     settings = Settings.load()
     config = DispatchConfig.from_dict(settings.dispatch, settings=settings)
     log_dir = home() / "data" / "node-logs"
+    # (Supervisor review fixes, R5 S3 and R3) THIS process owns the data directory (and an external supervisor state
+    # root) before the restore, the release status reset and any worker: a second node process on either is refused
+    # here, with one line, and starts nothing (not even its signal handlers). Held for the process's life
+    # (`ownership`, never closed: the kernel lets go at the process's end, a crash included). (Sol's review of 3ef583c,
+    # finding 2) The data directory's lock comes before the supervision state is resolved: `take` does both, in order.
+    try:
+        state, ownership = supervisor_state.take(log_dir)     # noqa: F841 (held, not used)
+    except supervisor_state.NodeLocked as e:
+        print(f"board node: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
 
     # ONE handler for both (ShutdownLatch): the first signal starts the shutdown, every later one is only counted
     signal.signal(signal.SIGTERM, latch.on_signal)      # launchd and `kill` stop the node cleanly, runs included
@@ -877,17 +1159,32 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
         signal.signal(signal.SIGINT, latch.on_signal)
     with httpx.Client(base_url=hub.rstrip("/"), headers={"Authorization": "Bearer " + token},
                       timeout=CALL_TIMEOUT, trust_env=False) as client:
-        node = Node(client, config, log_dir)
+        node = Node(client, config, log_dir, state=state)
         node.recover()      # local cleanup first: it must not depend on reaching the hub
         if node.sessions is not None:
             node.sessions.recover()
-        me = node.hello()
-        print(f"node {me['node']} connected to {hub}: {len(me['projects'])} project(s), runners "
-              f"{', '.join(me['runners']) or 'none'}"
-              + (f", hosting up to {config.sessions.max_live} session(s)" if node.sessions is not None else ""),
-              flush=True)
-        if node.sessions is not None:
-            node.sessions.start()   # their own loop: a message starts a turn without waiting for poll_seconds
+        # (Supervisor review fixes, R5 S4) the status owner: one step now (the first hello carries its snapshot), then
+        # its own thread, so the restore watch never waits behind a hub call
+        node.status_step()
+        node.start_status()
+        try:
+            # (Sol's review of 16d6c16, finding 2) from the status thread's start, every step of the start is under a
+            # cleanup boundary: a first hello that fails (or anything after it) stops and joins the status threads
+            # (bounded) before the exception goes on, exactly as it went before
+            me = node.hello()
+            print(f"node {me['node']} connected to {hub}: {len(me['projects'])} project(s), runners "
+                  f"{', '.join(me['runners']) or 'none'}"
+                  + (f", hosting up to {config.sessions.max_live} session(s)" if node.sessions is not None else ""),
+                  flush=True)
+            if node.sessions is not None:
+                node.sessions.start()   # their own loop: a message starts a turn without waiting for poll_seconds
+        except BaseException:
+            latch.latch()       # (no signal raises in this cleanup either)
+            try:
+                node.stop_status()
+            except Exception:
+                pass
+            raise
         try:
             while True:
                 try:
@@ -900,6 +1197,10 @@ def _run(hub: str, token: str, *, poll_seconds: float | None = None, latch: Shut
             shut_down(node)
         except BaseException:
             latch.latch()       # (an ordinary exception out of the loop: no signal raises in its cleanup either)
+            try:
+                node.stop_status()      # (R5 S4: its threads joined, bounded, whatever ends the loop)
+            except Exception:
+                pass
             if node.sessions is not None:
                 node.sessions.shutdown()    # whatever ends this loop, no session process is left running behind it
             raise
