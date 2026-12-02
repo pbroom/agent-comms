@@ -763,6 +763,37 @@ def test_k4_review_r7_a_refused_report_with_supervised_is_not_said_refused_for_i
     assert not any("EXC-TEXT-7f3" in m for m in said), "no exception text in a line"
 
 
+def test_k4_review_r9_board_session_show_says_supervision_in_one_plain_line(tmp_path, monkeypatch):
+    """(Review of #147, R9) `board session show` (text) says supervision in ONE plain line, from the hub's view: the
+    session's own process supervised; else its node's capability (on, or refused with its reason). A session whose
+    view says neither (its node with the key off) gets no such line: the output is as before."""
+    from agent_comms import cli, hosted
+    from test_hosted_sessions import show
+    env = session_env(tmp_path)
+    sid = start(env, "first")["session_id"]
+    tick(env, times=2)
+    assert not [x for x in cli._fmt_hosted_detail(show(env, sid)).splitlines() if "supervis" in x], "key off: no line"
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "r9")
+    node.hello()
+    seq = hosted._get(env.board.conn, hosted.SESSION_PREFIX + sid).get("status_seq") or 0
+
+    def lines():
+        return [x for x in cli._fmt_hosted_detail(show(env, sid)).splitlines() if "supervis" in x]
+    assert lines() == ["  supervised: no process of it runs supervised now (its node supervises its sessions)"]
+    r = env.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [], "seq": seq + 1, "state": "running",
+                                                             "pid": 4242, "supervised": True})
+    assert r.status_code == 200, r.text
+    assert lines() == ["  supervised: yes: its process runs under its own process-group supervisor"]
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: "this boot's identity cannot be read")
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "r9-refused")
+    node.hello()
+    r = env.laptop.post(f"/api/nodes/sessions/{sid}", json={"events": [], "seq": seq + 2, "state": "idle", "pid": None})
+    assert r.status_code == 200, r.text
+    assert lines() == ["  supervised: no: its node supervises sessions but refuses every start now: this boot's "
+                       "identity cannot be read"]
+
+
 def test_k4_review_r5_an_ordinary_sessions_status_never_says_supervised(tmp_path):
     """(Review of #147, R5) A node with the key off: an ordinary session's process status (the runner's tuple) says it
     is NOT supervised (its sixth element False), so no report of it carries `supervised`. (The supervised side: the K3

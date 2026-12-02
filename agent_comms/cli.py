@@ -1167,6 +1167,17 @@ def _fmt_hosted_detail(s: dict) -> str:
         w = s["waiting_on_node"]
         lines.append(f"  waiting on node {s.get('node')}: {w.get('reason')}"
                      + (f" ({w['checkout']})" if w.get("checkout") else ""))
+    sup = s.get("node_supervisor")
+    if s.get("supervised") is True or isinstance(sup, dict):
+        # (C3-2b-5; review of #147, R9) one plain line: the session's OWN process, else its node's capability; nothing
+        # at all when the hub's view says neither (a node with the key off: the output is as before)
+        if s.get("supervised") is True:
+            said = "yes: its process runs under its own process-group supervisor"
+        elif isinstance(sup, dict) and sup.get("refused"):
+            said = f"no: its node supervises sessions but refuses every start now: {sup['refused']}"
+        else:
+            said = "no process of it runs supervised now (its node supervises its sessions)"
+        lines.append(f"  supervised: {said}")
     if s.get("children"):
         lines.append("  children:")
         lines += ["    " + _fmt_child(k) for k in s["children"]]
