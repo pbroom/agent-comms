@@ -25165,7 +25165,14 @@ empty after the node's shutdown. Neighbouring paths checked: V12 (identities onl
 failed check (the same `cleanup`: fixed), `--keep` (unaffected), the other groups (the key off: no journal). Pinned by
 `test_sol_6aa_cleanup_keeps_the_state_while_a_launch_is_journalled_whatever_the_identities` (no identity captured; an
 outstanding record and an unreadable journal keep it, said; an empty or absent journal lets it go; nothing numeric),
-which fails without the journal check in both kept cases.
+which fails without the journal check in both kept cases. (Sol's review of 2d6b5f8) The journal is judged by the
+NODE's own validation (`shimjournal.Journal.load` at the resolver's location; a location the resolver refuses is
+unreadable): only a path that does not exist (by `lstat`) is an empty journal, so a dangling symlink, which
+`os.listdir` took as absent, is unreadable, as the node takes it. The neighbouring reader had the same fault:
+`journal_ids`, which the scenarios' checks use ("every launch record released"), globbed the directory (following a
+symlink, an unreadable one read as empty); it now loads it the node's way, and a journal the node would refuse FAILS
+the run. Pinned: a dangling-symlink case beside the others (kept, said; `journal_ids` fails), which fails against
+the `listdir` reading.
 
 **Settlements are counted from the reports** (Sol's review of cf7b718). The group's node reaches its hub through a
 recording proxy in the script (`ReportRecorder`): every request goes on unchanged; each session report the hub

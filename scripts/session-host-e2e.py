@@ -965,16 +965,25 @@ claude_steer = false
     def journal_outstanding(self) -> str | None:
         """(Sol's review of 6aaa824) Why the node's supervision state must be kept: launch records still in its journal
         (any entry but Finder's file, as the node's own location check counts them), or a journal that cannot be read
-        (its location included); None when it holds nothing. A launch the script never captured is covered too."""
+        (its location included); None when it holds nothing. A launch the script never captured is covered too.
+        (Sol's review of 2d6b5f8) Judged by the NODE's own validation (`Journal.load`, through `_sup_journal`): only a
+        journal whose path does not exist at all (by `lstat`) is empty; a dangling symlink, a symlink to a directory, a
+        non-directory, one not private, or any entry that is not a valid record is unreadable, as the node judges it."""
         try:
-            from agent_comms import shimjournal
-            names = os.listdir(self.sup_state().journal)
-        except FileNotFoundError:
-            return None
+            records = self._sup_journal()
         except Exception as e:
             return f"the node's journal cannot be read ({type(e).__name__})"
-        records = [n for n in names if n != shimjournal.FINDER_FILE]
         return f"{len(records)} launch record(s) still in the node's journal" if records else None
+
+    def _sup_journal(self) -> list:
+        """The node's journal, as the node itself loads it (`shimjournal.Journal.load`, at the resolver's location):
+        its records; raises (JournalUnreadable, or the location's own refusal) whenever the node would not take it as
+        an empty or readable journal."""
+        from agent_comms import shimjournal
+        state = self.sup_state()
+        if state.refusal is not None:
+            raise RuntimeError(state.refusal)
+        return shimjournal.journal_for(state.root).load()
 
     def sup_leftovers(self, seconds: float = 0.0) -> list[tuple[int, str]]:
         """(Sol's review of 51e5b5c) The supervised group's captured identities (CLIs, tool children, members,
@@ -4522,8 +4531,13 @@ max_live = 8
         return supervisor_state.resolve(self.node_home / "data" / "node-logs", self.env)
 
     def journal_ids(self) -> list[str]:
-        d = Path(self.sup_state().journal)
-        return sorted(p.stem for p in d.glob("*.json")) if d.is_dir() else []
+        """The launch ids in the node's journal, as the node itself loads it (Sol's review of 2d6b5f8: never a glob,
+        which follows a symlink and reads an unreadable journal as empty): a journal the node would refuse FAILS the
+        run instead of passing a check such as "every launch record released"."""
+        try:
+            return sorted(r.launch_id for r in self._sup_journal())
+        except Exception as e:
+            raise SystemExit(f"FAIL: the node's journal cannot be read ({type(e).__name__}: {e})")
 
     def admits(self, what: str) -> str:
         """The checkout admits a session again: a same-checkout start, its turn done. Returns its session id."""

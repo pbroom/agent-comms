@@ -99,7 +99,7 @@ def test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup(monkeypa
         assert run.tmp.exists() is (not gone), "kept (journal and markers) unless every identity is proved gone"
 
 
-@pytest.mark.parametrize("journal", ["outstanding-record", "unreadable", "empty", "absent"])
+@pytest.mark.parametrize("journal", ["outstanding-record", "unreadable", "dangling-symlink", "empty", "absent"])
 def test_sol_6aa_cleanup_keeps_the_state_while_a_launch_is_journalled_whatever_the_identities(monkeypatch, tmp_path,
                                                                                              journal, capsys):
     """(Sol's review of 6aaa824) No identity was ever captured (the node started a launch, the script never saw its
@@ -120,26 +120,38 @@ def test_sol_6aa_cleanup_keeps_the_state_while_a_launch_is_journalled_whatever_t
     run.args = SimpleNamespace(keep=False)
     run.procs, run.pids, run.supervised_run, run.sup_idents = [], set(), True, []
     state = supervisor_state.resolve(run.node_home / "data" / "node-logs", run.env)
-    if journal != "absent":
-        os.makedirs(state.journal)
+    if journal == "dangling-symlink":
+        # (Sol's review of 2d6b5f8) the node refuses it as an unreadable journal; it is never "absent"
+        os.makedirs(os.path.dirname(state.journal))
+        os.symlink(str(tmp_path / "nowhere"), state.journal)
+    elif journal != "absent":
+        os.makedirs(state.journal, mode=0o700)
     if journal == "outstanding-record":
-        (Path(state.journal) / ("a" * 32 + ".json")).write_text(json.dumps({"launch": "a" * 32}))
+        # (a valid record, as the node commits it)
+        from test_shim_restore import record_for
+        shimjournal.journal_for(state.root).commit(record_for(tmp_path))
     if journal == "empty":
         (Path(state.journal) / shimjournal.FINDER_FILE).write_text("")
     if journal == "unreadable":
         os.chmod(state.journal, 0)
     run.tmp.mkdir(exist_ok=True)
     try:
+        if journal in ("unreadable", "dangling-symlink"):
+            with pytest.raises(SystemExit, match="FAIL: the node's journal cannot be read"):
+                run.journal_ids()       # (a scenario's check fails too, never reads it as empty)
+        else:
+            assert len(run.journal_ids()) == (1 if journal == "outstanding-record" else 0), journal
         run.cleanup()
     finally:
-        if os.path.isdir(state.journal):
+        if os.path.isdir(state.journal) and not os.path.islink(state.journal):
             os.chmod(state.journal, 0o700)
     assert numeric == []
     said = capsys.readouterr().out
-    assert run.tmp.exists() is (journal in ("outstanding-record", "unreadable")), journal
+    assert run.tmp.exists() is (journal in ("outstanding-record", "unreadable", "dangling-symlink")), journal
     # (an unreadable directory would survive a removal anyway: what cleanup decided is read from what it said)
     expected = {"outstanding-record": "1 launch record(s) still in the node's journal: kept",
-                "unreadable": "the node's journal cannot be read (PermissionError): kept"}.get(journal)
+                "unreadable": "the node's journal cannot be read (JournalUnreadable): kept",
+                "dangling-symlink": "the node's journal cannot be read (JournalUnreadable): kept"}.get(journal)
     assert (expected in said) if expected else ("kept" not in said), (journal, said)
 
 
