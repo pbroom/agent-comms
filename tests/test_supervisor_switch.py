@@ -298,6 +298,14 @@ def test_k4_on_and_refused_the_hub_shows_the_nodes_capability(tmp_path, monkeypa
     tick(env, times=2)
     view = show(env, sid)
     assert view["node_supervisor"] == {"on": True, "refused": reason} and "supervised" not in view
+    # a refusal longer than the hub keeps, or with a control character (a resolver's reason names paths), is cut and
+    # cleaned by the node: the hub still shows the capability, never drops it
+    long = "the node's supervision state has no usable location: /" + "x" * 400 + "\nmore"
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: long)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-long")
+    node.hello()
+    kept = nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"]
+    assert kept["on"] is True and kept["refused"] == long[:300] and "\n" not in kept["refused"], kept
 
 
 def test_k4_the_session_label_follows_the_sessions_own_state():
@@ -456,19 +464,70 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
         assert "supervisor" not in nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop"), bad
 
 
+NEWER = ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches")
+
+
+@pytest.mark.parametrize("hub_knows", [0, 1, 5], ids=["older-than-all", "before-the-switch", "current"])
+def test_k4_the_hellos_422_order_with_every_newer_optional_field_present(tmp_path, monkeypatch, hub_knows):
+    """(K4, the takeover brief) Every optional hello field newer than main's hellos of old is present at once: the
+    supervisor status (C3-2b-5), the cut waiters' count (C3-2b-6), the closed admission and the held checkouts (the
+    review fixes), the held launches (C3-3). A hub that knows only the OLDEST `hub_knows` of them refuses the rest with
+    a 422 each; the node drops them newest first, ONE per 422, and a refused field is not sent again while the ones the
+    hub knows still are. A current hub takes all five at once. (An older node with a new hub sends none of them: the
+    off pin and test_k4_mixed_versions_an_older_hub_and_an_older_node.)"""
+    import httpx
+    from types import SimpleNamespace
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    env = session_env(tmp_path)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "k4-all")
+    held = {"launch": "a" * 32, "checkout": str(env.work), "session": None, "reason": "r", "final": True}
+    checkout = {"checkout": str(env.work), "reason": "r", "session": None, "waiting_sessions": [], "waiting_runs": [],
+                "waiting_cut": 3}
+    monkeypatch.setattr(node, "_snapshot", lambda: {"held_launches": [held], "held_checkouts": [dict(checkout)],
+                                                    "admission_closed": "closed for a test"})
+    known = set(NEWER[len(NEWER) - hub_knows:])
+    real, sent = node.client.request, []
+
+    def hub(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == "/api/nodes/hello":
+            sent.append([k for k in NEWER if k in body])
+            if any(k in body and k not in known for k in NEWER):
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    node.client = SimpleNamespace(request=hub)
+    node.hello()
+    dropped = len(NEWER) - hub_knows
+    assert sent[0] == list(NEWER), "all five present at once"
+    assert sent == [list(NEWER[i:]) for i in range(dropped + 1)], "dropped newest first, one per 422"
+    node.hello()
+    assert sent[-1] == list(NEWER[dropped:]), "a refused field is not sent again; the known ones are"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
-def test_k4_a_stale_steer_offered_after_the_node_is_switched_on_installs_nothing(tmp_path, monkeypatch):
-    """(K4; Sol's plan check 3) After a node is switched ON (its runner built with `supervisor = true` and nothing
-    else: the one production construction point), a session's turn runs SUPERVISED (the real stand-in CLI, its turn
-    held). A steer offered into it, authorized, as a hub with a stale view (from before the switch, when the session's
-    process steered) would offer it, installs NO slot and writes nothing: refused as for a CLI that cannot steer. The
-    session reports no steering, so a fresh hub refuses a steer up front."""
+@pytest.mark.parametrize("case", ["steers", "no-capability", "no-authority"])
+def test_k3_after_the_switch_a_supervised_session_steers_and_a_stale_offer_is_refused(tmp_path, monkeypatch, case):
+    """(K3; Sol's ruling for this PR: "Replace its blanket steer-refusal scenario with successful supervised steering
+    for both providers, plus stale-offer refusal where authority or capability is absent.") After a node is switched
+    ON (its runner built with `supervisor = true` and nothing else: the one production construction point), a Claude
+    session's turn runs SUPERVISED (the real stand-in CLI, a tool call in flight), through a real hub.
+    - `steers`: its CLI steers, so it advertises `steer` and `held`; a human's steer is accepted by the hub, offered
+      and written, and taken in N's own turn: N settles once, S `in_turn`.
+    - `no-capability`: its CLI's version does not steer: it advertises neither, and the hub refuses the steer up front.
+    - `no-authority`: the steer is accepted and offered, but the node's write authority is gone: nothing of it is
+      written, N ends natively once and S settles `not_delivered`.
+    (Codex's supervised in-turn steering is tests/test_sup_steering.py's, and the end-to-end group's.)"""
     import time
-    from agent_comms import hosted, providers
+    from agent_comms import hosted, hosted_steer
     from agent_comms.node_sessions import SessionRunner
+    from agent_comms.providers import claude
     from test_dispatch import FakeSpawner
+    from test_hosted_sessions import msg, show
     from test_session_host import FakeSessionChild
+    from test_sup_steering import STAND_IN_VERSION
     from test_supervised_launch import install_stand_in
+    monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
+    monkeypatch.setattr(claude, "STEER_MODES", {} if case == "no-capability" else {STAND_IN_VERSION: claude.NEXT_TURN})
     env = session_env(tmp_path)
     cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
                       runners={"claude-code": install_stand_in(tmp_path / "bin")}, kill_grace_seconds=1)
@@ -476,28 +535,41 @@ def test_k4_a_stale_steer_offered_after_the_node_is_switched_on_installs_nothing
                            spawner=FakeSpawner(child=FakeSessionChild))
     host = runner.host
     assert host.supervision is not None and host.supervision.refusal is None, "switched on, ready"
-    hold = tmp_path / "hold"
-    sid = start(env, f"hold {hold}")["session_id"]
-    real = providers.modes
-    monkeypatch.setattr(providers, "modes",
-                        lambda p: ("steer", "held") if (s := host.sessions.get(sid)) and p is s.provider else real(p))
-    try:
-        deadline = time.monotonic() + 30
-        while not (sid in host.sessions and host.sessions[sid].supervised and host.sessions[sid].in_flight):
-            assert time.monotonic() < deadline, "its turn runs, supervised"
+    sid = start(env, "sleep 3 a long turn")["session_id"]
+
+    def until(cond, what, seconds=30.0):
+        deadline = time.monotonic() + seconds
+        while not cond():
+            assert time.monotonic() < deadline, what
             runner.pass_once()
             time.sleep(0.02)
-        s = host.sessions[sid]
-        turn = s.in_flight.id
-        steer = "5e7e7e7e-0000-4000-8000-0000000000c5"
-        assert host.steer_offer(sid, turn, steer, "change of plan", authorized=True) is None
-        runner.pass_once()
-        assert s.steer is None and steer not in s.steered and s.held is None, "no slot, nothing written"
-        assert not ({"steer", "held"} & set(host.modes(sid))), "it reports no steering"
-        runner.pass_once()
-        assert "steer" not in (hosted._session(env.board.conn, sid).get("modes") or [])
+    try:
+        until(lambda: sid in host.sessions and host.sessions[sid].supervised and host.sessions[sid].begun,
+              "its turn runs, supervised")
+        until(lambda: (hosted._session(env.board.conn, sid).get("modes") is not None
+                       and ("steer" in hosted._session(env.board.conn, sid)["modes"]) == (case != "no-capability")),
+              "the hub has the modes its CLI says")
+        if case == "no-authority":
+            host.steer_authority = lambda s: False
+        r = env.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change of plan", "mode": "steer"})
+        if case == "no-capability":
+            assert hosted_steer.REFUSED["cli"] in r.text, r.text
+            assert not ({"steer", "held"} & set(host.modes(sid))) and host.sessions[sid].steer is None
+        else:
+            assert r.status_code == 200, r.text
+        until(lambda: msg(env, sid, 1)["state"] == "done", "N settled")
+        reply = show(env, sid)["reply"]
+        rec = hosted_steer.get(env.board.conn, sid, 1)
+        if case == "steers":
+            assert rec["outcome"] == "in_turn" and "STEERED: CHANGE OF PLAN" in reply, (rec, reply)
+        elif case == "no-authority":
+            assert rec["outcome"] == "not_delivered" and "CHANGE OF PLAN" not in reply, (rec, reply)
+        else:
+            assert rec is None and "CHANGE OF PLAN" not in reply, (rec, reply)
+        for _ in range(3):
+            runner.pass_once()
+        assert msg(env, sid, 1)["state"] == "done" and hosted_steer.get(env.board.conn, sid, 1) == rec, "settled once"
     finally:
-        hold.write_text("")
         for s in list(host.sessions.values()):
             la = getattr(s, "launch", None)
             if la is not None and la.handle is not None:

@@ -64,6 +64,8 @@ ROWS = [
      # (re-anchored after the merge of main: the list spans two lines, the supervisor status still first)
      'optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
      'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
+    ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',
+     '                c if 32 <= ord(c) != 127 else " " for c in sup.refusal)[:300]', '                c for c in sup.refusal)'),
     ('ND5', 'C3-2b-5 K4 the hub drops a malformed capability',
      '    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:',
      '    if not isinstance(value, dict):'),

@@ -351,7 +351,11 @@ class Node:
         # per-session choice and no fallback to an unsupervised start
         sup = self.sessions.host.supervision if self.sessions is not None else None
         if sup is not None and not self._supervisor_refused:
-            body["supervisor"] = {"on": True} | ({"refused": sup.refusal} if sup.refusal is not None else {})
+            # (the takeover's merge review) the refusal as the hub takes it: at most 300 characters, no control
+            # character (a resolver's reason names paths), so a long one is cut, never the whole capability dropped
+            said = None if sup.refusal is None else "".join(
+                c if 32 <= ord(c) != 127 else " " for c in sup.refusal)[:300]
+            body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
         optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
                                 "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
         while True:
