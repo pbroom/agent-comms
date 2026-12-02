@@ -79,3 +79,7 @@ def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
                     + out[-4000:] + err[-2000:])
     assert proc.returncode == 0, out + err
     assert "PASS" in out and "stand-in" in out and "[V1]" in out
+    # (the takeover's K5) supervised steering SUCCEEDS for both providers, each settled once; a stale offer is refused
+    assert "[V5]" in out and out.count("N settled once (done) and S settled once with it") == 2, out[-4000:]
+    assert "in_turn: S was taken in N's own turn" in out and "Codex: in_turn" in out
+    assert "refused up front: the session does not say it can steer" in out

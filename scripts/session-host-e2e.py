@@ -4268,17 +4268,24 @@ max_live = 8
                             f"[dispatch]\nkill_grace_seconds = {SUP_GRACE}\ntimeout_minutes = {SUP_TIMEOUT / 60}\n")
         text = text.replace("[dispatch.sessions]\nenabled = true\n", "[dispatch.sessions]\nenabled = true\n"
                             "supervisor = true\n")
+        # (V5) Claude steering as by default (on): the first node's explicit `claude_steer = false` is not this node's
+        text = text.replace("claude_steer = false\n", "")
         assert "supervisor = true" in text and f"kill_grace_seconds = {SUP_GRACE}" in text
+        assert "claude_steer" not in text
         # V11 (cancel): the spawning agent, hosted with the ordinary runner (the script makes its board calls with its
         # session's binding), and child sessions on at the hub
         runner = next(line for line in text.splitlines() if line.startswith(f"{AGENT} = "))
         text = text.replace(runner, runner + "\n" + runner.replace(f"{AGENT} = ", f"{SPAWN_AGENT} = ", 1), 1)
         # The FIXTURE agent: ALWAYS the stand-in (tests/stand_in_claude.py), also when --claude-bin names the real CLI,
         # for the scenarios that need a controlled behaviour (a held turn, a tool's child, a member that ignores TERM):
-        # Sol's plan check 4 keeps those deterministic. The real CLIs take V1 (Claude) and V10 (Codex)
+        # Sol's plan check 4 keeps those deterministic. The real CLIs take V1 (Claude), V10 (Codex) and V5's two
+        # successful steers (Claude, Codex); V5's stale offer is the fixture's
         fixture = self.tmp / "stand-in-fixture" / "claude"
         fixture.parent.mkdir(exist_ok=True)
-        fixture.write_text(f"#!{sys.executable}\n" + (ROOT / "tests" / "stand_in_claude.py").read_text())
+        # (V5) its version is one this node never lets steer, so a steer offered to it is a stale offer whose
+        # capability is absent; nothing else of the fixture depends on its version
+        fixture.write_text(f"#!{sys.executable}\nimport os\nos.environ['STAND_IN_VERSION'] = '2.1.329-fixture'\n"
+                           + (ROOT / "tests" / "stand_in_claude.py").read_text())
         fixture.chmod(0o700)
         exe = self.tmp / "bin-fixture" / "claude"           # (the adapter goes by the executable's name)
         exe.parent.mkdir(exist_ok=True)
@@ -4376,8 +4383,14 @@ max_live = 8
         self.wait_for(f"the member's pid in {pid_file.name}", pid_file.exists, seconds)
         return self.identity(int(pid_file.read_text()))
 
+    def sup_state(self):
+        """Where the node keeps its supervision state, as the node itself decides it: `supervisor_state.resolve` over
+        its data directory, with the environment the node runs with (this script never decides a location)."""
+        from agent_comms import supervisor_state
+        return supervisor_state.resolve(self.node_home / "data" / "node-logs", self.env)
+
     def journal_ids(self) -> list[str]:
-        d = self.node_home / "data" / "node-logs" / "shim-journal"
+        d = Path(self.sup_state().journal)
         return sorted(p.stem for p in d.glob("*.json")) if d.is_dir() else []
 
     def admits(self, what: str) -> str:
@@ -4431,7 +4444,7 @@ max_live = 8
         self._v2_close_with_a_tool_child()
         self._v3_turn_timeout()
         self._v4_restart_mode()
-        self._v5_steer_refused()
+        self._v5_steering()
         self._v6_member_left_behind()
         self._v7_node_shutdown()
         self._v8_node_killed()
@@ -4517,11 +4530,114 @@ max_live = 8
         self.close_gone(sid)
         self.check(self.identity_gone(cli), "after the close its process is gone")
 
-    def _v5_steer_refused(self) -> None:
-        print("\n[V5] a steer into a supervised turn is refused cleanly")
+    V5_STEER = "Change of plan from me: include the codeword PINEAPPLE in your reply."
+
+    def _v5_steered_once(self, sid: str, rid: str, text: str, release=None, written=None) -> tuple[dict, list]:
+        """A human steer into message 1 of a supervised session, accepted by the hub, then the turn's end: returns
+        (the `--wait` answer's steer, N's checkpoints seen meanwhile, read from the hub's database). Checks N and S
+        settled EXACTLY ONCE as the hub reports them: one message 1, done once; one steer record with that outcome,
+        unchanged a while later."""
+        out, _, _ = self.board("session", "send", sid, text, "--mode", "steer", "--request-id", rid, "--json")
+        sent = json.loads(out)
+        self.check(sent["message"] is None and sent["steer"]["into"] == 1 and sent["steer"]["state"] == "accepted",
+                   "the steer is accepted as a steer into message 1, with no message of its own")
+        if written is not None:
+            self.wait_for("S written to the process", written, 30)
+        if release is not None:
+            release.touch()
+        checkpoints, deadline = [], time.monotonic() + (240 if self.real or self.real_codex else 60)
+        while time.monotonic() < deadline:
+            held = self.held_of(sid, 1)
+            if held is not None and held not in checkpoints:
+                checkpoints.append(held)
+            if any(m["n"] == 1 and m["state"] in ("done", "failed") for m in self.show(sid)["messages"]):
+                break
+            time.sleep(0.2)
+        rc, out, _ = self.board_rc("session", "send", sid, text, "--mode", "steer", "--request-id", rid, "--wait",
+                                   "--json")
+        data = json.loads(out) if out.strip().startswith("{") else {}
+        steer = data.get("steer") or {}
+        print(f"  exit {rc}; steer {steer.get('outcome')} ({steer.get('why')}); N's reply "
+              f"{(data.get('reply') or '')[-80:]!r}; checkpoints seen: {len(checkpoints)}")
+        time.sleep(2.0)
+        ones = [m for m in self.show(sid)["messages"] if m["n"] == 1]
+        record = self.steer_of(sid, 1)
+        self.check(rc == 0 and len(ones) == 1 and ones[0]["state"] == "done"
+                   and record.get("outcome") == steer.get("outcome") is not None,
+                   "N settled once (done) and S settled once with it, as the hub reports them (its record unchanged)")
+        self.check(self.held_of(sid, 1) is None, "no checkpoint is left on N once it settled")
+        return steer, checkpoints
+
+    def hub_modes(self, sid: str) -> list:
+        """What the session's node last said its process can do with a turn in flight (the hub's record, read only)."""
+        rows = self.hub_rows(f"host.session.{sid}")
+        return list((rows[0] if rows else {}).get("modes") or [])
+
+    def _v5_steering(self) -> None:
+        print("\n[V5] steering supervised sessions: a Claude steer and a Codex steer SUCCEED, each settled once; a "
+              "stale offer to a CLI that cannot steer is refused")
         from agent_comms.hosted_steer import REFUSED
+        # Claude. The stand-in's held tool call takes S at its tool boundary: in_turn. The real CLI decides alone where
+        # S goes: in_turn (no checkpoint), or next_turn (N's end held and checkpointed while S runs as its own turn)
+        release = self.tmp / "v5-release"
+        n_text = ("Run this exact shell command once, with your Bash tool, and nothing else first: `sleep 10`. When it "
+                  "has finished, reply with one line: DONE followed by any codeword you were given.") if self.real \
+            else f"hold {release} v5"
+        out, _, _ = self.board("session", "start", str(self.project), n_text, "--agent", AGENT, "--model", "haiku",
+                               "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, self.real)
+        self.wait_for("the hub to hold the session's steering modes",
+                      lambda: {"steer", "held"} <= set(self.hub_modes(sid)), 60)
+        cli = self.identity(self.live_pid(sid))
+        view = self.show(sid)
+        self.check(view.get("supervised") is True and self.supervised_by_shim(cli[0]),
+                   "the Claude session runs supervised (the hub's view, and its process's parent is its supervisor), "
+                   "and its node says it steers (steer, held)")
+        steer, held = self._v5_steered_once(
+            sid, "v5c", self.V5_STEER, None if self.real else release,
+            lambda: any(x["message"]["content"] == self.V5_STEER for x in self.written_lines()))
+        if steer.get("outcome") == "next_turn":
+            self.check(len(held) == 1 and (steer.get("result") or {}).get("ok") is True,
+                       "next_turn: N's end was checkpointed once while S ran as its own turn, then N and S settled")
+        else:
+            self.check(steer.get("outcome") == "in_turn" and held == [],
+                       "in_turn: S was taken in N's own turn, with no checkpoint")
+        if not self.real:
+            self.check(steer.get("outcome") == "in_turn", "the stand-in's held tool call takes S in N's turn: in_turn")
+        self.check(sum(1 for x in self.written_lines() if x["message"]["content"] == self.V5_STEER) == 1,
+                   "S was written to the process once")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        # Codex: `turn/steer` into N's own turn: in_turn
+        release = self.tmp / "v5x-release"
+        out, _, _ = self.board("session", "start", str(self.project), self.LONG if self.real_codex
+                               else f"hold {release} v5x", "--agent", CODEX_AGENT, "--model", self.args.codex_model,
+                               "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, self.real_codex)
+        self.wait_for("the hub to hold the Codex session's steer mode", lambda: "steer" in self.hub_modes(sid), 60)
+        cli = self.identity(self.live_pid(sid))
+        self.check(self.show(sid).get("supervised") is True and self.supervised_by_shim(cli[0])
+                   and "held" not in self.hub_modes(sid), "the Codex session runs supervised; it steers, never held")
+        steer, held = self._v5_steered_once(sid, "v5x", self.STEER_TEXT, None if self.real_codex else release,
+                                            lambda: bool(self._steer_lines(self.STEER_TEXT)))
+        self.check(steer.get("outcome") == "in_turn" and held == [],
+                   "Codex: in_turn (its turn/steer answered in N's turn), never held")
+        self.check(len(self._steer_lines(self.STEER_TEXT)) == 1, "turn/steer was written once")
+        if not self.real_codex:
+            self.check("STEERED: " + self.STEER_TEXT.upper() in json.dumps(self.show(sid)),
+                       "the stand-in read the steer in N's turn")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        # A stale offer where the capability is absent: the fixture's stand-in runs a version this node does not let
+        # steer (STAND_IN_VERSION, `supervised_settings`), so its session says nothing of steering and the hub refuses
+        # the steer up front; nothing of it reaches the process
         hold = self.tmp / "v5-hold"
         sid, cli = self.running_session(f"hold {hold}")
+        self.wait_for("the hub to hold the fixture session's modes", lambda: self.hub_rows(f"host.session.{sid}")
+                      and self.hub_rows(f"host.session.{sid}")[0].get("modes") is not None, 30)
+        self.check("steer" not in self.hub_modes(sid), "the fixture's session does not say it steers")
         out, err, _ = self.board("session", "send", sid, "change of plan", "--mode", "steer", ok=False)
         self.check(REFUSED["cli"] in out + err, "refused up front: the session does not say it can steer")
         self.check("CHANGE OF PLAN" not in json.dumps(self.transcript(sid)), "nothing of it reached the process")
@@ -4596,11 +4712,12 @@ max_live = 8
     def _v9_held_and_released_by_a_person(self) -> None:
         print("\n[V9] a launch made unprovable on purpose (its supervisor cannot write its proof): `board node-held`, "
               "`board node-release` refused while it is being proved, released once it is handed to a person")
-        markers = self.node_home / "data" / "node-logs" / "supervisor-markers"
+        state = self.sup_state()
+        markers = Path(state.markers)
         hold = self.tmp / "v9-hold"
         sid, cli = self.running_session(f"hold {hold}")
         [launch] = self.journal_ids()
-        record = json.loads((self.node_home / "data" / "node-logs" / "shim-journal" / f"{launch}.json").read_text())
+        record = json.loads((Path(state.journal) / f"{launch}.json").read_text())
         shim = self.identity(record["shim_pid"])        # (its supervisor, identified from the OS before anything)
         markers.chmod(0o500)        # (the fixture: no proof can be written there)
         try:
@@ -4875,12 +4992,19 @@ def main() -> int:
                           "what they were before the run: the settings fixtures live in the temp directory only")
         if supervised:
             # (C3-2b-5) Its own hub and node with [dispatch.sessions] supervisor = true; only with --only supervised
+            # (V5) the node with the Claude CLI's version in VERIFIED and STEER_MODES, that node process only (as Z0)
             run.supervised_settings()
-            run.start_services()
-            run.supervised_scenario()
-            print("\n[V9] stopping the node (SIGTERM) and the hub")
-            run.stop()
-            run.check(run.leftovers() == [], "no session process is left behind")
+            run.node_verified = {run.cli_version()}
+            run.node_steer_modes = {v: "next_turn" for v in run.node_verified}
+            try:
+                run.start_services()
+                run.supervised_scenario()
+                print("\n[V12] stopping the node (SIGTERM) and the hub")
+                run.stop()
+                run.check(run.leftovers() == [], "no session process is left behind")
+                run.check(run.V5_STEER not in run.log_text("node"), "no steer text in the node's log")
+            finally:
+                run.node_verified = run.node_steer_modes = None
             if run.real_codex:
                 run.check_codex_config(config_before)
         if steering:
