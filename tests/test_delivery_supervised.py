@@ -222,7 +222,11 @@ def test_c3_2b5_review_a_hub_refusing_only_the_modes_keeps_supervised_and_its_la
     assert wait_for(lambda: (step(), show(senv, sid)["state"] == "ended")[1], 30)
 
 
-def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup):
+def _said_supervised(caplog) -> list:
+    return [r.getMessage() for r in caplog.records if "with its supervised status" in r.getMessage()]
+
+
+def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup, caplog):
     """(Sol's review of e7420b5, finding 1) A journalled report carrying `supervised`, refused as every rung, each
     refusal arriving after a NEWER hello took `supervisor` (one answered while the report was in flight): the
     rejection says nothing of the hub that hello reached, so `hub_takes_supervised` is never cleared by it. The report
@@ -248,10 +252,89 @@ def test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer(jsup):
     assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), msg(senv, sid, 1)["state"] == "done")[2], 40), \
         (msg(senv, sid, 1), delivery.journal.view())
     assert refused and runner.hub_takes_supervised is True, "the newer hello's answer stands"
+    said = _said_supervised(caplog)
+    assert said and all(m.endswith("a newer hello was answered since it was sent; the report goes again without it")
+                        for m in said), ("(Sol's review of 32236f0, finding 2) said as established", said)
     assert not _quarantined(delivery)
 
 
-def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_under_a_new_id(jsup):
+def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, forget_first):
+    """A supervised session whose live process says the Claude pair (`steer`, `held`), its status reported; then the
+    hub refuses (422) ONLY a body carrying `supervised` (an older hub that steers), and a turn's end with S's
+    `next_turn` outcome is made durable. Every body without `supervised` is recorded and answered 503 (it is what the
+    pin reads). `forget_first`: the first form of the report is not known here (as after a node restart)."""
+    import httpx
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hello_took_supervisor(True)
+    own = runner.host.modes
+    monkeypatch.setattr(runner.host, "modes", lambda s: tuple(dict.fromkeys(own(s) + ("restart", "steer", "held")))
+                        if own(s) else ())
+    real = runner.client.request
+    armed, refused, unsupervised = [], [], []
+
+    def older_hub(method, path, **kw):
+        if armed and method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            body = json.loads(kw["content"])
+            if "supervised" in body:
+                refused.append(body)
+                if forget_first:
+                    delivery.origin.clear()
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+            unsupervised.append(body)
+            return httpx.Response(503, request=httpx.Request(method, "http://hub" + path))
+        return real(method, path, **kw)
+    runner.client = type("C", (), {"request": staticmethod(older_hub)})()
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    jsup.chosen.add(sid)
+
+    def step():
+        runner.pass_once()
+        delivery.send_once()
+    assert wait_for(lambda: (step(), len(runner.status.get(sid) or ()) > 5 and runner.status[sid][5]
+                             and show(senv, sid).get("supervised") is True and _settled(jsup, sid))[1], 30)
+    armed.append(True)
+    end = {"kind": "turn_ended", "message": 99, "steer": {"outcome": "next_turn"}}
+    delivery.journal.commit(sid, [(report_delivery.SYNTH_GEN, 10 ** 6, end)])
+    assert wait_for(lambda: (step(), bool(unsupervised))[1], 40), (refused, delivery.journal.view())
+    hold.write_text("")
+    return refused, unsupervised
+
+
+def _next_turn(body) -> bool:
+    return any((e.get("steer") or {}).get("outcome") == "next_turn" for e in body["events"])
+
+
+def test_c3_2b5_review_a_hub_refusing_only_supervised_gets_the_report_as_first_built(jsup, tmp_path, monkeypatch,
+                                                                                    caplog):
+    """(Sol's review of 32236f0, finding 1) The mode rungs go first, each under a new id with less in it (the Claude
+    pair and S's `next_turn` outcome dropped); refused as its last one, the report's rung without `supervised` is the
+    report as FIRST built: an older hub that steers gets N's end WITH S's outcome, and the original modes. (Finding 2)
+    What happened is said once the journal decided."""
+    import logging
+    caplog.set_level(logging.WARNING, logger="agent_comms.report_delivery")
+    refused, unsupervised = _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, False)
+    assert _next_turn(refused[0]) and "held" in refused[0]["modes"], "the report as first built, refused"
+    assert any(not _next_turn(b) and "held" not in b["modes"] for b in refused), "its mode rung, refused too"
+    first = unsupervised[0]
+    assert _next_turn(first) and "held" in first["modes"], ("the rung without supervised is the first form", first)
+    said = [r.getMessage() for r in caplog.records if "with its supervised status" in r.getMessage()]
+    assert said and "not sent to this hub again until a hello's supervisor is taken; the report goes again without " \
+                    "it" in said[0], said
+
+
+def test_c3_2b5_review_after_a_restart_the_rung_without_supervised_keeps_every_steer_outcome(jsup, tmp_path,
+                                                                                           monkeypatch):
+    """(Sol's review of 32236f0, finding 1) The report's first form not known here (as after a node restart): its rung
+    without `supervised` takes its events from the journal's own durable copy, as the hub takes them now, so N's end
+    still carries S's `next_turn` outcome (its status as last sent; the next status says the modes again)."""
+    refused, unsupervised = _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, True)
+    assert any(not _next_turn(b) for b in refused), "its mode rung (without the outcome), refused"
+    assert _next_turn(unsupervised[0]), ("the outcome kept, from the journal", unsupervised[0])
+
+
+def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_under_a_new_id(jsup, caplog):
     """(Sol's review of e7420b5, finding 2) The journal's safeguards hold for the rung without `supervised`: a report
     whose first send got no answer (it may have committed at the hub) and that is then refused (422) for the field is
     QUARANTINED, as for any rung, never sent again under a new id, with or without the field."""
@@ -281,6 +364,9 @@ def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_un
     assert len(sent) >= 2 and all(b["report_id"] == first for b in sent), \
         ("the doubtful report was only ever sent as itself: no new id", [b["report_id"] for b in sent])
     assert all("supervised" in b for b in sent)
+    said = _said_supervised(caplog)
+    assert said and said[-1].endswith("until a hello's supervisor is taken; the report is not sent again") and not any(
+        "goes again" in m for m in said), ("(Sol's review of 32236f0, finding 2) never said to go again", said)
 
 
 def test_c3_2b5_a_replayed_report_never_relabels_a_newer_status(jsup):

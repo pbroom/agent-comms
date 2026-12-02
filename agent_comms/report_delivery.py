@@ -103,6 +103,9 @@ class Delivery:
         # review nit 4) By SESSION, not report id: a fallback rung is the same report under a new id, and a session
         # has one report out at a time; the entry goes when that report is cleared or quarantined
         self.status_of: dict[str, tuple] = {}
+        # (Sol's review of 32236f0, finding 1) session -> (its report out's seq, its body as FIRST built): its mode rungs
+        # go under new ids with less in them, and its rung without `supervised` starts again from this (`_unreduced`)
+        self.origin: dict[str, tuple] = {}
         self.asked: dict[str, int] = {}         # report id -> the features generation its 422 asked the hub again in
         self.waiting: dict[str, int] = {}       # session -> the generation a newer listing must pass (finding 5)
         self._said: dict = {}                   # (session, what) said once: a failure, a quarantine, an expiry
@@ -574,6 +577,7 @@ class Delivery:
                 attempt = self.journal.begin(claim, body)
                 if attempt is not None:
                     self.status_of[sid] = (status, body["seq"])
+                    self.origin[sid] = (body["seq"], body)
             else:
                 attempt = self.journal.resend(claim)
             if attempt is None:
@@ -598,7 +602,7 @@ class Delivery:
                     answer = None
             except Exception:
                 status_code = None      # (no answer: the journal's doubt and backoff)
-            fallback, rolled_back = None, False
+            fallback, rolled_back, unsupervised = None, False, None
             if status_code == 422 and not ("report_id" in r.hub_features and self.asked.get(attempt.report_id, gen)
                                            < r.features_gen):
                 # A refusal of the report's shape: first ask the hub again what it takes (a hub rolled back to one
@@ -621,11 +625,11 @@ class Delivery:
                     # rung is the body without it, and the field is not sent again until a hello's `supervisor` is
                     # taken, cleared only under the hello this send went under (`refused_supervised`). The rung is
                     # the journal's (a new id) only where it allows one: within the report's limits and with no
-                    # earlier send of this id that may have committed; otherwise it quarantines as for any rung
-                    fallback = {k: v for k, v in rungs[0].items() if k != "supervised"}
-                    r.refused_supervised(sgen)
-                    log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
-                                "an older version now; sending it again without it", sid)
+                    # earlier send of this id that may have committed; otherwise it quarantines as for any rung.
+                    # (Sol's review of 32236f0, finding 1) It is the report as FIRST built, not its last mode rung:
+                    # a hub that refuses only `supervised` takes its modes and every steer outcome
+                    fallback = {k: v for k, v in self._unreduced(sid, attempt, rungs[0]).items() if k != "supervised"}
+                    unsupervised = r.refused_supervised(sgen)
                     r.last_sync = float("-inf")
                 elif fallback is not None:
                     log.warning("the hub refused the report for session %s (%s): sending it again as it takes it",
@@ -639,6 +643,8 @@ class Delivery:
             decision = self.journal.record(attempt, status_code, answer, fallback=fallback, rolled_back=rolled_back,
                                            transient=transient)
             attempt = None      # (ended by record)
+            if unsupervised is not None:
+                self._said_unsupervised(sid, unsupervised, decision.kind == rj.FALLBACK)
             self._after(sid, rid, n, decision, sent)
         except (OSError, rj.JournalFull, rj.SessionBlocked, ValueError) as e:
             self._say(sid, ("send", type(e).__name__), logging.WARNING,
@@ -649,10 +655,46 @@ class Delivery:
                 self.journal.release(attempt)       # (reserved and perhaps sent: its try and its wait spent)
             self.journal.release(claim)             # (a no-op once ended)
 
+    def _unreduced(self, sid: str, attempt, sent: dict) -> dict:
+        """(Sol's review of 32236f0, finding 1) The report `sent` (refused as its last mode rung, still carrying
+        `supervised`) as FIRST built: each mode rung went under a new id with less in it, and a hub that refuses only
+        `supervised` takes the original modes and every steer outcome. Kept here from its `begin` (the same `seq`);
+        after a restart, the journal's own copy of its events, as this hub takes them now, with the status as last
+        sent (its modes as reduced: the session's next status says them again)."""
+        seq, first = self.origin.get(sid, (None, None))
+        if first is not None and seq == sent.get("seq"):
+            return dict(first)
+        held = next((events for s, events in self.journal.pending() if s == sid), None)
+        if held is None or len(held) < attempt.events or len(sent["events"]) != attempt.events:
+            return dict(sent)
+        features = self._features()[0]
+        drop = {k for k, f in self.r.OPTIONAL_FIELDS.items() if f not in features}
+        return dict(sent) | {"events": [{k: v for k, v in e.items() if k not in drop} for e in held[:attempt.events]]}
+
+    @staticmethod
+    def _said_unsupervised(sid: str, cleared: bool, again: bool) -> None:
+        """(Sol's review of 32236f0, finding 2) Said once the journal decided, what was established: whether the hub's
+        capability was cleared (no newer hello since the send) and whether the report goes again without the field
+        (else the journal set it aside, as for any rung, and says so itself). One fixed line each."""
+        if cleared and again:
+            log.warning("the hub refused the report for session %s with its supervised status (422): it is not sent "
+                        "to this hub again until a hello's supervisor is taken; the report goes again without it", sid)
+        elif cleared:
+            log.warning("the hub refused the report for session %s with its supervised status (422): it is not sent "
+                        "to this hub again until a hello's supervisor is taken; the report is not sent again", sid)
+        elif again:
+            log.warning("the hub refused the report for session %s with its supervised status (422): a newer hello "
+                        "was answered since it was sent; the report goes again without it", sid)
+        else:
+            log.warning("the hub refused the report for session %s with its supervised status (422): a newer hello "
+                        "was answered since it was sent; the report is not sent again", sid)
+
     def _after(self, sid: str, rid: str, n: int, d, sent: float) -> None:
         r = self.r
         if d.kind in (rj.CLEARED, rj.QUARANTINED, rj.FALLBACK):
             self.asked.pop(rid, None)   # (a fallback's rung goes under a new id: the old one's entry is done)
+        if d.kind in (rj.CLEARED, rj.QUARANTINED):
+            self.origin.pop(sid, None)  # (its report is done: Sol's review of 32236f0)
         if d.kind == rj.CLEARED:
             r._renew_contact(sent)      # (from the request's SEND time, a replay's too: hosted.report noted it)
             carried = self.status_of.pop(sid, None)

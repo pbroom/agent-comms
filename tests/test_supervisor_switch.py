@@ -499,13 +499,14 @@ def _ordinary_supervised(tmp_path, modes=None):
     return env, sid, runner
 
 
-def test_k4_review_ordinary_a_late_refusal_never_clears_a_newer_hellos_answer(tmp_path):
+def test_k4_review_ordinary_a_late_refusal_never_clears_a_newer_hellos_answer(tmp_path, caplog):
     """(Sol's review of e7420b5, finding 1, the ordinary path) A report carrying `supervised` refused (422) as every
     rung AFTER a newer hello took `supervisor` (it answered while the report was in flight): that rejection says
     nothing of the hub the newer hello reached, so `hub_takes_supervised` stands; the report goes again. Refused again
-    under the same hello, the field is cleared as before."""
+    under the same hello, the field is cleared as before. (Sol's review of 32236f0, finding 2) Each said as it was."""
     import httpx
     from types import SimpleNamespace
+    caplog.set_level(logging.WARNING, logger="agent_comms.node_sessions")
     env, sid, runner = _ordinary_supervised(tmp_path)
     real, bodies, hello_during = runner.client.request, [], [True]
 
@@ -524,6 +525,44 @@ def test_k4_review_ordinary_a_late_refusal_never_clears_a_newer_hellos_answer(tm
     assert runner._post_pending() is False and runner.hub_takes_supervised is False, "refused under its own hello"
     runner._post_pending()
     assert "supervised" not in bodies[-1] and runner.reported.get(sid) == runner.status[sid]
+    said = [r.getMessage() for r in caplog.records if "with its supervised status" in r.getMessage()]
+    assert len(said) == 2 and said[0].endswith("a newer hello was answered since it was sent; reporting again as that "
+                                               "hello says") and said[1].endswith("reporting again without it"), said
+
+
+def test_k4_review_ordinary_a_hub_refusing_only_supervised_gets_every_steer_outcome(tmp_path):
+    """(Sol's review of 32236f0, finding 1, the ordinary path) An older hub that steers but refuses `supervised`: the
+    report is refused as every rung (all keep the field; nothing of them is kept), and the next report is built again
+    from the queued events and the status, without the field: N's end WITH S's `next_turn` outcome, the modes as
+    first built."""
+    import httpx
+    from types import SimpleNamespace
+    env, sid, runner = _ordinary_supervised(tmp_path, modes=("restart", "steer", "held"))
+    real, refused, unsupervised = runner.client.request, [], []
+
+    def older(method, path, **kw):
+        body = kw.get("json") or {}
+        if path == f"/api/nodes/sessions/{sid}" and method == "POST":
+            if "supervised" in body:
+                refused.append(dict(body))
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+            unsupervised.append(dict(body))
+            return httpx.Response(503, request=httpx.Request(method, "http://hub" + path))
+        return real(method, path, **kw)
+    runner.client = SimpleNamespace(request=older)
+    runner.pending.append((sid, {"kind": "turn_ended", "message": 99, "steer": {"outcome": "next_turn"}}))
+
+    def next_turn(b):
+        return any((e.get("steer") or {}).get("outcome") == "next_turn" for e in b["events"])
+    features = set(runner.hub_features)
+    assert "steer" in features and "held" in features, "a hub that steers"
+    assert runner._post_pending() is False and runner.hub_takes_supervised is False
+    assert next_turn(refused[0]) and any(not next_turn(b) for b in refused), "its mode rungs, refused with the field"
+    # (the failed call forgot the hub's features: the next listing says them again, as here; the session's status is
+    # this test's own, so no pass is run)
+    runner.hub_features, runner.features_known = features, True
+    runner._post_pending()
+    assert unsupervised and next_turn(unsupervised[0]) and "held" in unsupervised[0]["modes"], unsupervised
 
 
 def test_k4_review_ordinary_a_hub_refusing_only_the_modes_keeps_supervised(tmp_path):

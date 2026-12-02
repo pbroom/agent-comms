@@ -944,10 +944,17 @@ class SessionRunner:
                     # goes again without the field, which is not sent again until a hello's `supervisor` is taken.
                     # Refused as every rung (`_post_report`: its modes' rungs all keep the field). (Sol's review of
                     # e7420b5, finding 1) cleared only under the hello it was sent under: after a newer hello the
-                    # report goes again as that hello says
-                    self.refused_supervised(sgen)
-                    log.warning("the hub refused the report for session %s with its supervised status (422): it runs "
-                                "an older version now; reporting again without it", sid)
+                    # report goes again as that hello says. (Sol's review of 32236f0, finding 1) Nothing reduced is
+                    # kept: the next report is built again from the queued events and the session's status, so it
+                    # carries every steer outcome and the modes as first built. (Finding 2) said as established
+                    if self.refused_supervised(sgen):
+                        log.warning("the hub refused the report for session %s with its supervised status (422): it is "
+                                    "not sent to this hub again until a hello's supervisor is taken; reporting again "
+                                    "without it", sid)
+                    else:
+                        log.warning("the hub refused the report for session %s with its supervised status (422): a "
+                                    "newer hello was answered since it was sent; reporting again as that hello says",
+                                    sid)
                     self._drop_sent(sent_items)
                     return False
                 if code == 422 and named and sid not in self.refused:
