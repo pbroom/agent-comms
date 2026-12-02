@@ -53,13 +53,15 @@ ROWS = [
     ('SSCL', 'P4 node-held says the count',
      '                  + (f"  (and {cut} more waiting, not listed)" if cut else ""))', '                  )'),
     # Q1 and Q2: the supervised steering stop, and each route that takes it
-    ('SSSH', 'Q2 a supervised steering route stops by command before it decides',
-     '            if s.stopping_since is None and not self._sup_stop(s, now):\n                n = s.held.end',
-     '            if False:\n                n = s.held.end'),
+    ('SSSH', 'Q2 a supervised steering route stops by command before it decides',     # (re-anchored: Sol's cf4b4a5)
+     '            if s.stopping_since is None and not self._sup_stop(s, now):\n                if s.sup_steer is None',
+     '            if False:\n                if s.sup_steer is None'),
     ('SSSH', 'Q2 busy keeps the decision keyed to the launch, N and S',     # (re-anchored: Sol's review, finding 3)
      '                    s.sup_steer = key + (kind, why)', '                    s.sup_steer = None'),
     ('SSSH', 'Sol 1a2 f3 the first kept decision for a launch, N and S stands',
      '                if s.sup_steer is None or s.sup_steer[:3] != key:', '                if True:'),
+    ('SSSH', "Sol cf4 the kept decision is made when a later route's call commits the stop",
+     '            if kept is not None and kept[:3] == key:', '            if False:'),
     ('SSSH', 'Q2 the kept decision is made once the kept stop commits',
      '                    self._sup_steer_kept(s)     # (C3-2b-6, Q2', '                    pass     # (C3-2b-6, Q2'),
     ('SSSH', 'Q2 a kept decision keyed to another launch is dropped',
@@ -69,11 +71,11 @@ ROWS = [
      '            self._claimer = threading.get_ident()\n            try:\n                self._sup_steer_commit(s, kind',
      '            if False:\n                return\n'
      '            self._claimer = threading.get_ident()\n            try:\n                self._sup_steer_commit(s, kind'),
-    ('SSSH', 'Q2 a supervised steering route is not taken after the latch',
+    ('SSSH', 'Q2 a supervised steering route is not taken after the latch',     # (re-anchored: Sol's cf4b4a5)
      '            if self.steer_stopped or (slot is not None and slot.stopping):\n                return False\n'
-     '            if s.stopping_since is None and not self._sup_stop(s, now):',
+     '            n = s.held.end',
      '            if False:\n                return False\n'
-     '            if s.stopping_since is None and not self._sup_stop(s, now):'),
+     '            n = s.held.end'),
     ('SSSH', 'Q1 the steer cut of a supervised session is by command',
      '        if self._supervised(s):\n            # (C3-2b-6, Q1 and Q2) the supervised steering stop: what',
      '        if False:\n            # (C3-2b-6, Q1 and Q2) the supervised steering stop: what'),

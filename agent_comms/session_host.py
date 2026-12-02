@@ -3643,10 +3643,10 @@ class SessionHost:
         with hostlog.BOUNDARY, self._steer_stop_lock:
             if self.steer_stopped or (slot is not None and slot.stopping):
                 return False
+            n = s.held.end.message_id if s.held is not None else (
+                slot.into if slot is not None else (s.in_flight or s.writing).id if s.busy else None)
+            key = (s.launch, n, slot.uuid if slot is not None else None)
             if s.stopping_since is None and not self._sup_stop(s, now):
-                n = s.held.end.message_id if s.held is not None else (
-                    slot.into if slot is not None else (s.in_flight or s.writing).id if s.busy else None)
-                key = (s.launch, n, slot.uuid if slot is not None else None)
                 if s.sup_steer is None or s.sup_steer[:3] != key:
                     # (Sol's review of 1a256be, finding 3) ONE authoritative decision per launch, N and S: the first
                     # route kept stands (a cancel kept on a busy registry is never replaced by a later cut of the same
@@ -3654,7 +3654,12 @@ class SessionHost:
                     s.sup_steer = key + (kind, why)
                 self._sup_keep_reason(s, why)
                 return False
-            s.sup_steer = None
+            kept, s.sup_steer = s.sup_steer, None
+            if kept is not None and kept[:3] == key:
+                # (Sol's review of cf4b4a5) the stop commits on THIS route's call (the registry freed before
+                # `kill_due` retried the kept stop): the decision kept earlier for the same launch, N and S is the one
+                # made, never this later route's; one kept for another key is stale and dropped
+                kind, why = kept[3], kept[4]
             self._claimer = threading.get_ident()
             try:
                 self._sup_steer_commit(s, kind, why, out)

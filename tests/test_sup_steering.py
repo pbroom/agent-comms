@@ -668,11 +668,15 @@ def test_q3_the_watchdog_cuts_a_partial_claude_frame_by_command_while_the_loop_s
     assert len([e for e in out if e.kind == "turn_ended"]) == 1 and sw.numeric == []
 
 
-def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_frames_later_cut(sw, monkeypatch):
-    """(Q2; Sol's review of 1a256be, finding 3) A frame is taken in part; a cancel of N comes while the registry is
-    held: stdin is cut, the stop and the CANCEL's decision are kept. The frame's limit then passes and its cut is due,
-    still on a busy registry: the kept decision stays the cancel's (one decision per launch, N and S). Once the
-    registry frees, N fails ONCE, with the cancel's reason, not STEER_CUT."""
+@pytest.mark.parametrize("commits", ["kill_due", "the-cut"])
+def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_frames_later_cut(sw, monkeypatch,
+                                                                                           commits):
+    """(Q2; Sol's reviews of 1a256be, finding 3, and of cf4b4a5) A frame is taken in part; a cancel of N comes while
+    the registry is held: stdin is cut, the stop and the CANCEL's decision are kept. The frame's limit then passes and
+    its cut is due, still on a busy registry: the kept decision stays the cancel's (one decision per launch, N and S).
+    Then the stop commits, either by `kill_due`'s retry (`kill_due`), or (`the-cut`) by the frame's cut itself: the
+    watchdog's `kill_due` still met the busy registry, the registry frees, and the cut's own call commits the stop
+    before any `kill_due` could. Either way N fails ONCE, with the cancel's reason, never STEER_CUT."""
     from agent_comms import session_host
     monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.3)
     sw.send("sleep 5 a long turn")
@@ -693,16 +697,26 @@ def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_fram
             sw.host.steer_deadlines(into=out, watchdog=False)       # (the frame's cut is due, the registry busy)
         assert s.sup_steer[3:] == (sw.host.SUP_FAIL, "cancelled by its sender"), "the cancel's decision stands"
         assert s.stopping_since is None and not [e for e in out if e.kind == "turn_ended"]
+        sw.host.kill_due()                                           # (its retry meets the busy registry: nothing)
+        assert s.stopping_since is None and s.sup_steer is not None
     finally:
         busy.free()
+    if commits == "the-cut":
+        sw.host.steer_deadlines(into=out, watchdog=False)           # (the cut's own call commits the stop)
+        assert s.stopping_since is not None and s.sup_steer is None, "committed by the cut's call"
+        ends = [e for e in out if e.kind == "turn_ended" and e.message_id == "1"]
+        assert len(ends) == 1 and ends[0].detail == "cancelled by its sender", [(e.kind, e.detail) for e in ends]
     sw.host.kill_due()
     assert s.stopping_since is not None and s.sup_steer is None
-    assert sw.until(lambda: sw.reported("turn_ended", 1))
-    [end] = sw.reported("turn_ended", 1)
-    assert not end["ok"] and end["detail"] == "cancelled by its sender", end
+    if commits == "kill_due":
+        assert sw.until(lambda: sw.reported("turn_ended", 1))
+        [end] = sw.reported("turn_ended", 1)
+        assert not end["ok"] and end["detail"] == "cancelled by its sender", end
     for _ in range(3):
         sw.step()
-    assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+        sw.host.steer_deadlines(into=out, watchdog=False)
+    n_ends = len(sw.reported("turn_ended", 1)) + len([e for e in out if e.kind == "turn_ended"])
+    assert n_ends == 1 and sw.numeric == [], "N ended once"
 
 
 @pytest.mark.parametrize("route", ["cancel", "close"])

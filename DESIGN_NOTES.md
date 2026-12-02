@@ -24932,7 +24932,9 @@ supervision is selectable only through the constructor seam the tests use (`Sess
   intent. At the deadline the session is ended with STOP_EXPIRED and its reservation promoted to HELD, the journal
   record kept (an ENDED session: promoted, no second end). No deadline lifts a fence.
 - (Finding 3) One authoritative decision per launch, N and S: the first route kept on a busy registry stands (a cancel
-  is never replaced by the frame's later cut); only a decision kept for another key is replaced.
+  is never replaced by the frame's later cut); only a decision kept for another key is replaced. (Sol's review of
+  cf4b4a5) That holds on whichever call commits the stop: when a later route's own call commits it (the registry freed
+  after `kill_due`'s retry met it busy), the decision kept for the same key is the one made, never that route's.
 
 ### Q4 and Q5: offers and modes last; stale offers
 
