@@ -1702,23 +1702,27 @@ def test_l3_a_lost_session_is_ended_its_queue_answered_and_its_checkout_held(rsu
         hold.write_text("")
 
 
-def test_r8_the_watchdogs_steer_deadlines_serve_an_ordinary_sibling_behind_a_refusing_supervised_session(
+def test_c3_2b_6_the_watchdog_cuts_a_supervised_held_end_by_command_and_serves_the_ordinary_sibling(
         sup, tmp_path, monkeypatch):
-    """R8.2: the watchdog's boundary (`steer_deadlines`) meets a supervised session FIRST in the dict whose route
-    refuses (a held end whose cut is due, constructed: R8.1 leaves no steer route to one; a running CLI's stop is
-    C3-2b-4's). The ordinary sibling after it, whose held end's cut is due, is still served in the same call (its
-    cut made, its process stopped); the refusal is raised once, after every other session, as `kill_due` does."""
+    """(C3-2b-6; replaces R8.2's refusal, which this PR's supervised steering stop retires) The watchdog's boundary
+    (`steer_deadlines`) meets a supervised session FIRST in the dict whose held end's cut is due (constructed). Its cut
+    is now MADE, by command, in that same call, with nothing raised: its checkout fenced (STOPPING) on its launch's
+    token, the stop-intent clock set, stdin cut off, TERM asked through the capability (never a number), and N handed
+    to the finalizer, whose publication is bounded from this commit. The ordinary sibling after it is still served."""
     w = _steering_world(sup, tmp_path, monkeypatch)
     try:
         now = w.host.clock()
         w.sv.held = session_host._Held(session_host.HostEvent(SIB, "turn_ended", "1"), now, lost=True)
         w.od.held.lost = True                   # (its cut due: the process could not show S settled)
         out = []
-        with pytest.raises(SupervisedRouteUnfinished) as e:
-            w.host.steer_deadlines(into=out, watchdog=True)
-        assert SIB in str(e.value) and SID not in str(e.value)
+        w.host.steer_deadlines(into=out, watchdog=True)
         assert w.od.stopping_since is not None, "the ordinary sibling's due cut was served in the same call"
-        assert w.sv.stopping_since is None and w.sv.launch is not None, "nothing of the supervised one changed"
+        sv = w.sv
+        assert sv.stopping_since is not None and sv.child.cut, "the supervised cut: intent clock set, stdin cut off"
+        assert w.host.groups.state(sv.launch.token) == STOPPING, "fenced on its launch's token"
+        assert sv.sup_cmd is None, "TERM asked through the capability (delivered or queued, never a number)"
+        assert sv.held is not None and sv.held.decided == {"outcome": "unconfirmed", "why": "turn_cut"}
+        assert sv.held.fenced_at is not None, "its publication is bounded from the commit (2 x kill grace)"
     finally:
         w.sv.held = None
         w.hold.write_text("")

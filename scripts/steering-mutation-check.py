@@ -523,8 +523,13 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     # (Ownership C3-2b-3b, review round 4)
     ('HSF', "C3-2b-3b round 4 a launch the sweep released has its pipes closed (re-anchored: C3-2b-4a L6; again: C3-2b-4c Q2, and its review F2)", '            if la.lifecycle == shimlaunch.Launch.RELEASED and la.handle is not None:', '            if False:'),
     # (Ownership C3-2b-3b, review round 3 addendum: R8, N5, N6)
-    ('HSF', 'C3-2b-3b R8 no steer slot for a supervised session', '        if self._supervised(s):\n            # (C3-2b-3b, review round 3, R8) no steer slot', '        if False:\n            # (C3-2b-3b, review round 3, R8) no steer slot'),
-    ('HSF', "C3-2b-3b R8 the watchdog's steer deadlines serve every other session before a refusal", '                except SupervisedRouteUnfinished as e:\n                    refused = e     # (C3-2b-3b, review round 3, R8', '                except SupervisedRouteUnfinished as e:\n                    raise\n                    refused = e     # (C3-2b-3b, review round 3, R8'),
+    # (C3-2b-6, supervised steering) R8's rows: "no steer slot" re-anchored (the guard now holds while the seam's
+    # supervised steering is off); "the watchdog's steer deadlines serve every other session before a refusal"
+    # RETIRED: no steering route refuses a supervised session any more (the supervised steering stop), so its catch has
+    # no reachable refusal, and its pin became test_c3_2b_6_the_watchdog_cuts_a_supervised_held_end_by_command_...;
+    # "a held end's cut refuses only once a cut is due" KEPT, its meaning now "never refuses" (its mutant inserts a
+    # refusal, which the R8.3 pin and the C3-2b-6 watchdog pin still catch)
+    ('HSF', 'C3-2b-3b R8 no steer slot for a supervised session', '        if self._supervised(s) and not self._sup_steers():\n            # (C3-2b-3b, review round 3, R8; C3-2b-6)', '        if False:\n            # (C3-2b-3b, review round 3, R8; C3-2b-6)'),
     ('HSF', "C3-2b-3b R8 a held end's cut refuses only once a cut is due", '        if self.steer_stopped or (slot is not None and slot.stopping):\n            return\n        with hostlog.BOUNDARY, self._steer_stop_lock:', '        if self.steer_stopped or (slot is not None and slot.stopping):\n            return\n        self._unfinished(s, "a held end\'s cut")\n        with hostlog.BOUNDARY, self._steer_stop_lock:'),
     ('SCV', "C3-2b-3b N5 the view's pipe object is I/O only", '        self._io = PipedIO(proc.stdin, proc.stdout) if proc.stdin is not None else None', '        self._io = PipedChild(proc) if proc.stdin is not None else None'),
     ('HSF', 'C3-2b-3b N6 a settled LOST launch is no longer a proof target', '                if s.launch is not None and self._supervised(s) and not self.held_for_good(s)]', '                if s.launch is not None and self._supervised(s)]'),
@@ -535,7 +540,10 @@ ROWS = [('A', "F init naming S in N's bracket is a contradiction", '            
     ('HSF', 'C3-2b-4a L6 a release that raises still has its launch closed (re-anchored: review round 1, R3; again: C3-2b-4c Q2, the application, and its review F1)', '                    closed.append(la)       # (C3-2b-4a, L6(a): its handle closed whatever applying it does)\n                    if io:', '                    if io:\n                        self._released_io(s, *io[0])\n                    closed.append(la)\n                    if False:'),
     ('HSF', "C3-2b-4a L1 a failed start's lost settlement takes no handshake branch", '                elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):', '                elif s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):'),
     ('HSF', "C3-2b-4a L1 a failed start's exit settlement takes no handshake branch", '                handshake = not s.sup_start_failed\n', '                handshake = True\n'),
-    ('HSF', 'C3-2b-4a L2 a supervised session advertises no steering', '        if self._supervised(s) or (self.supervision is not None and self.supervision.selects(s)):\n            # (C3-2b-4a, L2)', '        if False:\n            # (C3-2b-4a, L2)'),
+    ('HSF', 'C3-2b-4a L2 a supervised session advertises no steering',     # (C3-2b-6: re-anchored; while the seam's
+     #                                                                     supervised steering is off)
+     '        if (self._supervised(s) or (self.supervision is not None and self.supervision.selects(s))) \\\n'
+     '                and not self._sup_steers():\n            # (C3-2b-4a, L2)', '        if False:\n            # (C3-2b-4a, L2)'),
     ('HSF', 'C3-2b-4a L3 a settled LOST session is ended, its checkout held', '        if s.sup_seen == "lost" and s.sup_settled and not s.ended:\n            self._end_held(s, self.LOST_ENDED, now)', '        if False:\n            self._end_held(s, self.LOST_ENDED, now)'),
     ('NSF', 'C3-2b-4a L4 the watchdog enforces the proof-pending deadline (re-anchored: review round 1)', '                self.host.proof_deadlines(into=self.watched_steer)', '                pass'),
     ('NSF', 'C3-2b-4a r1 the expiry is reported ahead of a reconciliation', '                self.host.proof_deadlines(into=self.watched_steer)', '                self.host.proof_deadlines(into=self.watched)'),

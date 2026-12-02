@@ -205,6 +205,9 @@ class Supervision:
     go_timeout: float = 5.0
     test_gate: str | None = None
     pause: Callable[[str, Any], None] | None = None     # shimlaunch.launch's test-only pauses
+    # (C3-2b-6, Sol's Q4) supervised steering through this seam: a supervised session takes a steer offer and advertises
+    # the modes its CLI says only while this is True. Built in Q4's order: the stops and settlement first, this last
+    steers: bool = False
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
@@ -1184,6 +1187,11 @@ class Session:
     # (Review 2, finding 1) a session END a route asked (a close, a fatal frame, a host error) whose stop met a BUSY
     # registry: nothing was settled; the end is made (`_end`) once the kept stop commits, or at the exit's settlement
     sup_end_wanted: str | None = None
+    # (C3-2b-6, Sol's Q2) a supervised steering stop that met a busy registry: its stdin is cut and its stop kept
+    # (`sup_stop_wanted`), and its decision is kept here, KEYED to the launch, N and S: (launch, N, S's uuid or None,
+    # the route's kind, its reason). Committed once, by `_kill_if_due`, after the kept stop commits, only while the
+    # key still matches; dropped otherwise, and at the detach (a replacement never sees it)
+    sup_steer: tuple | None = None
     # (C3-2b-4c, Q1) the cleanup stop of a CLI that exited by itself while its supervisor runs (a member of its group
     # lives): asked once per launch, after its natural exit is settled (`_sup_cleanup`)
     sup_cleanup: bool = False
@@ -2086,10 +2094,10 @@ class SessionHost:
             return
         if "steer" not in providers.modes(s.provider) or not isinstance(text, str):
             return
-        if self._supervised(s):
-            # (C3-2b-3b, review round 3, R8) no steer slot for a supervised session until C3-2b-4 builds a supervised
-            # steer's stops (its cut, a held end's cut): answered as for a CLI that cannot steer (no slot, nothing
-            # written; the hub settles the steer at N's end, `unconfirmed` or `not_delivered`, as for such a CLI)
+        if self._supervised(s) and not self._sup_steers():
+            # (C3-2b-3b, review round 3, R8; C3-2b-6) no steer slot for a supervised session unless the seam's
+            # supervised steering is on: answered as for a CLI that cannot steer (no slot, nothing written; the hub
+            # settles the steer at N's end, `unconfirmed` or `not_delivered`, as for such a CLI)
             return
         hook = self.steer_install_hook
         if hook is not None:
@@ -2357,7 +2365,8 @@ class SessionHost:
         if s.child is None or s.stopping_since is not None or s.ended:
             return ()       # (also a supervised start reserved or pending: no process yet, so no mode at all)
         modes = providers.modes(s.provider)
-        if self._supervised(s) or (self.supervision is not None and self.supervision.selects(s)):
+        if (self._supervised(s) or (self.supervision is not None and self.supervision.selects(s))) \
+                and not self._sup_steers():
             # (C3-2b-4a, L2) a supervised session advertises neither `steer` nor `held`, whatever its CLI says, until
             # C3-2b-4b builds a supervised steer's stops: decided from the attached view AND from the seam's own
             # selection of this session, so a session the seam supervises never says it can steer; the hub then
@@ -3546,9 +3555,10 @@ class SessionHost:
         bookkeeping, its stop's clock and its STOPPING mark, with no signal, so the shutdown's final reads decide as
         on main (a stopping process's late turn events are dropped, `_take_lines`). A HELD one gets nothing (R2)."""
         if self._supervised(s):
-            if reserved or shutdown or at_signal:
-                # (steering's stops and the node's shutdown stay refused: supervised steering is refused at the offer,
-                # and the shutdown is C3-2b-4b-2's; refused before anything is changed)
+            if reserved or shutdown:
+                # (the reserved stop is C1's numeric kind, which every steering route branches away from first, and the
+                # node's shutdown is C3-2b-4b-2's; refused before anything is changed. C3-2b-6: `at_signal` is no
+                # longer refused: it only dates a SIGTERM, and a supervised stop sends none, the shim dating its own)
                 self._unfinished(s, "stopping")
             if not s.child.over:
                 self._sup_stop(s, now)      # (C3-2b-4b-1: by command; never `may_signal` or a number)
@@ -3611,6 +3621,83 @@ class SessionHost:
         s.sup_cmd = "TERM"
         self._sup_deliver(s, now)
         return True
+
+    # (C3-2b-6) the kinds of a supervised steering stop's decision: a steer frame cut (N failed STEER_CUT, the slot
+    # let go), or a route's failure of N (a held end's cut, a timeout, a broken pipe, a cancel: `_fail`, which hands
+    # a held N to the finalizer)
+    SUP_CUT, SUP_FAIL = "cut", "fail"
+
+    def _sup_steering_stop(self, s: Session, now: float, kind: str, why: str, out: list[HostEvent]) -> bool:
+        """(Ownership C3-2b-6, Sol's Q1 and Q2; under the runner lock, also on the deadline watchdog) THE stop of a
+        supervised session for a steering route (`_steer_cut`; `_cutoff_stop`: a held end's cut, a timeout, a broken
+        pipe while writing; a cancel of a steering turn), in place of `_reserved_stop`, which a supervised session
+        never reaches: no pid, no group id, no probe, no signal. Under the cutoff latch (after it, the bulk stop owns
+        the session: False, nothing done):
+        - the stop by command, `_sup_stop`: the launch's token tried in the registry WITHOUT waiting; COMMITTED, the
+          checkout fenced (STOPPING), the stop-intent clock set, stdin cut off (a steer frame written in part
+          included: nothing more of it reaches the CLI) and TERM asked; escalation is then `_kill_if_due`'s (KILL owed
+          once the grace from the intent is over; the shim sends none before its own TERM attempt plus the grace);
+        - then the route's decision, ONCE (`_sup_steer_commit`): N's outcome by the route's existing rule, S's by the
+          existing evidence rules (a held end goes to the finalizer, published within 2 x kill grace of this commit).
+        BUSY: stdin is cut off, the stop is kept (`sup_stop_wanted`), the decision is kept KEYED to the launch, N and S
+        (`sup_steer`), and the route's reason is kept for the exit's settlement, bound to N (`_sup_keep_reason`), in
+        case the CLI ends before the stop commits: False, nothing decided or published. Memory and non-blocking calls
+        only (the registry tried, the command capability asked once), so the watchdog may make it."""
+        slot = s.steer
+        with hostlog.BOUNDARY, self._steer_stop_lock:
+            if self.steer_stopped or (slot is not None and slot.stopping):
+                return False
+            if s.stopping_since is None and not self._sup_stop(s, now):
+                n = s.held.end.message_id if s.held is not None else (
+                    slot.into if slot is not None else (s.in_flight or s.writing).id if s.busy else None)
+                s.sup_steer = (s.launch, n, slot.uuid if slot is not None else None, kind, why)
+                self._sup_keep_reason(s, why)
+                return False
+            s.sup_steer = None
+            self._claimer = threading.get_ident()
+            try:
+                self._sup_steer_commit(s, kind, why, out)
+            finally:
+                self._claimer = None
+        return True
+
+    def _sup_steer_commit(self, s: Session, kind: str, why: str, out: list[HostEvent]) -> None:
+        """(C3-2b-6; the cutoff lock held, the stop committed) A supervised steering route's decision, as the ordinary
+        route makes it after its stop (its log lines are deferred records)."""
+        if kind == self.SUP_CUT:
+            slot = s.steer
+            s.outbuf.clear()
+            log.warning("session %s: a steer to its process could not be written whole: the process is stopped",
+                        s.session_id)
+            if slot is not None and s.in_flight is not None and s.in_flight.id == slot.into:
+                self._fail(s, STEER_CUT, out)
+            s.steer = None
+            return
+        if s.writing is not None:
+            s.outbuf.clear()        # (a turn half written is never completed: its process is stopped)
+        self._fail(s, why, out)
+
+    def _sup_steer_kept(self, s: Session) -> None:
+        """(C3-2b-6, Q2; under the runner lock, also on the watchdog) The kept stop just committed: the kept steering
+        decision, ONCE, only if its key still holds (the same launch attached, N still the turn in flight or held, S's
+        slot still the one it was kept for); otherwise it is dropped (N ended natively meanwhile, or the launch was
+        replaced: a stale intent never touches a replacement). After the latch, nothing (the bulk stop owns it)."""
+        kept, s.sup_steer = s.sup_steer, None
+        if kept is None:
+            return
+        launch, n, uuid, kind, why = kept
+        current = s.held.end.message_id if s.held is not None else (s.in_flight.id if s.in_flight is not None else None)
+        if (launch is not s.launch or n is None or current != n
+                or (uuid is not None and s.held is None and (s.steer is None or s.steer.uuid != uuid))):
+            return
+        with hostlog.BOUNDARY, self._steer_stop_lock:
+            if self.steer_stopped or (s.steer is not None and s.steer.stopping):
+                return
+            self._claimer = threading.get_ident()
+            try:
+                self._sup_steer_commit(s, kind, why, self._outbox)
+            finally:
+                self._claimer = None
 
     def _sup_fence_first(self, s: Session, now: float, reason: str | None = None, end: str | None = None) -> bool:
         """(C3-2b-4b-1, review 2, finding 1; under the runner lock) A route that SETTLES and then stops (a cancel, a
@@ -3742,6 +3829,12 @@ class SessionHost:
             return self._take_outbox()
         if (s.in_flight is not None and s.in_flight.id == message_id) or (
                 s.writing is not None and s.writing.id == message_id):
+            if self._supervised(s) and (drained or self._steering(s)):
+                # (C3-2b-6, Q1) a cancel of a steering turn (a live attempt, or a held N): the supervised steering stop,
+                # the cancel's failure of N its decision (a held N to the finalizer); busy, nothing settled, both kept,
+                # and the hub lists the cancel again
+                self._sup_steering_stop(s, now, self.SUP_FAIL, detail, out)
+                return self._take_outbox()
             if self._reserves(s, CAUSE_CANCEL):
                 # (Enabling PR, ruling S1.4) A cancel of held N after its native end (main would already have settled
                 # N: it has no cancel-and-signal there): the reserved stop. Busy: nothing committed and N stays
@@ -3980,10 +4073,22 @@ class SessionHost:
             if slot is not None:
                 s.steer = None
             return
-        self._unfinished(s, "a steer's cut")    # (C3-2b-3b: before anything is cut or decided)
         hook = self.steer_cut_hook
         if hook is not None:
             hook(s)
+        if self._supervised(s):
+            # (C3-2b-6, Q1 and Q2) the supervised steering stop: what the process wrote is read first (N's own end may
+            # be there; never after the latch), then the stop by command and the cut's decision, once; busy, the stop
+            # and the decision are kept (stdin cut off meanwhile)
+            if self.steer_stopped:
+                return
+            now = self._drain_before_stop(s, now, out)
+            if self._sup_steering_stop(s, now, self.SUP_CUT, STEER_CUT, out):
+                if self._defer_save:
+                    self._save_due = True
+                else:
+                    self._save_state()
+            return
         if self._reserves(s, CAUSE_STEER_BYTES):
             # (Enabling PR, rulings S1 and S2) A Claude attempt's frame taken in part (steering on): the reserved stop.
             # Nothing is cleared, logged or decided before it owns the checkout; what the process wrote is read first
@@ -4240,7 +4345,7 @@ class SessionHost:
                 why = "the steer's contact with the hub ran out"
         if why is None:
             return
-        self._unfinished(s, "a held end's cut")     # (C3-2b-3b: before anything is decided; R8: only once a cut is due)
+        # (C3-2b-6) a supervised session's held end is cut as any: `_cutoff_stop`'s supervised branch stops it by command
         if drain:       # (ruling W: never on the watchdog's thread; S is then decided from what was read so far)
             now = self._drain_before_stop(s, now, out)
         if s.held is held:
@@ -4322,7 +4427,10 @@ class SessionHost:
         under the cutoff lock as on every other of main's routes (ruling T: after the latch the bulk stop owns it; the
         decision's log lines deferred), for any other session exactly main's two calls. False return: it did nothing
         (the registry was busy, or the claim was lost to the latch)."""
-        self._unfinished(s, "a turn's stop")    # (C3-2b-3b: before the turn is failed)
+        if self._supervised(s):
+            # (C3-2b-6, Q2) before `_reserves` and any numeric preparation: the supervised steering stop, N's failure
+            # its decision (a held N to the finalizer); busy, both kept
+            return self._sup_steering_stop(s, now, self.SUP_FAIL, why, out)
         if self._reserves(s, cause):
             return self._reserved_stop(s, now, lambda: self._fail(s, why, out))
         if self._steering(s):
@@ -4449,6 +4557,11 @@ class SessionHost:
     def _supervised(self, s: Session) -> bool:
         """(C3-2b-3, A) THE predicate, at every site: from the attached handle's kind (`Session.supervised`)."""
         return s.supervised
+
+    def _sup_steers(self) -> bool:
+        """(C3-2b-6, Q4) The seam's supervised steering is on (`Supervision.steers`). No seam: False (a host without
+        one has no supervised session at all)."""
+        return self.supervision is not None and self.supervision.steers is True
 
     def _unfinished(self, s: Session, route: str) -> None:
         """(C3-2b-3) Fail closed: a route a supervised session would need that C3-2b-4 builds (its stop by command,
@@ -5322,6 +5435,7 @@ class SessionHost:
         s.sup_cleanup = False
         s.sup_commands, s.sup_cmd, s.sup_stop_reason, s.sup_stop_wanted = None, None, None, False
         s.sup_end_wanted, s.sup_stop_for = None, None
+        s.sup_steer = None      # (C3-2b-6: a kept steering decision is its launch's; never a replacement's)
         s.transcript_fd = None
         self._release_steer(s)
         self._forget_restart(s)
@@ -5470,6 +5584,14 @@ class SessionHost:
                 n = e
         if isinstance(n, OSError):
             detail = f"could not write to the process: {type(n).__name__}"
+            if self._supervised(s) and steered is not None:
+                # (C3-2b-6, Q1) the steer frame's own write failed: as the ordinary route's (the reserved stop, N
+                # failed with this reason), by the supervised steering stop: read first, then the stop by command and
+                # the decision once; busy, both kept
+                if self.live_attempt(s):
+                    now = self._drain_before_stop(s, now, out)
+                self._sup_steering_stop(s, now, self.SUP_FAIL, detail, out)
+                return
             if self._supervised(s):
                 # (C3-2b-4b-1) a supervised CLI that no longer reads: its stop is COMMITTED now, as the ordinary route
                 # stops its process (fence, stdin cut off, TERM), but the turn's failure is the settlement's, once its
@@ -5552,6 +5674,8 @@ class SessionHost:
             if (s.child is not None and s.sup_stop_wanted and s.stopping_since is None
                     and s.child.shim_status is None):
                 self._sup_stop(s, now)      # (review, findings 2 and 3: a stop kept on a busy registry, retried)
+                if s.stopping_since is not None and s.sup_steer is not None:
+                    self._sup_steer_kept(s)     # (C3-2b-6, Q2: the kept steering decision, once, if still its own)
                 if s.stopping_since is not None and s.sup_end_wanted is not None and not s.ended:
                     end, s.sup_end_wanted = s.sup_end_wanted, None
                     self._end(s, end, now, self._outbox)    # (review 2, finding 1: the kept end, now fenced)
