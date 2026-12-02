@@ -89,4 +89,15 @@ ROWS = [
     ('SSSH', "Q1 the cut's decision fails N with STEER_CUT",
      '                self._fail(s, STEER_CUT, out)\n            s.steer = None\n            return',
      '                pass\n            s.steer = None\n            return'),
+    # Q4 and Q5: offers and modes, last; a stale offer refused where the capability is absent
+    ('SSSH', 'Q4 a supervised session advertises what its CLI says',
+     '        return providers.modes(s.provider)',
+     '        return tuple(m for m in providers.modes(s.provider) if not s.supervised or m not in ("steer", "held"))'),
+    ('SSSH', "Q4 a supervised session's offer takes a slot",
+     '        if "steer" not in providers.modes(s.provider) or not isinstance(text, str):\n            # (C3-2b-6, Q5)',
+     '        if "steer" not in providers.modes(s.provider) or not isinstance(text, str) or s.supervised:\n'
+     '            # (C3-2b-6, Q5)'),
+    ('SSSH', 'Q5 an offer whose capability is absent takes no slot',
+     '        if "steer" not in providers.modes(s.provider) or not isinstance(text, str):\n            # (C3-2b-6, Q5)',
+     '        if not isinstance(text, str):\n            # (C3-2b-6, Q5)'),
 ]
