@@ -99,8 +99,9 @@ def test_k6_the_installer_extracts_the_snapshot_under_umask_022():
     assert any("os.umask(old_umask)" in ast.unparse(s) for s in t.finalbody), "the old umask put back after it"
 
 
-@pytest.mark.parametrize("umask,extract_umask", [(0o022, None), (0o002, None), (0o002, 0o022)],
-                         ids=["older-installer-umask-022", "older-installer-umask-002", "this-installer-umask-002"])
+@pytest.mark.parametrize("umask,extract_umask", [(0o022, None), (0o002, None), (0o002, 0o022), (0o077, 0o022)],
+                         ids=["older-installer-umask-022", "older-installer-umask-002", "this-installer-umask-002",
+                              "this-installer-umask-077"])
 def test_k6_the_installers_layout_under_the_supervisors_trust_checks(tmp_path, umask, extract_umask):
     runtime = build_runtime(tmp_path, umask, extract_umask)
     home = tmp_path / "board-home"
