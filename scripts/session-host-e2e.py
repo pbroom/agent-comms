@@ -4316,15 +4316,24 @@ max_live = 8
         ("unknown", None, None) for anything else (a timeout, a failure, an odd answer). Unknown is never absence."""
         try:
             r = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(int(pid))], capture_output=True,
-                               text=True, timeout=10)
+                               text=True, timeout=10, env=os.environ | {"LC_ALL": "C"})     # (its date in C's form)
         except (OSError, subprocess.SubprocessError, ValueError):
             return "unknown", None, None
         out = r.stdout.strip()
-        if r.returncode == 1 and not out:
+        # (Sol's review of cf7b718) absence only from a CLEAN no-match: exit 1, nothing listed and nothing said on
+        # stderr (an error there is no answer about the pid); presence only from exactly one row whose state and start
+        # time parse (`lstart`: "Tue Dec  1 01:00:00 2026"); anything else is unknown, never absence nor a new identity
+        if r.returncode == 1 and not out and not (r.stderr or "").strip():
             return "absent", None, None
-        if r.returncode == 0 and out:
+        if r.returncode == 0 and out and "\n" not in out:
             state, _, start = out.partition(" ")
-            return "present", " ".join(start.split()), state
+            start = " ".join(start.split())
+            try:
+                time.strptime(start, "%a %b %d %H:%M:%S %Y")
+            except ValueError:
+                return "unknown", None, None
+            if state and state[0] in "DIRSTUWZ":
+                return "present", start, state
         return "unknown", None, None
 
     @classmethod

@@ -37,14 +37,19 @@ def test_sol_a_failed_process_probe_never_counts_as_gone(monkeypatch):
     run = mod.Run
     ident = (4242, "Tue Dec 1 01:00:00 2026")
 
-    def answers(rc=None, out="", raises=None):
+    def answers(rc=None, out="", raises=None, err=""):
         def fake(argv, **kw):
             if raises is not None:
                 raise raises
-            return subprocess.CompletedProcess(argv, rc, out, "")
+            return subprocess.CompletedProcess(argv, rc, out, err)
         return fake
     for bad in (answers(raises=subprocess.TimeoutExpired("ps", 10)), answers(raises=OSError("no ps")),
-                answers(rc=2), answers(rc=0, out=""), answers(rc=1, out="garbage")):
+                answers(rc=2), answers(rc=0, out=""), answers(rc=1, out="garbage"),
+                # (Sol's review of cf7b718) exit 1 with an error on stderr is no answer about the pid; a row whose
+                # start time does not parse, or with no state, or two rows, is no identity (never "another process")
+                answers(rc=1, out="", err="ps: sysctl: Operation not permitted"),
+                answers(rc=0, out="S    garbage"), answers(rc=0, out="S"), answers(rc=0, out="     Tue Dec  1 02:00:00 2026"),
+                answers(rc=0, out="S    Tue Dec  1 02:00:00 2026\nS    Tue Dec  1 03:00:00 2026")):
         monkeypatch.setattr(mod.subprocess, "run", bad)
         assert run.os_process(4242)[0] == "unknown"
         assert run.identity_gone(ident, seconds=0.2) is False, "a failed probe never proves the process gone"
