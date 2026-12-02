@@ -25352,6 +25352,10 @@ merged in as unions (da3adea).
   made group- or world-writable by it. The layout pin now builds under 077 as well as 002: ready either way.
 - **R9**: `board session show` (text) prints one plain `supervised:` line: the session's own process, else its node's
   capability (supervising, or refusing every start with its reason); none when the view says neither (key off).
+- **The hello-generation lock** (`SessionRunner._supervised_lock`, from Sol's review of e7420b5) is reviewed as a lock
+  under which no line can be logged (test_hostlog's NOT_BOUNDARIES, and the dynamic guard's RUNNER_LOCKS): its two
+  blocks (`hello_took_supervisor`, `refused_supervised`) only compare, assign and increment; nothing is logged, no
+  other lock is taken and nothing blocks under it.
 - Rows (scripts/mutation_rows_c3_2b5.py): "C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it"
   (re-anchored), "C3-2b-5 review R4 the hub cleans a refusal itself, whatever the node sent", "C3-2b-5 review R5 a
   supervised process's status says so", "… an ordinary process's status never says so", "C3-2b-5 review R7 a refused

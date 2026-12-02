@@ -264,6 +264,9 @@ NOT_BOUNDARIES = {
                                         "lookup and a setdefault); the job is submitted outside it (nothing is logged, "
                                         "no I/O, no lock taken under it); the watch only tries it",
     ("node_sessions.py", "self.latch_lock"): "held only for a comparison and an assignment",
+    # (C3-2b-5; Sol's review of e7420b5, finding 1) the hello generation of `hub_takes_supervised`
+    ("node_sessions.py", "self._supervised_lock"): "held only for a comparison, two assignments and an increment "
+                                                   "(hello_took_supervisor, refused_supervised)",
     ("node_sessions.py", "self.checkpoint_cond"): "held only to queue, pop or clear checkpoints, and to wait or notify",
     ("node_sessions.py", "class _Stopping"): "an Event: its lock is held only inside set/wait (steer_stopping first)",
     # (Supervisor review fixes, R5 S4) the status owner's stop event: an Event is built on a lock, which is why it is
