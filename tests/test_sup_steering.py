@@ -668,6 +668,38 @@ def test_q3_the_watchdog_cuts_a_partial_claude_frame_by_command_while_the_loop_s
     assert len([e for e in out if e.kind == "turn_ended"]) == 1 and sw.numeric == []
 
 
+def test_p1_a_cancel_kept_on_a_busy_registry_fails_n_with_its_reason_when_the_cli_exits_first(sw, tmp_path):
+    """(C3-2b-5, Part 0, P1; the independent review of #146) A steer is written whole into N (a live attempt); a cancel
+    of N comes while the registry is held: nothing is settled, the stop and the cancel's decision are kept, and the
+    cancel's REASON is kept bound to N for the exit's settlement (`_sup_keep_reason`). The CLI then exits by itself
+    mid-turn, before the kept stop can commit. The exit's settlement fails N ONCE, with the cancel's reason (not the
+    exit's own)."""
+    die = tmp_path / "die"
+    sw.send(f"sleep 30 die-on {die} a long turn")
+    sw.in_turn("1")
+    sw.offer("1")
+    s = sw.s
+    assert sw.until(lambda: s.steer is not None and s.steer.mark is None and s.steer.sent > 0), "S written whole"
+    busy = _Busy(sw.host.groups)
+    try:
+        with sw.runner.lock:
+            assert sw.host.cancel(SID, "1", "cancelled by its sender") == []
+        assert s.stopping_since is None and s.sup_steer is not None, "nothing committed; the cancel kept"
+        die.write_text("")                                  # (the CLI exits by itself, mid-turn, no result)
+        # (the exit's settlement takes the registry, so the loop's pass waits for it: freed a moment after the CLI
+        # is gone, the settlement then comes first, before any retry of the kept stop, which needs a running shim)
+        import threading
+        threading.Timer(1.5, busy.free).start()
+        assert sw.until(lambda: sw.reported("turn_ended", 1)), "N settled at the CLI's exit"
+    finally:
+        busy.free()
+    [end] = sw.reported("turn_ended", 1)
+    assert not end["ok"] and end["detail"] == "cancelled by its sender", end
+    for _ in range(5):
+        sw.step()
+    assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+
+
 @pytest.mark.parametrize("commits", ["kill_due", "the-cut"])
 def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_frames_later_cut(sw, monkeypatch,
                                                                                            commits):

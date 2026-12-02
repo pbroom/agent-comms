@@ -23,6 +23,8 @@ What a turn does is in its text:
   started that IGNORES SIGTERM and lives until the file PATH exists (at most 60 seconds) or a SIGKILL ends it.
 - `ignore-term PATH` anywhere in the text: (Ownership C3-2b-4b-1) from the turn's start, a SIGTERM does not end the
   process: the wall-clock time of each one is appended to the file PATH, and the turn goes on (only a SIGKILL ends it).
+- `die-on PATH` anywhere in the text: (C3-2b-5, P1) from the turn's start, the process exits by itself (code 4) the
+  moment the file PATH exists, mid-turn: no result is written.
 - `tool-child PATH` anywhere in the text: (C3-2b-5) at the turn's start, a tool's child process is started: an
   ordinary member of the group (a SIGTERM ends it) that lives until the file PATH exists (at most 120 seconds).
   Every member (`leave-member`, `stubborn-member`, `tool-child`) writes its own pid to `PATH.pid` once it runs.
@@ -495,6 +497,13 @@ def main() -> None:
         child = re.search(r"\btool-child (/\S+)", text)
         if child:
             tool_child(child.group(1))
+        die = re.search(r"\bdie-on (/\S+)", text)
+        if die:
+            def died(path=die.group(1)):
+                while not os.path.exists(path):
+                    time.sleep(0.02)
+                os._exit(4)
+            threading.Thread(target=died, daemon=True).start()
         ignore_term = re.search(r"\bignore-term (/\S+)", text)
         if ignore_term:
             def noted(*_, path=ignore_term.group(1)):
