@@ -24888,7 +24888,10 @@ supervision is selectable only through the constructor seam the tests use (`Sess
 - **P3.** `node_release.node_running` and `consuming` can only look at an flock by taking it shared for an instant
   (`F_GETLK` reports fcntl record locks, not flocks). A node starting in that instant was refused, naming the dead
   previous node's pid. `supervisor_state._lock` now asks again for up to `CONTENDED_RETRY_SECONDS` (0.5 s) on
-  contention. A node that really runs is still refused, that much later.
+  contention. A node that really runs is still refused, that much later. (C3-2b-5, Part 0, P5, from the independent
+  review of #146: the fix is that retry ON THE STARTING NODE's side only. The readers are unchanged:
+  `node_release.node_running` and `consuming` still take a shared flock for an instant to look, so a node starting in
+  that instant waits up to 0.5 s for it; a reader that held its look longer than that would still refuse the start.)
 - **P4.** Waiters past the hub's limit (200) on one checkout got no reason at the hub, and nothing said the list was
   cut. The node counts what it cut (`waiting_cut` on its own entry) and `board node-held` prints "(and N more
   waiting, not listed)". The hello carries the count in a new optional top-level field, `held_checkouts_cut`, never
