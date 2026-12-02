@@ -3829,7 +3829,7 @@ class SessionHost:
             return self._take_outbox()
         if (s.in_flight is not None and s.in_flight.id == message_id) or (
                 s.writing is not None and s.writing.id == message_id):
-            if False:
+            if self._supervised(s) and (drained or self._steering(s)):
                 # (C3-2b-6, Q1) a cancel of a steering turn (a live attempt, or a held N): the supervised steering stop,
                 # the cancel's failure of N its decision (a held N to the finalizer); busy, nothing settled, both kept,
                 # and the hub lists the cancel again
