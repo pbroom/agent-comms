@@ -15,10 +15,11 @@ if sys.platform != "darwin":
     pytest.skip("the supervisor is macOS-only", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[1]
-# Measured with nothing else running: the group takes about 150 s (V9's deliberately unprovable launch waits out its
-# watch window, 3 x the 3 s grace + 30 s, for about 45 s of it; V3's turn time limit 20 s; the rest a few seconds each,
-# the script printing each scenario's time). Twice that, as tests/test_hosted_sessions.py's end-to-end limit is.
-SUPERVISED_E2E_LIMIT = 300
+# Measured: the group takes about 150 s before V5's stale offer that reaches the node (V9's deliberately unprovable
+# launch waits out its watch window, 3 x the 3 s grace + 30 s, for about 45 s of it; V3's turn time limit 20 s; the
+# rest a few seconds each, the script printing each scenario's time), and that case's partition (the hub stopped 82 s)
+# adds about 95 s: about 245 s. Twice that, as tests/test_hosted_sessions.py's end-to-end limit is.
+SUPERVISED_E2E_LIMIT = 490
 
 
 def _script():
@@ -88,3 +89,6 @@ def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
     assert "[V5]" in out and out.count("N settled once (done) and S settled once with it") == 2, out[-4000:]
     assert "in_turn: S was taken in N's own turn" in out and "Codex: in_turn" in out
     assert "refused up front: the session does not say it can steer" in out
+    # (Sol's review of cf7b718) settlements counted from the reports the hub accepted; a stale offer reaching the node
+    assert out.count("N's end was reported, and accepted, exactly once") == 3, out[-4000:]
+    assert "N ended normally; S: not delivered, never written" in out

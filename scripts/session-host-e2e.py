@@ -315,6 +315,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -363,6 +364,85 @@ if os.environ.get("E2E_STEER_MODES"):       # Claude steering's e2e: gate M8's r
 from agent_comms.cli import main
 main(sys.argv[2:])
 """
+
+class ReportRecorder:
+    """(C3-2b-5, K5; Sol's review of cf7b718) A forwarding HTTP proxy between the supervised group's node and its hub,
+    in this script's process: every request goes on to the hub unchanged and its answer comes back unchanged; each
+    session report (POST /api/nodes/sessions/<id>) the hub ACCEPTED (2xx) is kept, parsed, in the order the hub answered
+    it. The hub applies a repeated report idempotently, so its rows cannot show a duplicate settlement; these can."""
+
+    SKIP = ("host", "connection", "content-length", "transfer-encoding", "keep-alive")
+
+    def __init__(self, target_port: int):
+        import http.server
+        import threading
+        self.reports: list[tuple[str, dict]] = []
+        self.lock = threading.Lock()
+        recorder = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def forward(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else None
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in recorder.SKIP}
+                req = urllib.request.Request(f"http://127.0.0.1:{target_port}{self.path}", data=body, headers=headers,
+                                             method=self.command)
+                try:
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=300) as r:
+                        status, data, answer_headers = r.status, r.read(), r.headers
+                except urllib.error.HTTPError as e:
+                    status, data, answer_headers = e.code, e.read(), e.headers
+                except OSError:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                path = self.path.split("?", 1)[0]
+                if (self.command == "POST" and path.startswith("/api/nodes/sessions/") and 200 <= status < 300
+                        and body):
+                    try:
+                        parsed = json.loads(body)
+                    except ValueError:
+                        parsed = {}
+                    with recorder.lock:
+                        recorder.reports.append((path.rsplit("/", 1)[-1], parsed if isinstance(parsed, dict) else {}))
+                self.send_response(status)
+                for k, v in answer_headers.items():
+                    if k.lower() not in recorder.SKIP:
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="report-recorder").start()
+
+    def of(self, sid: str) -> list[dict]:
+        with self.lock:
+            return [body for s, body in self.reports if s == sid]
+
+    def settlements(self, sid: str, n: int) -> list[dict]:
+        """Every `turn_ended` of message `n` in the reports the hub accepted for session `sid`."""
+        return [e for body in self.of(sid) for e in (body.get("events") or [])
+                if isinstance(e, dict) and e.get("kind") == "turn_ended" and e.get("message") == n]
+
+    def checkpoints(self, sid: str, n: int) -> list[dict]:
+        """Every checkpoint (`held`) of message `n` the hub accepted for session `sid`."""
+        return [body["held"] for body in self.of(sid) if isinstance(body.get("held"), dict)
+                and body["held"].get("message") == n]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
 
 # The session's process, wrapped: every stdin line is appended to a log before the real program gets it.
 WRAPPER = """#!{python}
@@ -835,6 +915,11 @@ claude_steer = false
             target = free_port()
             self.spawn("gateway", self.hub_home, "gateway", "--port", str(target))
             self.wait_for("the gateway to listen", lambda: listening(target))
+        if getattr(self, "record_reports", False):
+            # (C3-2b-5, the supervised group) the node reaches its hub through a recorder of the session reports the
+            # hub ACCEPTED, so a settlement is counted from the reports themselves (`ReportRecorder`)
+            self.report_recorder = ReportRecorder(target)
+            target = self.report_recorder.port
         self.node_port, self.node_runs = target, self.log_text("node").count("connected to") + 1
         self.spawn("node", self.node_home, "node", "--hub", f"http://127.0.0.1:{target}", "--name", NODE,
                    AGENT_COMMS_TOKEN=self.node_token)
@@ -4575,6 +4660,15 @@ max_live = 8
                    and record.get("outcome") == steer.get("outcome") is not None,
                    "N settled once (done) and S settled once with it, as the hub reports them (its record unchanged)")
         self.check(self.held_of(sid, 1) is None, "no checkpoint is left on N once it settled")
+        # (Sol's review of cf7b718) from the reports the hub ACCEPTED (the recorder between node and hub): N's end
+        # reported once, carrying S's outcome, and N's checkpoint at most once (once exactly for next_turn)
+        ends = self.report_recorder.settlements(sid, 1)
+        sent = self.report_recorder.checkpoints(sid, 1)
+        print(f"  accepted reports: {len(ends)} end(s) of N, {len(sent)} checkpoint(s) of N")
+        self.check(len(ends) == 1 and (ends[0].get("steer") or {}).get("outcome") == steer.get("outcome"),
+                   "N's end was reported, and accepted, exactly once, carrying S's outcome")
+        self.check(len(sent) == (1 if steer.get("outcome") == "next_turn" else 0),
+                   "N's checkpoint was accepted once for next_turn, never otherwise")
         return steer, checkpoints
 
     def hub_modes(self, sid: str) -> list:
@@ -4652,6 +4746,70 @@ max_live = 8
         self.check("CHANGE OF PLAN" not in json.dumps(self.transcript(sid)), "nothing of it reached the process")
         hold.write_text("")
         self.message(sid, 1, lambda m: m["state"] == "done", 20)
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        self._v5_stale_authority()
+
+    def _v5_stale_authority(self) -> None:
+        """(Sol's review of cf7b718) A stale offer that REACHES the node: the hub accepts the steer and offers it; the
+        node holds it unwritten (the stand-in Codex's N is not proved yet: `late-item`); then its contact with the hub
+        runs out (the hub stopped 82 s), so the offer's authority is stale by the time N is proved. No byte of S reaches
+        the CLI; N ends normally, once; S settles `not_delivered` (`not_written`: the node's own word that it held it).
+        Stand-in only (it needs the stand-in's held proof), as Q7 is."""
+        if self.real_codex:
+            print("\n[V5] (a stale offer that reaches the node: stand-in only, as Q7; skipped with --codex-bin)")
+            return
+        print("\n[V5] a stale offer that reaches the node: offered and held unwritten, then its authority lapses")
+        # (its N outlives the 82 s partition: the node restarted with a 3-minute turn limit for it, then put back)
+        path = self.node_home / "board.toml"
+        settings = path.read_text()
+        short = f"timeout_minutes = {SUP_TIMEOUT / 60}\n"
+        assert short in settings
+        path.write_text(settings.replace(short, "timeout_minutes = 3\n"))
+        self.restart_node()
+        try:
+            self._v5_stale_authority_case()
+        finally:
+            path.write_text(settings)
+            self.restart_node()
+
+    def _v5_stale_authority_case(self) -> None:
+        hold = self.tmp / "v5d-release"
+        out, _, _ = self.board("session", "start", str(self.project), f"hold {hold} late-item v5d", "--agent",
+                               CODEX_AGENT, "--model", self.args.codex_model, "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, False)
+        self.wait_for("the hub to hold the Codex session's steer mode", lambda: "steer" in self.hub_modes(sid), 60)
+        cli = self.identity(self.live_pid(sid))
+        self.check(self.supervised_by_shim(cli[0]), "the Codex session runs supervised")
+        text = "steer across a partition v5d"
+        out, _, _ = self.board("session", "send", sid, text, "--mode", "steer", "--json")
+        sent = json.loads(out)
+        self.check(sent["message"] is None and sent["steer"]["state"] == "accepted", "the hub accepted the steer")
+        self.wait_for("the hub to offer it to the node (listed)", lambda: self.steer_of(sid, 1).get("listed_at")
+                      is not None, 20)
+        time.sleep(2)
+        self.check(self._steer_lines(text) == [], "offered to the node and held there, unwritten (N not proved)")
+        hub = next(p for n, p in self.procs if n == "hub")
+        print("  the hub is stopped (SIGSTOP) for 82 s: the node's write authority runs out")
+        hub.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(82)
+        finally:
+            hub.send_signal(signal.SIGCONT)
+        Path(str(hold) + ".item").touch()       # N is proved now, its steer's authority stale
+        time.sleep(4)
+        self.check(self._steer_lines(text) == [], "contact is back and N is proved: S is still never written")
+        hold.touch()
+        m = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), 60)
+        steer = next(x for x in self.show(sid)["messages"] if x["n"] == 1).get("steer") or {}
+        print(f"  message 1: {m and m['state']}; steer {steer.get('outcome')} ({steer.get('why')})")
+        self.check(m is not None and m["state"] == "done" and (steer.get("outcome"), steer.get("why"))
+                   == ("not_delivered", "not_written"), "N ended normally; S: not delivered, never written")
+        ends = self.report_recorder.settlements(sid, 1)
+        self.check(len(ends) == 1 and (ends[0].get("steer") or {}).get("outcome") == "not_delivered",
+                   "N's end was reported, and accepted, exactly once, carrying S's outcome")
+        self.check("STEER ACROSS A PARTITION" not in json.dumps(self.show(sid)), "nothing of S in N's reply")
         self.close_gone(sid)
         self.check(self.identity_gone(cli), "after the close its process is gone")
 
@@ -4820,6 +4978,8 @@ max_live = 8
 
     def cleanup(self) -> None:
         self.stop()
+        if getattr(self, "report_recorder", None) is not None:
+            self.report_recorder.close()
         for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
             try:
                 os.killpg(pid, signal.SIGKILL)
@@ -5003,6 +5163,7 @@ def main() -> int:
             # (C3-2b-5) Its own hub and node with [dispatch.sessions] supervisor = true; only with --only supervised
             # (V5) the node with the Claude CLI's version in VERIFIED and STEER_MODES, that node process only (as Z0)
             run.supervised_settings()
+            run.record_reports = True       # (V5) the hub's accepted reports, recorded between node and hub
             run.node_verified = {run.cli_version()}
             run.node_steer_modes = {v: "next_turn" for v in run.node_verified}
             try:
