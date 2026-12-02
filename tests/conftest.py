@@ -89,6 +89,61 @@ def _hostlog_fresh(monkeypatch):
     hostlog._reset()
 
 
+SUPERVISOR_LEFT_SECONDS = 15.0     # (P7) how long a supervisor still running at a test's end gets to stop its group
+
+
+@pytest.fixture(autouse=True)
+def _no_supervisor_left(request):
+    """(C3-2b-5, Part 0, P7, from the deploy of 4d09c3a: supervisors left behind by suite runs, parent pid 1) Every
+    process-group supervisor a test starts (each `shimchild.ShimChild` made in it: this test process's own child) is
+    GONE when the test ends. Torn down after the test's own fixtures (an autouse fixture of the conftest), it looks at
+    each one through its own handle only: still running, it is continued (a test may have paused it with SIGSTOP, and
+    a stopped process never reads its command pipe's end), its command pipe is closed (it then stops its own group,
+    TERM, the grace, KILL, and exits) and it is waited for, up to SUPERVISOR_LEFT_SECONDS; one still running then is
+    killed through its handle and the test ERRORS, naming it. Nothing is listed or signalled that this test did not
+    start."""
+    import signal as _signal
+    import time as _time
+    try:
+        from agent_comms import shimchild
+    except Exception:       # (a module that cannot import it starts no supervisor)
+        yield
+        return
+    made: dict = {}         # shim pid -> the LAST handle made for it (a test may cut one's making and make another)
+    real = shimchild.ShimChild.__init__
+
+    def init(self, *args, **kw):
+        real(self, *args, **kw)
+        made[self.pid] = self
+    shimchild.ShimChild.__init__ = init
+    try:
+        yield
+    finally:
+        shimchild.ShimChild.__init__ = real
+    left, stopped = [], []
+    for h in made.values():
+        try:
+            if h.shim_poll() is not None:
+                continue
+            stopped.append(h.pid)
+            h._kill_shim(_signal.SIGCONT)
+            h.close_commands()
+            deadline = _time.monotonic() + SUPERVISOR_LEFT_SECONDS
+            while h.shim_poll() is None and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            if h.shim_poll() is None:
+                left.append(h.pid)
+                h._kill_shim()
+                h.shim_poll()
+        except Exception as e:      # (a handle a test made with a fake process, or closed: said, never hidden)
+            left.append(f"{getattr(h, 'pid', '?')} ({type(e).__name__})")
+    if stopped:
+        import warnings
+        warnings.warn(f"SUPERVISOR-LEFT {request.node.nodeid}: {len(stopped)} still running at its end, stopped by "
+                      f"the conftest", stacklevel=1)
+    assert not left, f"supervisors still running at the test's end (killed through their handles): {left}"
+
+
 @pytest.fixture(autouse=True)
 def _no_real_notifications(monkeypatch):
     """Tests never spawn osascript; tests that exercise delivery inject their own deliverer."""

@@ -301,6 +301,9 @@ class Kit:
                 for name in ("before-setsid.go", "after-setsid.go", "after-release.go", "defer-handshake.go", "abort"):
                     (c.gate_dir / name).write_text("")
             if c.shim_poll() is None:
+                # (C3-2b-5, Part 0, P7) continued first: a test may have paused it (SIGSTOP), and a stopped shim never
+                # reads its command pipe's end, so it would only be killed, leaving its group unsupervised
+                c._kill_shim(signal.SIGCONT)
                 c.close_commands()              # (EOF: the shim stops its own group, then exits)
                 if not wait_for(lambda: c.shim_poll() is not None, 15):
                     c._kill_shim()              # (its own handle; only while it has not reaped it)
