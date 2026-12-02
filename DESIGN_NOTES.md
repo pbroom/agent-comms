@@ -25072,6 +25072,12 @@ its changes are marked "takeover" below, and its own section, "The takeover", fo
     blocker. It is never started unsupervised.
 
   Restore and dispatched runs go on.
+- **The marker directory must be usable** (Sol's review of cf7b718): `check_marker_dir` refused group and other bits
+  but accepted an existing owner-only 0500 directory, so a node could report ready and start a CLI whose supervisor
+  could never publish its proof. It now also requires its owner's read, write and search bits, and `os.access` for
+  them, at the node's start (`make_marker_dir`: the readiness refusal) and before every launch (`ShimChild.start`,
+  before anything is spawned). Pinned: the unit (five owner-unusable modes), and through a runner, refused at its start
+  and after a mode change after its start, with no supervisor (so no CLI) started and nothing journalled.
 - **The runtime-overlap check (B1) is per checkout.** Each launch still makes it, so a dynamically resolved checkout
   is judged too. At the start the node also checks its KNOWN checkouts (configured projects, checkout roots) and warns
   once for each that overlaps the runtime; that is diagnostics only.
@@ -25141,7 +25147,13 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
 
 `scripts/session-host-e2e.py --only supervised` runs only when asked for (the default run is unchanged), on a hub and
 node of its own with the key on, a 3 s grace and a 20 s turn limit. tests/test_supervised_e2e.py runs it with the
-stand-ins: about 150 s measured, 300 s allowed.
+stand-ins: about 245 s measured (150 s before V5's partition case), 490 s allowed.
+
+**Settlements are counted from the reports** (Sol's review of cf7b718). The group's node reaches its hub through a
+recording proxy in the script (`ReportRecorder`): every request goes on unchanged; each session report the hub
+ACCEPTED is kept. So "N and S settled exactly once" is checked from what the hub took: one `turn_ended` of N, carrying
+S's outcome, and one checkpoint of N for `next_turn`, none otherwise. (The hub's own rows are written once and a
+repeated report changes nothing, so they could not show a duplicate.)
 
 **How it checks.** Every process a scenario stops has its identity (pid and start time) taken from the OS BEFORE the
 stop, and that very process is proved gone afterwards. Supervision itself is checked independently of every report:
@@ -25152,7 +25164,10 @@ until the whole group is gone, so its pid can't be reused while it may signal it
 **Gone means positively absent** (Sol's review, finding 1). A process counts as gone only on a POSITIVE observation
 from the OS: `ps` exiting 1 with empty output (no such pid), or the same pid with a different start time (reused). A
 probe that fails, times out or can't be read is "unknown", and never passes a check. Pinned by
-tests/test_supervised_e2e.py's failed-probe test.
+tests/test_supervised_e2e.py's failed-probe test. (Sol's review of cf7b718) Absent needs a CLEAN no-match: exit 1
+with nothing on stdout AND nothing on stderr; present needs exactly one row with a state and an `lstart` time that
+parses (`ps` run in the C locale); an error on stderr, an unparsable time, no state or two rows are unknown, never
+absence nor "another process". Pinned there, each against the old code.
 
 | | Scenario | What it checks |
 |---|---|---|
@@ -25160,7 +25175,7 @@ tests/test_supervised_e2e.py's failed-probe test.
 | V2 | close while a tool's child runs | the CLI and the child gone (identities); the record released; a same-checkout start admitted |
 | V3 | a turn past the node's limit | the turn fails; its process and tool child gone; the next message runs in a new supervised process |
 | V4 | the restart send mode | the turn in flight fails as replaced; the new one runs |
-| V5 | steering (takeover) | a Claude steer SUCCEEDS (the stand-in: `in_turn`, S taken in N's turn, no checkpoint; the real CLI: `in_turn`, or `next_turn` with N's end checkpointed exactly once while S runs), and a Codex steer SUCCEEDS (`in_turn`, never `held`); for each, N and S settled EXACTLY ONCE as the hub reports them (one message 1, done; one steer record, unchanged two seconds later; no checkpoint left), S written to the process once; then a stale offer where the capability is absent (the fixture's CLI runs a version the node never lets steer) is refused up front and nothing reaches the process. The node runs with the Claude CLI's version in VERIFIED and STEER_MODES (as Z0), and no longer inherits the first node's `claude_steer = false` |
+| V5 | steering (takeover) | a Claude steer SUCCEEDS (the stand-in: `in_turn`, S taken in N's turn, no checkpoint; the real CLI: `in_turn`, or `next_turn` with N's end checkpointed exactly once while S runs), and a Codex steer SUCCEEDS (`in_turn`, never `held`); for each, N and S settled EXACTLY ONCE as the hub reports them (one message 1, done; one steer record, unchanged two seconds later; no checkpoint left), S written to the process once; then a stale offer where the capability is absent (the fixture's CLI runs a version the node never lets steer) is refused up front and nothing reaches the process; and (Sol's review of cf7b718; stand-in only, as Q7) a stale offer that REACHES the node: accepted and offered (`listed_at`), held unwritten while the stand-in Codex's N is unproved (`late-item`), the hub stopped 82 s so the node's write authority runs out: no byte of S reaches the CLI, N ends normally once, S `not_delivered` (`not_written`), its end accepted once (that case on the node restarted with a 3-minute turn limit, put back after). The node runs with the Claude CLI's version in VERIFIED and STEER_MODES (as Z0), and no longer inherits the first node's `claude_steer = false` |
 | V6 | a member that ignores TERM | the CLI exits at the TERM; the member outlives it and is gone only after the grace (measured 3.0 s); the checkout admitted again |
 | V7 | node shutdown (SIGTERM) | the process gone with the shutdown; no record left; the session goes on supervised after the restart |
 | V8 | the node KILLED | the old node exited; its supervisor stopped the group; the record outlived the node; the new node's own log shows the release on the proof BEFORE the session's new process started; the message queued meanwhile runs |
@@ -25187,9 +25202,9 @@ Claude with real prompts and `--model haiku`, and V10 the REAL Codex: real turns
 sent once it is running, and the outcome is the CLI's own: `in_turn` (checked with no checkpoint) or `next_turn`
 (checked with one checkpoint and S's own result ok); Codex's N is Q1's long shell turn, checked `in_turn`. V5's stale
 offer stays on the fixture, whose stand-in version the node never lets steer. Every other scenario is as in the
-stand-in form, since its CLI is the fixture. Not tested in the end-to-end group: a stale offer whose AUTHORITY is
-absent (it needs the node's contact with the hub to run out); `test_k3_..._refused[no-authority]` pins it through a
-real hub.
+stand-in form, since its CLI is the fixture. V5's stale offer that reaches the node is stand-in only (it needs the
+stand-in Codex's held proof): skipped with `--codex-bin`, said so in the output; `test_k3_..._refused[no-authority]`
+also pins an authority-absent offer through a real hub.
 
 ### K6: the production layout
 
