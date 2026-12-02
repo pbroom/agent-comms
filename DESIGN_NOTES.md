@@ -21479,64 +21479,52 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     visible as held work. (A handshake message is stranded in that state too; see "Review round 3".) **Settled by
     C3-2b-4a (L4):** see that section.
 - **C3-2b-5:** the switch (off), the e2e section, the node-death test.
-- **To land before the switch is enabled** (review rounds 1 to 3; updated by C3-2b-4a, C3-2b-4b-1, C3-2b-4b-2 and
-  C3-2b-4c), each as its own small PR where it touches every session:
-  - *Removed by C3-2b-4b-1:* the trust-boundary PR, merged as #131;
-  - *Removed by C3-2b-4b-2:* the node's shutdown of a supervised session, now built (see that section);
-  - *Removed by C3-2b-4c:* a supervised CLI that exits by itself while a member of its group lives (Q1), and the
-    release's journal removal and sync on the loop (Q2): both built (see that section);
-  - *Removed by the supervisor review fixes (R2):* hub visibility of held checkouts. C3-3 built `held_launches` for a
-    launch restored at a node's start; a LIVE node's held and stopping checkouts now reach the hub too
-    (`held_checkouts`, with the work waiting on each: a session's and a run's `waiting_on_node`), and `board node-held`
-    lists them (see "Supervisor review fixes (before the switch)");
-  - *Removed by C3-2b-6:* **supervised steering** (offer, write, cut, held end), refused until then (C3-2b-4a L2's
-    mode filter, review round 3 R8's offer guard; this replaced review round 1's "a supervised steering pin", limit
-    (iii)): built and pinned for both providers, the filter and the guard removed (see "Ownership C3-2b-6: supervised
-    steering (test-driven only)");
-  - *Removed by PS1:* the shared read path's unprocessed frames (review round 2, R4), for ALL sessions: built (see
-    "The shared read path keeps a batch's unprocessed frames (all sessions)");
-  - *Removed by #142 ("The deadline watchdog no longer waits without limit behind a process's final file reads, all
-    sessions"; noted by the supervisor review fixes, area B's nit):* the watchdog behind locked stderr I/O (review
-    round 2, R5);
-  - *Removed by C3-3:* restore after restart: a restarted node proves each journalled launch gone, or hands it to a
-    person (see "Ownership C3-3: restore after restart (test-driven only)"). Still open from it: an ended LOST or
-    expired session's launch in a LIVE node stays where C3-2b-4a leaves it, on the session (`s.launch`), until that
-    node restarts; and a reboot-based proof rule (R5), for a separately reviewed PR.
-  - *Removed by C3-2b-4a:* the proof-pending state's missing bound (review round 3, N7), now bounded (L4).
-- **What is true when the switch is on** (rewritten by C3-2b-5 from "To land before the switch is enabled"; that
-  list's items, each with where it went, are kept below it). With `[dispatch.sessions] supervisor = true`
-  (section "Ownership C3-2b-5: the switch"):
-  - **Built:** every hosted session the node starts runs under its own process-group supervisor, through the one
-    production construction point. Its process group is stopped by command (TERM, then KILL a full grace later by
-    the supervisor's own clock) and PROVED gone before its checkout is released, on a close, a cancel, a turn
-    timeout, the restart send mode, a CLI that exits leaving a member (Q1) and the node's shutdown (C3-2b-4b-2).
-    Across a node crash or restart, the restarted node proves each journalled launch gone from its supervisor's
-    attestation, or holds it for a person (C3-3: `board node-held`, `board node-release`). The hub labels each
-    session from its node's capability (`node_supervisor`, `supervised`).
-  - **Refused:** steering a supervised session (since C3-2b-4a, L2: a supervised session advertises neither `steer`
-    nor `held`, so the hub refuses a steer up front, and the node's offer guard refuses one on a stale view: pinned
-    after switching a node on). Supervised DISPATCHED runs (`board node` runs start as before; a later PR). A node
-    that cannot supervise (platform, boot identity, the runtime's trust checks, the marker directory) refuses every
-    hosted start; it never falls back to unsupervised starts.
+- **What is true when the switch is on** (C3-2b-5; it replaces the list "To land before the switch is enabled",
+  every item of which was built: where each went is said at the end). With `[dispatch.sessions] supervisor = true`
+  (section "Ownership C3-2b-5: the switch"; board.toml says the same for a person):
+  - **Built:**
+    - every hosted session the node starts runs under its own process-group supervisor, through the one production
+      construction point, its journal and markers where `supervisor_state.resolve` puts them (the location the node's
+      restore read: `AGENT_COMMS_SUPERVISOR_STATE`, else the node's data directory);
+    - its process group is stopped by command (TERM, then KILL a full grace later by the supervisor's own clock) and
+      PROVED gone before its checkout is released: on a close, a cancel, a turn timeout, the restart send mode, a CLI
+      that exits leaving a member (C3-2b-4c, Q1) and the node's shutdown (C3-2b-4b-2); a stop whose supervisor never
+      reports an end is bounded, the session ended and its checkout HELD (C3-2b-6);
+    - STEERING, for both providers (C3-2b-6): a Claude steer is taken in N's own turn, or N's end is held and
+      checkpointed while S runs as its own turn; a Codex steer is taken in N's turn; every steering stop (a partial
+      frame's cut, a held end's cut, a cancel, a timeout, a broken pipe) is a stop by command. A steer is refused, as
+      for any session, when the CLI cannot steer (the hub refuses it up front) or the node's write authority is absent
+      (nothing is written; S settles `not_delivered`);
+    - across a node crash or restart, the restarted node proves each journalled launch gone from its supervisor's
+      attestation, or holds it for a person (C3-3: `board node-held`, `board node-release`);
+    - what a node holds is visible: its restored launches (`held_launches`), its LIVE held and stopping checkouts with
+      the work waiting on each (`held_checkouts`, `waiting_on_node`), a closed admission, and `board node-held` (the
+      supervisor review fixes); the hub labels each session's own process (`supervised`) apart from its node's
+      capability (`node_supervisor`).
+  - **Refused:**
+    - supervised DISPATCHED runs (`board node` runs start as before; a later PR);
+    - a node that cannot supervise (the platform, the boot identity, the runtime's trust checks, the marker directory,
+      a supervision state location it cannot use or does not own) refuses every hosted start, said once at its start;
+      it never falls back to unsupervised starts.
   - **The limits, stated:**
     - the same-user trust limit (the node, its supervisors and every supervised CLI run as one macOS user; a hostile
       process of that user can rewrite the journal and markers, forge a release (C3-3's known-limit pin), or signal a
       supervisor);
     - a launch from before a reboot stays held (a reboot is not proof; a reboot-based proof rule is for a separately
       reviewed PR);
-    - a stop reaches a CLI's descendants only while they stay in its process group;
+    - a stop reaches a CLI's descendants only while they stay in its process group (Claude Code's Bash commands run
+      in a group of their own: board.toml says so);
     - a session's pipe reads stay under the node's runner lock, as on main;
     - `board node-release` is an operator override within the same-user trust boundary: it does not authenticate a
       person;
-    - an ended LOST or expired session's launch in a LIVE node stays where C3-2b-4a leaves it, on the session
-      (`s.launch`), until that node restarts;
-    - a LIVE node's stopping or held checkouts have no hub field (only the held launches restored at its start do,
-      C3-3).
-  - *The earlier list, where each item went:* the trust-boundary PR (#131, C3-2b-4b-1); the node's shutdown of a
-    supervised session (C3-2b-4b-2); Q1 and Q2 (C3-2b-4c); the shared read path's unprocessed frames (PS1); the
-    proof-pending bound (C3-2b-4a, L4); restore after restart (C3-3); hub visibility of held checkouts (partly, C3-3;
-    the rest is the limit above); supervised steering (kept refused, above); the watchdog behind locked stderr I/O
-    (the final file reads off the lock, #142).
+    - an ended LOST or expired session's launch in a LIVE node stays on the session (`s.launch`) until that node
+      restarts;
+    - a disk that hangs while a launch commits its journal record stalls that node's hosted-sessions loop.
+  - *Where the earlier list went:* the trust-boundary PR (#131, C3-2b-4b-1); the node's shutdown of a supervised
+    session (C3-2b-4b-2); a CLI that exits leaving a member and the release's journal work off the loop (C3-2b-4c, Q1
+    and Q2); hub visibility of held checkouts (C3-3's `held_launches`, then the supervisor review fixes' R2); supervised
+    steering (C3-2b-6); the shared read path's unprocessed frames (PS1); the watchdog behind locked stderr I/O (#142);
+    restore after restart (C3-3); the proof-pending bound (C3-2b-4a, L4).
 
 ### Runs (AGENT_COMMS_MANAGED=1)
 
@@ -25040,7 +25028,8 @@ absent.
 Supervision becomes selectable on a real node: `[dispatch.sessions] supervisor` (default false), read at the node's
 start like `claude_steer`. "What is true when the switch is on" (in "Ownership C3-2b-3b") says what is built, what
 stays refused and the limits; board.toml says the same for a person. Sol's plan check is binding; its points are
-named below.
+named below. (The takeover, after main's supervisor review fixes and supervised steering merged into this branch:
+its changes are marked "takeover" below, and its own section, "The takeover", follows K6.)
 
 ### K1: the key, and one production construction point (Sol 1)
 
@@ -25057,10 +25046,15 @@ named below.
     watches them, and starts other checkouts by main's spawn.
 - **On:** the ONE production construction point is `node_supervision`, called only by `SessionRunner.__init__`
   when it builds its own host. So it exists only on a node with hosting enabled.
-  - Journal: the node's OWN journal location (`shimjournal.journal_for(log_dir)`, the one restored at its start).
+  - Journal and marker directory (takeover): where `supervisor_state.resolve` puts them, the ONE place that decides
+    the location: the node hands its runner the state its start took (`Node(state=...)`, the one its restore read),
+    and `shimlaunch.node_supervision_parts` takes `state.root`'s journal and `state.markers` (private, mode 0700,
+    surviving a restart). The first build took both from the log directory, which with
+    `AGENT_COMMS_SUPERVISOR_STATE` set (as the installer sets it) is not where the restore reads. A location the
+    resolver refused, or an external root this node could not lock (`root_owned` False), refuses supervised starts
+    with that reason; never unsupervised. The end-to-end script reads them through the resolver too.
   - Registry: the host's, which is the node's shared one.
   - Owners: fresh.
-  - Marker directory: private (`supervisor-markers` in the log directory, mode 0700), surviving a restart.
   - Selection: every session; there is no per-session choice.
   - Pins: the seam pin now states one construction point and one key (tests/test_supervised_launch.py). A REAL
     launch made with the production parts, after its node dies, is restored from the same journal directory by a
@@ -25087,11 +25081,16 @@ named below.
 
 ### K3: what stays refused, and the limits
 
-In "What is true when the switch is on" and board.toml's paragraph:
-- refused: steering a supervised session; supervised dispatched runs;
+In "What is true when the switch is on" and board.toml's paragraph (takeover: brought up to date):
+- built since the first build: steering for both providers (C3-2b-6), what a live node holds at the hub (the review
+  fixes);
+- refused: supervised dispatched runs; a node that cannot supervise refuses every hosted start;
 - the limits: the same user; a launch from before a reboot stays held; descendants only while in the group; pipe
-  reads under the runner lock; `node-release` is an operator override, not authentication; a LIVE node's stopping
-  checkouts have no hub field.
+  reads under the runner lock; `node-release` is an operator override, not authentication.
+- The first build's pin that a switched-on node refuses a stale steer is replaced (Sol's ruling for this PR):
+  `test_k3_after_the_switch_a_supervised_session_steers_and_a_stale_offer_is_refused`, through a real hub and the
+  production construction point: `steers` (a human's steer taken in N's turn, N settled once, S `in_turn`),
+  `no-capability` (the hub refuses up front), `no-authority` (nothing written, S `not_delivered`).
 
 ### K4: status (Sol 3)
 
@@ -25121,6 +25120,12 @@ In "What is true when the switch is on" and board.toml's paragraph:
   labelled. Pinned through the hub's API; a status without the field then clears the label, and so does one with no
   process.
 - **Mixed versions:**
+  - (takeover) with all five optional hello fields newer than main's old hellos present at once (`supervisor`,
+    `held_checkouts_cut`, `admission_closed`, `held_checkouts`, `held_launches`), a hub that knows only the oldest
+    few refuses the rest one 422 each, dropped newest first; pinned against a hub older than all, one from before the
+    switch and a current one (`test_k4_the_hellos_422_order_with_every_newer_optional_field_present`);
+  - (takeover) the node cuts its refusal to what the hub keeps (300 characters, no control character), so a long
+    resolver reason never makes the hub drop the whole capability;
   - an older hub refuses the hello field (422): the node sends it again without it, says so once, and stops sending
     it;
   - an older node sends none, so nothing is shown;
@@ -25129,8 +25134,8 @@ In "What is true when the switch is on" and board.toml's paragraph:
   numeric signal or probe can reach its group on the node. So the hub was told none, and could never label it. The
   runner now REPORTS the CLI's pid as its supervisor reported it (the handle's `cli_pid`), for the human's view only;
   the view stays pid-less.
-- **Stale steering:** a runner switched on through the production construction point refuses a steer offered on a
-  stale hub view into a real supervised turn: no slot, nothing written.
+- **Steering after the switch:** see K3 (takeover: a supervised session steers; a stale offer is refused only where
+  the capability or the authority is absent).
 
 ### K5: the end-to-end scenarios (Sol 4)
 
@@ -25155,7 +25160,7 @@ tests/test_supervised_e2e.py's failed-probe test.
 | V2 | close while a tool's child runs | the CLI and the child gone (identities); the record released; a same-checkout start admitted |
 | V3 | a turn past the node's limit | the turn fails; its process and tool child gone; the next message runs in a new supervised process |
 | V4 | the restart send mode | the turn in flight fails as replaced; the new one runs |
-| V5 | a steer | refused up front; nothing of it reaches the process |
+| V5 | steering (takeover) | a Claude steer SUCCEEDS (the stand-in: `in_turn`, S taken in N's turn, no checkpoint; the real CLI: `in_turn`, or `next_turn` with N's end checkpointed exactly once while S runs), and a Codex steer SUCCEEDS (`in_turn`, never `held`); for each, N and S settled EXACTLY ONCE as the hub reports them (one message 1, done; one steer record, unchanged two seconds later; no checkpoint left), S written to the process once; then a stale offer where the capability is absent (the fixture's CLI runs a version the node never lets steer) is refused up front and nothing reaches the process. The node runs with the Claude CLI's version in VERIFIED and STEER_MODES (as Z0), and no longer inherits the first node's `claude_steer = false` |
 | V6 | a member that ignores TERM | the CLI exits at the TERM; the member outlives it and is gone only after the grace (measured 3.0 s); the checkout admitted again |
 | V7 | node shutdown (SIGTERM) | the process gone with the shutdown; no record left; the session goes on supervised after the restart |
 | V8 | the node KILLED | the old node exited; its supervisor stopped the group; the record outlived the node; the new node's own log shows the release on the proof BEFORE the session's new process started; the message queued meanwhile runs |
@@ -25177,8 +25182,14 @@ Every stand-in member writes its pid (`PATH.pid`).
 
 **What the real form does differently** (`--claude-bin`, `--codex-bin`; it can't be run here). V1 runs the REAL
 Claude with real prompts and `--model haiku`, and V10 the REAL Codex: real turns for both providers. V11's parent
-(the spawning agent) is the real Claude, answering "ready"; its child is the fixture. Every other scenario is as in
-the stand-in form, since its CLI is the fixture.
+(the spawning agent) is the real Claude, answering "ready"; its child is the fixture. V5's two successful steers
+(takeover) run on the REAL CLIs: Claude's N asks for a 10 s `sleep` with its Bash tool (Z1's prompt), the steer is
+sent once it is running, and the outcome is the CLI's own: `in_turn` (checked with no checkpoint) or `next_turn`
+(checked with one checkpoint and S's own result ok); Codex's N is Q1's long shell turn, checked `in_turn`. V5's stale
+offer stays on the fixture, whose stand-in version the node never lets steer. Every other scenario is as in the
+stand-in form, since its CLI is the fixture. Not tested in the end-to-end group: a stale offer whose AUTHORITY is
+absent (it needs the node's contact with the hub to run out); `test_k3_..._refused[no-authority]` pins it through a
+real hub.
 
 ### K6: the production layout
 
@@ -25203,6 +25214,41 @@ install or ~/Library) and asks the install's own interpreter what the node would
   four package sources are 0644 with one link each, the package directory 0755, and the interpreter (uv's CPython
   3.12.14) 0755 with one link; both install under umask 022. The layout as deployed matches the case the test
   accepts.
+- (takeover) Verified after the merge of main: the umask-022 extraction is still there and the layout test passes
+  (preflight None through `.venv/bin/python`).
+
+### The takeover
+
+Another builder built K1 to K6 before supervised steering landed; this one took it over after main (707b26b) was
+merged in as unions (da3adea).
+- **The merge reviewed.** api.py, hosted.py, node.py, nodes.py, the end-to-end script's argument handling (`--only
+  delivery` and `--only supervised` coexist; the default run includes neither) and steering-mutation-check.py's row
+  loading were correct unions. Fixed: the report route's call is main's line again (`supervised` added to `extra`
+  only when sent), which kept a delivery row's anchor; the rows on the hello's optional list, re-anchored.
+- **Part 0, from the independent review of #146** (in tests/test_sup_steering.py unless said):
+  - P1: the kept route's reason, bound to N for the exit's settlement, is pinned (a cancel kept on a busy registry,
+    then the CLI exits by itself mid-turn: N fails once with the cancel's reason; the stand-in's `die-on PATH`);
+  - P2: a kept decision planted for another N, or another S, is dropped (both clauses of `_sup_steer_kept`'s key);
+  - P3: a supervised cut's commit lets the slot go at once, while the launch is still attached;
+  - P4: the steering tests' docstring no longer names `Supervision.steers`;
+  - P5: "Ownership C3-2b-6", Part 0, P3 now says the fix is the starting node's retry; the readers still flock.
+- **From the deploy of 4d09c3a:**
+  - P6: `board node-held` with nothing held says "the node running here holds nothing" while a node runs (its data
+    directory's lock, or its consumer lock), else "no node runs here now" (tests/test_shim_held.py);
+  - P7: supervisors left behind by suite runs. A conftest guard now records every supervisor a test starts (each
+    `ShimChild`: the test process's own child) and, after the test's own fixtures, looks at each through its handle
+    only: one still running is continued (a paused shim never reads its command pipe's end), its command pipe closed
+    (it stops its group and exits) and waited for; one still running after 15 s is killed through its handle and the
+    test errors. `Kit.cleanup` now continues a paused shim before closing its pipe (it only killed it, leaving its
+    group unsupervised). Checked: every shim, supervised, steering, review-fixes and switch file run under the guard,
+    with its "stopped by the conftest" warning on: none outlived its test. Not reproduced: the 31 orphans of the
+    deploy's serial runs; the likeliest source left is a run killed while a test had a shim paused (a stopped
+    process survives its parent and never sees its pipe's end).
+  - P8: tests/test_shim_held.py's person's-release log pin, which failed once under load, was not reproduced (a full
+    rerun of its group passed). Ruled out: a status thread stepping the restore watch (tests start none); a release
+    logged off the stepping thread (`released` is appended and logged in the same step); `caplog` lagging (hostlog
+    acknowledges the caller's own record within the suite's 30 s). What remains is the test's 10 s real-time bounds
+    while the watch's reads and its view's publication run on workers under load.
 
 ### Mutation rows
 
@@ -25239,6 +25285,24 @@ Sol's review, finding 2 added six rows (23 in all), checked the same way, each a
 | the route passes it only when sent | test_delivery_d1's `test_without_a_report_id_the_route_makes_mains_call_exactly` |
 
 Finding 1's rule lives in the end-to-end script, which is too slow for a row; its failed-probe test pins it.
+
+The takeover added seven rows (SL5 is a new key, shimlaunch.py, run against the switch's tests) and re-anchored
+three, each applied by hand with parallel workers:
+
+| Row | The pin that fails under it |
+|---|---|
+| the node hands its runner the state its start took | the node's own state (an unowned root) |
+| the journal is at the resolved root | the external root |
+| the marker directory is the resolved one | the external root (its marker directory refused) |
+| a location the resolver refused refuses supervised starts | the unusable location [location-refused] |
+| a root this node does not own refuses supervised starts | the unusable location [root-not-owned]; the node's own state |
+| the node cuts and cleans its refusal as the hub keeps it | K4 on and refused (the long refusal) |
+| (re-anchored) the runner is the production construction point | every on pin |
+| (re-anchored) an older hub's 422 drops the capability first | the 422 order with every newer field present (all three hubs) |
+| (re-anchored) the route passes it only when sent | test_delivery_d1's main's-call pin |
+
+Part 0's rows went to the modules they belong to: P1, P2 (two) and P3 to mutation_rows_sup_steer.py; P6 to
+mutation_rows_c3_3.py. Supervised steering's P4 order row and hub route row were re-anchored on the merged lines.
 
 The C3-3 row on the hello's 422 order is re-anchored on the new optional list (same mutant: the held launches no
 longer droppable); checked by hand: caught by `test_a_hub_from_before_c3_3_gets_the_hello_without_the_held_launches_

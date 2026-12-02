@@ -209,10 +209,14 @@ allow_full_access = false
 # Read on the node when it starts: a change needs a node restart. Off (the default): no supervisor is started, no
 # launch record is written, and the node does exactly what it did before; launches recorded while it was on are still
 # restored, held and proved (turning it off never forgets a held checkout). A node that cannot supervise (another
-# platform, an unreadable boot identity, a runtime the checks below refuse, an unusable marker directory) says so once
-# at its start, in its log and to the hub, and refuses every hosted session start: it never starts one unsupervised.
-# What stays refused with it on: steering a supervised session (the hub is not told it can, and the node refuses a
-# steer offered on a stale view); supervised dispatched runs (`board node` runs are started as before; a later PR).
+# platform, an unreadable boot identity, a runtime the checks below refuse, an unusable marker directory, a supervision
+# state location the node cannot use or does not own) says so once at its start, in its log and to the hub, and refuses
+# every hosted session start: it never starts one unsupervised.
+# Built with it on: every hosted session's turns, close, cancel, turn timeout, the restart send mode, the node's
+# shutdown and restart, and STEERING for both providers (a Claude steer taken in N's turn, or N's end held and
+# checkpointed while S runs as its own turn; a Codex steer in N's turn), every stop by command to the supervisor.
+# A steer is refused, as for any session, when its CLI cannot steer or the node's write authority is absent.
+# What stays refused with it on: supervised dispatched runs (`board node` runs are started as before; a later PR).
 # The limits, stated: the node, its supervisors and every supervised CLI run as the same macOS user. It protects
 # against accidents only. While its start is being confirmed the checkout is fenced; once a supervised CLI runs
 # normally, its checkout follows the same sharing rule as any direct start; once fenced again (at a stop, at the
