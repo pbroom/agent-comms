@@ -204,6 +204,9 @@ ROWS = [
      # again, C3-2b-5: the supervisor status comes first)
      '"held_launches", "usage", "homes") if k in body]',
      '"usage", "homes") if k in body]'),
+    # (C3-2b-5, Part 0, P6, from the deploy of 4d09c3a) with nothing held, node-held says whether a node runs here
+    ('CL3', 'C3-2b-5 P6 node-held with nothing held asks whether a node runs here',
+     '                running = reading or node_release.node_running(d)', '                running = reading'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]

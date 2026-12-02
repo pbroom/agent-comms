@@ -526,8 +526,12 @@ def _node_held(a, out, data_dir=None) -> None:
             print(f"admission closed: this node starts no session and no run: {status['closed']}")
         if not held and not status["checkouts"]:
             if status["closed"] is None:
+                # (C3-2b-5, Part 0, P6, from the deploy of 4d09c3a) what is true in each case: a node runs here (its
+                # data directory's lock, or its consumer lock) and holds nothing; or no node runs here now. (A healthy
+                # node with nothing held publishes no view, so the view's absence alone says nothing.)
+                running = reading or node_release.node_running(d)
                 print("no supervised launch is held on this machine"
-                      + ("" if reading or held is not None else " (no running node publishes held launches here)"))
+                      + (": the node running here holds nothing" if running else " (no node runs here now)"))
             elif not node_release.node_running(d) and not reading:      # (nit 6: a stale closed-only view too)
                 print("(no running node reads release requests here now: this view is from a node that has "
                       "stopped)")
