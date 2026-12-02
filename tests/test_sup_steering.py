@@ -308,6 +308,62 @@ def test_q1_a_frame_taken_in_part_is_cut_by_command_and_the_next_turn_waits_for_
     assert sw.numeric == []
 
 
+@pytest.mark.parametrize("stall", ["proof", "journal"])
+def test_q7_a_stalled_proof_read_or_journal_sync_after_a_cut_holds_back_only_the_replacement(sw, monkeypatch, stall):
+    """(Q1, Q7: a stalled proof or journal sync) A frame taken in part is cut by command and N fails STEER_CUT at the
+    commit. Then the release's proof read (`proof`: the marker read on its proof reader thread) or its journal removal
+    (`journal`: on its release worker) stalls. Meanwhile the loop's passes return promptly, the next message waits: no
+    replacement starts, the cut launch stays attached, fenced, its record kept. Once the stall ends, the launch is
+    released on proof (its record removed) and only then does the next message's process start, in the same session."""
+    import threading
+    from agent_comms import session_host, shimchild, shimjournal
+    monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.5)
+    gate, inside = threading.Event(), threading.Event()
+    if stall == "proof":
+        real_read = shimchild.read_marker
+
+        def read_marker(path, *args, **kw):
+            if threading.current_thread().name.startswith("proof-reader-"):
+                inside.set()
+                gate.wait(WAIT * 3)
+            return real_read(path, *args, **kw)
+        monkeypatch.setattr(shimchild, "read_marker", read_marker)
+    else:
+        real_remove = shimjournal.Journal.remove
+
+        def remove(self, *args, **kw):
+            if threading.current_thread() is not threading.main_thread():
+                inside.set()
+                gate.wait(WAIT * 3)
+            return real_remove(self, *args, **kw)
+        monkeypatch.setattr(shimjournal.Journal, "remove", remove)
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    view, la = sw.s.child, sw.s.launch
+    real, took = view.write, []
+    view.write = lambda data: took.append(real(data[:10])) or took[-1] if not took else 0
+    sw.offer("1")
+    try:
+        assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+        [end] = sw.reported("turn_ended", 1)
+        assert end["detail"] == session_host.STEER_CUT and end["steer"] == {"outcome": "unconfirmed", "why": "partial"}
+        sw.send("sleep 0.5 again")
+        assert sw.until(lambda: inside.is_set()), f"the {stall} step of the cut launch's release is stalled"
+        for _ in range(5):
+            began = time.monotonic()
+            sw.step()
+            assert time.monotonic() - began < 1.0, "the loop's pass never waits for the stalled step"
+        assert sw.s.launch is la and la.lifecycle != shimlaunch.Launch.RELEASED and la.launch_id in sw.sup.ids()
+        assert sw.host.groups.state(la.token) in (STOPPING, HELD), "still fenced"
+        assert [m.id for m in sw.s.inbox] == ["2"] and not sw.reported("turn_ended", 2), "the next message waits"
+    finally:
+        gate.set()
+    assert sw.until(lambda: sw.s.launch is not None and sw.s.launch is not la), "a new launch once released"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sw.sup.ids()
+    assert sw.until(lambda: sw.reported("turn_ended", 2)) and sw.reported("turn_ended", 2)[0]["ok"]
+    assert sw.numeric == []
+
+
 def test_q1_lost_while_n_is_held_publishes_ns_native_end_once_and_keeps_the_checkout_held(sw, tmp_path):
     """(Q1, Q7: LOST) N's end is held and S's own turn runs; then the supervisor is LOST (the shim killed through its
     own handle). N still needed its outcome: it is published ONCE, its native result kept, S decided by the finalizer
