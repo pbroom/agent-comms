@@ -7,13 +7,13 @@ _SWITCH = ["tests/test_supervisor_switch.py", "tests/test_supervised_launch.py"]
 FILES = {"DC5": "agent_comms/dispatch.py", "SH5": "agent_comms/session_host.py", "NS5": "agent_comms/node_sessions.py",
          "SC5": "agent_comms/shimchild.py", "N5": "agent_comms/node.py", "ND5": "agent_comms/nodes.py",
          "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py",
-         "SL5": "agent_comms/shimlaunch.py"}
+         "SL5": "agent_comms/shimlaunch.py", "RD5": "agent_comms/report_delivery.py"}
 
 ONLY = {"DC5": _SWITCH, "SH5": _SWITCH, "NS5": _SWITCH, "SC5": ["tests/test_supervisor_switch.py"],
         "N5": ["tests/test_supervisor_switch.py"], "ND5": ["tests/test_supervisor_switch.py"],
         "IL5": ["tests/test_supervisor_layout.py"], "HS5": ["tests/test_supervisor_switch.py"],
         "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"],
-        "SL5": ["tests/test_supervisor_switch.py"]}
+        "SL5": ["tests/test_supervisor_switch.py"], "RD5": ["tests/test_delivery_supervised.py"]}
 
 ROWS = [
     # K1: the key and the one construction point
@@ -97,6 +97,17 @@ ROWS = [
      '        if True:\n            extra["supervised"] = body.supervised'),
     ('NS5', "C3-2b-5 K4 a supervised session reports its CLI's pid",
      '        if pid is None and getattr(s, "supervised", False):', '        if False:'),
+    # (the PR's automated review, P2) the journal-backed report carries the flag by the same rule
+    ('RD5', 'C3-2b-5 P2 a journalled report carries supervised with its status',
+     '            body |= r._supervised_field(status, r.hub_takes_supervised)', '            pass'),
+    ('RD5', 'C3-2b-5 P2 a journalled report carries it only to a hub that took the hello',
+     'r._supervised_field(status, r.hub_takes_supervised)', 'r._supervised_field(status, True)'),
+    ('RD5', 'C3-2b-5 P2 a journalled report refused for it goes again without it, never quarantined',
+     '            elif status_code == 422 and "supervised" in (refused := json.loads(attempt.data)):',
+     '            elif False and "supervised" in (refused := json.loads(attempt.data)):'),
+    ('RD5', 'C3-2b-5 P2 a journalled refusal of it stops it for this hub',
+     '                r.hub_takes_supervised = False\n                fallback = {k: v for k, v in refused.items()',
+     '                pass\n                fallback = {k: v for k, v in refused.items()'),
     # K6: the layout
     ('IL5', 'C3-2b-5 K6 the installer extracts the snapshot under umask 022',
      '            old_umask = os.umask(0o022)', '            old_umask = os.umask(os.umask(0))'),

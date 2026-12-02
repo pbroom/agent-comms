@@ -530,6 +530,11 @@ class Delivery:
             body |= {k: v for k, v in r.tree.get(sid, {}).items() if v is not None}
             if "restart" in features:
                 body["modes"] = r._modes_for(status[4], set(features))
+            # (C3-2b-5; the PR's automated review, P2) the ordinary path's rule: `supervised: true` with a supervised
+            # process's status, only to a hub that took the hello's `supervisor` (`hub_takes_supervised`: not a listing
+            # feature; set by the node's hello, read here ONCE, a plain attribute, no lock); nothing otherwise, so an
+            # ordinary session's body (its report id's digest) is byte-for-byte what it was
+            body |= r._supervised_field(status, r.hub_takes_supervised)
         return body, status
 
     @contextlib.contextmanager
@@ -605,6 +610,15 @@ class Delivery:
                 # the paused report (no try spent, due at once) would be sent again and again while the listing
                 # stalls; its siblings are not held
                 self.waiting[sid] = r.features_gen
+            elif status_code == 422 and "supervised" in (refused := json.loads(attempt.data)):
+                # (C3-2b-5) refused again, carrying `supervised` (a hub rolled back since its hello took `supervisor`):
+                # as the ordinary path, the field is not sent to this hub again, and the report goes again without it
+                # as its fallback (a new id, the existing rung mechanism): never quarantined for the field
+                r.hub_takes_supervised = False
+                fallback = {k: v for k, v in refused.items() if k not in ("report_id", "supervised")}
+                log.warning("the hub refused the report for session %s with its supervised status (422): it runs an "
+                            "older version now; sending it again without it", sid)
+                r.last_sync = float("-inf")
             elif status_code in (400, 422):
                 rungs = r._rungs({k: v for k, v in json.loads(attempt.data).items() if k != "report_id"})
                 fallback = rungs[1] if len(rungs) > 1 else None

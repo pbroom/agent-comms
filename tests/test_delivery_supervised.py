@@ -69,6 +69,127 @@ def _settled(jsup, sid) -> bool:
     return not f or (not f["events"] and f["attempt"] is None)
 
 
+def _sent_bodies(jsup, sid) -> list:
+    """The report bodies the hub took for the session, as their receipts were digested from (the journal's sent
+    attempts are gone once cleared, so they are read off the wire): recorded by wrapping the runner's client."""
+    return jsup.bodies.get(sid, [])
+
+
+def _record_bodies(jsup):
+    real = jsup.runner.client.request
+    jsup.bodies = {}
+
+    def request(method, path, **kw):
+        if method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            try:
+                jsup.bodies.setdefault(path.rsplit("/", 1)[-1], []).append(json.loads(kw["content"]))
+            except ValueError:
+                pass
+        return real(method, path, **kw)
+    jsup.runner.client = type("C", (), {"request": staticmethod(request)})()
+
+
+@pytest.mark.parametrize("hub_took_hello", [True, False], ids=["hub-took-supervisor", "hub-did-not"])
+def test_c3_2b5_a_journalled_report_carries_supervised_with_the_status_as_the_ordinary_path(jsup, tmp_path,
+                                                                                         hub_took_hello):
+    """(C3-2b-5; the PR's automated review, P2) With the report journal on, the session's reports go through
+    `report_delivery.Delivery`, whose body is built apart from main's `_post_pending`. The SAME rule: a supervised
+    process's status carries `supervised: true` only to a hub that took the hello's `supervisor`
+    (`hub_took_hello`), and the hub's view then says the session is supervised; once that process is gone the next
+    status, without it, clears it. To a hub that did not take it, no journalled report carries the field."""
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hub_takes_supervised = hub_took_hello      # (what the node's hello leaves: Node.hello)
+    _record_bodies(jsup)
+    hold = tmp_path / "hold"
+    sid = start(senv, f"hold {hold}")["session_id"]
+    jsup.chosen.add(sid)
+
+    def step():
+        runner.pass_once()
+        delivery.send_once()
+
+    assert wait_for(lambda: (step(), runner.host.sessions.get(sid) is not None and runner.host.sessions[sid].supervised
+                             and show(senv, sid).get("pid") is not None)[1], 30), "its turn runs, supervised"
+    if hub_took_hello:
+        assert wait_for(lambda: (step(), show(senv, sid).get("supervised") is True)[1], 20), \
+            ("the hub's view says supervised, from a journalled report", show(senv, sid))
+        carried = [b for b in _sent_bodies(jsup, sid) if b.get("supervised") is True]
+        assert carried and all("report_id" in b and "state" in b for b in carried) and any(
+            b.get("pid") is not None for b in carried), "the flag went with a status, in keyed (journalled) reports"
+    else:
+        for _ in range(5):
+            step()
+        assert "supervised" not in show(senv, sid)
+        assert _sent_bodies(jsup, sid) and not any("supervised" in b for b in _sent_bodies(jsup, sid)), \
+            "a hub that did not take the hello's supervisor gets no supervised field"
+    hold.write_text("")
+    assert senv.human.post(f"/api/hosted-sessions/{sid}/close").status_code == 200
+    assert wait_for(lambda: (step(), show(senv, sid)["state"] == "ended")[1], 30)
+    assert "supervised" not in show(senv, sid), "the process gone, the flag is gone with its status"
+
+
+def test_c3_2b5_a_hub_refusing_supervised_in_a_journalled_report_gets_it_without_never_quarantined(jsup, tmp_path):
+    """(C3-2b-5, b) The hub took the hello's `supervisor`, then was rolled back: it answers 422 to any report carrying
+    `supervised`. The journal path first asks the hub again (its existing rule: no try spent, the session held back
+    until a newer listing); refused again, the report goes again WITHOUT the field as its fallback (a new id), never
+    quarantined, and `hub_takes_supervised` is cleared so no later report carries it. The turn is delivered."""
+    import httpx
+    runner, senv = jsup.runner, jsup.senv
+    delivery = runner.delivery
+    runner.hub_takes_supervised = True
+    real = runner.client.request
+    refused, sent = [], []
+
+    def older_hub(method, path, **kw):
+        if method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
+            body = json.loads(kw["content"])
+            sent.append(body)
+            if "supervised" in body:
+                refused.append(body["report_id"])
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
+        return real(method, path, **kw)
+    runner.client = type("C", (), {"request": staticmethod(older_hub)})()
+    sid = start(senv, "hello")["session_id"]
+    jsup.chosen.add(sid)
+    assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), msg(senv, sid, 1)["state"] == "done")[2], 40), \
+        (msg(senv, sid, 1), delivery.journal.view())
+    assert refused and runner.hub_takes_supervised is False, "refused, and no longer sent to this hub"
+    last = max(i for i, b in enumerate(sent) if b["report_id"] == refused[-1])
+    later = sent[last + 1:]
+    assert later and not any("supervised" in b for b in later), "every report after the refusal goes without it"
+    assert len(refused) >= 2 and refused[0] == refused[1], \
+        "the first refusal asked the hub again (the same report, the same id, sent again) before its fallback"
+    assert not any((row.get("report") or {}).get("quarantined") for row in delivery.journal.view()["sessions"]), \
+        "nothing quarantined for the field"
+    assert wait_for(lambda: (runner.pass_once(), delivery.send_once(), _settled(jsup, sid))[2], 20), \
+        ("the journal holds nothing pending for it", delivery.journal.view())
+
+
+def test_c3_2b5_a_replayed_report_never_relabels_a_newer_status(jsup):
+    """(C3-2b-5, c) A journalled report is resent byte for byte, so a replay after a node restart carries the status
+    it was built with: its pid and its flag TOGETHER, the same process's. The hub takes a status only when its `seq` is
+    newer than the last it applied (and a report id it already holds only as a replay): a replay, or any report built
+    before a newer status was taken, never labels the session again. Through the hub's report route."""
+    senv = jsup.senv
+    sid = start(senv, "first")["session_id"]
+    import uuid
+
+    def report(seq, rid=None, **status):
+        body = {"events": [], "seq": seq, "report_id": rid or str(uuid.uuid4())} | status
+        r = senv.laptop.post(f"/api/nodes/sessions/{sid}", json=body)
+        assert r.status_code == 200, r.text
+        return body["report_id"]
+    first = report(10, state="running", pid=4242, supervised=True)
+    assert show(senv, sid).get("supervised") is True and show(senv, sid)["pid"] == 4242
+    report(11, state="idle", pid=None)
+    assert "supervised" not in show(senv, sid), "the newer status, without a process, clears it"
+    report(10, rid=first, state="running", pid=4242, supervised=True)      # (the same report, replayed)
+    assert "supervised" not in show(senv, sid) and show(senv, sid)["pid"] is None, "a replay re-labels nothing"
+    report(9, state="running", pid=4242, supervised=True)                   # (an older report, never taken before)
+    assert "supervised" not in show(senv, sid) and show(senv, sid)["pid"] is None, "an older status is not taken"
+
+
 def test_a_supervised_sessions_turn_end_is_journaled_delivered_once_and_its_checkout_released(jsup):
     """A supervised session (a real shim, the stand-in CLI) with the journal on: its turn's end is committed to the
     journal before any send of it; the workers deliver it once (one receipt per report id, the result done, its
