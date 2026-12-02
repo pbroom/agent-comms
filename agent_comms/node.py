@@ -20,6 +20,7 @@ import shutil
 import signal
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -123,6 +124,8 @@ class Node:
         self.sessions: SessionRunner | None = SessionRunner(
             client, config, log_dir, clock=clock, self_stop_seconds=SELF_STOP_SECONDS, spawner=session_spawner,
             probe=probe, start_of=start_of, signal_group=signal_group, sleep=sleep,
+            # (C3-2b-5) supervision's location is the one resolved above, which the restore below reads
+            supervision_state=self.state,
             **({} if session_group_alive is None else {"group_alive": session_group_alive}),
         ) if config.sessions.enabled else None
         # The node's one registry of the process groups it started and has not seen gone (node_groups): its hosted
@@ -171,6 +174,7 @@ class Node:
         self._status_writer: threading.Thread | None = None     # (the one `node-status-publish` write in flight)
         self._status_publishing = False
         self._status_published: dict | None = None
+        self._supervisor_refused = False    # (C3-2b-5) this hub refused the supervisor status: not sent again
         self.running: dict[str, _Local] = {}
         self.waits_said: set[str] = set()   # runs whose wait for a stopping process group the log has said (once each)
         self.waiting_runs: dict[str, str] = {}  # (R2) assigned runs waiting on a fenced checkout -> that checkout
@@ -342,8 +346,21 @@ class Node:
                 body["held_checkouts_cut"] = cut
         if snap["admission_closed"] is not None and not self._closed_refused:
             body["admission_closed"] = snap["admission_closed"]
-        optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches", "usage",
-                                "homes") if k in body]    # newest first: an older hub's 422
+        # (Ownership C3-2b-5, K4) the node's supervision CAPABILITY (`[dispatch.sessions] supervisor = true`): on, or
+        # refused machine-wide and why; only with the key on (a node with it off sends exactly main's body). Each
+        # session's ACTUAL state is the hub's to label from it (hosted `_human_view`): exact, as there is no
+        # per-session choice and no fallback to an unsupervised start
+        sup = self.sessions.host.supervision if self.sessions is not None else None
+        if sup is not None and not self._supervisor_refused:
+            # (the takeover's merge review) the refusal as the hub takes it: at most 300 characters, no control
+            # character (a resolver's reason names paths), so a long one is cut, never the whole capability dropped.
+            # (Review of #147, R4) every character of Unicode category C* dropped: C0 and C1 controls, format characters
+            # (bidi overrides included), surrogates, private use, unassigned
+            said = None if sup.refusal is None else "".join(
+                c for c in sup.refusal if not unicodedata.category(c).startswith("C"))[:300]
+            body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
+        optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
+                                "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -357,7 +374,13 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "held_checkouts_cut":
+            if field == "supervisor":
+                # A hub from before C3-2b-5: this node still supervises every session it starts; only the hub's view
+                # lacks the label. Not sent to this process's hub again
+                log.warning("the hub refused this node's supervisor status: it runs an older version of agent-comms. "
+                            "Sessions here are still supervised; only the hub's view lacks it")
+                self._supervisor_refused = True
+            elif field == "held_checkouts_cut":
                 # (Part 0, P4) a hub from before it: the held checkouts are sent as before; the count is said by
                 # `board node-held` here and not sent to this process's hub again
                 log.warning("the hub refused this node's count of waiters cut from a held checkout's list: it runs an "
@@ -397,6 +420,9 @@ class Node:
         self.last_hello = self.clock()
         if self.sessions is not None:
             self.sessions.note_hello(sent)      # (node_sessions: a steer's write authority, from the send time)
+            # (C3-2b-5, Sol's review finding 2) a hub that took this hello's `supervisor` field takes `supervised` with
+            # a session's status in its reports (the report listing's features stay main's)
+            self.sessions.hello_took_supervisor("supervisor" in body)
         return out
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:

@@ -202,15 +202,33 @@ wake_grace_seconds = 120         # after a wake the dispatcher starts no run for
 # without having been started as full is ended. A full session counts as full for its children only while it has
 # a live process that has reported it runs that way.
 allow_full_access = false
-# Process-group supervision (DESIGN_NOTES "The supervisor's trust boundary"): it cannot be turned on; there is no
-# key for it. What it will and will not give: the node, its supervisors and every supervised CLI run as the same
-# macOS user. It protects against accidents only. While its start is being confirmed the checkout is fenced; once a
-# supervised CLI runs normally, its checkout follows the same sharing rule as any direct start; once fenced again (at
-# a stop, at the CLI's exit, or when the supervisor is lost), the
-# checkout stays blocked until a verified release, and a group that cannot be proved gone stays held. A stop reaches
-# a CLI's descendants only while they stay in its process group (one that starts its own session or group is outside
-# it). It is not a security boundary: a hostile process of the same user can rewrite the node's files, its journal
-# and markers, signal a supervisor, or read the node's memory; anything stronger needs a separate user or a sandbox.
+# Process-group supervision (DESIGN_NOTES "Ownership C3-2b-5: the switch", "What is true when the switch is on"; macOS
+# only). On: every hosted session this node starts runs under its own supervisor, which stops the session's process
+# group and PROVES it gone before its checkout is released, also across a node crash or restart (a restarted node
+# proves each launch from its supervisor's proof, or holds it for a person: `board node-held`, `board node-release`).
+# Read on the node when it starts: a change needs a node restart. Off (the default): no supervisor is started, no
+# launch record is written, and the node does exactly what it did before; launches recorded while it was on are still
+# restored, held and proved (turning it off never forgets a held checkout). A node that cannot supervise (another
+# platform, an unreadable boot identity, a runtime the checks below refuse, an unusable marker directory, a supervision
+# state location the node cannot use or does not own) says so once at its start, in its log and to the hub, and refuses
+# every hosted session start: it never starts one unsupervised.
+# Built with it on: every hosted session's turns, close, cancel, turn timeout, the restart send mode, the node's
+# shutdown and restart, and STEERING for both providers (a Claude steer taken in N's turn, or N's end held and
+# checkpointed while S runs as its own turn; a Codex steer in N's turn), every stop by command to the supervisor.
+# A steer is refused, as for any session, when its CLI cannot steer or the node's write authority is absent.
+# What stays refused with it on: supervised dispatched runs (`board node` runs are started as before; a later PR).
+# The limits, stated: the node, its supervisors and every supervised CLI run as the same macOS user. It protects
+# against accidents only. While its start is being confirmed the checkout is fenced; once a supervised CLI runs
+# normally, its checkout follows the same sharing rule as any direct start; once fenced again (at a stop, at the
+# CLI's exit, or when the supervisor is lost), the checkout stays blocked until a verified release, and a group that
+# cannot be proved gone stays held, for a person. A launch from before a reboot stays held (a reboot is not proof).
+# A stop reaches a CLI's descendants only while they stay in its process group (one that starts its own session or
+# group is outside it). A session's pipe reads stay under the node's runner lock, as on main. `board node-release` is
+# an operator override within the same-user trust boundary: it does not authenticate a person (any process of this
+# user can run it). It is not a security boundary: a hostile process of the same user can rewrite the node's files,
+# its journal and markers, signal a supervisor, or read the node's memory; anything stronger needs a separate user or
+# a sandbox.
+supervisor = false
 # Run the node from a versioned install outside every checkout it supervises: a supervised start is refused when its
 # checkout contains, or is inside, the node's package root or package directory, or contains a package file the
 # supervisor runs or its interpreter (each followed through symlinks), or when the package directory, any of the four

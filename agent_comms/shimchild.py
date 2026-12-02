@@ -262,7 +262,8 @@ def read_proof(snapshot: ProofSnapshot) -> ProofRead:
 
 def check_marker_dir(path: str) -> None:
     """(C3-2a, F3) Raise unless `path` is a trusted marker directory: a real directory (not a symlink), owned by this
-    process's effective user, with no group or other permission bit. Nothing is changed."""
+    process's effective user, with no group or other permission bit, and (C3-2b-5) that its owner can read, write and
+    search. Nothing is changed."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         raise PermissionError(errno.EPERM, "the marker directory is a symlink", path)
@@ -272,6 +273,11 @@ def check_marker_dir(path: str) -> None:
         raise PermissionError(errno.EPERM, "the marker directory is owned by another user", path)
     if stat.S_IMODE(st.st_mode) & 0o077:
         raise PermissionError(errno.EPERM, "the marker directory is open to its group or to others", path)
+    # (C3-2b-5, Sol's review of cf7b718) and USABLE: a supervisor writes its proof there, so a directory its owner
+    # cannot write and search (mode 0500, a read-only volume, an ACL) would let a CLI start whose release can never be
+    # proved. Asked at the node's start (`make_marker_dir`) and again before every launch (`ShimChild.start`)
+    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, "the marker directory cannot be written by its owner", path)
 
 
 def make_marker_dir(path: str) -> str:
@@ -284,6 +290,31 @@ def make_marker_dir(path: str) -> str:
         pass
     check_marker_dir(path)
     return path
+
+
+PREFLIGHT_PLATFORM = "this platform has no process-group supervisor (macOS only)"
+PREFLIGHT_BOOT = "this boot's identity cannot be read (kern.bootsessionuuid)"
+
+
+def preflight(python: str | None = None) -> str | None:
+    """(Ownership C3-2b-5, the switch; Sol's plan check 2) The MACHINE-WIDE readiness of supervised launches, judged once
+    at a node's start, before any supervised work is admitted: the platform, this boot's identity, and the trust
+    boundary's B2 on the runtime every launch would use (`shimtrust.writable_runtime`: the four package source files'
+    kind, modes and link counts, the package directory, the interpreter's resolved target). None when ready; else the
+    reason, in words (fixed facts, never a path). The checkout-specific B1 (`shimtrust.shares_checkout`) is NOT judged
+    here: each launch still judges its own checkout (`shimlaunch.launch`). Reads only; never an exception."""
+    try:
+        if sys.platform != "darwin":
+            return PREFLIGHT_PLATFORM
+        if groupshim.boot_id() is None:
+            return PREFLIGHT_BOOT
+        found = shimtrust.writable_runtime(_PACKAGE_ROOT, python or sys.executable)
+        if found is not None:
+            reason, what = found
+            return f"the supervisor's runtime is refused by its trust checks: {reason} ({what})"
+        return None
+    except Exception as e:      # (a check that cannot be made refuses: never a silent pass)
+        return f"the supervisor's readiness could not be checked: {type(e).__name__}"
 
 
 def _new_marker_name() -> str:

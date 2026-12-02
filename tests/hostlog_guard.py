@@ -98,7 +98,7 @@ class _Owned:
 
 # Every lock of the host-side modules (DESIGN_NOTES "Host-side logging: review round 1", the lock table): the runner's
 # and the host's, by attribute; each held steer attempt's record lock is looked at when a handler is entered.
-RUNNER_LOCKS = ("lock", "report_lock", "latch_lock", "ack_lock", "checkpoint_cond")
+RUNNER_LOCKS = ("lock", "report_lock", "latch_lock", "ack_lock", "checkpoint_cond", "_supervised_lock")
 HOST_LOCKS = ("_steer_stop_lock", "usage_lock")
 # (Ownership C3-2b-1, D) a supervisor handle's (`shimchild.ShimChild`) three host locks: the command endpoint's, the
 # event endpoint's and the wait status's. Pass the handles to `Guard(handles=...)`.
@@ -115,7 +115,7 @@ class Guard:
             self.locks += [(f"handle{i}{a}", _Owned(handle, a)) for a in HANDLE_LOCKS]
         if runner is not None:
             names = {"lock": "runner", "report_lock": "report", "latch_lock": "latch", "ack_lock": "ack",
-                     "checkpoint_cond": "checkpoint"}
+                     "checkpoint_cond": "checkpoint", "_supervised_lock": "supervised"}
             self.locks += [(names[a], _Owned(runner, a)) for a in RUNNER_LOCKS if hasattr(runner, a)]
             host = runner.host
         if host is not None:

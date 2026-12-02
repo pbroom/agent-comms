@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 from . import access as _access, db
@@ -96,7 +97,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
           held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None,
-          held_checkouts_cut: Any = None) -> dict:
+          held_checkouts_cut: Any = None, supervisor: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -124,6 +125,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     held_launches = _held_launches(held_launches)
     held_checkouts = _with_cut(_held_checkouts(held_checkouts), held_checkouts_cut)
     admission_closed = admission_closed if _text(admission_closed, 600) else None
+    supervisor = _supervisor(supervisor)
     projects = _strings(projects, "projects", lambda v: v.startswith("/"))
     runners = _strings(runners, "runners", lambda v: _NAME.fullmatch(v) is not None)
     headless = _strings([] if headless_browser is None else headless_browser, "headless_browser",
@@ -196,6 +198,8 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         info["held_checkouts"] = held_checkouts
     if admission_closed is not None:
         info["admission_closed"] = admission_closed
+    if supervisor is not None:
+        info["supervisor"] = supervisor
     with db.write_tx(board.conn) as c:
         _put(c, NODE_PREFIX + p.name, info, p.name, now)
         if pooled:      # every hello while pools are configured: what it carries kept, the record pruned
@@ -297,6 +301,40 @@ def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiti
     if waiting and isinstance(closed, str):
         return {"checkout": None, "reason": f"its node admits no work: {closed}"}
     return None
+
+
+def _supervisor(value: Any) -> dict | None:
+    """(C3-2b-5, K4) A node's supervision capability: exactly {"on": true} or {"on": true, "refused": why (text)}. For
+    the human's view only, so anything else is DROPPED (None), never a refusal of the hello. (Review of #147, R4) The
+    refusal's text is cleaned HERE, whatever the node did: every character of Unicode category C* dropped (C0 and C1
+    controls, format characters such as bidi overrides, surrogates, private use, unassigned), then cut to 300. (Sol's
+    review of e7420b5, finding 3) One left empty is no reason: the capability is kept as {"on": true}, as the node
+    says it when its own cleaning leaves nothing (Node.hello), so both sides agree."""
+    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:
+        return None
+    why = value.get("refused")
+    if why is not None:
+        if not isinstance(why, str):
+            return None
+        why = "".join(c for c in why if not unicodedata.category(c).startswith("C"))[:300]
+    return {"on": True} | ({"refused": why} if why else {})
+
+
+def supervision_view(info: Any, r: dict) -> dict:
+    """(C3-2b-5, K4) What a hosted session's view says of supervision, capability and state APART:
+    `node_supervisor`, the node's capability from its latest hello, as it said it; and `supervised: true` from the
+    SESSION'S OWN process status, as its node reported it with that status (hosted.report's `supervised`, set or
+    cleared with every status taken). (Sol's review, finding 2) Never inferred from the capability: a node switched on
+    and restarted says so in its hello before the old, unsupervised process's status is cleared, and that process must
+    not be labelled supervised. A queued session (no process yet) and an ended one have no `supervised`; one held after
+    a restart says so in `held_by_node`."""
+    out: dict = {}
+    sup = info.get("supervisor") if isinstance(info, dict) else None
+    if isinstance(sup, dict) and sup.get("on") is True:
+        out["node_supervisor"] = dict(sup)
+    if r.get("supervised") is True and r.get("pid") is not None and r.get("state") not in (None, "ended"):
+        out["supervised"] = True
+    return out
 
 
 def held_for_session(conn, node: Any, session_id: Any, info: Any = None) -> dict | None:

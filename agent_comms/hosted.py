@@ -267,6 +267,7 @@ def _human_view(board: Board, r: dict) -> dict:
                                     waiting=r.get("pid") is None and r.get("state") != "ended")
     if waiting is not None:
         out["waiting_on_node"] = waiting
+    out |= nodes.supervision_view(info, r)      # (C3-2b-5, K4) its node's capability and its own state; else nothing
     from . import hosted_tree
     return out | hosted_tree.view(r)        # parent, access and the rest; nothing for a session from before trees
 
@@ -1724,7 +1725,7 @@ def _commit_receipt(c, node: str, session_id: str, report_id: str, digest: str, 
 def report(board: Board, p: Principal, session_id: Any, events: Any = None, state: Any = None, pid: Any = None,
            resume: Any = None, seq: Any = None, provider_id: Any = None, access: Any = None,
            worktree: Any = None, ceiling: Any = None, checkout: Any = None, modes: Any = None,
-           held: Any = None, report_id: Any = None, sent: dict | None = None) -> dict:
+           held: Any = None, report_id: Any = None, sent: dict | None = None, supervised: Any = None) -> dict:
     """`modes`: what the session's adapter on the node can do with a turn in flight (providers.MODES: restart, and
     steer, which no adapter says yet), as the node says; `restart_target` reads it, and nothing else decides it.
     The node reports what happened in one of its sessions, in order (`events`: delivered, turn_started,
@@ -1753,8 +1754,15 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
     and `outcome`: `applied`, or `stale` when its status was not taken (the session had ended, or a status with a
     higher `seq` was applied already). Without an id, nothing here changes. A checkpoint carries none.
     `sent` (with `report_id` only): the request object as the node sent it, parsed (the API passes it); its digest is
-    the receipt's (`_digest_v2`). A direct caller without it is taken to have sent the arguments it gave."""
+    the receipt's (`_digest_v2`). A direct caller without it is taken to have sent the arguments it gave.
+    `supervised` (Ownership C3-2b-5; only from a node whose last hello carrying `supervisor` this hub accepted, so the
+    listing's features stay main's): the process
+    this status is for runs under its own process-group supervisor. Kept WITH the status: every status taken sets it
+    or clears it (absent: cleared), so it can never outlive the process it was reported for (Sol's review: a node
+    switched on and restarted must not have the old, unsupervised process labelled supervised)."""
     nodes._require_node(board, p)
+    if supervised is not None and not isinstance(supervised, bool):
+        raise Invalid("supervised must be true or false")
     raw_events = [] if events is None else events
     events = _events(raw_events)
     report_id = _report_id(report_id)
@@ -1778,7 +1786,7 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                               or len(set(modes)) != len(modes) or ("held" in modes and "steer" not in modes)):
         raise Invalid("modes must list what the session can do with a turn in flight: steer, restart, held")
     if held is not None and (events or any(x is not None for x in (
-            state, pid, resume, seq, provider_id, access, worktree, ceiling, checkout, modes))):
+            state, pid, resume, seq, provider_id, access, worktree, ceiling, checkout, modes, supervised))):
         # (Review round 2, shoulds) a checkpoint is a report of its own: never mixed with an ordinary one
         raise Invalid("a checkpoint (held) is a report of its own: no events or status with it")
     if held is not None and report_id is not None:
@@ -1791,7 +1799,7 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
         sent = {"events": raw_events} | {k: v for k, v in (
             ("state", state), ("pid", pid), ("resume", resume), ("seq", seq), ("provider_id", provider_id),
             ("access", access), ("worktree", worktree), ("ceiling", ceiling), ("checkout", checkout),
-            ("modes", modes)) if v is not None}
+            ("modes", modes), ("supervised", supervised)) if v is not None}
     if report_id is not None and (not isinstance(sent, dict) or sent.get("report_id", report_id) != report_id):
         raise Invalid("the request sent must be the report's own")
     digest = None if report_id is None else _digest_v2(sent)
@@ -1860,6 +1868,11 @@ def report(board: Board, p: Principal, session_id: Any, events: Any = None, stat
                 r["status_seq"] = seq
             if state is not None and state != "ended":
                 r |= {"state": state, "pid": pid}
+                # (C3-2b-5) the flag goes with this status: set for a supervised process, cleared otherwise
+                if supervised is True and pid is not None:
+                    r["supervised"] = True
+                else:
+                    r.pop("supervised", None)
             if resume is not None:
                 # As the node's host knows it: confirmed by the provider, or corrected when a start was refused
                 # (session_host._correct_start_mode). This is what a restarted node reopens the session with.

@@ -63,6 +63,7 @@ class NodeHelloIn(Body):
     held_checkouts: Any = None  # (review fixes, R2) the checkouts a live node holds or is stopping, with why (nodes.hello)
     admission_closed: Any = None    # (review fixes, R5 S1) why the node admits no work at all (nodes.hello)
     held_checkouts_cut: Any = None  # (C3-2b-6, P4) how many waiters a held checkout's lists left out (nodes.hello)
+    supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
 
 
 class NodeReportIn(Body):
@@ -102,6 +103,7 @@ class NodeSessionReportIn(Body):
     modes: list[str] | None = None  # what the session's adapter can do with a turn in flight (restart)
     held: Any = None    # Claude steering: the checkpoint of N's held native end (hosted_steer.checkpoint)
     report_id: str | None = None    # Delivery D1: the report's id, a UUID the node chose (hosted.report: its receipt)
+    supervised: StrictBool | None = None    # (C3-2b-5) the process this status is for runs under its supervisor
 
 
 class HostedStartIn(Body):
@@ -907,7 +909,8 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
                            body.headless_browser, body.checkout_roots, body.access, body.sessions,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
                            held_launches=body.held_launches, held_checkouts=body.held_checkouts,
-                           admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut)
+                           admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
+                           supervisor=body.supervisor)
 
     @app.get("/api/nodes/assignments")
     def node_assignments(p: Principal = P):
@@ -959,6 +962,8 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
         # (D3, P1) and with it, what the node sent, for the receipt's digest (the body validated as JSON already)
         extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": json.loads(raw)}
+        if body.supervised is not None:
+            extra["supervised"] = body.supervised   # (C3-2b-5) only when sent: without it, main's call exactly
         out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
                             body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
                             access=body.access, worktree=body.worktree, ceiling=body.ceiling,

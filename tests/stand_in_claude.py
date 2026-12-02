@@ -23,6 +23,11 @@ What a turn does is in its text:
   started that IGNORES SIGTERM and lives until the file PATH exists (at most 60 seconds) or a SIGKILL ends it.
 - `ignore-term PATH` anywhere in the text: (Ownership C3-2b-4b-1) from the turn's start, a SIGTERM does not end the
   process: the wall-clock time of each one is appended to the file PATH, and the turn goes on (only a SIGKILL ends it).
+- `die-on PATH` anywhere in the text: (C3-2b-5, P1) from the turn's start, the process exits by itself (code 4) the
+  moment the file PATH exists, mid-turn: no result is written.
+- `tool-child PATH` anywhere in the text: (C3-2b-5) at the turn's start, a tool's child process is started: an
+  ordinary member of the group (a SIGTERM ends it) that lives until the file PATH exists (at most 120 seconds).
+  Every member (`leave-member`, `stubborn-member`, `tool-child`) writes its own pid to `PATH.pid` once it runs.
 - `deny ...`: the result lists a refused Write (the turn itself succeeds, as Claude's does).
 - `big ...`: the reply is 40 KB.
 - a turn that asks for a result as data (its text has the frame's `<<<output-schema T>>>` line) and says `data-valid`,
@@ -114,22 +119,35 @@ import time
 REVIEW_DATA = {"verdict": "changes", "findings": [{"file": "src/pager.py", "line": 3, "note": "off by one"}]}
 
 
+# (C3-2b-5) Every member writes its own pid to `<PATH>.pid` once it runs (written whole, then renamed), so a test can
+# take its identity before anything is stopped and prove that very process gone afterwards.
+_MEMBER = ("import os, signal, sys, time\n{ignore}"
+           "p = sys.argv[1] + '.pid'\nopen(p + '.tmp', 'w').write(str(os.getpid()))\nos.replace(p + '.tmp', p)\n"
+           "end = time.monotonic() + {seconds}\n"
+           "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)")
+
+
+def _member(path: str, ignore_term: bool = False, seconds: int = 60) -> None:
+    subprocess.Popen([sys.executable, "-c", _MEMBER.format(
+        ignore="signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "", seconds=seconds), path],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+
+
 def leave_member(path: str) -> None:
     """(C3-2b-3b) A member of this process's group (the default: no new session or group) that outlives it, until the
     file exists (at most 60 s); its stdio is /dev/null, so it holds none of the CLI's pipes."""
-    subprocess.Popen([sys.executable, "-c", "import os, sys, time\nend = time.monotonic() + 60\n"
-                      "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
-                      path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True)
+    _member(path)
 
 
 def stubborn_member(path: str) -> None:
     """(C3-2b-4b-1, review) `leave_member`'s member, but it IGNORES SIGTERM: only a SIGKILL (or the file) ends it."""
-    subprocess.Popen([sys.executable, "-c", "import os, signal, sys, time\nsignal.signal(signal.SIGTERM, "
-                      "signal.SIG_IGN)\nend = time.monotonic() + 60\n"
-                      "while time.monotonic() < end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.01)",
-                      path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True)
+    _member(path, ignore_term=True)
+
+
+def tool_child(path: str) -> None:
+    """(C3-2b-5) A tool's child process, started at the turn's start: an ordinary member of the group (a SIGTERM ends
+    it), until the file exists (at most 120 s)."""
+    _member(path, seconds=120)
 
 
 def data_reply(text: str):
@@ -476,6 +494,16 @@ def main() -> None:
         stubborn = re.search(r"\bstubborn-member (/\S+)", text)
         if stubborn:
             stubborn_member(stubborn.group(1))
+        child = re.search(r"\btool-child (/\S+)", text)
+        if child:
+            tool_child(child.group(1))
+        die = re.search(r"\bdie-on (/\S+)", text)
+        if die:
+            def died(path=die.group(1)):
+                while not os.path.exists(path):
+                    time.sleep(0.02)
+                os._exit(4)
+            threading.Thread(target=died, daemon=True).start()
         ignore_term = re.search(r"\bignore-term (/\S+)", text)
         if ignore_term:
             def noted(*_, path=ignore_term.group(1)):

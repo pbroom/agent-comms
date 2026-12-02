@@ -301,6 +301,9 @@ class Kit:
                 for name in ("before-setsid.go", "after-setsid.go", "after-release.go", "defer-handshake.go", "abort"):
                     (c.gate_dir / name).write_text("")
             if c.shim_poll() is None:
+                # (C3-2b-5, Part 0, P7) continued first: a test may have paused it (SIGSTOP), and a stopped shim never
+                # reads its command pipe's end, so it would only be killed, leaving its group unsupervised
+                c._kill_shim(signal.SIGCONT)
                 c.close_commands()              # (EOF: the shim stops its own group, then exits)
                 if not wait_for(lambda: c.shim_poll() is not None, 15):
                     c._kill_shim()              # (its own handle; only while it has not reaped it)
@@ -2277,6 +2280,25 @@ def test_f3_the_marker_directory_is_private_to_this_user(tmp_path, monkeypatch):
         m.setattr(shimchild.os, "geteuid", lambda: os.getuid() + 1)
         with pytest.raises(PermissionError):
             shimchild.make_marker_dir(d)
+
+
+def test_c3_2b5_the_marker_directory_must_be_usable_by_its_owner(tmp_path):
+    """(C3-2b-5, Sol's review of cf7b718) A private marker directory its OWNER cannot read, write and search (0500,
+    0300, 0600) is refused too, at the node's start (`make_marker_dir`) and before a launch (`ShimChild.start`, which
+    then starts nothing), changing nothing: a supervisor could not publish its proof there."""
+    for mode in (0o500, 0o300, 0o600, 0o400, 0o100):
+        p = tmp_path / f"owner-{mode:o}"
+        p.mkdir()
+        os.chmod(p, mode)
+        try:
+            with pytest.raises(PermissionError, match="cannot be written by its owner"):
+                shimchild.make_marker_dir(str(p))
+            assert stat.S_IMODE(os.lstat(p).st_mode) == mode, "left as it was"
+            with pytest.raises(PermissionError, match="cannot be written by its owner"):
+                ShimChild.start(marker_dir=str(p), log=str(tmp_path / "l"), stderr_log=str(tmp_path / "e"))
+        finally:
+            os.chmod(p, 0o700)
+    assert shimchild.make_marker_dir(str(tmp_path / "owner-500")).endswith("owner-500"), "usable again once 0700"
 
 
 def _uuid_shaped(value) -> bool:

@@ -315,6 +315,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -345,6 +346,9 @@ NO_BYPASS = "disableBypassPermissionsMode"  # the settings key (under permission
 GRANTS = {"permissions": {"allow": ["Bash(*)", "Write", "Edit", "Read"]}}     # ... and two hooks (enable_tree)
 BYPASS_BY_SETTINGS = {"permissions": {"defaultMode": "bypassPermissions"}}
 WAKE_INTERVAL = 6               # the hub's [dispatch.sessions] wake_min_interval_seconds for this run
+SUP_GRACE = 3                   # (C3-2b-5, --only supervised) the node's kill_grace_seconds: the supervisor's grace
+FIXTURE_AGENT = "claude-fixture"    # (C3-2b-5) its runner is always the stand-in: the controlled-behaviour scenarios'
+SUP_TIMEOUT = 20                # ... and its turn time limit, in seconds (the timeout scenario's turn waits longer)
 MARKER = "E2E-BODY-MARKER-4c1e9a"
 BODY_WORDS = ("zebra", "quartz", "lantern")
 
@@ -360,6 +364,85 @@ if os.environ.get("E2E_STEER_MODES"):       # Claude steering's e2e: gate M8's r
 from agent_comms.cli import main
 main(sys.argv[2:])
 """
+
+class ReportRecorder:
+    """(C3-2b-5, K5; Sol's review of cf7b718) A forwarding HTTP proxy between the supervised group's node and its hub,
+    in this script's process: every request goes on to the hub unchanged and its answer comes back unchanged; each
+    session report (POST /api/nodes/sessions/<id>) the hub ACCEPTED (2xx) is kept, parsed, in the order the hub answered
+    it. The hub applies a repeated report idempotently, so its rows cannot show a duplicate settlement; these can."""
+
+    SKIP = ("host", "connection", "content-length", "transfer-encoding", "keep-alive")
+
+    def __init__(self, target_port: int):
+        import http.server
+        import threading
+        self.reports: list[tuple[str, dict]] = []
+        self.lock = threading.Lock()
+        recorder = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def forward(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else None
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in recorder.SKIP}
+                req = urllib.request.Request(f"http://127.0.0.1:{target_port}{self.path}", data=body, headers=headers,
+                                             method=self.command)
+                try:
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=300) as r:
+                        status, data, answer_headers = r.status, r.read(), r.headers
+                except urllib.error.HTTPError as e:
+                    status, data, answer_headers = e.code, e.read(), e.headers
+                except OSError:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                path = self.path.split("?", 1)[0]
+                if (self.command == "POST" and path.startswith("/api/nodes/sessions/") and 200 <= status < 300
+                        and body):
+                    try:
+                        parsed = json.loads(body)
+                    except ValueError:
+                        parsed = {}
+                    with recorder.lock:
+                        recorder.reports.append((path.rsplit("/", 1)[-1], parsed if isinstance(parsed, dict) else {}))
+                self.send_response(status)
+                for k, v in answer_headers.items():
+                    if k.lower() not in recorder.SKIP:
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="report-recorder").start()
+
+    def of(self, sid: str) -> list[dict]:
+        with self.lock:
+            return [body for s, body in self.reports if s == sid]
+
+    def settlements(self, sid: str, n: int) -> list[dict]:
+        """Every `turn_ended` of message `n` in the reports the hub accepted for session `sid`."""
+        return [e for body in self.of(sid) for e in (body.get("events") or [])
+                if isinstance(e, dict) and e.get("kind") == "turn_ended" and e.get("message") == n]
+
+    def checkpoints(self, sid: str, n: int) -> list[dict]:
+        """Every checkpoint (`held`) of message `n` the hub accepted for session `sid`."""
+        return [body["held"] for body in self.of(sid) if isinstance(body.get("held"), dict)
+                and body["held"].get("message") == n]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
 
 # The session's process, wrapped: every stdin line is appended to a log before the real program gets it.
 WRAPPER = """#!{python}
@@ -622,6 +705,11 @@ class Run:
         self.tmp = Path(tempfile.mkdtemp(prefix="session-host-e2e-")).resolve()
         self.procs: list[tuple[str, subprocess.Popen]] = []
         self.pids: set[int] = set()
+        # (C3-2b-5, Sol's review of 51e5b5c) the supervised group: its processes are NEVER put in `pids` (no numeric
+        # probe or signal of a supervised group, not even at cleanup); each is kept by its identity (pid, start time,
+        # from the OS) and proved gone by it, and its stop is its supervisor's
+        self.supervised_run = False
+        self.sup_idents: list[tuple[int, str]] = []
         self.port = free_port()
         self.hub_home, self.node_home = self.tmp / "hub", self.tmp / "node"
         self.project = self.tmp / "checkout"
@@ -832,6 +920,11 @@ claude_steer = false
             target = free_port()
             self.spawn("gateway", self.hub_home, "gateway", "--port", str(target))
             self.wait_for("the gateway to listen", lambda: listening(target))
+        if getattr(self, "record_reports", False):
+            # (C3-2b-5, the supervised group) the node reaches its hub through a recorder of the session reports the
+            # hub ACCEPTED, so a settlement is counted from the reports themselves (`ReportRecorder`)
+            self.report_recorder = ReportRecorder(target)
+            target = self.report_recorder.port
         self.node_port, self.node_runs = target, self.log_text("node").count("connected to") + 1
         self.spawn("node", self.node_home, "node", "--hub", f"http://127.0.0.1:{target}", "--name", NODE,
                    AGENT_COMMS_TOKEN=self.node_token)
@@ -854,8 +947,48 @@ claude_steer = false
     def show(self, sid: str) -> dict:
         view = json.loads(self.board("session", "show", sid, "--json")[0])
         if view.get("pid"):
-            self.pids.add(view["pid"])
+            if self.supervised_run:
+                self.note_supervised(view["pid"])
+            else:
+                self.pids.add(view["pid"])
         return view
+
+    def note_supervised(self, pid: int) -> None:
+        """(Sol's review of 51e5b5c) A supervised session's process, as its hub reported it: its identity taken from
+        the OS the first time it is seen (if it still runs then), for the end's proof that it is gone."""
+        if any(pid == p for p, _ in self.sup_idents):
+            return
+        seen, start, _ = self.os_process(pid)
+        if seen == "present":
+            self.sup_idents.append((pid, start))
+
+    def journal_outstanding(self) -> str | None:
+        """(Sol's review of 6aaa824) Why the node's supervision state must be kept: launch records still in its journal
+        (any entry but Finder's file, as the node's own location check counts them), or a journal that cannot be read
+        (its location included); None when it holds nothing. A launch the script never captured is covered too.
+        (Sol's review of 2d6b5f8) Judged by the NODE's own validation (`Journal.load`, through `_sup_journal`): only a
+        journal whose path does not exist at all (by `lstat`) is empty; a dangling symlink, a symlink to a directory, a
+        non-directory, one not private, or any entry that is not a valid record is unreadable, as the node judges it."""
+        try:
+            records = self._sup_journal()
+        except Exception as e:
+            return f"the node's journal cannot be read ({type(e).__name__})"
+        return f"{len(records)} launch record(s) still in the node's journal" if records else None
+
+    def _sup_journal(self) -> list:
+        """The node's journal, as the node itself loads it (`shimjournal.Journal.load`, at the resolver's location):
+        its records; raises (JournalUnreadable, or the location's own refusal) whenever the node would not take it as
+        an empty or readable journal."""
+        from agent_comms import shimjournal
+        state = self.sup_state()
+        if state.refusal is not None:
+            raise RuntimeError(state.refusal)
+        return shimjournal.journal_for(state.root).load()
+
+    def sup_leftovers(self, seconds: float = 0.0) -> list[tuple[int, str]]:
+        """(Sol's review of 51e5b5c) The supervised group's captured identities (CLIs, tool children, members,
+        supervisors) not POSITIVELY gone within `seconds` each: read with `ps` only, never a signal or a numeric probe."""
+        return [ident for ident in self.sup_idents if not self.identity_gone(ident, seconds=seconds)]
 
     def api(self, token: str, method: str, path: str, body: dict | None = None) -> dict:
         """One call to the hub's HTTP API as the identity with this token."""
@@ -4254,6 +4387,626 @@ max_live = 8
         listed, _, _ = self.board("session", "list")
         self.check(listed.strip() == "(no hosted sessions)", "no hosted session is left")
 
+    # ------------------------------------------------------------ (C3-2b-5) the supervised group: `--only supervised`
+
+    def supervised_settings(self) -> None:
+        """The node's settings with `[dispatch.sessions] supervisor = true` (the switch), and a turn time limit short
+        enough for its timeout scenario (every other turn of this group is shorter)."""
+        path = self.node_home / "board.toml"
+        text = path.read_text()
+        text = text.replace("[dispatch]\nkill_grace_seconds = 5\n",
+                            f"[dispatch]\nkill_grace_seconds = {SUP_GRACE}\ntimeout_minutes = {SUP_TIMEOUT / 60}\n")
+        text = text.replace("[dispatch.sessions]\nenabled = true\n", "[dispatch.sessions]\nenabled = true\n"
+                            "supervisor = true\n")
+        # (V5) Claude steering as by default (on): the first node's explicit `claude_steer = false` is not this node's
+        text = text.replace("claude_steer = false\n", "")
+        assert "supervisor = true" in text and f"kill_grace_seconds = {SUP_GRACE}" in text
+        assert "claude_steer" not in text
+        # V11 (cancel): the spawning agent, hosted with the ordinary runner (the script makes its board calls with its
+        # session's binding), and child sessions on at the hub
+        runner = next(line for line in text.splitlines() if line.startswith(f"{AGENT} = "))
+        text = text.replace(runner, runner + "\n" + runner.replace(f"{AGENT} = ", f"{SPAWN_AGENT} = ", 1), 1)
+        # The FIXTURE agent: ALWAYS the stand-in (tests/stand_in_claude.py), also when --claude-bin names the real CLI,
+        # for the scenarios that need a controlled behaviour (a held turn, a tool's child, a member that ignores TERM):
+        # Sol's plan check 4 keeps those deterministic. The real CLIs take V1 (Claude), V10 (Codex) and V5's two
+        # successful steers (Claude, Codex); V5's stale offer is the fixture's
+        fixture = self.tmp / "stand-in-fixture" / "claude"
+        fixture.parent.mkdir(exist_ok=True)
+        # (V5) its version is one this node never lets steer, so a steer offered to it is a stale offer whose
+        # capability is absent; nothing else of the fixture depends on its version
+        fixture.write_text(f"#!{sys.executable}\nimport os\nos.environ['STAND_IN_VERSION'] = '2.1.329-fixture'\n"
+                           + (ROOT / "tests" / "stand_in_claude.py").read_text())
+        fixture.chmod(0o700)
+        exe = self.tmp / "bin-fixture" / "claude"           # (the adapter goes by the executable's name)
+        exe.parent.mkdir(exist_ok=True)
+        exe.write_text(WRAPPER.format(python=sys.executable, log=str(self.tmp / "logs" / "fixture-stdin.log"),
+                                      real=str(fixture)))
+        exe.chmod(0o700)
+        text = text.replace(runner, runner + "\n" + f"{FIXTURE_AGENT} = "
+                            + toml_list([str(exe), "-p", "{prompt}", "--permission-mode", "dontAsk"]), 1)
+        path.write_text(text)
+        agents = self.hub_home / "agents.toml"
+        create_agent(agents, FIXTURE_AGENT, "claude-code")
+        tokens = self.tmp / "tokens"
+        tokens.chmod(0o700)
+        token_file = tokens / f"{SPAWN_AGENT}.token"
+        token_file.touch(mode=0o600)
+        token_file.write_text(create_agent(agents, SPAWN_AGENT, "claude-code") + "\n")
+        hub = (self.hub_home / "board.toml").read_text()
+        listed = f"agents = {toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT])}"
+        assert listed in hub
+        hub = hub.replace(listed, "agents = " + toml_list([AGENT, CODEX_AGENT, STEER_AGENT, CORR_AGENT, SPAWN_AGENT,
+                                                           FIXTURE_AGENT]))
+        (self.hub_home / "board.toml").write_text(hub + "\n[dispatch.sessions.spawn]\nenabled = true\n")
+
+    @staticmethod
+    def os_process(pid: int) -> tuple[str, str | None, str | None]:
+        """(Sol's review, finding 1) What the OS says of `pid`, POSITIVELY: ("present", its start time, its state),
+        ("absent", None, None) only when `ps` exits 1 with nothing listed (its answer for no such process), and
+        ("unknown", None, None) for anything else (a timeout, a failure, an odd answer). Unknown is never absence."""
+        try:
+            r = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(int(pid))], capture_output=True,
+                               text=True, timeout=10, env=os.environ | {"LC_ALL": "C"})     # (its date in C's form)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return "unknown", None, None
+        out = r.stdout.strip()
+        # (Sol's review of cf7b718) absence only from a CLEAN no-match: exit 1, nothing listed and nothing said on
+        # stderr (an error there is no answer about the pid); presence only from exactly one row whose state and start
+        # time parse (`lstart`: "Tue Dec  1 01:00:00 2026"); anything else is unknown, never absence nor a new identity
+        if r.returncode == 1 and not out and not (r.stderr or "").strip():
+            return "absent", None, None
+        if r.returncode == 0 and out and "\n" not in out:
+            state, _, start = out.partition(" ")
+            start = " ".join(start.split())
+            try:
+                time.strptime(start, "%a %b %d %H:%M:%S %Y")
+            except ValueError:
+                return "unknown", None, None
+            if state and state[0] in "DIRSTUWZ":
+                return "present", start, state
+        return "unknown", None, None
+
+    def identity(self, pid: int) -> tuple[int, str]:
+        """A process's identity, taken BEFORE anything is stopped: its pid and its start time (a reused pid has
+        another), from the OS, never from a report or a marker. In the supervised group it is also kept for the end's
+        proof that every such process is gone (`sup_leftovers`)."""
+        seen, start, _ = self.os_process(pid)
+        if seen != "present":
+            raise SystemExit(f"FAIL: process {pid} could not be identified ({seen})")
+        if self.supervised_run and (pid, start) not in self.sup_idents:
+            self.sup_idents.append((pid, start))
+        return pid, start
+
+    @classmethod
+    def identity_gone(cls, ident: tuple[int, str], seconds: float = 30.0) -> bool:
+        """That very process is gone, within `seconds`: the OS says POSITIVELY that its pid has no process, or that the
+        pid's process has another start time. A probe that fails proves nothing (finding 1)."""
+        deadline = time.monotonic() + seconds
+        while True:
+            seen, start, _ = cls.os_process(ident[0])
+            if seen == "absent" or (seen == "present" and start != ident[1]):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    @classmethod
+    def exited(cls, ident: tuple[int, str], seconds: float = 30.0) -> bool:
+        """That very process has EXITED (positively gone, or a zombie of the same identity its parent has not reaped
+        yet), within `seconds`: read from the OS. A failed probe proves nothing."""
+        deadline = time.monotonic() + seconds
+        while True:
+            seen, start, state = cls.os_process(ident[0])
+            if seen == "absent" or (seen == "present" and (start != ident[1] or (state or "").startswith("Z"))):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    @staticmethod
+    def supervised_by_shim(pid: int) -> bool:
+        """Independently of every report: the process's parent is a per-group supervisor (its command runs
+        `agent_comms.groupshim`), read from the OS."""
+        ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not ppid.isdigit():
+            return False
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", ppid], capture_output=True, text=True).stdout
+        return "agent_comms.groupshim" in cmd
+
+    def live_pid(self, sid: str, seconds: float = 20.0) -> int:
+        """The session's process pid once its node has reported it."""
+        self.wait_for(f"session {sid}'s pid", lambda: self.show(sid).get("pid") is not None, seconds)
+        return self.show(sid)["pid"]
+
+    def member_identity(self, path: Path, seconds: float = 20.0) -> tuple[int, object]:
+        """The identity of the stand-in's member that writes its pid to `<path>.pid` (tests/stand_in_claude.py)."""
+        pid_file = Path(str(path) + ".pid")
+        self.wait_for(f"the member's pid in {pid_file.name}", pid_file.exists, seconds)
+        return self.identity(int(pid_file.read_text()))
+
+    def sup_state(self):
+        """Where the node keeps its supervision state, as the node itself decides it: `supervisor_state.resolve` over
+        its data directory, with the environment the node runs with (this script never decides a location)."""
+        from agent_comms import supervisor_state
+        return supervisor_state.resolve(self.node_home / "data" / "node-logs", self.env)
+
+    def journal_ids(self) -> list[str]:
+        """The launch ids in the node's journal, as the node itself loads it (Sol's review of 2d6b5f8: never a glob,
+        which follows a symlink and reads an unreadable journal as empty): a journal the node would refuse FAILS the
+        run instead of passing a check such as "every launch record released"."""
+        try:
+            return sorted(r.launch_id for r in self._sup_journal())
+        except Exception as e:
+            raise SystemExit(f"FAIL: the node's journal cannot be read ({type(e).__name__}: {e})")
+
+    def admits(self, what: str) -> str:
+        """The checkout admits a session again: a same-checkout start, its turn done. Returns its session id."""
+        out, _, _ = self.board("session", "start", str(self.project), f"admitted after {what}", "--agent",
+                               FIXTURE_AGENT, "--wait", "--json")
+        data = json.loads(out)
+        self.check(data["message"]["state"] == "done", f"the checkout admits a new session after {what}")
+        return data["session"]["session_id"]
+
+    def close_gone(self, sid: str) -> None:
+        self.board("session", "close", sid)
+        self.wait_ended(sid, 40)
+
+    def node_board(self, *argv: str, ok: bool = True) -> tuple[int, str, str]:
+        """A `board` command run on the NODE's machine (its home: `board node-held`, `board node-release`)."""
+        r = subprocess.run([sys.executable, "-m", "agent_comms.cli", *argv], cwd=str(self.tmp), capture_output=True,
+                           text=True, timeout=120, env=self.env | {"AGENT_COMMS_HOME": str(self.node_home)})
+        if ok and r.returncode != 0:
+            raise SystemExit(f"`board {' '.join(argv)}` (node) exited {r.returncode}:\n{r.stdout}{r.stderr}")
+        return r.returncode, r.stdout, r.stderr
+
+    def kill_node(self) -> None:
+        """SIGKILL the node (its own child, through its handle) and prove it exited; no new one is started here."""
+        proc = next(p for n, p in self.procs if n == "node")
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(40)
+        self.procs = [(n, p) for n, p in self.procs if p is not proc]
+        self.check(proc.returncode == -signal.SIGKILL, f"the old node (pid {proc.pid}) exited, killed")
+
+    def start_node(self) -> None:
+        self.node_runs += 1
+        self.spawn("node", self.node_home, "node", "--hub", f"http://127.0.0.1:{self.node_port}", "--name", NODE,
+                   AGENT_COMMS_TOKEN=self.node_token)
+        self.wait_for("the node to connect again", lambda: self.log_text("node").count("connected to") >= self.node_runs)
+
+    def running_session(self, text: str, agent: str = FIXTURE_AGENT) -> tuple[str, tuple[int, object]]:
+        """A session whose first turn is in flight, and its process's identity (taken now, from the OS)."""
+        out, _, _ = self.board("session", "start", str(self.project), text, "--agent", agent, "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self.message(sid, 1, lambda m: m["state"] == "delivered", 30)
+        ident = self.identity(self.live_pid(sid))
+        self.check(self.supervised_by_shim(ident[0]), f"its process (pid {ident[0]}) runs under a per-group "
+                                                      "supervisor (ps)")
+        return sid, ident
+
+    def supervised_scenario(self) -> None:
+        print("\n[V0] the node runs with [dispatch.sessions] supervisor = true")
+        self.check("cannot supervise" not in self.log_text("node"), "the node can supervise (said nothing at its start)")
+        self._v1_turns()
+        self._v2_close_with_a_tool_child()
+        self._v3_turn_timeout()
+        self._v4_restart_mode()
+        self._v5_steering()
+        self._v6_member_left_behind()
+        self._v7_node_shutdown()
+        self._v8_node_killed()
+        self._v9_held_and_released_by_a_person()
+        self._v10_codex()
+        self._v11_cancel()
+
+    def _v11_cancel(self) -> None:
+        print("\n[V11] cancel: a parent session cancels its supervised child's turn in flight (board_session_cancel)")
+        out, _, _ = self.board("session", "start", str(self.project), "ready", "--agent", SPAWN_AGENT, "--wait", "--json")
+        rid = json.loads(out)["session"]["session_id"]
+        self.board("session", "grant", str(self.project), "--agent", SPAWN_AGENT, "--access", "workspace", "--hours", "1")
+        hold, child = self.tmp / "v11-hold", self.tmp / "v11-child"
+        [made] = self.mcp_calls(SPAWN_AGENT, [["board_session_spawn", {
+            "task": f"hold {hold} tool-child {child}", "child_agent": FIXTURE_AGENT, "access": "read-only"}]], rid)
+        self.check(not made["error"], "the parent started a child")
+        kids = [k for k in self.show(rid).get("children", []) if (k.get("spawned_by") or {}).get("session") == rid]
+        self.check(len(kids) == 1, "one child of the parent")
+        kid_sid = kids[0]["session_id"]
+        self.message(kid_sid, 1, lambda m: m["state"] == "delivered", 30)
+        cli = self.identity(self.live_pid(kid_sid))
+        tool = self.member_identity(child)
+        self.check(self.supervised_by_shim(cli[0]), "the child's process runs under a per-group supervisor (ps)")
+        [cancelled] = self.mcp_calls(SPAWN_AGENT, [["board_session_cancel", {"child": kid_sid}]], rid)
+        self.check(not cancelled["error"] and json.loads(cancelled["text"])["cancelled"] == [1],
+                   "the cancel names the child's turn in flight")
+        m = self.message(kid_sid, 1, lambda m: m["state"] in ("done", "failed"), 40)
+        print(f"  the child's turn: {m and m['state']} {m and m.get('detail')!r}")
+        self.check(m is not None and m["state"] == "failed" and "cancel" in (m.get("detail") or ""),
+                   "the child's turn ended, cancelled")
+        self.check(self.identity_gone(cli) and self.identity_gone(tool),
+                   "the child's process and its tool's child are gone (stopped by command)")
+        self.close_gone(kid_sid)
+        self.close_gone(rid)
+        self.wait_for("every launch record to be released", lambda: self.journal_ids() == [], 30)
+
+    def _v10_codex(self) -> None:
+        print("\n[V10] a supervised Codex session: two turns, then close")
+        first = "Reply with exactly the word: ready" if self.real_codex else "ready"
+        out, _, _ = self.board("session", "start", str(self.project), first, "--agent", CODEX_AGENT, "--model",
+                               self.args.codex_model, "--wait", "--json")
+        data = json.loads(out)
+        sid = data["session"]["session_id"]
+        self.check(data["message"]["state"] == "done" and bool(data["reply"].strip()), "its first turn ended with a reply")
+        view = self.show(sid)
+        cli = self.identity(self.live_pid(sid))
+        self.check(view.get("supervised") is True and self.supervised_by_shim(cli[0]),
+                   "the hub says it is supervised, and its process runs under a per-group supervisor (ps)")
+        out, _, _ = self.board("session", "send", sid, "Reply with exactly the word: pong" if self.real_codex
+                               else "pong", "--wait")
+        self.check(bool(out.strip()) and self.live_pid(sid) == cli[0], "a second turn, in the same process")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is really gone")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
+
+    def _v3_turn_timeout(self) -> None:
+        print(f"\n[V3] a turn that runs past the node's turn limit ({SUP_TIMEOUT} s)")
+        child = self.tmp / "v3-child"
+        sid, cli = self.running_session(f"sleep {SUP_TIMEOUT * 3} tool-child {child}")
+        kid = self.member_identity(child)
+        m = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), SUP_TIMEOUT + 40)
+        print(f"  message 1: {m and m['state']} {m and m.get('detail')!r}")
+        self.check(m is not None and m["state"] == "failed", "the turn failed at its time limit")
+        self.check(self.identity_gone(cli) and self.identity_gone(kid),
+                   "its process and its tool's child are gone (stopped by command)")
+        out, _, _ = self.board("session", "send", sid, "after the timeout", "--wait")
+        pid = self.live_pid(sid)
+        self.check("AFTER THE TIMEOUT" in out and pid != cli[0] and self.supervised_by_shim(pid),
+                   "the next message runs in a new supervised process")
+        self.close_gone(sid)
+
+    def _v4_restart_mode(self) -> None:
+        print("\n[V4] the restart send mode on a supervised turn")
+        hold = self.tmp / "v4-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        self.board("session", "send", sid, "instead", "--mode", "restart")
+        m2 = self.message(sid, 2, lambda m: m["state"] in ("done", "failed"), 40)
+        m1 = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), 5)
+        print(f"  message 1: {m1 and m1['state']} {m1 and m1.get('detail')!r}; message 2: {m2 and m2['state']}")
+        self.check(m2 is not None and m2["state"] == "done" and m1 is not None and m1["state"] == "failed",
+                   "the turn in flight was replaced: it failed, the new one ran")
+        hold.write_text("")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+
+    V5_STEER = "Change of plan from me: include the codeword PINEAPPLE in your reply."
+
+    def _v5_steered_once(self, sid: str, rid: str, text: str, release=None, written=None) -> tuple[dict, list]:
+        """A human steer into message 1 of a supervised session, accepted by the hub, then the turn's end: returns
+        (the `--wait` answer's steer, N's checkpoints seen meanwhile, read from the hub's database). Checks N and S
+        settled EXACTLY ONCE as the hub reports them: one message 1, done once; one steer record with that outcome,
+        unchanged a while later."""
+        out, _, _ = self.board("session", "send", sid, text, "--mode", "steer", "--request-id", rid, "--json")
+        sent = json.loads(out)
+        self.check(sent["message"] is None and sent["steer"]["into"] == 1 and sent["steer"]["state"] == "accepted",
+                   "the steer is accepted as a steer into message 1, with no message of its own")
+        if written is not None:
+            self.wait_for("S written to the process", written, 30)
+        if release is not None:
+            release.touch()
+        checkpoints, deadline = [], time.monotonic() + (240 if self.real or self.real_codex else 60)
+        while time.monotonic() < deadline:
+            held = self.held_of(sid, 1)
+            if held is not None and held not in checkpoints:
+                checkpoints.append(held)
+            if any(m["n"] == 1 and m["state"] in ("done", "failed") for m in self.show(sid)["messages"]):
+                break
+            time.sleep(0.2)
+        rc, out, _ = self.board_rc("session", "send", sid, text, "--mode", "steer", "--request-id", rid, "--wait",
+                                   "--json")
+        data = json.loads(out) if out.strip().startswith("{") else {}
+        steer = data.get("steer") or {}
+        print(f"  exit {rc}; steer {steer.get('outcome')} ({steer.get('why')}); N's reply "
+              f"{(data.get('reply') or '')[-80:]!r}; checkpoints seen: {len(checkpoints)}")
+        time.sleep(2.0)
+        ones = [m for m in self.show(sid)["messages"] if m["n"] == 1]
+        record = self.steer_of(sid, 1)
+        self.check(rc == 0 and len(ones) == 1 and ones[0]["state"] == "done"
+                   and record.get("outcome") == steer.get("outcome") is not None,
+                   "N settled once (done) and S settled once with it, as the hub reports them (its record unchanged)")
+        self.check(self.held_of(sid, 1) is None, "no checkpoint is left on N once it settled")
+        # (Sol's review of cf7b718) from the reports the hub ACCEPTED (the recorder between node and hub): N's end
+        # reported once, carrying S's outcome, and N's checkpoint at most once (once exactly for next_turn)
+        ends = self.report_recorder.settlements(sid, 1)
+        sent = self.report_recorder.checkpoints(sid, 1)
+        print(f"  accepted reports: {len(ends)} end(s) of N, {len(sent)} checkpoint(s) of N")
+        self.check(len(ends) == 1 and (ends[0].get("steer") or {}).get("outcome") == steer.get("outcome"),
+                   "N's end was reported, and accepted, exactly once, carrying S's outcome")
+        self.check(len(sent) == (1 if steer.get("outcome") == "next_turn" else 0),
+                   "N's checkpoint was accepted once for next_turn, never otherwise")
+        return steer, checkpoints
+
+    def hub_modes(self, sid: str) -> list:
+        """What the session's node last said its process can do with a turn in flight (the hub's record, read only)."""
+        rows = self.hub_rows(f"host.session.{sid}")
+        return list((rows[0] if rows else {}).get("modes") or [])
+
+    def _v5_steering(self) -> None:
+        print("\n[V5] steering supervised sessions: a Claude steer and a Codex steer SUCCEED, each settled once; a "
+              "stale offer to a CLI that cannot steer is refused")
+        from agent_comms.hosted_steer import REFUSED
+        # Claude. The stand-in's held tool call takes S at its tool boundary: in_turn. The real CLI decides alone where
+        # S goes: in_turn (no checkpoint), or next_turn (N's end held and checkpointed while S runs as its own turn)
+        release = self.tmp / "v5-release"
+        n_text = ("Run this exact shell command once, with your Bash tool, and nothing else first: `sleep 10`. When it "
+                  "has finished, reply with one line: DONE followed by any codeword you were given.") if self.real \
+            else f"hold {release} v5"
+        out, _, _ = self.board("session", "start", str(self.project), n_text, "--agent", AGENT, "--model", "haiku",
+                               "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, self.real)
+        self.wait_for("the hub to hold the session's steering modes",
+                      lambda: {"steer", "held"} <= set(self.hub_modes(sid)), 60)
+        cli = self.identity(self.live_pid(sid))
+        view = self.show(sid)
+        self.check(view.get("supervised") is True and self.supervised_by_shim(cli[0]),
+                   "the Claude session runs supervised (the hub's view, and its process's parent is its supervisor), "
+                   "and its node says it steers (steer, held)")
+        steer, held = self._v5_steered_once(
+            sid, "v5c", self.V5_STEER, None if self.real else release,
+            lambda: any(x["message"]["content"] == self.V5_STEER for x in self.written_lines()))
+        if steer.get("outcome") == "next_turn":
+            self.check(len(held) == 1 and (steer.get("result") or {}).get("ok") is True,
+                       "next_turn: N's end was checkpointed once while S ran as its own turn, then N and S settled")
+        else:
+            self.check(steer.get("outcome") == "in_turn" and held == [],
+                       "in_turn: S was taken in N's own turn, with no checkpoint")
+        if not self.real:
+            self.check(steer.get("outcome") == "in_turn", "the stand-in's held tool call takes S in N's turn: in_turn")
+        self.check(sum(1 for x in self.written_lines() if x["message"]["content"] == self.V5_STEER) == 1,
+                   "S was written to the process once")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        # Codex: `turn/steer` into N's own turn: in_turn
+        release = self.tmp / "v5x-release"
+        out, _, _ = self.board("session", "start", str(self.project), self.LONG if self.real_codex
+                               else f"hold {release} v5x", "--agent", CODEX_AGENT, "--model", self.args.codex_model,
+                               "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, self.real_codex)
+        self.wait_for("the hub to hold the Codex session's steer mode", lambda: "steer" in self.hub_modes(sid), 60)
+        cli = self.identity(self.live_pid(sid))
+        self.check(self.show(sid).get("supervised") is True and self.supervised_by_shim(cli[0])
+                   and "held" not in self.hub_modes(sid), "the Codex session runs supervised; it steers, never held")
+        steer, held = self._v5_steered_once(sid, "v5x", self.STEER_TEXT, None if self.real_codex else release,
+                                            lambda: bool(self._steer_lines(self.STEER_TEXT)))
+        self.check(steer.get("outcome") == "in_turn" and held == [],
+                   "Codex: in_turn (its turn/steer answered in N's turn), never held")
+        self.check(len(self._steer_lines(self.STEER_TEXT)) == 1, "turn/steer was written once")
+        if not self.real_codex:
+            self.check("STEERED: " + self.STEER_TEXT.upper() in json.dumps(self.show(sid)),
+                       "the stand-in read the steer in N's turn")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        # A stale offer where the capability is absent: the fixture's stand-in runs a version this node does not let
+        # steer (STAND_IN_VERSION, `supervised_settings`), so its session says nothing of steering and the hub refuses
+        # the steer up front; nothing of it reaches the process
+        hold = self.tmp / "v5-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        self.wait_for("the hub to hold the fixture session's modes", lambda: self.hub_rows(f"host.session.{sid}")
+                      and self.hub_rows(f"host.session.{sid}")[0].get("modes") is not None, 30)
+        self.check("steer" not in self.hub_modes(sid), "the fixture's session does not say it steers")
+        out, err, _ = self.board("session", "send", sid, "change of plan", "--mode", "steer", ok=False)
+        self.check(REFUSED["cli"] in out + err, "refused up front: the session does not say it can steer")
+        self.check("CHANGE OF PLAN" not in json.dumps(self.transcript(sid)), "nothing of it reached the process")
+        hold.write_text("")
+        self.message(sid, 1, lambda m: m["state"] == "done", 20)
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+        self._v5_stale_authority()
+
+    def _v5_stale_authority(self) -> None:
+        """(Sol's review of cf7b718) A stale offer that REACHES the node: the hub accepts the steer and offers it; the
+        node holds it unwritten (the stand-in Codex's N is not proved yet: `late-item`); then its contact with the hub
+        runs out (the hub stopped 82 s), so the offer's authority is stale by the time N is proved. No byte of S reaches
+        the CLI; N ends normally, once; S settles `not_delivered` (`not_written`: the node's own word that it held it).
+        Stand-in only (it needs the stand-in's held proof), as Q7 is."""
+        if self.real_codex:
+            print("\n[V5] (a stale offer that reaches the node: stand-in only, as Q7; skipped with --codex-bin)")
+            return
+        print("\n[V5] a stale offer that reaches the node: offered and held unwritten, then its authority lapses")
+        # (its N outlives the 82 s partition: the node restarted with a 3-minute turn limit for it, then put back)
+        path = self.node_home / "board.toml"
+        settings = path.read_text()
+        short = f"timeout_minutes = {SUP_TIMEOUT / 60}\n"
+        assert short in settings
+        path.write_text(settings.replace(short, "timeout_minutes = 3\n"))
+        self.restart_node()
+        try:
+            self._v5_stale_authority_case()
+        finally:
+            path.write_text(settings)
+            self.restart_node()
+
+    def _v5_stale_authority_case(self) -> None:
+        hold = self.tmp / "v5d-release"
+        out, _, _ = self.board("session", "start", str(self.project), f"hold {hold} late-item v5d", "--agent",
+                               CODEX_AGENT, "--model", self.args.codex_model, "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self._running(sid, 1, False)
+        self.wait_for("the hub to hold the Codex session's steer mode", lambda: "steer" in self.hub_modes(sid), 60)
+        cli = self.identity(self.live_pid(sid))
+        self.check(self.supervised_by_shim(cli[0]), "the Codex session runs supervised")
+        text = "steer across a partition v5d"
+        out, _, _ = self.board("session", "send", sid, text, "--mode", "steer", "--json")
+        sent = json.loads(out)
+        self.check(sent["message"] is None and sent["steer"]["state"] == "accepted", "the hub accepted the steer")
+        self.wait_for("the hub to offer it to the node (listed)", lambda: self.steer_of(sid, 1).get("listed_at")
+                      is not None, 20)
+        time.sleep(2)
+        self.check(self._steer_lines(text) == [], "offered to the node and held there, unwritten (N not proved)")
+        hub = next(p for n, p in self.procs if n == "hub")
+        print("  the hub is stopped (SIGSTOP) for 82 s: the node's write authority runs out")
+        hub.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(82)
+        finally:
+            hub.send_signal(signal.SIGCONT)
+        Path(str(hold) + ".item").touch()       # N is proved now, its steer's authority stale
+        time.sleep(4)
+        self.check(self._steer_lines(text) == [], "contact is back and N is proved: S is still never written")
+        hold.touch()
+        m = self.message(sid, 1, lambda m: m["state"] in ("done", "failed"), 60)
+        steer = next(x for x in self.show(sid)["messages"] if x["n"] == 1).get("steer") or {}
+        print(f"  message 1: {m and m['state']}; steer {steer.get('outcome')} ({steer.get('why')})")
+        self.check(m is not None and m["state"] == "done" and (steer.get("outcome"), steer.get("why"))
+                   == ("not_delivered", "not_written"), "N ended normally; S: not delivered, never written")
+        ends = self.report_recorder.settlements(sid, 1)
+        self.check(len(ends) == 1 and (ends[0].get("steer") or {}).get("outcome") == "not_delivered",
+                   "N's end was reported, and accepted, exactly once, carrying S's outcome")
+        self.check("STEER ACROSS A PARTITION" not in json.dumps(self.show(sid)), "nothing of S in N's reply")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), "after the close its process is gone")
+
+    def _v6_member_left_behind(self) -> None:
+        print(f"\n[V6] a CLI whose group keeps a member that ignores TERM: stopped by command, the member gone only "
+              f"after the supervisor's grace ({SUP_GRACE} s)")
+        member = self.tmp / "v6-member"
+        out, _, _ = self.board("session", "start", str(self.project), f"ready stubborn-member {member}", "--agent",
+                               FIXTURE_AGENT, "--wait", "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        cli = self.identity(self.live_pid(sid))
+        kept = self.member_identity(member)
+        t0 = time.monotonic()
+        self.board("session", "close", sid)
+        # The CLI (the group's leader) EXITS at the TERM; its supervisor keeps it unreaped (a zombie) until the whole
+        # group is gone, so its pid stays until the KILL: its exit is read from the OS as "exited or gone"
+        self.check(self.exited(cli), "the CLI exited (TERM)")
+        t_term = time.monotonic()           # (the grace runs from about here)
+        print(f"  the CLI exited {t_term - t0:.2f} s after the close")
+        seen, start, state = self.os_process(kept[0])
+        self.check(seen == "present" and start == kept[1] and not (state or "").startswith("Z"),
+                   "the member outlived the TERM (it ignores it): the OS lists it, running")
+        self.check(self.identity_gone(kept, seconds=SUP_GRACE + 20), "the member is gone after the grace (KILL)")
+        after = time.monotonic() - t_term
+        print(f"  the member was gone {after:.1f} s after the CLI")
+        self.check(after >= SUP_GRACE / 2, f"... not before most of the supervisor's grace ({SUP_GRACE} s) had passed")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
+        self.close_gone(self.admits("the member's end"))
+
+    def _v7_node_shutdown(self) -> None:
+        print("\n[V7] the node is stopped (SIGTERM) with a supervised session running, then started again")
+        hold = self.tmp / "v7-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        took = self.restart_node()
+        print(f"  the node stopped in {took:.1f} s")
+        self.check(self.identity_gone(cli), "its process is gone with the node's shutdown (stopped by command)")
+        self.wait_for("no launch record left (released, or restored and proved)", lambda: self.journal_ids() == [], 60)
+        out, _, _ = self.board("session", "send", sid, "after the restart", "--wait")
+        self.check("AFTER THE RESTART" in out and self.supervised_by_shim(self.live_pid(sid)),
+                   "the session goes on in a new supervised process")
+        self.close_gone(sid)
+
+    def _v8_node_killed(self) -> None:
+        print("\n[V8] the node is KILLED with a supervised session running; a new node releases its launch on the "
+              "supervisor's proof, and a queued message runs only after that")
+        hold = self.tmp / "v8-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        [launch] = self.journal_ids()
+        self.kill_node()
+        self.check(self.identity_gone(cli), "its process is gone: its supervisor stopped the group when the node died")
+        self.check(self.journal_ids() == [launch], "its launch record outlived the node")
+        self.board("session", "send", sid, "queued while the node was down")
+        mark = len(self.log_text("node"))
+        self.start_node()
+        self.wait_for("the queued message to run", lambda: any(
+            m["n"] == 2 and m["state"] == "done" for m in self.show(sid)["messages"]), 60)
+        after = self.log_text("node")[mark:]
+        released = after.find(f"({launch}) is released on its supervisor's proof")
+        started = after.find(f"started session {sid}")
+        print(f"  in the new node's log: released at {released}, the session's new process started at {started}")
+        self.check(released >= 0 and started > released,
+                   "the new node released the launch on its proof BEFORE it started the session's new process")
+        self.check(launch not in self.journal_ids() and self.supervised_by_shim(self.live_pid(sid)),
+                   "the old launch's record is gone, and the session runs supervised again (its new launch recorded)")
+        self.close_gone(sid)
+
+    def _v9_held_and_released_by_a_person(self) -> None:
+        print("\n[V9] a launch made unprovable on purpose (its supervisor cannot write its proof): `board node-held`, "
+              "`board node-release` refused while it is being proved, released once it is handed to a person")
+        state = self.sup_state()
+        markers = Path(state.markers)
+        hold = self.tmp / "v9-hold"
+        sid, cli = self.running_session(f"hold {hold}")
+        [launch] = self.journal_ids()
+        record = json.loads((Path(state.journal) / f"{launch}.json").read_text())
+        shim = self.identity(record["shim_pid"])        # (its supervisor, identified from the OS before anything)
+        markers.chmod(0o500)        # (the fixture: no proof can be written there)
+        try:
+            self.kill_node()
+            self.check(self.identity_gone(cli), "its process is gone (its supervisor stopped the group)")
+            # (Sol's review, finding 3) unwritable until the ORIGINAL supervisor has ended, its publication attempt
+            # over: a positive observation that it is gone, not the CLI's disappearance
+            self.check(self.identity_gone(shim, seconds=3 * SUP_GRACE + 30),
+                       f"its supervisor (pid {shim[0]}) has ended, its publication attempt over")
+        finally:
+            markers.chmod(0o700)
+        self.check(not os.path.exists(record["marker"]), "no proof was written for it (its record's marker path)")
+        self.start_node()
+        rc, out, _ = self.node_board("node-held")
+        print("  " + out.strip())
+        self.check(launch in out and "being proved" in out, "board node-held lists it, being proved")
+        rc, out, err = self.node_board("node-release", launch, "--checkout", str(self.project), "--confirm-gone", ok=False)
+        self.check(rc != 0 and "still being proved" in out + err, "board node-release is refused while it is proved")
+        watch = 3 * SUP_GRACE + 30
+        self.wait_for("it to be handed to a person",
+                      lambda: "for a person" in self.node_board("node-held")[1], watch + 20)
+        rc, out, err = self.node_board("node-release", launch, "--checkout", str(self.project), "--confirm-gone")
+        print("  " + out.strip())
+        self.wait_for("the person's release", lambda: self.journal_ids() == [], 30)
+        self.wait_for("the node's log of it (its writer is asynchronous)",
+                      lambda: f"released by a person's request: launch {launch}" in self.log_text("node"), 15)
+        self.check(True, "the node logs it as a person's release, with its launch")
+        out, _, _ = self.board("session", "send", sid, "after the release", "--wait")
+        self.check("AFTER THE RELEASE" in out, "the session runs again once released")
+        self.close_gone(sid)
+
+    def _v1_turns(self) -> None:
+        print("\n[V1] a supervised session: a turn and a second turn" + (" (the REAL Claude CLI)" if self.real else ""))
+        first, second = (("Reply with exactly the word: ready", "Reply with exactly the word: pong") if self.real
+                         else ("ready", "pong"))
+        out, _, took = self.board("session", "start", str(self.project), first, "--agent", AGENT, "--model", "haiku",
+                                  "--wait", "--json")
+        data = json.loads(out)
+        sid = data["session"]["session_id"]
+        self.check(data["message"]["state"] == "done" and bool(data["reply"].strip()), "the first turn ended with a reply")
+        view = self.show(sid)
+        pid = view["pid"]
+        self.check(view.get("supervised") is True and view.get("node_supervisor") == {"on": True},
+                   "the hub's view says the session is supervised, on a supervising node")
+        self.check(self.supervised_by_shim(pid), f"its process (pid {pid}) runs under a per-group supervisor (ps)")
+        self.check(len(self.journal_ids()) == 1, "one launch record in the node's journal")
+        out, _, _ = self.board("session", "send", sid, second, "--wait")
+        self.check(bool(out.strip()) and self.show(sid)["pid"] == pid, "a second turn, in the same process")
+        ident = self.identity(pid)
+        self.close_gone(sid)
+        self.check(self.identity_gone(ident), f"after the close its process (pid {pid}) is really gone")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
+        self.check(True, "its launch record is released (proved gone)")
+
+    def _v2_close_with_a_tool_child(self) -> None:
+        print("\n[V2] close while a tool's child process runs: the child really gone, the checkout released")
+        hold, child = self.tmp / "v2-hold", self.tmp / "v2-child"
+        out, _, _ = self.board("session", "start", str(self.project), f"hold {hold} tool-child {child}", "--agent",
+                               FIXTURE_AGENT, "--json")
+        sid = json.loads(out)["session"]["session_id"]
+        self.message(sid, 1, lambda m: m["state"] == "delivered", 30)
+        cli = self.identity(self.live_pid(sid))
+        kid = self.member_identity(child)
+        self.check(self.supervised_by_shim(cli[0]), "its process runs under a per-group supervisor (ps)")
+        self.close_gone(sid)
+        self.check(self.identity_gone(cli), f"the CLI (pid {cli[0]}) is gone")
+        self.check(self.identity_gone(kid), f"its tool's child (pid {kid[0]}) is gone: the group was stopped")
+        self.wait_for("its launch record to be released", lambda: self.journal_ids() == [], 30)
+        self.close_gone(self.admits("the close"))
+
     # ------------------------------------------------------------ teardown
 
     def stop(self) -> None:
@@ -4276,13 +5029,36 @@ max_live = 8
         return [pid for pid in self.pids if alive(pid) or group_alive(pid)]
 
     def cleanup(self) -> None:
+        # The node first (`stop`): it stops its session processes; a supervised one by command to its supervisor, and
+        # a node that has to be killed leaves each supervisor its command pipe's end, on which it stops its group
+        # itself (TERM, the grace, KILL) and proves it gone
         self.stop()
-        for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        if self.args.keep:
+        if getattr(self, "report_recorder", None) is not None:
+            self.report_recorder.close()
+        keep = self.args.keep
+        if self.supervised_run:
+            # (Sol's review of 51e5b5c) no numeric probe or signal of a supervised group, ever: its cleanup is its
+            # supervisors'. What is not proved gone by its captured identity is said, and the temp directory, with the
+            # node's journal and markers, is KEPT for a person
+            left = self.sup_leftovers(seconds=3 * SUP_GRACE + 30)
+            if left:
+                print(f"supervised processes NOT proved gone: {left}; kept {self.tmp} (the node's journal and "
+                      f"markers are there): check them before removing it")
+                keep = True
+            # (Sol's review of 6aaa824) and whatever the identities say: a launch still journalled (one the script never
+            # captured included), or a journal that cannot be read, is unproved: kept, with its markers, for a person
+            outstanding = self.journal_outstanding()
+            if outstanding is not None:
+                print(f"{outstanding}: kept {self.tmp} (the node's journal and markers are there): check them before "
+                      f"removing it")
+                keep = True
+        else:
+            for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if keep:
             print(f"kept {self.tmp}")
         else:
             shutil.rmtree(self.tmp, ignore_errors=True)
@@ -4296,11 +5072,12 @@ def main() -> int:
                     help="with --codex-bin: the model of the hosted Codex session (default gpt-6-luna, the cheapest "
                          "one codex-cli 0.171.0 lists)")
     ap.add_argument("--only", choices=("claude", "codex", "tree", "steer", "structured", "check", "correlation",
-                                       "steering", "delivery"),
+                                       "steering", "delivery", "supervised"),
                     help="run only that scenario: one agent's, parent and child sessions, the send modes on a "
                          "running turn, results as data (D1-D8), or the in-turn check alone (D7-D8); `delivery`: "
                          "the report journal switch on, with the node killed (E1-E10, scripts/e2e_delivery.py; only "
-                         "with --only) (default: all)")
+                         "with --only); supervised: the node with [dispatch.sessions] supervisor = true (C3-2b-5; "
+                         "only with --only) (default: all but delivery and supervised)")
     ap.add_argument("--delivery-provider", choices=("claude", "codex"),
                     help="with --only delivery: the provider EVERY session of the group runs on (default claude); "
                          "--codex-bin needs codex here and --claude-bin needs claude")
@@ -4324,7 +5101,8 @@ def main() -> int:
         args.codex_bin = os.path.abspath(os.path.expanduser(args.codex_bin))
         if os.path.basename(args.codex_bin) != "codex" or not os.access(args.codex_bin, os.X_OK):
             ap.error("--codex-bin must be an executable named codex")
-    if args.with_board and args.only in ("codex", "tree", "steer", "structured", "check", "correlation", "steering"):
+    if args.with_board and args.only in ("codex", "tree", "steer", "structured", "check", "correlation", "steering",
+                                         "supervised"):
         ap.error("--with-board is a Claude scenario")
     codex, claude = args.only in (None, "codex") and not args.with_board, args.only in (None, "claude")
     tree = args.only in (None, "tree") and not args.with_board
@@ -4346,6 +5124,7 @@ def main() -> int:
             ap.error("--codex-bin with --only delivery needs --delivery-provider codex")
         if args.delivery_provider == "codex" and args.claude_bin:
             ap.error("--claude-bin with --only delivery needs --delivery-provider claude")
+    supervised = args.only == "supervised" and not args.with_board     # (C3-2b-5) only when asked for
     run = Run(args)
     # (C3-3 Part 0, T3) each scenario's time, said when it is over, so a run near its time limit shows where it went
     for name in [n for n in dir(Run) if n.endswith("scenario") or n in ("start_services", "stop", "restart_node")]:
@@ -4360,11 +5139,13 @@ def main() -> int:
         setattr(run, name, timed())
     if delivery:
         print(f"delivery provider: {args.delivery_provider} (every session of the group)")
-    if claude or tree or steer or structured or check or correlation or (delivery and args.delivery_provider == "claude"):
+    if claude or tree or steer or structured or check or correlation or supervised or (
+            delivery and args.delivery_provider == "claude"):
         print("agent: " + (f"real Claude Code at {args.claude_bin}, --model haiku" if run.real
                            else "stand-in (tests/stand_in_claude.py), no model")
               + (", with the temp board's MCP tools" if args.with_board else ""))
-    if codex or tree or steer or structured or check or steering or (delivery and args.delivery_provider == "codex"):
+    if codex or tree or steer or structured or check or steering or supervised or (
+            delivery and args.delivery_provider == "codex"):
         print("codex agent: " + (f"real Codex at {args.codex_bin}, --model {args.codex_model}" if run.real_codex
                                  else "stand-in (tests/stand_in_codex.py), no model"))
     print(f"temp directory: {run.tmp}")
@@ -4378,7 +5159,7 @@ def main() -> int:
     try:
         signal.signal(signal.SIGTERM, terminated)
         config_before, claude_before = None, run.claude_settings() if run.real else None
-        if (codex or tree or steer or structured or check or steering or delivery) and run.real_codex:
+        if (codex or tree or steer or structured or check or steering or delivery or supervised) and run.real_codex:
             run.fresh_git_checkout()
             config_before = run.codex_config()      # before Codex is run for anything, `codex mcp list` included
         run.write_settings()
@@ -4451,6 +5232,32 @@ def main() -> int:
                 run.check(run.claude_settings() == claude_before,
                           "the user's own Claude settings files (~/.claude/settings.json, settings.local.json) are "
                           "what they were before the run: the settings fixtures live in the temp directory only")
+        if supervised:
+            # (C3-2b-5) Its own hub and node with [dispatch.sessions] supervisor = true; only with --only supervised
+            # (V5) the node with the Claude CLI's version in VERIFIED and STEER_MODES, that node process only (as Z0)
+            run.supervised_settings()
+            run.supervised_run = True       # (Sol's review of 51e5b5c) identities, never numeric pids, from here
+            run.record_reports = True       # (V5) the hub's accepted reports, recorded between node and hub
+            run.node_verified = {run.cli_version()}
+            run.node_steer_modes = {v: "next_turn" for v in run.node_verified}
+            try:
+                run.start_services()
+                run.supervised_scenario()
+                print("\n[V12] stopping the node (SIGTERM) and the hub")
+                run.stop()
+                left = run.sup_leftovers(seconds=3 * SUP_GRACE + 30)
+                run.check(run.pids == set() and run.sup_idents and left == [],
+                          f"no supervised process is left behind: each of the {len(run.sup_idents)} identities "
+                          "captured (CLIs, tool children, members, supervisors) is positively gone, read with ps only; "
+                          "no pid of the group went to the numeric cleanup")
+                outstanding = run.journal_outstanding()
+                run.check(outstanding is None, "no launch is left unproved: the node's journal is empty after its "
+                                               f"shutdown ({outstanding or 'readable, no record'})")
+                run.check(run.V5_STEER not in run.log_text("node"), "no steer text in the node's log")
+            finally:
+                run.node_verified = run.node_steer_modes = None
+            if run.real_codex:
+                run.check_codex_config(config_before)
         if steering:
             # Its own hub and node, with child sessions on (the tree scenario's settings), after the others stopped;
             # no `claude_steer` key: Claude steering as by default (on).

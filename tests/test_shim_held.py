@@ -97,6 +97,29 @@ def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_re
     assert "no supervised launch is held" in capsys.readouterr().out
 
 
+def test_p6_node_held_with_nothing_held_says_whether_a_node_runs_here(tmp_path, capsys):
+    """(C3-2b-5, Part 0, P6, from the deploy of 4d09c3a) Nothing held and no view published (a healthy node publishes
+    none): while a node process runs on the data directory (its `node.lock`, taken here as `_run` takes it), `board
+    node-held` says the node running here holds nothing; once it has stopped (the lock let go), it says no node runs
+    here. Never "no running node" while one runs."""
+    from agent_comms import supervisor_state
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    _state, own = supervisor_state.take(log_dir)
+    try:
+        assert node_release.node_running(log_dir) and node_release.held(log_dir) is None
+        cmd(log_dir, "node-held")
+        out = capsys.readouterr().out
+        assert out == "no supervised launch is held on this machine: the node running here holds nothing\n", out
+    finally:
+        for fd in own.fds:
+            os.close(fd)
+    assert not node_release.node_running(log_dir)
+    cmd(log_dir, "node-held")
+    out = capsys.readouterr().out
+    assert out == "no supervised launch is held on this machine (no node runs here now)\n", out
+
+
 def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_nothing(tmp_path):
     env, node, sid, r, log_dir = held_node(tmp_path)
     node_release.ask(log_dir, "e" * 32, str(env.work), "1" * 32)    # (another launch: one this node does not hold)

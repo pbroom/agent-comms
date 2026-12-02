@@ -18,6 +18,7 @@ its release and its `accept` (review round 2, R6). No logging: results are retur
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -332,6 +333,54 @@ def _settle(groups: node_groups.Groups, journal: Journal, owners: Owners, out: L
 RESTART_LEGACY = "its record was written before restart evidence existed (it has no verifier)"
 RESTART_NO_PROOF = "its supervisor has left no proof yet"
 RESTART_BAD_PROOF = "its supervisor's proof does not verify"
+
+
+SUP_STATE_UNOWNED = ("this node does not own its supervision state's location (its lock could not be taken): "
+                     "supervised starts are refused until that is fixed and the node restarted")
+
+
+def node_supervision_parts(state: Any, python: str | None = None) -> tuple[Journal, "Owners", str | None, str | None]:
+    """(Ownership C3-2b-5, the switch) What a node with `[dispatch.sessions] supervisor = true` supervises with, at the
+    location `supervisor_state.resolve` decided for the node (`state`, a `supervisor_state.State`: the ONE place that
+    decides it, the same one the node's restore read at its start; nothing here decides a location): its journal at
+    `state.root` (`shimjournal.journal_for`, so its directory is `state.journal`), fresh owners, and its private marker
+    directory `state.markers` (created mode 0700 and checked, `shimchild.make_marker_dir`), with the machine-wide
+    readiness judged once. Refused, with a reason every supervised start then gives: a location the resolver refused
+    (`state.refusal`: the node admits no work then anyway), a root this node does not own (`state.root_owned`), the
+    readiness check (`shimchild.preflight`), or the marker directory. Returns (journal, owners, marker directory or
+    None, None or the reason). Nothing is launched here."""
+    journal, owners = shimjournal.journal_for(state.root), Owners()
+    if state.refusal is not None:
+        refusal = f"the node's supervision state has no usable location: {state.refusal}"
+    elif not state.root_owned:
+        refusal = SUP_STATE_UNOWNED
+    else:
+        refusal = shimchild.preflight(python)
+    marker = None
+    if refusal is None:
+        try:
+            os.makedirs(state.root, mode=0o700, exist_ok=True)
+            marker = shimchild.make_marker_dir(state.markers)
+        except Exception as e:
+            refusal = f"the supervisor's marker directory is refused: {type(e).__name__}"
+    return journal, owners, marker, refusal
+
+
+def checkout_diagnostics(dirs: dict, python: str | None = None) -> list[str]:
+    """(Ownership C3-2b-5, K2; Sol's plan check 2) The trust boundary's B1 (the runtime and a checkout must not overlap)
+    over the node's KNOWN checkout directories (`dirs`: a name for each, its configured project or checkout root ->
+    its path), for its start-up diagnostics only: one line per directory that overlaps the runtime, with the fixed
+    reason (`shimtrust.shares_checkout`). A launch in such a directory is refused by its own check, which every launch
+    still makes (a dynamically resolved checkout too); nothing here allows or refuses anything."""
+    out = []
+    for name, path in sorted(dirs.items()):
+        try:
+            found = shimtrust.shares_checkout(str(path), shimchild._PACKAGE_ROOT, python or sys.executable)
+        except Exception as e:
+            found = ("not checked", type(e).__name__)
+        if found is not None:
+            out.append(f"{name}: {found[0]} ({found[1]})")
+    return out
 
 
 def restart_verifiers(launch_id: str, handle: ShimChild) -> dict:

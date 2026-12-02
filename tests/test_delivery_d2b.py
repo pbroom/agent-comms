@@ -255,17 +255,38 @@ def test_a_session_refused_at_its_commit_holds_no_other_session(jenv, poisoned):
     """(Sol's plan check, item 5: a poisoned session A while B and the listing progress) A's journal file is
     refused at the commit boundary (SessionBlocked, as for damage): A's end stays in its source and A is fenced; B's
     end is committed, sent and delivered in the same passes, and B's next message is written. Whichever of the two
-    sessions is the poisoned one (so whichever is staged first)."""
+    sessions is the poisoned one (the first opened or the second).
+    The order the pin depends on is ESTABLISHED, by the real route, and asserted: A's end is staged first, in a pass of
+    its own, its commit failing, before B's end exists; so in the pass that has B's end, A's uncommitted events are
+    staged AHEAD of B's and A's commit is tried (and fails) BEFORE B's (observed by a spy on the commit, which changes
+    nothing). A pass that stopped at A's failure would leave B uncommitted: caught every time, never by chance."""
     a, b, by = two_sessions(jenv)
     if poisoned == "second":
         a, b = b, a
     runner = jenv.node.sessions
-    runner.delivery.journal._damaged[rj._name(a)] = "ValueError"
+    delivery = runner.delivery
+    delivery.journal._damaged[rj._name(a)] = "ValueError"
     send(jenv, a, "a again")
     send(jenv, b, "b again")
+    jtick(jenv)                                         # (both messages queued at the node, nothing of B left staged)
     by[a].emit(init(a), result(a, text="for a"))
+    jtick(jenv)                                         # A's end alone: staged, its commit refused
+    staged = list(delivery.staged)
+    assert staged and {x.sid for x in staged} == {a}, [(x.sid, x.event.get("kind")) for x in staged]
+    assert any(x.event.get("kind") == "turn_ended" for x in staged), "A's end staged, uncommitted, and nothing of B's"
+    tried: list = []
+    real = delivery._commit_one
+
+    def commit_one(sid, items):
+        ok = real(sid, items)
+        tried.append((sid, ok))
+        return ok
+    delivery._commit_one = commit_one               # (observes the order; changes nothing)
     by[b].emit(init(b), result(b, text="for b"))
-    jtick(jenv, times=2)
+    jtick(jenv)                                         # B's end staged BEHIND A's
+    assert tried and tried[0] == (a, False), tried
+    assert (b, True) in tried[1:], ("in the same pass, after A's failed commit, B's is made", tried)
+    jtick(jenv)
     assert msg(jenv, b, 1)["state"] == "done" and by[b].turns() == ["first", "b again"]
     assert msg(jenv, a, 1)["state"] != "done" and by[a].turns() == ["first"], "A waits, fenced"
     assert any(e.session_id == a and e.kind == "turn_ended" for e in runner.host._outbox.current())

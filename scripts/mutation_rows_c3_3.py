@@ -200,9 +200,13 @@ ROWS = [
     ('N3', 'C3-3 the hello carries held launches only while there are any',
      '        if held:\n            body["held_launches"]', '        if True:\n            body["held_launches"]'),
     ('N3', "C3-3 an older hub's 422 drops the held launches first",
-     # (re-anchored, review fixes R2 and R5 S1: two newer optional fields come before it; again, C3-2b-6 P4: a third)
-     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "held_launches", "usage",',
-     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "usage",'),
+     # (re-anchored, review fixes R2 and R5 S1: two newer optional fields come before it; again, C3-2b-6 P4: a third;
+     # again, C3-2b-5: the supervisor status comes first)
+     '"held_launches", "usage", "homes") if k in body]',
+     '"usage", "homes") if k in body]'),
+    # (C3-2b-5, Part 0, P6, from the deploy of 4d09c3a) with nothing held, node-held says whether a node runs here
+    ('CL3', 'C3-2b-5 P6 node-held with nothing held asks whether a node runs here',
+     '                running = reading or node_release.node_running(d)', '                running = reading'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]

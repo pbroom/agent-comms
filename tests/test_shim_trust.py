@@ -948,15 +948,23 @@ def test_evidence_6_the_trust_checks_are_imported_only_by_the_launch_helper_and_
 
 
 def test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step():
-    """Static: exactly one call into shimtrust in the package, `shimtrust.require(...)`, and it is the first
-    statement of `shimlaunch.launch` after its docstring (before the first look, the owner, the shim and the commit)."""
+    """Static: the one call into shimtrust that can let a launch go on is `shimtrust.require(...)`, the first statement
+    of `shimlaunch.launch` after its docstring (before the first look, the owner, the shim and the commit).
+    (Ownership C3-2b-5, the switch) Two more calls, each of a PART of the checks and neither able to allow a launch:
+    the node's start-up readiness (`shimchild.preflight`: B2, `writable_runtime`, which can only REFUSE every hosted
+    start) and its known-checkout diagnostics (`shimlaunch.checkout_diagnostics`: B1, `shares_checkout`, which only
+    warns). Every launch still makes its own full check, first."""
     calls = []
     for rel, src in _modules():
-        for n in ast.walk(ast.parse(src)):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
-                    isinstance(n.func.value, ast.Name) and n.func.value.id == "shimtrust":
-                calls.append((rel, n.func.attr))
-    assert calls == [("shimlaunch.py", "require")], calls
+        tree = ast.parse(src)
+        for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
+                        isinstance(n.func.value, ast.Name) and n.func.value.id == "shimtrust":
+                    calls.append((rel, fn.name, n.func.attr))
+    assert sorted(calls) == [("shimchild.py", "preflight", "writable_runtime"),
+                             ("shimlaunch.py", "checkout_diagnostics", "shares_checkout"),
+                             ("shimlaunch.py", "launch", "require")], calls
     tree = ast.parse((Path(shimlaunch.__file__)).read_text())
     [fn] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "launch"]
     first = fn.body[1]
