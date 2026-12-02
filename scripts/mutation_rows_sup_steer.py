@@ -99,6 +99,20 @@ ROWS = [
      '                        self._steer_cut(s, self.clock(), out, drain=True)'),
     ('SSSH', "Sol 1a2 f1 a supervised cut drains only when asked",
      '            if drain:       # (finding 1: never on the watchdog\'s thread)', '            if True:       # (finding 1'),
+    # (Sol's review of 1a256be, finding 2) a stop intent whose shim never reports an end is bounded, ended HELD
+    ('SSSH', 'Sol 1a2 f2 a stop intent with no terminal status is bounded',
+     '        if s.stopping_since is not None and s.child is not None and s.child.shim_status is None:\n'
+     '            return s.stopping_since + self.kill_grace',
+     '        if False:\n            return s.stopping_since + self.kill_grace'),
+    ('SSSH', "Sol 1a2 f2 the stop intent's bound runs from the end of the grace",
+     '            return s.stopping_since + self.kill_grace', '            return s.stopping_since'),
+    ('SSSH', "Sol 1a2 f2 the stop intent's expiry says so",
+     '            reason = self.STOP_EXPIRED if stuck else self.PROOF_EXPIRED', '            reason = self.PROOF_EXPIRED'),
+    ('SSSH', "Sol 1a2 f2 an ended session's stop intent is bounded too",
+     '                        if (s.sup_expired is None and since is not None\n'
+     '                                and now - since >= self.proof_deadline):',
+     '                        if (s.sup_expired is None and s.sup_over_since is not None\n'
+     '                                and now - s.sup_over_since >= self.proof_deadline):'),
     # Q4 and Q5: offers and modes, last; a stale offer refused where the capability is absent
     ('SSSH', 'Q4 a supervised session advertises what its CLI says',
      '        return providers.modes(s.provider)',

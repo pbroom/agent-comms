@@ -429,6 +429,100 @@ def test_q3_a_command_pending_or_closed_still_publishes_the_held_end_within_its_
         hold.write_text("")
 
 
+@pytest.mark.parametrize("shim", ["pipe-full", "wedged-after-kill"])
+def test_q3_a_shim_that_never_reports_an_end_is_ended_held_at_the_stop_intents_bound(sw, tmp_path, shim):
+    """(Q3; Sol's review of 1a256be, finding 2) The held end's cut commits by command; then the shim never reports a
+    terminal status. `pipe-full`: its command pipe stays full, so every TERM and KILL is PENDING (the L4 clock never
+    starts from a CLOSED answer or an observed end). `wedged-after-kill`: TERM and then KILL are QUEUED but the shim
+    does nothing (`killed` ends the node's asking). The loop is stalled throughout. N is published once within its own
+    bound, which neither ends the session nor resolves the checkout; then, `proof_deadline` after the end of the kill
+    grace from the stop intent, the session is ENDED visibly with STOP_EXPIRED, its checkout HELD, its reservation and
+    journal record kept. Nothing numeric."""
+    from types import SimpleNamespace
+    from agent_comms import shimchild
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    answer = shimchild.PENDING if shim == "pipe-full" else shimchild.QUEUED
+    asked: list = []
+    s.sup_commands = SimpleNamespace(term=lambda: asked.append("TERM") or answer,
+                                     kill=lambda: asked.append("KILL") or answer)
+    sw.host.proof_deadline = 2.0        # (the stop intent's bound, 1 + 2 s, after N's own, 2 x 1 s from the fence)
+    sw.host.steer_authority = lambda sess: False
+    out: list = []
+    n_alone = False
+    try:
+        sw.host.steer_deadlines(into=out, watchdog=True)
+        intent = s.stopping_since
+        assert intent is not None and s.child.cut and sw.host.groups.state(la.token) == STOPPING
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline and not [e for e in out if e.kind == "ended"]:
+            sw.host.kill_due()
+            sw.host.steer_deadlines(into=out, watchdog=True)
+            sw.host.proof_deadlines(into=out)
+            if [e for e in out if e.kind == "turn_ended"] and not [e for e in out if e.kind == "ended"]:
+                n_alone = True
+                assert not s.ended and sw.host.groups.state(la.token) == STOPPING, \
+                    "N's bounded publication neither ends the session nor resolves the checkout"
+            time.sleep(0.02)
+        assert n_alone, "N was published within its own bound, before the stop intent's"
+        assert sw.host.clock() - intent >= sw.grace + sw.host.proof_deadline - 0.05, "not before the bound"
+        [ended] = [e for e in out if e.kind == "ended"]
+        assert ended.detail == SessionHost.STOP_EXPIRED[:300] and s.ended, ended
+        assert len([e for e in out if e.kind == "turn_ended" and e.message_id == "1"]) == 1, "N once"
+        assert s.child.shim_status is None and s.sup_over_since is None, "no terminal status was ever reported"
+        if shim == "pipe-full":
+            assert "KILL" in asked and not s.killed and s.sup_cmd == "KILL", "KILL still owed, never queued"
+        else:
+            assert asked == ["TERM", "KILL"] and s.killed, "KILL queued once, then nothing more asked"
+        assert sw.host.groups.state(la.token) == HELD and la.launch_id in sw.sup.ids(), "held; the record kept"
+        for _ in range(3):
+            sw.host.proof_deadlines(into=out)
+        assert len([e for e in out if e.kind == "ended"]) == 1 and sw.numeric == []
+    finally:
+        hold.write_text("")
+
+
+def test_q3_a_closed_session_whose_shim_never_reports_an_end_has_its_checkout_held_at_the_bound(sw, tmp_path):
+    """(Q3; Sol's review of 1a256be, finding 2, for an ENDED session) N held, S's turn running; the session is CLOSED:
+    its stop commits by command and the session ends at once (N published once). The shim's command pipe stays full
+    (every command PENDING) and it reports nothing. The checkout stays fenced STOPPING until `proof_deadline` after
+    the grace from the stop intent; then it is promoted to HELD, its record kept, and no second end is published."""
+    from types import SimpleNamespace
+    from agent_comms import shimchild
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    s.sup_commands = SimpleNamespace(term=lambda: shimchild.PENDING, kill=lambda: shimchild.PENDING)
+    sw.host.proof_deadline = 1.5
+    out: list = []
+    try:
+        with sw.runner.lock:
+            out += sw.host.close(SID, "closed by its sender")
+        intent = s.stopping_since
+        assert intent is not None and s.ended and sw.host.groups.state(la.token) == STOPPING
+        while sw.host.clock() - intent < sw.grace + sw.host.proof_deadline - 0.3:
+            sw.host.kill_due()
+            sw.host.steer_deadlines(into=out, watchdog=True)
+            sw.host.proof_deadlines(into=out)
+            time.sleep(0.02)
+        assert sw.host.groups.state(la.token) == STOPPING, "not before the bound"
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline and (sw.host.groups.state(la.token) != HELD
+                                               or not [e for e in out if e.kind == "ended"]):
+            sw.host.kill_due()
+            sw.host.steer_deadlines(into=out, watchdog=True)      # (N's held end, the close's end behind it)
+            sw.host.proof_deadlines(into=out)
+            time.sleep(0.02)
+        assert sw.host.groups.state(la.token) == HELD and la.launch_id in sw.sup.ids(), "held; the record kept"
+        assert s.sup_expired == SessionHost.STOP_EXPIRED
+        for _ in range(3):
+            sw.host.steer_deadlines(into=out, watchdog=True)
+            sw.host.proof_deadlines(into=out)
+        assert len([e for e in out if e.kind == "ended"]) == 1, ("no second end", [(e.kind, e.detail) for e in out])
+        assert len([e for e in out if e.kind == "turn_ended" and e.message_id == "1"]) == 1 and sw.numeric == []
+    finally:
+        hold.write_text("")
+
+
 class _Busy:
     """The registry's lock held by another thread (as an ordinary spawn holds it across process creation), until
     `free()`."""

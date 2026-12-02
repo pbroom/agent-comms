@@ -5149,19 +5149,20 @@ class SessionHost:
                 try:
                     if not self._supervised(s) or s.launch is None:
                         continue
+                    since = self._bound_since(s)
                     if s.ended:
                         # (C3-2b-4b-1, review, finding 4) an ENDED session's attached launch is still bounded (a close
                         # whose stop met a closed command channel, say): at its deadline its reservation is promoted
                         # to HELD, and no second end is published
-                        if (s.sup_expired is None and s.sup_over_since is not None
-                                and now - s.sup_over_since >= self.proof_deadline):
-                            self._expire_proof(s, now, own)
+                        if (s.sup_expired is None and since is not None
+                                and now - since >= self.proof_deadline):
+                            self._expire_proof(s, now, own, stuck=s.sup_over_since is None)
                         continue
                     if s.sup_expired is not None or self.held_for_good(s):
                         # (P3(a)) an ending step that raised before: the session is ended now, with its reason
                         self._end_held(s, s.sup_expired or self.LOST_ENDED, now, own)
-                    elif s.sup_over_since is not None and now - s.sup_over_since >= self.proof_deadline:
-                        self._expire_proof(s, now, own)
+                    elif since is not None and now - since >= self.proof_deadline:
+                        self._expire_proof(s, now, own, stuck=s.sup_over_since is None)
                 except Exception:
                     log.exception("session %s: its proof deadline could not be enforced; the next pass retries",
                                   s.session_id)
@@ -5174,8 +5175,24 @@ class SessionHost:
                 (into if into is not None else kept).extend(published)
         return published if into is not None else self._take_outbox()
 
+    def _bound_since(self, s: Session) -> float | None:
+        """(C3-2b-4a, L4; C3-2b-6, Sol's review of 1a256be, finding 2) Where a supervised launch's proof deadline
+        counts from: the FIRST observation of its shim's terminal status (`sup_over_since`); or, for a stop committed
+        by command whose shim has reported none (its command pipe full, so every TERM stays PENDING; or KILL queued and
+        the shim wedged, which ends the node's asking), the end of the kill grace after the stop intent. So a stop
+        intent always reaches a visible outcome: at `proof_deadline` past that point the session is ended and its
+        checkout HELD, its reservation and journal record kept (`_expire_proof`). Memory only."""
+        if s.sup_over_since is not None:
+            return s.sup_over_since
+        if s.stopping_since is not None and s.child is not None and s.child.shim_status is None:
+            return s.stopping_since + self.kill_grace
+        return None
+
     PROOF_EXPIRED = ("the supervisor of the session's process ended and its exit could not be proved in time: the "
                      "turn is failed, and its checkout is held for a person to check")
+    # (C3-2b-6, Sol's review of 1a256be, finding 2) the stop intent's bound: the supervisor never reported an end
+    STOP_EXPIRED = ("the session's process was being stopped and its supervisor never reported that it ended in time: "
+                    "the turn is failed, and its checkout is held for a person to check")
     # (Review round 2, R5) the expiry's reason when no reservation was left to hold: the release won the race
     PROOF_EXPIRED_RELEASED = ("the session reached its proof deadline as the end of its process was being proved: the "
                               "session is ended, and its checkout was released")
@@ -5194,7 +5211,7 @@ class SessionHost:
     PROOF_EXPIRED_UNREMOVED = ("the supervisor of the session's process ended and its exit was proved, but its record "
                                "could not be removed in time: the session is ended, and its checkout is held")
 
-    def _expire_proof(self, s: Session, now: float, out: list[HostEvent]) -> None:
+    def _expire_proof(self, s: Session, now: float, out: list[HostEvent], stuck: bool = False) -> None:
         """(C3-2b-4a, L4; review round 1, R1) The expiry PROMOTES the launch's existing reservation to HELD
         (`Groups.hold`, atomically under the registry's lock) and never installs one: with no entry (its group was
         released on proof, its result not applied yet) nothing is held. A release AUTHORIZED before now (an exit whose
@@ -5231,7 +5248,8 @@ class SessionHost:
         elif authorized:
             reason = self.PROOF_EXPIRED_SETTLED
         else:
-            reason = self.PROOF_EXPIRED
+            # (C3-2b-6, finding 2) `stuck`: bounded from the stop intent (`_bound_since`): no terminal status came
+            reason = self.STOP_EXPIRED if stuck else self.PROOF_EXPIRED
         if removed:
             reason = self.PROOF_EXPIRED_APPLYING        # (review F4: removed durably, its lift not yet applied)
         s.sup_expired = reason
@@ -5250,12 +5268,13 @@ class SessionHost:
             s.sup_read = s.sup_settled = True   # (review, finding 4: its end answered its turn and queue already)
             return
         if not s.sup_settled:       # (the settlement guard: a turn already settled is never settled again)
+            failed = self.STOP_EXPIRED if stuck else self.PROOF_EXPIRED
             if s.in_flight is not None or s.writing is not None:
                 s.outbuf.clear()
-                self._fail(s, self.PROOF_EXPIRED, out)
+                self._fail(s, failed, out)
             elif not s.sup_start_failed and s.inbox and ((s.provider.waits_for_ready and not s.ready) or s.checking):
                 s.outbuf.clear()
-                self._fail_start(s, self.PROOF_EXPIRED, out)
+                self._fail_start(s, failed, out)
             s.sup_read = s.sup_settled = True
         self._end_held(s, reason, now, out)
 
