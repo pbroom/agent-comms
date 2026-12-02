@@ -421,6 +421,107 @@ def test_q7_shutdown_racing_a_kept_reservation_lets_the_bulk_stop_publish_n_once
     hold.write_text("")
 
 
+def test_q2_a_partial_frames_cut_on_a_busy_registry_decides_nothing_until_its_stop_commits(sw, monkeypatch):
+    """(Q2 for the cut route) A frame taken in part is due to be cut while the registry is held: stdin is cut off, the
+    stop and the cut's decision are kept, and N is NOT failed (nothing decided before the fence). Once the registry is
+    free, the watchdog's `kill_due` commits the stop, then N fails STEER_CUT once."""
+    from agent_comms import session_host
+    monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.3)
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    view, s = sw.s.child, sw.s
+    real, took = view.write, []
+    view.write = lambda data: took.append(real(data[:10])) or took[-1] if not took else 0
+    sw.offer("1")
+    assert sw.until(lambda: took), "ten bytes of the frame went"
+    time.sleep(0.4)
+    busy = _Busy(sw.host.groups)
+    out: list = []
+    try:
+        sw.host.steer_deadlines(into=out, watchdog=False)
+        assert s.sup_steer is not None and s.sup_steer[3] == sw.host.SUP_CUT and view.cut, "kept; stdin cut off"
+        assert s.stopping_since is None and s.in_flight is not None and not [e for e in out if e.kind == "turn_ended"]
+    finally:
+        busy.free()
+    sw.host.kill_due()
+    assert s.stopping_since is not None and s.sup_steer is None
+    assert sw.until(lambda: sw.reported("turn_ended", 1))
+    [end] = sw.reported("turn_ended", 1)
+    assert end["detail"] == session_host.STEER_CUT and end["steer"] == {"outcome": "unconfirmed", "why": "partial"}
+
+
+@pytest.mark.parametrize("route", ["cancel", "close"])
+def test_q1_a_cancel_or_close_of_a_held_n_stops_by_command_then_settles_once(sw, tmp_path, route):
+    """(Q1: steering-related cancel and close) N's end is held and S's own turn runs. A CANCEL of N, or a CLOSE of the
+    session, stops it by command first (fenced on the launch's token, stdin cut off, TERM asked), then decides: N goes
+    to the finalizer, published once within the bound, its native result kept. A close also ends the session."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    try:
+        with sw.runner.lock:
+            if route == "cancel":
+                sw.runner._emit(sw.host.cancel(SID, "1", "cancelled by its sender"))
+            else:
+                sw.runner._emit(sw.host.close(SID, "closed by its sender"))
+        assert s.stopping_since is not None and s.child.cut and sw.host.groups.state(la.token) == STOPPING
+        assert s.held is not None and s.held.decided is not None and s.held.fenced_at is not None
+        assert sw.until(lambda: sw.reported("turn_ended", 1)), "N published"
+        [end] = sw.reported("turn_ended", 1)
+        assert end["ok"] and end["steer"]["why"] == "own_turn_cut", end
+        if route == "close":
+            assert sw.until(lambda: sw.reported("ended")) and s.ended
+        for _ in range(3):
+            sw.step()
+        assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+    finally:
+        hold.write_text("")
+
+
+def test_q2_a_cancel_of_a_held_n_on_a_busy_registry_settles_nothing_and_after_the_latch_decides_nothing(sw, tmp_path):
+    """(Q2 for cancel; the latch) A cancel of held N while the registry is held settles nothing (stdin cut off, the
+    stop and the decision kept). After the node's stop latch, a cancel decides nothing either: the bulk stop owns it
+    and publishes N once."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s = sw.s
+    busy = _Busy(sw.host.groups)
+    try:
+        with sw.runner.lock:
+            assert sw.host.cancel(SID, "1", "cancelled") == []
+        assert s.stopping_since is None and s.sup_steer is not None and s.held.decided is None and s.child.cut
+        sw.host.steer_stopping()
+        with sw.runner.lock:
+            assert sw.host.cancel(SID, "1", "cancelled again") == []
+        assert s.held.decided is None, "after the latch a cancel decides nothing"
+    finally:
+        busy.free()
+    events = sw.host.stop_turns("the node is stopping")
+    assert len([e for e in events if e.kind == "turn_ended" and e.message_id == "1"]) == 1
+    hold.write_text("")
+
+
+def test_q1_a_broken_pipe_on_the_steer_frame_fails_n_at_the_commit_not_at_the_exit(sup, tmp_path, monkeypatch):
+    """(Q1: the steer frame's own write fails) As the ordinary route does (the reserved stop, N failed with the
+    write's reason at the commit), never later: N fails with the write's reason as soon as the stop is committed by
+    command, while the CLI (which ignores SIGTERM) is still running out its grace."""
+    sw = SteerWorld(sup, tmp_path, monkeypatch, grace=5)
+    terms = tmp_path / "terms"
+    sw.send(f"sleep 8 ignore-term {terms} a long turn")
+    sw.in_turn("1")
+    view = sw.s.child
+
+    def broken(data):
+        raise BrokenPipeError(32, "Broken pipe")
+    sw.offer("1")
+    view.write = broken
+    started = time.monotonic()
+    assert sw.until(lambda: sw.reported("turn_ended", 1), timeout=3), "N failed within the grace, at the commit"
+    assert time.monotonic() - started < 3
+    [end] = sw.reported("turn_ended", 1)
+    assert not end["ok"] and end["detail"].startswith("could not write to the process"), end
+    assert sw.s.stopping_since is not None and sw.s.launch is not None, "stopped by command; still attached"
+    assert sw.numeric == []
+
+
 def test_q2_a_native_end_racing_a_kept_cut_wins_and_the_stale_intent_is_dropped(sw, tmp_path):
     """(Q2, Q6: stale intent; Q7: native completion racing a cut) The cut is kept on a busy registry (stdin cut off);
     S's own turn then ends natively, so N is published by the evidence (`next_turn`, `own_turn`) before the stop
