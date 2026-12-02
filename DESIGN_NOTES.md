@@ -25320,6 +25320,37 @@ merged in as unions (da3adea).
     acknowledges the caller's own record within the suite's 30 s). What remains is the test's 10 s real-time bounds
     while the watch's reads and its view's publication run on workers under load.
 
+### Review of #147 (the independent reviewer's smaller items, on 448b93a)
+
+- **R2** (tests/conftest.py): the supervisor guard sets its recorder on `ShimChild.__init__` through the SHARED
+  `monkeypatch`, so a test's own patch and the guard's are undone in order and the class always gets its original
+  back; each setup checks it (a leak errors the next test). Pinned by driving the guard's fixture around a test-style
+  patch (tests/test_conftest_guard.py).
+- **R3**: a supervisor still running at a test's end now ERRORS the test, even when the guard's own stop then works
+  (no current test relied on it: the shim, supervised, steering, review-fixes, switch and delivery-supervised files
+  passed with it an error).
+- **R4**: the refusal's text drops every character of Unicode category C* (C0 and C1 controls, format characters such
+  as bidi overrides) and is cut to 300, on the node's side and again on the hub's (the hub never trusts the node's
+  cleaning; one left empty is dropped). With the key off neither runs: the node sends no `supervisor` field and the
+  hub's `_supervisor(None)` returns first.
+- **R5**: the supervised flag of a process's status (the runner's tuple) is pinned both ways: through the production
+  construction point (K3's pin), and an ordinary session's on a key-off node.
+- **R6**: a supervised CODEX session steers through the production construction point and a real hub: S in N's turn,
+  never `held`, settled once (`test_k3_review_r6_…`).
+- **R7**: a report carrying `supervised` refused by a rolled-back hub (all its forms) is no longer said refused "with
+  its steering modes" by the ladder (its caller says the supervised refusal once); a report without it, as before.
+  With the key off no report carries `supervised`: the line is as on main.
+- **R8**: `uv sync` runs under the installing shell's umask, which can only remove permission bits; the files B2
+  examines (the snapshot's four sources and package directory, extracted under 022, and uv's own interpreter) are not
+  made group- or world-writable by it. The layout pin now builds under 077 as well as 002: ready either way.
+- **R9**: `board session show` (text) prints one plain `supervised:` line: the session's own process, else its node's
+  capability (supervising, or refusing every start with its reason); none when the view says neither (key off).
+- Rows (scripts/mutation_rows_c3_2b5.py): "C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it"
+  (re-anchored), "C3-2b-5 review R4 the hub cleans a refusal itself, whatever the node sent", "C3-2b-5 review R5 a
+  supervised process's status says so", "… an ordinary process's status never says so", "C3-2b-5 review R7 a refused
+  report carrying supervised is not said refused for its steering modes", "C3-2b-5 review R9 session show says
+  supervision in one plain line" (new key CL5); each applied by hand on its key's files.
+
 ### Mutation rows
 
 scripts/mutation_rows_c3_2b5.py: 17 rows at first (now 23), one per decision, each run against the switch's own pins (`ONLY`; the
