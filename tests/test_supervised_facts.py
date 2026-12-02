@@ -1723,6 +1723,13 @@ def test_c3_2b_6_the_watchdog_cuts_a_supervised_held_end_by_command_and_serves_t
         assert sv.sup_cmd is None, "TERM asked through the capability (delivered or queued, never a number)"
         assert sv.held is not None and sv.held.decided == {"outcome": "unconfirmed", "why": "turn_cut"}
         assert sv.held.fenced_at is not None, "its publication is bounded from the commit (2 x kill grace)"
+        # (Q7: the loop still stalled) once the grace is over, the watchdog's `kill_due` serves the ORDINARY sibling's
+        # due SIGKILL on time (by its own handle, as on main) and owes the supervised one's KILL by command
+        od_child = w.od.child
+        time.sleep(w.host.kill_grace + 0.05)
+        killed = dict(w.host.kill_due())
+        assert SID in killed and od_child.killed, "the ordinary sibling's deadline was met while the loop stalled"
+        assert sv.killed or sv.sup_cmd == "KILL", "the supervised one's KILL owed by command, never a number"
     finally:
         w.sv.held = None
         w.hold.write_text("")

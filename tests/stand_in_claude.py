@@ -78,7 +78,9 @@ Turn correlation (DESIGN_NOTES "Claude turn correlation"), as Claude Code 2.1.33
 `uuid`: the `init` of the turn that took it lists it in `user_message_uuids`, and the turn's `result` (an aborted one
 too) in `user_message_uuid` and `user_message_uuids`, with every line folded into the turn. A line with no uuid (what
 main wrote) gets no echo field at all. STAND_IN_ECHO=off: no echo ever; STAND_IN_ECHO=N: only for this process's first
-N turns (a process that stops echoing). A turn whose text has the word `noecho`: none for that turn. More words:
+N turns (a process that stops echoing). A turn whose text has the word `noecho`: none for that turn. A turn whose
+text has the word `s-only` and that folded a steer in: its result echoes ONLY the folded lines' uuids, as the S-only
+result gate M8 recorded (C3-2b-6: Claude's third evidence shape). More words:
 - `bg D [S] [take]` (at the start): after the turn's result, D seconds later (stdin is read meanwhile: a line that
   comes is queued), the CLI starts a turn of its own, as for a background Agent's notification: an `init` with no
   echo, S seconds (default 0.5), then a `result` with no echo, `num_turns` 1 and `origin.kind` `task-notification`.
@@ -546,7 +548,8 @@ def main() -> None:
         print(json.dumps({"type": "result", "subtype": "error_during_execution" if failed else "success",
                           "is_error": failed, "num_turns": 1, "session_id": sid, "result": reply,
                           "stop_reason": "end_turn", "permission_denials": denials,
-                          **result_echo(turn, text, [message] + steered)}), flush=True)
+                          **result_echo(turn, text, steered if steered and re.search(r"\bs-only\b", text)
+                                        else [message] + steered)}), flush=True)
         for m in steered + [message]:
             stdin.lifecycle(m, "completed")
         if re.search(r"\bnotify-after\b", text):

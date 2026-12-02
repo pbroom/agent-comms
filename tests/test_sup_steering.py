@@ -154,6 +154,18 @@ def test_claude_held_n_then_ss_own_turn_is_next_turn_with_ns_native_end_kept(sw)
     assert sw.s.stopping_since is None
 
 
+def test_claude_s_only_the_result_naming_only_s_inside_ns_bracket_is_ns_and_s_unconfirmed(sw):
+    """Claude's third evidence shape: inside N's own bracket, after S's bytes went, the result names only S (gate M8's
+    S-only result): it is N's end, S `unconfirmed` (`s_only`). Nothing is held, nothing is stopped."""
+    sw.send("sleep 2 s-only a long turn")
+    sw.in_turn("1")
+    sw.offer("1")
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+    [end] = sw.reported("turn_ended", 1)
+    assert end["steer"] == {"outcome": "unconfirmed", "why": "s_only"}, end
+    assert sw.checkpoints == [] and sw.s.stopping_since is None and sw.numeric == []
+
+
 def test_codex_in_turn_the_steer_is_answered_inside_ns_turn_and_codex_gains_no_held_mode(sup, tmp_path, monkeypatch):
     """Codex's own path, through a real shim: `turn/steer` into N's active turn is answered with N's turn id and its
     text comes in N's turn, so N's own end says `in_turn` (`answered`). Codex keeps its own correlation and outcome
@@ -245,9 +257,17 @@ def test_q1_a_frame_taken_in_part_is_cut_by_command_and_the_next_turn_waits_for_
     assert end["steer"] == {"outcome": "unconfirmed", "why": "partial"}, end
     assert took == [10] and view.cut and SupervisedView.write(view, b"more") == 0, \
         "ten bytes went; from the cut on, the view writes nothing to the CLI"
-    sw.send("again")
+    sw.send("sleep 1 again")
     assert sw.until(lambda: sw.s.launch is not None and sw.s.launch is not la), "a new launch for the next turn"
     assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sw.sup.ids(), "only after the release"
+    # (Q6, Q7: stale intents after respawn) the detach left no kept decision; one keyed to the OLD launch, offered
+    # while the new launch runs turn 2 (same message id), is rejected: turn 2 is not touched
+    assert sw.s.sup_steer is None
+    assert sw.until(lambda: sw.s.in_flight is not None and sw.s.in_flight.id == "2")
+    sw.s.sup_steer = (la, "2", None, sw.host.SUP_FAIL, "a stale reason")
+    with sw.runner.lock:
+        sw.host._sup_steer_kept(sw.s)
+    assert sw.s.sup_steer is None and sw.s.in_flight is not None and sw.s.stopping_since is None
     assert sw.until(lambda: sw.reported("turn_ended", 2)) and sw.reported("turn_ended", 2)[0]["ok"]
     assert sw.numeric == []
 
