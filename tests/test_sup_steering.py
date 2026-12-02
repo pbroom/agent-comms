@@ -36,12 +36,27 @@ class SteerWorld:
     real SessionRunner around it (no hub: its report queue, `pending`, keeps what it would report), the node's write
     authority granted. `step()` is one pass as the loop makes it."""
 
-    def __init__(self, sup, tmp: Path, monkeypatch, grace: float = 1):
+    def __init__(self, sup, tmp: Path, monkeypatch, grace: float = 1, provider: str = "claude"):
         monkeypatch.setattr(claude, "VERIFIED", frozenset({STAND_IN_VERSION}))
         monkeypatch.setattr(claude, "STEER_MODES", {STAND_IN_VERSION: claude.NEXT_TURN})
         self.sup = sup
         sup.supervision.steers = True
-        self.config = host_config(tmp, install_stand_in(tmp / "bin"), kill_grace=grace)
+        if provider == "codex":
+            import test_providers_codex as cx
+            from agent_comms.dispatch import DispatchConfig
+            from test_session_host import install_codex_stand_in
+            work = tmp / "checkout"
+            work.mkdir(exist_ok=True)
+            exe = install_codex_stand_in(tmp / "bin")
+            self.config = DispatchConfig.from_dict({
+                "runners": {"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c",
+                                          cx.APPROVE, "{prompt}"]},
+                "worktrees": {PROJECT: str(work)}, "kill_grace_seconds": grace, "timeout_minutes": 30,
+                "sessions": {"codex": True}})
+            self.open_as = {"agent": "codex", "runtime": "codex-cli"}
+        else:
+            self.config = host_config(tmp, install_stand_in(tmp / "bin"), kill_grace=grace)
+            self.open_as = {"agent": "claude", "runtime": "claude-code"}
         # (Q6) no numeric signal or probe may reach a supervised process: the host's own numeric calls, spied on
         self.numeric: list = []
         self.host = SessionHost(self.config, sup.log_dir, supervision=sup.supervision, kill_grace_seconds=grace,
@@ -56,7 +71,7 @@ class SteerWorld:
         self.checkpoints: list = []
         self.runner._checkpoint = lambda e, ident=None: self.checkpoints.append((e, len(self.runner.pending)))
         self.host.steer_authority = lambda s: True
-        self.host.open(SID, agent="claude", runtime="claude-code", project=PROJECT)
+        self.host.open(SID, project=PROJECT, **self.open_as)
         self.n = 0
 
     @property
@@ -139,6 +154,23 @@ def test_claude_held_n_then_ss_own_turn_is_next_turn_with_ns_native_end_kept(sw)
     assert sw.s.stopping_since is None
 
 
+def test_codex_in_turn_the_steer_is_answered_inside_ns_turn_and_codex_gains_no_held_mode(sup, tmp_path, monkeypatch):
+    """Codex's own path, through a real shim: `turn/steer` into N's active turn is answered with N's turn id and its
+    text comes in N's turn, so N's own end says `in_turn` (`answered`). Codex keeps its own correlation and outcome
+    rules: it advertises `steer` and never `held`, and its steer is never held."""
+    sw = SteerWorld(sup, tmp_path, monkeypatch, provider="codex")
+    sw.send("sleep 2 a long turn")
+    sw.in_turn("1")
+    assert "held" not in sw.host.modes(SID)
+    sw.offer("1")
+    assert not sw.s.steer.holds, "a Codex steer is never held"
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+    [end] = sw.reported("turn_ended", 1)
+    assert end["ok"] and "STEERED: CHANGE OF PLAN" in end["text"], end
+    assert end["steer"] == {"outcome": "in_turn", "why": "answered"}, end
+    assert sw.checkpoints == [] and sw.s.stopping_since is None and sw.numeric == []
+
+
 # ---------------------------------------------------------------- Q1 to Q3: a held end's cut, the watchdog, the grace
 
 
@@ -186,6 +218,61 @@ def test_q3_the_watchdog_cuts_a_held_end_while_the_loop_stalls_and_the_shim_give
     assert time.monotonic() - committed <= 2 * sw.grace + 1.0, "published within 2 x kill grace of the commit"
     assert sw.numeric == [], sw.numeric
     hold.write_text("")
+
+
+def test_q1_a_frame_taken_in_part_is_cut_by_command_and_the_next_turn_waits_for_the_release(sw, monkeypatch):
+    """(Q1, Q7: partial write; resume waits for release) The pipe takes ten bytes of S's frame and nothing more. Past
+    the partial-frame limit the frame is CUT: no further byte of it reaches the CLI (stdin cut off), the stop is made by
+    command, and N is failed with STEER_CUT, S `unconfirmed` (`partial`). The next message's process starts only after
+    the cut launch is released on proof (its record removed), in the same session."""
+    from agent_comms import session_host
+    monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.5)
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    view, la = sw.s.child, sw.s.launch
+    real, took = view.write, []
+
+    def part(data):
+        if took:
+            return 0            # (the pipe takes nothing more)
+        took.append(real(data[:10]))
+        return took[0]
+    sw.offer("1")
+    view.write = part
+    assert sw.until(lambda: sw.reported("turn_ended", 1)), "N ended"
+    [end] = sw.reported("turn_ended", 1)
+    assert not end["ok"] and end["detail"] == session_host.STEER_CUT, end
+    assert end["steer"] == {"outcome": "unconfirmed", "why": "partial"}, end
+    assert took == [10] and view.cut and SupervisedView.write(view, b"more") == 0, \
+        "ten bytes went; from the cut on, the view writes nothing to the CLI"
+    sw.send("again")
+    assert sw.until(lambda: sw.s.launch is not None and sw.s.launch is not la), "a new launch for the next turn"
+    assert la.lifecycle == shimlaunch.Launch.RELEASED and la.launch_id not in sw.sup.ids(), "only after the release"
+    assert sw.until(lambda: sw.reported("turn_ended", 2)) and sw.reported("turn_ended", 2)[0]["ok"]
+    assert sw.numeric == []
+
+
+def test_q1_lost_while_n_is_held_publishes_ns_native_end_once_and_keeps_the_checkout_held(sw, tmp_path):
+    """(Q1, Q7: LOST) N's end is held and S's own turn runs; then the supervisor is LOST (the shim killed through its
+    own handle). N still needed its outcome: it is published ONCE, its native result kept, S decided by the finalizer
+    (`next_turn`, its own turn cut). The checkout stays HELD (nothing released), and the session's end says why,
+    apart from N. No numeric signal or probe."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    try:
+        la.handle._kill_shim()
+        assert sw.until(lambda: sw.reported("turn_ended", 1)), "N published"
+        [end] = sw.reported("turn_ended", 1)
+        assert end["ok"] and end["steer"]["outcome"] == "next_turn" and end["steer"]["why"] == "own_turn_cut", end
+        assert sw.until(lambda: s.ended), "the LOST session is ended"
+        [ended] = sw.reported("ended")
+        assert "held" in ended["detail"] and "supervisor" in ended["detail"], ended
+        assert sw.host.groups.state(la.token) == HELD and la.launch_id in sw.sup.ids(), "the checkout held"
+        for _ in range(3):
+            sw.step()
+        assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+    finally:
+        hold.write_text("")
 
 
 class _Busy:
