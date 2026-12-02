@@ -4553,15 +4553,16 @@ class SessionHost:
         signal or a numeric probe. (C3-2b-3b) Its reads are built now: what still refuses is a STOP of a supervised
         process whose CLI is still running (no exit, no proof result applied to its view); once its CLI is over there
         is nothing to stop, and its release comes by proof alone. (C3-2b-4b-1) Its stops are built now, by command:
-        what still calls this is a route no supervised session reaches (steering's stops: supervised steering is
-        refused at the offer; a steering or shutdown `_stop`: the shutdown refuses supervised sessions before it), and
-        each refuses ANY supervised session; the "only while its CLI runs" clause was removed as dead (an over CLI never
-        reaches these routes), so none of them can ever pass a supervised session on to its numeric preparation."""
+        what still calls this is a route no supervised session reaches (the reserved stop's or the shutdown's `_stop`:
+        (C3-2b-6) every steering route branches to the supervised steering stop first, and the shutdown handles
+        supervised sessions before it), and each refuses ANY supervised session; the "only while its CLI runs" clause
+        was removed as dead (an over CLI never reaches these routes), so none of them can ever pass a supervised session
+        on to its numeric preparation."""
         if self._supervised(s):
             # (Supervisor review fixes, R8: the text no longer says supervised stops are unbuilt; these routes stay
-            # refused by design)
+            # refused by design. C3-2b-6: steering's stops are built, by command; only the numeric kinds refuse)
             raise SupervisedRouteUnfinished(f"session {s.session_id}: {route} is never taken for a supervised process "
-                                            f"(steering's and the shutdown's stops refuse it)")
+                                            f"(the reserved and the shutdown's numeric stops refuse it)")
 
     def _over(self, s: Session) -> bool:
         """(C3-2b-3b, C) A supervised process whose CLI is over (its exit, or a proof result, applied to its view): it
