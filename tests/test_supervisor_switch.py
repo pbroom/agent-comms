@@ -676,6 +676,64 @@ def test_k4_a_supervised_process_reports_its_clis_pid_while_its_view_carries_non
     assert SessionRunner._reported_pid(SimpleNamespace(child=None, supervised=False)) is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supervisor is macOS-only")
+def test_k3_review_r6_after_the_switch_a_supervised_codex_session_steers_in_its_turn(tmp_path):
+    """(Review of #147, R6; Sol's ruling for this PR, Codex's half) After a node is switched ON (the one production
+    construction point), a CODEX session's turn runs SUPERVISED (the stand-in Codex under a real shim), through a real
+    hub: it advertises `steer`, never `held`; a human's steer is accepted, offered and written as `turn/steer` into N's
+    own turn, which answers it: N settles once, S `in_turn` (its text in N's reply), never held, never settled again."""
+    import time
+    import test_providers_codex as cx
+    from agent_comms import hosted, hosted_steer
+    from agent_comms.node_sessions import SessionRunner
+    from test_dispatch import FakeSpawner
+    from test_hosted_sessions import msg, show
+    from test_hosted_tree import TREE, tree_config
+    from test_session_host import FakeSessionChild, install_codex_stand_in
+    env = session_env(tmp_path, dispatch=TREE, config=tree_config)     # (a hub whose node may run Codex, as said)
+    exe = install_codex_stand_in(tmp_path / "bin")
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True, "codex": True}, kill_grace_seconds=1,
+                      runners={"codex-cli": [str(exe), "exec", "--cd", "{project}", "--sandbox", "read-only", "-c",
+                                             cx.APPROVE, "{prompt}"]})
+    runner = SessionRunner(env.laptop, cfg, tmp_path / "switched-on-codex", long_poll=0, sync_seconds=0,
+                           spawner=FakeSpawner(child=FakeSessionChild))
+    host = runner.host
+    assert host.supervision is not None and host.supervision.refusal is None, "switched on, ready"
+    sid = start(env, "sleep 3 a long turn", agent="codex")["session_id"]
+
+    def until(cond, what, seconds=30.0):
+        deadline = time.monotonic() + seconds
+        while not cond():
+            assert time.monotonic() < deadline, what
+            runner.pass_once()
+            time.sleep(0.02)
+    try:
+        until(lambda: sid in host.sessions and host.sessions[sid].supervised and host.sessions[sid].in_flight
+              and "steer" in (hosted._session(env.board.conn, sid).get("modes") or []), "N runs supervised; steer")
+        assert "held" not in (hosted._session(env.board.conn, sid).get("modes") or []), "Codex never says held"
+        r = env.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change of plan", "mode": "steer"})
+        assert r.status_code == 200, r.text
+        until(lambda: msg(env, sid, 1)["state"] == "done", "N settled")
+        rec = hosted_steer.get(env.board.conn, sid, 1)
+        assert rec["outcome"] == "in_turn" and "STEERED: CHANGE OF PLAN" in show(env, sid)["reply"], rec
+        assert "held" not in hosted._get(env.board.conn, hosted._msg_key(sid, 1)), "never held"
+        for _ in range(3):
+            runner.pass_once()
+        assert msg(env, sid, 1)["state"] == "done" and hosted_steer.get(env.board.conn, sid, 1) == rec, "settled once"
+    finally:
+        for s in list(host.sessions.values()):
+            la = getattr(s, "launch", None)
+            if la is not None and la.handle is not None:
+                la.handle.close_commands()
+                deadline = time.monotonic() + 15
+                while la.handle.shim_poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                la.handle.close()
+            if s.transcript_fd is not None:
+                os.close(s.transcript_fd)
+                s.transcript_fd = None
+
+
 def test_k4_review_r5_an_ordinary_sessions_status_never_says_supervised(tmp_path):
     """(Review of #147, R5) A node with the key off: an ordinary session's process status (the runner's tuple) says it
     is NOT supervised (its sixth element False), so no report of it carries `supervised`. (The supervised side: the K3
