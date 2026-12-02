@@ -275,6 +275,48 @@ def test_q1_lost_while_n_is_held_publishes_ns_native_end_once_and_keeps_the_chec
         hold.write_text("")
 
 
+@pytest.mark.parametrize("answer", ["pending", "closed"])
+def test_q3_a_command_pending_or_closed_still_publishes_the_held_end_within_its_bound(sw, tmp_path, answer):
+    """(Q3, Q7: command PENDING / CLOSED) The held end's cut commits (fenced, stdin cut off); its TERM meets the command
+    capability PENDING twice (the command lock held: TERM stays owed and the watchdog asks again until it is queued),
+    or CLOSED (nothing more can be sent). Either way N is published by the watchdog within 2 x kill grace of the
+    commit, while the loop is stalled, and no deadline lifts the fence: the checkout stays fenced while the CLI runs."""
+    from types import SimpleNamespace
+    from agent_comms import shimchild
+    hold = _held_with_s_running(sw, tmp_path)
+    s, la = sw.s, sw.s.launch
+    caps, asked = s.sup_commands, []
+
+    def term():
+        asked.append("TERM")
+        if answer == "closed":
+            return shimchild.CLOSED
+        return shimchild.PENDING if len(asked) <= 2 else caps.term()
+    s.sup_commands = SimpleNamespace(term=term, kill=caps.kill)
+    sw.host.steer_authority = lambda sess: False
+    out: list = []
+    try:
+        sw.host.steer_deadlines(into=out, watchdog=True)
+        committed = time.monotonic()
+        assert s.stopping_since is not None and s.child.cut and asked == ["TERM"]
+        assert s.sup_cmd == ("TERM" if answer == "pending" else None), "PENDING: still owed; CLOSED: nothing to send"
+        while time.monotonic() < committed + WAIT and not [e for e in out if e.kind == "turn_ended"]:
+            sw.host.kill_due()
+            sw.host.steer_deadlines(into=out, watchdog=True)
+            time.sleep(0.02)
+        assert time.monotonic() - committed <= 2 * sw.grace + 1.0, "published within the bound"
+        [end] = [e for e in out if e.kind == "turn_ended" and e.message_id == "1"]
+        assert end.steer["why"] == "own_turn_cut"
+        if answer == "pending":
+            assert len(asked) >= 3, "TERM asked again until queued"
+        else:
+            assert asked == ["TERM"] and s.sup_over_since is not None, "CLOSED: nothing more sent; L4's bound runs"
+        assert sw.host.groups.state(la.token) in (STOPPING, HELD) and la.launch_id in sw.sup.ids(), "still fenced"
+        assert sw.numeric == []
+    finally:
+        hold.write_text("")
+
+
 class _Busy:
     """The registry's lock held by another thread (as an ordinary spawn holds it across process creation), until
     `free()`."""
@@ -332,6 +374,31 @@ def test_q2_a_busy_registry_cuts_stdin_keeps_the_intent_and_commits_it_once_when
     assert sw.until(lambda: sw.reported("turn_ended", 1)), "N published"
     assert sw.until(lambda: sw.s.launch is not la), "released on proof"
     assert len(sw.reported("turn_ended", 1)) == 1 and sw.numeric == []
+
+
+def test_q7_shutdown_racing_a_kept_reservation_lets_the_bulk_stop_publish_n_once(sw, tmp_path):
+    """(Q7: shutdown racing reservation) The held end's cut is kept on a busy registry; the node then begins to stop
+    (the steering stop latch). When the registry frees, the kept STOP commits (stdin is cut: the process must go), but
+    the kept DECISION is not made: after the latch the bulk stop owns the session. The stop of every turn then
+    publishes N once, from the evidence adjudicated before the latch."""
+    hold = _held_with_s_running(sw, tmp_path)
+    s = sw.s
+    sw.host.steer_authority = lambda sess: False
+    busy = _Busy(sw.host.groups)
+    try:
+        sw.host.steer_deadlines(into=[], watchdog=True)
+        assert s.sup_steer is not None and s.stopping_since is None
+        sw.host.steer_stopping()                    # the node begins to stop
+    finally:
+        busy.free()
+    sw.host.kill_due()
+    assert s.stopping_since is not None and s.sup_steer is None, "the kept stop committed; its decision dropped"
+    assert s.held is not None and s.held.decided is None, "nothing decided by the kept intent after the latch"
+    events = sw.host.stop_turns("the node is stopping")
+    ends = [e for e in events if e.kind == "turn_ended" and e.message_id == "1"]
+    assert len(ends) == 1 and ends[0].steer["why"] == "own_turn_cut", ends
+    assert sw.numeric == []
+    hold.write_text("")
 
 
 def test_q2_a_native_end_racing_a_kept_cut_wins_and_the_stale_intent_is_dropped(sw, tmp_path):
