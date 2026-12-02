@@ -90,6 +90,15 @@ ROWS = [
     ('SSSH', "Q1 the cut's decision fails N with STEER_CUT",
      '                self._fail(s, STEER_CUT, out)\n            s.steer = None\n            return',
      '                pass\n            s.steer = None\n            return'),
+    # (Sol's review of 1a256be, finding 1) a supervised partial frame, Claude's included, is cut on the watchdog, no drain
+    ('SSSH', "Sol 1a2 f1 the watchdog cuts a supervised session's Claude partial frame",
+     '                            and not (watchdog and slot.holds and not self._supervised(s))\n',
+     '                            and not (watchdog and slot.holds)\n'),
+    ('SSSH', "Sol 1a2 f1 the watchdog's supervised cut reads nothing first",
+     '                        self._steer_cut(s, self.clock(), out, drain=not watchdog)',
+     '                        self._steer_cut(s, self.clock(), out, drain=True)'),
+    ('SSSH', "Sol 1a2 f1 a supervised cut drains only when asked",
+     '            if drain:       # (finding 1: never on the watchdog\'s thread)', '            if True:       # (finding 1'),
     # Q4 and Q5: offers and modes, last; a stale offer refused where the capability is absent
     ('SSSH', 'Q4 a supervised session advertises what its CLI says',
      '        return providers.modes(s.provider)',

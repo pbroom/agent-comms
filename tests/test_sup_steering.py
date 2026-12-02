@@ -542,6 +542,38 @@ def test_q2_a_partial_frames_cut_on_a_busy_registry_decides_nothing_until_its_st
     assert end["detail"] == session_host.STEER_CUT and end["steer"] == {"outcome": "unconfirmed", "why": "partial"}
 
 
+def test_q3_the_watchdog_cuts_a_partial_claude_frame_by_command_while_the_loop_stalls(sw, monkeypatch):
+    """(Q3; Sol's review of 1a256be, finding 1) A Claude frame is taken in part; from then on the LOOP IS STALLED (no
+    pass at all). Past the partial-frame limit the watchdog's own call (`steer_deadlines`, watchdog) cuts it: nothing
+    read first (no drain off the loop: what was read so far decides), the stop by command (fenced on the launch's
+    token, stdin cut, TERM asked), and N failed STEER_CUT once, S `unconfirmed` (`partial`), published from the
+    watchdog's boundary. No numeric signal or probe."""
+    from agent_comms import session_host
+    monkeypatch.setattr(session_host, "STEER_PARTIAL_SECONDS", 0.3)
+    sw.send("sleep 5 a long turn")
+    sw.in_turn("1")
+    view, s, la = sw.s.child, sw.s, sw.s.launch
+    real, took = view.write, []
+    view.write = lambda data: took.append(real(data[:10])) or took[-1] if not took else 0
+    sw.offer("1")
+    assert sw.until(lambda: took), "ten bytes of the frame went"
+    assert s.steer is not None and s.steer.holds and s.steer.sent > 0, "a Claude frame taken in part"
+    drained = []
+    real_drain = sw.host._drain_before_stop
+    sw.host._drain_before_stop = lambda *a: drained.append(1) or real_drain(*a)
+    time.sleep(0.4)                                     # (the loop is stalled from here: the watchdog's calls only)
+    out: list = []
+    sw.host.steer_deadlines(into=out, watchdog=True)
+    assert drained == [], "nothing read on the watchdog's thread"
+    assert s.stopping_since is not None and view.cut and sw.host.groups.state(la.token) == STOPPING
+    ends = [e for e in out if e.kind == "turn_ended" and e.message_id == "1"]
+    assert len(ends) == 1 and not ends[0].ok and ends[0].detail == session_host.STEER_CUT, ends
+    assert ends[0].steer == {"outcome": "unconfirmed", "why": "partial"}, ends[0].steer
+    sw.host.steer_deadlines(into=out, watchdog=True)
+    sw.host.kill_due()
+    assert len([e for e in out if e.kind == "turn_ended"]) == 1 and sw.numeric == []
+
+
 def test_q2_a_cancel_kept_on_a_busy_registry_is_not_replaced_by_the_partial_frames_later_cut(sw, monkeypatch):
     """(Q2; Sol's review of 1a256be, finding 3) A frame is taken in part; a cancel of N comes while the registry is
     held: stdin is cut, the stop and the CANCEL's decision are kept. The frame's limit then passes and its cut is due,

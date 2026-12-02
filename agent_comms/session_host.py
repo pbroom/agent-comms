@@ -2197,8 +2197,12 @@ class SessionHost:
                     slot = s.steer
                     if (slot is not None and slot.mark is not None and slot.sent > 0 and s.child is not None
                             and s.stopping_since is None and not self._steer_stopped(slot)
-                            and not (watchdog and slot.holds) and not self._steer_gate(s, slot, now)):
-                        self._steer_cut(s, self.clock(), out)
+                            and not (watchdog and slot.holds and not self._supervised(s))
+                            and not self._steer_gate(s, slot, now)):
+                        # (Sol's review of 1a256be, finding 1) a SUPERVISED session's frame, Claude's included, is cut
+                        # on the watchdog too, with no drain (what was read so far decides, as a held end's cut on the
+                        # watchdog) and by command only; an ordinary Claude frame waits for the loop (ruling W)
+                        self._steer_cut(s, self.clock(), out, drain=not watchdog)
                     elif s.held is not None:
                         # (Review round 2, ruling G) the same boundary cuts a fully written hold whose contact ran out
                         # or whose authority is gone, also while the loop is blocked on hub I/O; and (round 3, ruling
@@ -4057,10 +4061,11 @@ class SessionHost:
         if retire is not None:
             retire()
 
-    def _steer_cut(self, s: Session, now: float, out: list[HostEvent]) -> None:
+    def _steer_cut(self, s: Session, now: float, out: list[HostEvent], drain: bool = True) -> None:
         """The cut (part D): a steer frame taken in part cannot be completed. Writing stops, what the process wrote
         is read (N's own end may be there), N is reported honestly (its native result if it had one, else failed with
-        STEER_CUT) and the process is stopped."""
+        STEER_CUT) and the process is stopped. `drain` False (the watchdog's call): a supervised session's cut reads
+        nothing first; an ordinary session's path ignores it (unchanged)."""
         slot = s.steer
         if slot is None or slot.process is not s.child:
             # (R9-02) Not this process's attempt (its own went when it was let go of): nothing to cut here.
@@ -4076,7 +4081,8 @@ class SessionHost:
             # and the decision are kept (stdin cut off meanwhile)
             if self.steer_stopped:
                 return
-            now = self._drain_before_stop(s, now, out)
+            if drain:       # (finding 1: never on the watchdog's thread)
+                now = self._drain_before_stop(s, now, out)
             if self._sup_steering_stop(s, now, self.SUP_CUT, STEER_CUT, out):
                 if self._defer_save:
                     self._save_due = True
