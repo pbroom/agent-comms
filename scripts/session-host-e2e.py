@@ -705,6 +705,11 @@ class Run:
         self.tmp = Path(tempfile.mkdtemp(prefix="session-host-e2e-")).resolve()
         self.procs: list[tuple[str, subprocess.Popen]] = []
         self.pids: set[int] = set()
+        # (C3-2b-5, Sol's review of 51e5b5c) the supervised group: its processes are NEVER put in `pids` (no numeric
+        # probe or signal of a supervised group, not even at cleanup); each is kept by its identity (pid, start time,
+        # from the OS) and proved gone by it, and its stop is its supervisor's
+        self.supervised_run = False
+        self.sup_idents: list[tuple[int, str]] = []
         self.port = free_port()
         self.hub_home, self.node_home = self.tmp / "hub", self.tmp / "node"
         self.project = self.tmp / "checkout"
@@ -942,8 +947,25 @@ claude_steer = false
     def show(self, sid: str) -> dict:
         view = json.loads(self.board("session", "show", sid, "--json")[0])
         if view.get("pid"):
-            self.pids.add(view["pid"])
+            if self.supervised_run:
+                self.note_supervised(view["pid"])
+            else:
+                self.pids.add(view["pid"])
         return view
+
+    def note_supervised(self, pid: int) -> None:
+        """(Sol's review of 51e5b5c) A supervised session's process, as its hub reported it: its identity taken from
+        the OS the first time it is seen (if it still runs then), for the end's proof that it is gone."""
+        if any(pid == p for p, _ in self.sup_idents):
+            return
+        seen, start, _ = self.os_process(pid)
+        if seen == "present":
+            self.sup_idents.append((pid, start))
+
+    def sup_leftovers(self, seconds: float = 0.0) -> list[tuple[int, str]]:
+        """(Sol's review of 51e5b5c) The supervised group's captured identities (CLIs, tool children, members,
+        supervisors) not POSITIVELY gone within `seconds` each: read with `ps` only, never a signal or a numeric probe."""
+        return [ident for ident in self.sup_idents if not self.identity_gone(ident, seconds=seconds)]
 
     def api(self, token: str, method: str, path: str, body: dict | None = None) -> dict:
         """One call to the hub's HTTP API as the identity with this token."""
@@ -4421,13 +4443,15 @@ max_live = 8
                 return "present", start, state
         return "unknown", None, None
 
-    @classmethod
-    def identity(cls, pid: int) -> tuple[int, str]:
+    def identity(self, pid: int) -> tuple[int, str]:
         """A process's identity, taken BEFORE anything is stopped: its pid and its start time (a reused pid has
-        another), from the OS, never from a report or a marker."""
-        seen, start, _ = cls.os_process(pid)
+        another), from the OS, never from a report or a marker. In the supervised group it is also kept for the end's
+        proof that every such process is gone (`sup_leftovers`)."""
+        seen, start, _ = self.os_process(pid)
         if seen != "present":
             raise SystemExit(f"FAIL: process {pid} could not be identified ({seen})")
+        if self.supervised_run and (pid, start) not in self.sup_idents:
+            self.sup_idents.append((pid, start))
         return pid, start
 
     @classmethod
@@ -4977,15 +5001,29 @@ max_live = 8
         return [pid for pid in self.pids if alive(pid) or group_alive(pid)]
 
     def cleanup(self) -> None:
+        # The node first (`stop`): it stops its session processes; a supervised one by command to its supervisor, and
+        # a node that has to be killed leaves each supervisor its command pipe's end, on which it stops its group
+        # itself (TERM, the grace, KILL) and proves it gone
         self.stop()
         if getattr(self, "report_recorder", None) is not None:
             self.report_recorder.close()
-        for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        if self.args.keep:
+        keep = self.args.keep
+        if self.supervised_run:
+            # (Sol's review of 51e5b5c) no numeric probe or signal of a supervised group, ever: its cleanup is its
+            # supervisors'. What is not proved gone by its captured identity is said, and the temp directory, with the
+            # node's journal and markers, is KEPT for a person
+            left = self.sup_leftovers(seconds=3 * SUP_GRACE + 30)
+            if left:
+                print(f"supervised processes NOT proved gone: {left}; kept {self.tmp} (the node's journal and "
+                      f"markers are there): check them before removing it")
+                keep = True
+        else:
+            for pid in self.leftovers():    # only pids this run's own hub reported for this run's own session
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if keep:
             print(f"kept {self.tmp}")
         else:
             shutil.rmtree(self.tmp, ignore_errors=True)
@@ -5163,6 +5201,7 @@ def main() -> int:
             # (C3-2b-5) Its own hub and node with [dispatch.sessions] supervisor = true; only with --only supervised
             # (V5) the node with the Claude CLI's version in VERIFIED and STEER_MODES, that node process only (as Z0)
             run.supervised_settings()
+            run.supervised_run = True       # (Sol's review of 51e5b5c) identities, never numeric pids, from here
             run.record_reports = True       # (V5) the hub's accepted reports, recorded between node and hub
             run.node_verified = {run.cli_version()}
             run.node_steer_modes = {v: "next_turn" for v in run.node_verified}
@@ -5171,7 +5210,11 @@ def main() -> int:
                 run.supervised_scenario()
                 print("\n[V12] stopping the node (SIGTERM) and the hub")
                 run.stop()
-                run.check(run.leftovers() == [], "no session process is left behind")
+                left = run.sup_leftovers(seconds=3 * SUP_GRACE + 30)
+                run.check(run.pids == set() and run.sup_idents and left == [],
+                          f"no supervised process is left behind: each of the {len(run.sup_idents)} identities "
+                          "captured (CLIs, tool children, members, supervisors) is positively gone, read with ps only; "
+                          "no pid of the group went to the numeric cleanup")
                 run.check(run.V5_STEER not in run.log_text("node"), "no steer text in the node's log")
             finally:
                 run.node_verified = run.node_steer_modes = None

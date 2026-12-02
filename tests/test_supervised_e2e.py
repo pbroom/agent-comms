@@ -65,6 +65,39 @@ def test_sol_a_failed_process_probe_never_counts_as_gone(monkeypatch):
     assert run.identity_gone(ident, seconds=0.2) is True, "another process under the pid"
 
 
+def test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup(monkeypatch, tmp_path):
+    """(Sol's review of 51e5b5c) In the supervised group a reported pid is never put in the legacy `pids` (whose
+    cleanup probes and `killpg`s numeric groups): its identity is kept instead, from `ps`. At cleanup nothing numeric
+    is probed or signalled; an identity not positively gone keeps the temp directory (the node's journal and markers)
+    for a person, and one that is gone lets it be removed."""
+    import json
+    from types import SimpleNamespace
+    mod = _script()
+    numeric = []
+    monkeypatch.setattr(mod.os, "killpg", lambda *a: numeric.append(("killpg", a)))
+    monkeypatch.setattr(mod.os, "kill", lambda *a: numeric.append(("kill", a)))
+    state = {"seen": "present"}
+    monkeypatch.setattr(mod.Run, "os_process", staticmethod(
+        lambda pid: (state["seen"], "Tue Dec  1 01:00:00 2026" if state["seen"] == "present" else None, "S")))
+    for gone in (False, True):
+        run = object.__new__(mod.Run)
+        run.tmp = tmp_path / f"run-{gone}"
+        run.tmp.mkdir()
+        run.args = SimpleNamespace(keep=False)
+        run.procs, run.pids, run.supervised_run, run.sup_idents = [], set(), True, []
+        run.board = lambda *argv, ok=True: (json.dumps({"pid": 4242, "state": "running"}), "", 0.0)
+        state["seen"] = "present"
+        run.show("s")
+        run.show("s")
+        assert run.pids == set() and run.sup_idents == [(4242, "Tue Dec  1 01:00:00 2026")], (run.pids, run.sup_idents)
+        if gone:
+            state["seen"] = "absent"
+        monkeypatch.setattr(mod.Run, "identity_gone", classmethod(lambda cls, ident, seconds=0.0: gone))
+        run.cleanup()
+        assert numeric == [], "no numeric probe or signal of a supervised group"
+        assert run.tmp.exists() is (not gone), "kept (journal and markers) unless every identity is proved gone"
+
+
 def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
     """A run that takes too long is stopped with SIGTERM, on which the script stops its hub, its node and every
     session process and removes its temp directory (as tests/test_hosted_sessions.py's end-to-end test does)."""
@@ -92,3 +125,5 @@ def test_the_supervised_end_to_end_group_passes_with_the_stand_ins(tmp_path):
     # (Sol's review of cf7b718) settlements counted from the reports the hub accepted; a stale offer reaching the node
     assert out.count("N's end was reported, and accepted, exactly once") == 3, out[-4000:]
     assert "N ended normally; S: not delivered, never written" in out
+    # (Sol's review of 51e5b5c) the end's proof is by identity, with nothing numeric
+    assert "no supervised process is left behind: each of the" in out and "NOT proved gone" not in out

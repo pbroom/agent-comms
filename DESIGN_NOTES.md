@@ -25149,6 +25149,16 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
 node of its own with the key on, a 3 s grace and a 20 s turn limit. tests/test_supervised_e2e.py runs it with the
 stand-ins: about 245 s measured (150 s before V5's partition case), 490 s allowed.
 
+**Nothing numeric reaches a supervised group, not even at cleanup** (Sol's review of 51e5b5c). The script's legacy
+cleanup keeps the pids the hub reports and, at its end, probes and `killpg`s their groups. In the supervised group a
+reported pid never goes there: its identity is taken from `ps` instead (`note_supervised`), as is every identity a
+scenario captures (CLIs, tool children, members, V9's supervisor). Its cleanup is the supervisors' own: the node is
+stopped first (a node that has to be killed leaves each supervisor its command pipe's end, on which it stops its
+group). The group's end (V12) checks that every captured identity is positively gone, read with `ps` only; at the
+script's cleanup, one not proved gone is said and the temp directory, with the node's journal and markers, is KEPT
+for a person. Pinned by `test_sol_51e_the_supervised_group_never_reaches_the_numeric_cleanup` (no `kill`/`killpg`;
+kept unless proved gone), which fails both without the identity path in `show()` and without it in `cleanup()`.
+
 **Settlements are counted from the reports** (Sol's review of cf7b718). The group's node reaches its hub through a
 recording proxy in the script (`ReportRecorder`): every request goes on unchanged; each session report the hub
 ACCEPTED is kept. So "N and S settled exactly once" is checked from what the hub took: one `turn_ended` of N, carrying
