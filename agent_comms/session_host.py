@@ -2202,7 +2202,10 @@ class SessionHost:
                         # (Sol's review of 1a256be, finding 1) a SUPERVISED session's frame, Claude's included, is cut
                         # on the watchdog too, with no drain (what was read so far decides, as a held end's cut on the
                         # watchdog) and by command only; an ordinary Claude frame waits for the loop (ruling W)
-                        self._steer_cut(s, self.clock(), out, drain=not watchdog)
+                        if self._supervised(s):
+                            self._steer_cut(s, self.clock(), out, drain=not watchdog)
+                        else:
+                            self._steer_cut(s, self.clock(), out)       # (main's call, unchanged)
                     elif s.held is not None:
                         # (Review round 2, ruling G) the same boundary cuts a fully written hold whose contact ran out
                         # or whose authority is gone, also while the loop is blocked on hub I/O; and (round 3, ruling
