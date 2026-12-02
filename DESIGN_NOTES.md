@@ -25386,6 +25386,30 @@ merged in as unions (da3adea).
   added three (the ordinary clear scoped; a refusal under an older hello; every hello a new generation); N5
   re-anchored one; ND5 added one (cleaned to nothing). Each applied by hand on its key's files: all caught.
 
+### Sol's review of 32236f0
+
+- **Finding 1** (the journal path): each mode rung is stored under a new id with less in it (the Claude pair, S's
+  `next_turn` outcome), so its last rung's body was already reduced, and the rung without `supervised` stripped the
+  field from THAT: an older hub that steers lost S's outcome. The rung without `supervised` is now the report as
+  FIRST built (`Delivery._unreduced`): kept in memory from its `begin` (`origin`, by session, matched by its `seq`,
+  which every rung keeps; gone when the report is cleared or quarantined); after a node restart, which loses it, the
+  journal's own durable copy of its events (`journal.pending()`), as the hub takes them now, with the status as last
+  sent (its modes as reduced, said again by the session's next status). Only the Claude pair in the modes is not
+  recovered across a restart; no steer outcome is lost either way. **The ordinary path** has no such fault: its
+  rungs are tried in memory and none is kept; the next report is built again from the queued events and the status.
+  Pinned there too.
+- **Finding 2**: the journal path says the refusal once the journal decided (`_said_unsupervised`: whether the
+  capability was cleared or a newer hello had answered, and whether the report goes again or not); the ordinary
+  path says which of the two it was (its report always goes again).
+- Pins: tests/test_delivery_supervised.py `test_c3_2b5_review_a_hub_refusing_only_supervised_gets_the_report_as_first_built`,
+  `test_c3_2b5_review_after_a_restart_the_rung_without_supervised_keeps_every_steer_outcome`, and the logged lines
+  in the late-refusal and doubtful-send pins; tests/test_supervisor_switch.py
+  `test_k4_review_ordinary_a_hub_refusing_only_supervised_gets_every_steer_outcome` and the logged lines in the
+  ordinary late-refusal pin.
+- Rows: RD5 re-anchored two and added four (the first form kept from its begin; the rung is the first form; after a
+  restart, the journal's events; said as the journal decided); NS5 re-anchored two and added one (a refusal after a
+  newer hello is said so). Each applied by hand on its key's files: all caught.
+
 ### Mutation rows
 
 scripts/mutation_rows_c3_2b5.py: 17 rows at first (now 23), one per decision, each run against the switch's own pins (`ONLY`; the
