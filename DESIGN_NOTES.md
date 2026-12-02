@@ -24921,11 +24921,18 @@ supervision is selectable only through the constructor seam the tests use (`Sess
   from the fence (`held.fenced_at`, set at the decision's commit, which follows the stop's commit).
 - The watchdog (`steer_deadlines`, `kill_due`) commits or retries due cuts and publishes due held ends while the loop
   is stalled, with memory and non-blocking calls only (the registry tried; the command capability, which never waits).
-  As for an ordinary Claude session (ruling W), a Claude partial frame is cut by the loop's next pass, not on the
-  watchdog (no drain off the loop); the write gate fences it meanwhile.
+  (Sol's review of 1a256be, finding 1) A supervised partial frame, Claude's included, is cut on the watchdog too,
+  with NO drain (what was read so far decides, as for a held end's cut on the watchdog) and by command; an ordinary
+  Claude frame still waits for the loop's next pass (ruling W), its call unchanged.
 - Escalation: KILL is owed once the grace from the stop intent is over; the shim sends none before its own TERM attempt
-  plus the grace (measured). A shim whose command channel is CLOSED, or that never reports terminal status, still gets
-  N's visible held outcome within the bound; no deadline lifts a fence (L4's proof bound then ends it HELD).
+  plus the grace (measured). N's held outcome is published within its bound whatever the shim does; that ends
+  neither the session nor the checkout. (Finding 2) The stop intent itself is bounded too (`_bound_since`): L4's
+  proof deadline counts from the first observed terminal status, or, while the shim has reported none (its command
+  pipe full, every command PENDING; or KILL queued to a wedged shim), from the end of the kill grace after the stop
+  intent. At the deadline the session is ended with STOP_EXPIRED and its reservation promoted to HELD, the journal
+  record kept (an ENDED session: promoted, no second end). No deadline lifts a fence.
+- (Finding 3) One authoritative decision per launch, N and S: the first route kept on a busy registry stands (a cancel
+  is never replaced by the frame's later cut); only a decision kept for another key is replaced.
 
 ### Q4 and Q5: offers and modes last; stale offers
 
@@ -24954,15 +24961,24 @@ supervision is selectable only through the constructor seam the tests use (`Sess
   registry BUSY with repeated observations; shutdown racing a reservation; a partial cut on a busy registry; cancel
   and close of a held N; a cancel on a busy registry and after the latch; a broken pipe on the frame; a native end
   racing a kept cut; a stale intent after respawn; a stalled proof read or journal sync after a cut.
+- Sol's review of 1a256be: the watchdog's cut of a partial Claude frame with the loop stalled (no drain); a shim
+  that never reports an end (pipe full; wedged after KILL) ended HELD at the stop intent's bound, and a closed
+  session's checkout promoted HELD there; a cancel kept on a busy registry not replaced by the frame's later cut.
 - Q5: an offer without authority (the offer's, the node's); a CLI that cannot steer (node; and in
   test_supervised_facts.py, beside a steering ordinary sibling and at the hub).
 - test_supervised_facts.py: the hub's checkpoint then outcome, through a real hub
-  (`test_q7_through_the_hub_...`); the watchdog cutting a supervised held end and serving the ordinary sibling's
+  (`test_q7_through_the_hub_...`), and a held end cut by a DELAYED stop (busy registry) settling S once with N
+  (`test_q7_through_the_hub_a_held_end_cut_by_a_delayed_stop_settles_s_once_with_n`); the watchdog cutting a supervised held end and serving the ordinary sibling's
   deadline (`test_c3_2b_6_...`); the modes before and after attachment (`test_q4_...`).
 
 ### Rows
 
-- scripts/mutation_rows_sup_steer.py: Part 0 (12) and the steering stop's decisions (15), each hand-checked.
+- scripts/mutation_rows_sup_steer.py: Part 0 (12) and the steering stop's decisions (15), each hand-checked; from
+  Sol's review of 1a256be, 8 more ("Sol 1a2 f1 …" three, "Sol 1a2 f2 …" four, "Sol 1a2 f3 …" one) and "Q2 busy keeps
+  the decision keyed to the launch, N and S" re-anchored. In steering-mutation-check.py re-anchored with the same
+  meaning: "W no Claude partial cut on the watchdog" and four L4 rows ("C3-2b-4a L4 an expired launch's unsettled
+  turn is failed", "C3-2b-4b-1 P2 the proof deadline runs until the release is applied", "C3-2b-4a r1 a handshake's
+  starting message fails once at the expiry", "C3-2b-4b-1 rv4 an ended session's attached launch is still bounded").
 - Retired: "C3-2b-3b R8 no steer slot for a supervised session", "C3-2b-3b R8 the watchdog's steer deadlines serve
   every other session before a refusal", "C3-2b-4a L2 a supervised session advertises no steering". Kept: "C3-2b-3b R8
   a held end's cut refuses only once a cut is due" (meaning now "never refuses").
