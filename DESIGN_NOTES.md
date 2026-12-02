@@ -25132,12 +25132,17 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
     `hub_takes_supervised` is NOT a listing feature: it is the node's hello's answer, a plain attribute the hello
     writes and `_body` reads ONCE, with no lock (a single attribute read); the body is then stored as bytes. A report
     built before a hello and sent after it may carry the field to a hub that now refuses it: (b) then sends it again
-    without the field, so it can never be refused for good for it.
-  - (b) A 422 to a stored report carrying `supervised`: the journal's existing rule first (the hub asked again, no try
-    spent, the session held back until a newer listing; the row "D2b W4 a 422 asks the hub again before a rung" still
-    holds); refused again, a new branch, before the rungs: `hub_takes_supervised` is cleared (as the ordinary path
-    does) and the report goes again WITHOUT the field as its fallback (a new id, the existing fallback mechanism),
-    never quarantined for it.
+    without the field as its last rung.
+  - (b) (Re-done for Sol's review of e7420b5, findings 1 and 2.) A 422 to a stored report carrying `supervised`: the
+    journal's existing rule first (the hub asked again, no try spent, the session held back until a newer listing; the
+    row "D2b W4 a 422 asks the hub again before a rung" still holds); refused again, its existing mode rungs, each
+    keeping `supervised` (a refusal of the modes never costs the hub its label nor the node its capability); refused
+    as its last mode rung too, its next rung is the body WITHOUT `supervised`, and `hub_takes_supervised` is cleared
+    only under the hello generation that send went under (`SessionRunner.refused_supervised`: a rejection arriving
+    after a newer hello leaves that hello's answer). That rung is the journal's ordinary fallback (a new id), so the
+    journal's safeguards apply unchanged (report_journal `_decide`): a new id only within the report's limits and
+    only while no earlier send of this id may have committed; past its limits it is set aside for its age (`expiry`),
+    and with a doubtful send it is quarantined, as for any rung.
   - (c) A replay: a stored report is resent byte for byte, so after a node restart it carries the status it was built
     with: its pid and its flag TOGETHER, the same process's, never one attached to another process's pid. The hub
     takes a status only when its `seq` is newer than the last applied, and a report id it already holds only as a
@@ -25146,7 +25151,8 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
   - Pins (tests/test_delivery_supervised.py, a real hub, the journal on, a real shim):
     `test_c3_2b5_a_journalled_report_carries_supervised_with_the_status_as_the_ordinary_path[hub-took-supervisor|
     hub-did-not]`, `test_c3_2b5_a_hub_refusing_supervised_in_a_journalled_report_gets_it_without_never_quarantined`,
-    `test_c3_2b5_a_replayed_report_never_relabels_a_newer_status`. Rows: four, key RD5 (report_delivery.py).
+    `test_c3_2b5_a_replayed_report_never_relabels_a_newer_status`, and the two of Sol's review of e7420b5 (below).
+    Rows: six, key RD5 (report_delivery.py).
   - Both keys off: `_body` adds nothing (`_supervised_field` gives `{}` when the status says no supervised process,
     and with the key off no process is supervised; `hub_takes_supervised` stays False, as no hello carries
     `supervisor`), and the new 422 branch needs a report carrying `supervised`, which none then does. With the
@@ -25331,7 +25337,8 @@ merged in as unions (da3adea).
   passed with it an error).
 - **R4**: the refusal's text drops every character of Unicode category C* (C0 and C1 controls, format characters such
   as bidi overrides) and is cut to 300, on the node's side and again on the hub's (the hub never trusts the node's
-  cleaning; one left empty is dropped). With the key off neither runs: the node sends no `supervisor` field and the
+  cleaning; one left empty is no reason, and since Sol's review of e7420b5, finding 3, the hub keeps `{"on": true}` as
+  the node says it). With the key off neither runs: the node sends no `supervisor` field and the
   hub's `_supervisor(None)` returns first.
 - **R5**: the supervised flag of a process's status (the runner's tuple) is pinned both ways: through the production
   construction point (K3's pin), and an ordinary session's on a key-off node.
@@ -25350,6 +25357,30 @@ merged in as unions (da3adea).
   supervised process's status says so", "… an ordinary process's status never says so", "C3-2b-5 review R7 a refused
   report carrying supervised is not said refused for its steering modes", "C3-2b-5 review R9 session show says
   supervision in one plain line" (new key CL5); each applied by hand on its key's files.
+
+### Sol's review of e7420b5
+
+- **Finding 1** (the journal path): its supervised branch ran before the mode rungs and cleared the capability for
+  every session. Now the mode rungs go first with `supervised` intact, the body without it is the last rung, and the
+  clear is scoped to the hello generation: `SessionRunner.supervised_gen`, bumped with every hello's answer
+  (`hello_took_supervisor`, under a small lock), read just before the POST; `refused_supervised(gen)` clears only if
+  no hello answered since. **The ordinary path** (`_post_pending`) already tried its mode rungs with the field intact
+  (`_rungs` keeps every other key), so it did not have the ordering fault; it had the same late-rejection race (its
+  clear was unconditional), and now reads the generation before `_post_report` and clears through
+  `refused_supervised` too.
+- **Finding 2**: the "never quarantined" wording is gone; (b) above says when the new-id rung is allowed (the
+  journal's own `_decide`, unchanged).
+- **Finding 3**: the hub's `_supervisor` keeps `{"on": true}` when the cleaning leaves no text (as the node sends it),
+  never dropping the valid capability.
+- Pins: tests/test_delivery_supervised.py `test_c3_2b5_review_a_hub_refusing_only_the_modes_keeps_supervised_and_its_label`,
+  `test_c3_2b5_review_a_late_refusal_never_clears_a_newer_hellos_answer` (and the rollback pin, re-described);
+  tests/test_supervisor_switch.py `test_k4_review_ordinary_a_late_refusal_never_clears_a_newer_hellos_answer`,
+  `test_k4_review_ordinary_a_hub_refusing_only_the_modes_keeps_supervised`,
+  `test_k4_review_a_refusal_cleaned_to_nothing_keeps_the_capability_on_both_sides` (the mixed-versions pin no longer
+  lists the all-control refusal as malformed).
+- Rows: RD5 re-anchored two and added two (the mode rungs first; the journal clear scoped); NS5 re-anchored one and
+  added three (the ordinary clear scoped; a refusal under an older hello; every hello a new generation); N5
+  re-anchored one; ND5 added one (cleaned to nothing). Each applied by hand on its key's files: all caught.
 
 ### Mutation rows
 
