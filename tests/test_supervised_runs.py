@@ -899,6 +899,9 @@ def test_sol_6120165_5_a_failed_running_report_is_said_by_type_only(w, caplog):
     started(w, "r1", "out x")
     w.hub.fail_running = False
     assert wait_for(lambda: any("as running" in r.getMessage() for r in caplog.records))
-    assert all("SECRET-RUNNING-TEXT" not in r.getMessage() and r.exc_info is None for r in caplog.records), \
-        [r.getMessage() for r in caplog.records]
+    said = [r for r in caplog.records if "as running" in r.getMessage()]
+    assert len(said) == 1 and said[0].levelno == logging.WARNING and "ConnectError" in said[0].getMessage()
+    # (hostlog keeps a traceback as the record's `exc_text`, rendered by its writer: none here, on any line)
+    assert all("SECRET-RUNNING-TEXT" not in r.getMessage() and r.exc_info is None and not getattr(r, "exc_text", None)
+               for r in caplog.records), [(r.getMessage(), getattr(r, "exc_text", None)) for r in caplog.records]
     assert w.tick_until(lambda: w.hub.ended("r1"))

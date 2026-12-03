@@ -25928,3 +25928,30 @@ scripts/mutation_rows_c3_2c_a.py ("Sol N ..."), each applied by hand.
   2c-c needs a rollback floor that reads and preserves version-3 holds.
 - **Production:** the only edit on a path a production node runs is tick's `_sup_owns` guard on the "assigned and
   stopped" branch: False without the seam (empty dicts, no run's record), so main's report.
+
+### Sol's review of 6120165
+
+All five checked against the code; all held, but finding 5's premise (see there). Rows "Sol 6120165 N ...".
+- **1 (blocker) Uncertain is not withdrawn.** GO kept closed WITHOUT the hub's word (no contact, or the GO boundary's
+  read failed) now parks the attempt with `retry`: released on its proof unreported, its empty run log removed, the
+  assignment started again on a later pass. Only the hub's own word (the run not listed, or listed stopped) is a
+  withdrawal, reported "stopped before start" after the release. Pins `test_sol_6120165_1_a_failed_read_at_go_keeps_
+  go_closed_and_the_run_starts_again`, and the lost-contact pin restated (`..._withdrawn_after_its_commit_...`: no
+  report, then the run completes); the two shutdown pins now use a real withdrawal.
+- **2 (blocker) The run owner's start.** `RunOwner.start` keeps the thread only once it started and never raises (type
+  only, said once per failure); every pass of the loop (`reap`) starts it again while it owns attempts. So a committed,
+  accepted start is never handed to the ordinary spawn-failure handler. Pin `test_sol_6120165_2_...nothing_is_reported_
+  early` (`node-runs` fails once; apart from `node-run-proof`'s pin). Rows: start never raises; started again on a pass.
+- **3 (should) One snapshot.** The loop, the only writer of `running` and `sup_parked`, publishes ONE tuple of the
+  attempts after each hand-off (`node_runs.publish`); `Node.sup_attempts` (the run owner, the status reader) reads that
+  attribute. Pin `test_sol_6120165_3_...refused_acceptance` (read at the move: one entry). Row.
+- **4 (should) Terminal means done.** After `_take` makes an attempt RELEASED or finally HELD, the step returns: no
+  further proof worker. Pin `test_sol_6120165_4_...[released|held]` (one `node-run-proof` start). Row.
+- **5 (should) The `running` report.** Now `_post` (also the refusal and failure reports): a failure is one WARNING
+  with the exception's reviewed facts, no traceback. Premise not reproduced: hostlog already renders a
+  `log.exception` as frames and the type only, never the exception's text; the change keeps the type-only rule and
+  drops the traceback. Pin `test_sol_6120165_5_...by_type_only` (the line a WARNING naming `ConnectError`; no record
+  with the distinctive text, `exc_info` or `exc_text`). Row.
+- Re-anchored, the same mutants, each caught: "Sol 6 the running report carries no pid" (the `_post` call), "a launch
+  withdrawn at the GO boundary starts no CLI" (the contact half now records the uncertain answer).
+- **Production:** nothing new runs there (no seam: no `_post`, `publish` or owner; `sup_snapshot` stays `()`).
