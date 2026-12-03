@@ -25880,3 +25880,51 @@ In parallel (`-n 4`), foreground, in chunks:
 One combined run of the first five chunks did not finish within 10 minutes (piped, no output); stopped by its own
 task id; not reproduced in the chunks above (each under a minute). Not run here: the whole suite, the serial chunks,
 the mutation script, the end-to-end scripts.
+
+### Sol's review of 859f45b
+
+Each finding was checked against the code first; all seven held. Pins in tests/test_supervised_runs.py; rows in
+scripts/mutation_rows_c3_2c_a.py ("Sol N ..."), each applied by hand.
+- **1 (blocker) One owner through acceptance.** The run owner could see the new `_Local` before `accept()`, fence
+  its PROVISIONAL entry (its own `try_stopping`), which made `accept()` fail, and a second, parked `SupRun` was made
+  for the same launch: two owners, two reports. Now ONE `SupRun` per launch: the loop holds it (`accepting`) until
+  `accept()` answers, and hands the SAME object to the run owner, attached, or parked on a refused acceptance. Pin
+  `test_sol1_a_fast_exit_racing_its_acceptance_has_one_owner_one_release_one_report` (the supervisor over before the
+  accept, the owner running: one ended report, its exit code, nothing parked). Row "Sol 1".
+- **2 (blocker) Stop escalation.** `ask`'s check and write were two steps: a "kill" could be overwritten by a "term".
+  Both are now one hold of the attempt's own lock (`SupRun._lock`: memory only, no log call, no I/O, no other lock
+  under it; reviewed in test_hostlog's NOT_BOUNDARIES), as are the owner's ownership writes (`settle`) and `view`, one
+  snapshot. Pin `test_sol2_...under_the_attempts_lock` ("terminate" waits while the lock is held; a "kill" written
+  meanwhile stands). Row "Sol 2".
+- **3 (blocker) Withdrawal at the GO boundary.** `proceed` now reads the assignment again (one hub call, after the
+  record's commit, before any byte of GO) and goes on only if the hub still lists it assigned, not stopped, with hub
+  contact; the call failing withdraws. Tick's "assigned and stopped" branch no longer reports a run whose attempt is
+  still owned (it is reported at its release). Pin `test_sol3_...starts_no_cli[withdrawn|stopped]`. Rows "Sol 3 the GO
+  boundary reads the assignment again", "Sol 3 an owned attempt's stopped assignment is reported at its release".
+  STATED LIMIT: a stop that reaches the hub after this read and before GO is not seen until the `running` report's
+  answer (as main's): before enablement, 2c-b's attempt-scoped authorization must close that window.
+- **4 (blocker) A bound on proof.** A stopping attempt (fenced) unproved for its bound (`RunSupervision.proof_seconds`,
+  default 3 x its grace + 30 s, the restore watch's) is HELD, visibly (`run_ownership`, `held_checkouts`), its fence
+  and record kept, nothing reported; a later proof still releases it (LOST and an unobserved exit stay final). Covers a
+  supervisor that never ends (CLOSED channel), a stuck proof worker, a removal that keeps failing. The proof worker is
+  outstanding only once its thread started (a failed start is asked again after RETRY_SECONDS). Pins
+  `test_sol4_a_supervisor_that_never_ends_is_held_visibly_at_its_bound_then_released_by_a_late_proof` (paused
+  supervisor, channel closed), `test_sol4_a_proof_worker_that_cannot_start_is_asked_again`. Rows "Sol 4" (two).
+- **5 (blocker) The admission race after the commit.** REFUSED_AFTER_COMMIT now WAITS as main's refused spawn: parked
+  (`retry`) until its proof, never reported; once released, the empty run log that attempt made is removed (only an
+  empty regular file) so the next attempt can make its own. A launch that raises after its commit stays a genuine
+  failure, reported only after its release. Pins `test_sol5_an_admission_race_after_the_commit_waits_and_starts_again`,
+  `test_sol5_a_genuine_failure_after_the_commit_is_reported_only_after_its_release`. Rows "Sol 5" (three).
+- **6 (should) The `running` report.** It means GO confirmed whole, never that the CLI exec'd: it carries no pid (the
+  STARTED event is read asynchronously). An exec outcome on the wire is 2c-b's, required before production uses the
+  report as evidence of a running process. Pin `test_sol6_...carries_no_pid` (pid None even when known). Row "Sol 6".
+- **7 (should) Log lines.** The two `log.exception` calls now say the exception's reviewed facts only
+  (`hostlog.facts`). Pin `test_sol7_the_run_owners_log_lines_carry_no_exception_text` (static: no `log.exception`, no
+  bound exception passed to a log call). Row "Sol 7".
+- **Re-anchored** (the deadlines' block, `_command`'s `want`, the GO boundary's contact half): "the timeout is the
+  owner's", "lost hub contact is the owner's", "TERM, then KILL asked once the node's grace has passed", "a leader exit
+  with a survivor starts cleanup", "a launch withdrawn at the GO boundary starts no CLI": each caught by its old pins.
+- **Sol's other notes, taken:** older code rejecting a version-3 record is acceptable while dark; before enablement
+  2c-c needs a rollback floor that reads and preserves version-3 holds.
+- **Production:** the only edit on a path a production node runs is tick's `_sup_owns` guard on the "assigned and
+  stopped" branch: False without the seam (empty dicts, no run's record), so main's report.
