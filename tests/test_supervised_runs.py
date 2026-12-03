@@ -821,8 +821,9 @@ def test_sol7_the_run_owners_log_lines_carry_no_exception_text():
 # ---------------------------------------------------------------- Sol's review of 6120165
 
 
-def _threads(monkeypatch, fail: set | None = None) -> list:
-    """node_runs' threads through a stand-in module: each start recorded by name; a name in `fail` fails ONCE."""
+def _threads(monkeypatch, fail: set | None = None, always: bool = False) -> list:
+    """node_runs' threads through a stand-in module: each start recorded by name; a name in `fail` fails ONCE (every
+    time while `always`, until the test empties `fail`)."""
     import types
     real = threading.Thread
     starts: list = []
@@ -830,7 +831,8 @@ def _threads(monkeypatch, fail: set | None = None) -> list:
     class Thread(real):
         def start(self):
             if fail and self.name in fail:
-                fail.discard(self.name)
+                if not always:
+                    fail.discard(self.name)
                 raise RuntimeError("can't start new thread")
             starts.append(self.name)
             return super().start()
@@ -839,19 +841,49 @@ def _threads(monkeypatch, fail: set | None = None) -> list:
     return starts
 
 
-def test_sol_6120165_2_a_run_owner_that_cannot_start_is_started_again_and_nothing_is_reported_early(w, monkeypatch):
-    """(Finding 2; apart from the proof worker's pin) The run owner's thread (`node-runs`) fails to start after GO and
-    acceptance: the start is not handed to the ordinary spawn-failure handler (no early `ended`, no browser output
-    removed), the owner is started on a later pass, and the run is proved, released and reported once, its exit code."""
+def test_sol_6120165_2_a_run_owner_that_cannot_start_lets_no_cli_run_and_the_run_stays_retryable(w, monkeypatch):
+    """(Sol's review of 6120165, finding 2; of b61c43c, finding 1; apart from the proof worker's pin) The run owner's
+    thread (`node-runs`) fails to start, on every try: GO stays closed (no CLI ever runs without the owner of its
+    deadlines), nothing is handed to the ordinary spawn-failure handler (no `ended`), and the attempt stays owned. Once
+    the owner can start, the attempt is proved and released unreported, and the run starts again and completes once."""
     fail = {"node-runs"}
-    starts = _threads(monkeypatch, fail)
+    starts = _threads(monkeypatch, fail, always=True)
     w.hub.assign("r1", "out x exit 3")
-    w.node.tick()
-    assert fail == set() and "r1" in w.node.running     # (the start failed; the same pass's reap started it again)
-    assert w.hub.ended("r1") == [] and starts.count("node-runs") == 1
+    for _ in range(3):
+        w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.retry and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert sr.launch.handle.cli_pid is None and w.log("r1") == b"" and w.journal_ids() == [sr.attempt]
+    assert w.hub.ended("r1") == [] and "node-runs" not in starts
+    fail.clear()
     assert w.tick_until(lambda: w.hub.ended("r1"))
-    assert "node-runs" in starts
+    assert starts.count("node-runs") == 1
     assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+
+
+@pytest.mark.parametrize("body", [{}, {"runs": "r1"}, "the listing",
+                                  {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
+                                  {"runs": [{"run_id": "r1", "state": 7}]}],
+                         ids=["no-runs", "runs-not-a-list", "not-an-object", "listed-twice", "state-not-text"])
+def test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal(w, monkeypatch, body):
+    """(Sol's review of b61c43c, finding 2) The GO boundary's read answers with a listing that is not well-formed: it is
+    not the hub's word. GO stays closed, the attempt is released on its proof unreported, and the run starts again on a
+    well-formed listing and completes."""
+    real = w.node._call
+    sent = []
+
+    def call(method, path, **kw):
+        if path == "/api/nodes/assignments" and w.seen and not sent:
+            sent.append(path)
+            return body
+        return real(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    w.hub.assign("r1", "out ran")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sent and sr is not None and sr.retry and sr.launch.outcome == shimlaunch.WITHDRAWN
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 0, "checkout": node_mod.checkout_state(w.work)}]
 
 
 def test_sol_6120165_3_one_snapshot_has_each_launch_once_across_a_refused_acceptance(w, monkeypatch):

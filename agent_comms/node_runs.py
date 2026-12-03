@@ -353,16 +353,27 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         is not seen here; the `running` report's answer stops it then, as main's does: the window 2c-b's attempt-scoped
         authorization must close before enablement.) (Sol's review of 6120165, finding 1) Without the hub's word (no
         contact, or the read failed) GO stays closed too, but that is NOT a withdrawal: the attempt is released on its
-        proof unreported, and the assignment is started again on a later pass."""
+        proof unreported, and the assignment is started again on a later pass. (Sol's review of b61c43c) The same for a
+        run owner that cannot be started (no CLI runs without the owner of its deadlines) and for a listing that is not
+        a well-formed one (no `runs` list, or this run listed more than once, or not as an object with a text state):
+        only a well-formed listing is the hub's word."""
+        node.run_owner.start()
+        if node.run_owner.thread is None:
+            uncertain.append("the run owner could not be started")
+            return False
         if node.lost_contact(node.clock()):
             uncertain.append("no hub contact")
             return False
         try:
-            runs = node._call("GET", "/api/nodes/assignments").get("runs", [])
+            got = node._call("GET", "/api/nodes/assignments")
         except Exception:
             uncertain.append("the assignment could not be read")
             return False
-        mine = [x for x in runs if isinstance(x, dict) and x.get("run_id") == rid]
+        runs = got.get("runs") if isinstance(got, dict) else None
+        mine = [x for x in runs if isinstance(x, dict) and x.get("run_id") == rid] if isinstance(runs, list) else None
+        if mine is None or len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):
+            uncertain.append("the hub's listing was not well-formed")
+            return False
         return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
     try:
         la = shimlaunch.launch(
@@ -440,9 +451,10 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
 
 
 def _post(node: Any, rid: str, body: dict) -> Any:
-    """(Sol's review of 6120165, finding 5) One report of the supervised path, not through `Node._report` (whose
-    `log.exception` carries the exception's text): a failure is said with the exception's reviewed facts only, and
-    None is returned, as `_report` returns it."""
+    """(Sol's review of 6120165, finding 5) One report of the supervised path, not through `Node._report`: a failure is
+    one WARNING with the exception's reviewed facts and no traceback (`_report`'s `log.exception` gives an ERROR with
+    a traceback of frames and the type; hostlog never renders the exception's text either way), and None is returned,
+    as `_report` returns it."""
     try:
         return node._call("POST", f"/api/nodes/runs/{rid}", json=body)
     except Exception as e:
