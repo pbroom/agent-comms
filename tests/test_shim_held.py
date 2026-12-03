@@ -117,7 +117,80 @@ def test_p6_node_held_with_nothing_held_says_whether_a_node_runs_here(tmp_path, 
     assert not node_release.node_running(log_dir)
     cmd(log_dir, "node-held")
     out = capsys.readouterr().out
-    assert out == "no supervised launch is held on this machine (no node runs here now)\n", out
+    assert out == "no supervised launch is held on this machine (no node runs here now)\n" + cli._where_read(log_dir) \
+        + "\n", out
+
+
+def _where(home, log_dir, source, state=None) -> str:
+    """(F4) The two lines `_where_read` says, spelt out here so the wording itself is pinned."""
+    return (f"  read here: board home {home} ({source}); node log directory {log_dir}; supervision state "
+            f"{state or os.path.realpath(log_dir)}\n"
+            "  a node of another installation is not seen from here: run this again with AGENT_COMMS_HOME set to "
+            "that node's board home (the AGENT_COMMS_HOME its LaunchAgent sets)")
+
+
+@pytest.mark.parametrize("home_set", [True, False], ids=["home-set", "home-unset"])
+def test_sw_f4_node_held_with_no_node_running_says_where_it_read_and_how_to_point_it(tmp_path, capsys, monkeypatch,
+                                                                                    home_set):
+    """(Switch follow-ups, F4) `board node-held` run without AGENT_COMMS_HOME from outside the node's checkout read
+    another installation's location and said "(no node runs here now)" while a node ran. Which installation was meant is
+    not guessed: whenever it finds no running node it says the location it read (the board home and where that came
+    from, the node log directory, the supervision state directory as `supervisor_state.resolve` puts it) and how to
+    point it at another. While a node runs there, nothing more is said (test_p6_...)."""
+    from agent_comms import config, supervisor_state
+    monkeypatch.delenv(supervisor_state.ENV, raising=False)
+    if home_set:
+        monkeypatch.setenv("AGENT_COMMS_HOME", str(tmp_path / "home"))
+        home, source = tmp_path / "home", "AGENT_COMMS_HOME"
+    else:
+        monkeypatch.delenv("AGENT_COMMS_HOME", raising=False)
+        home, source = config.REPO_ROOT, "AGENT_COMMS_HOME is not set: this board command's own installation"
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    cmd(log_dir, "node-held")
+    assert capsys.readouterr().out == ("no supervised launch is held on this machine (no node runs here now)\n"
+                                       + _where(home, log_dir, source) + "\n")
+    # an external supervision state, as the installer sets it: the location the resolver gives is said
+    monkeypatch.setenv(supervisor_state.ENV, str(tmp_path / "state"))
+    cmd(log_dir, "node-held")
+    assert _where(home, log_dir, source, os.path.realpath(tmp_path / "state")) in capsys.readouterr().out
+    monkeypatch.delenv(supervisor_state.ENV)
+    # a stale view (its node stopped), closed-only and with a held launch: said with the location too
+    node_release.publish(log_dir, [], closed="admission closed for a test")
+    cmd(log_dir, "node-held")
+    assert capsys.readouterr().out == (
+        "admission closed: this node starts no session and no run: admission closed for a test\n"
+        "(no running node reads release requests here now: this view is from a node that has stopped)\n"
+        + _where(home, log_dir, source) + "\n")
+    node_release.publish(log_dir, [{"launch": "e" * 32, "checkout": "/x", "session": None, "reason": "r",
+                                    "final": True, "shim_pid": None}])
+    cmd(log_dir, "node-held")
+    out = capsys.readouterr().out
+    assert out.endswith("(no running node reads release requests here now: this view is from a node that has "
+                        "stopped)\n" + _where(home, log_dir, source) + "\n"), out
+
+
+def test_sw_f4_node_release_with_no_node_running_says_where_it_read(tmp_path, monkeypatch):
+    """(Switch follow-ups, F4) `board node-release` had the same trap: with no node running at the location it read, its
+    refusal ("no running node ... reads release requests") now says that location and how to point it at another; with
+    a node running there that does not read requests (nothing restored), the refusal is as before."""
+    from agent_comms import supervisor_state
+    monkeypatch.delenv(supervisor_state.ENV, raising=False)
+    monkeypatch.setenv("AGENT_COMMS_HOME", str(tmp_path / "home"))
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    with pytest.raises(SystemExit) as e:
+        cmd(log_dir, "node-release", launch="e" * 32, checkout=str(tmp_path), confirm_gone=True)
+    assert str(e.value).endswith("ask again once it lists one for a person)\n"
+                                 + _where(tmp_path / "home", log_dir, "AGENT_COMMS_HOME")), str(e.value)
+    _state, own = supervisor_state.take(log_dir)
+    try:
+        with pytest.raises(SystemExit) as e:
+            cmd(log_dir, "node-release", launch="e" * 32, checkout=str(tmp_path), confirm_gone=True)
+        assert str(e.value).endswith("ask again once it lists one for a person)"), str(e.value)
+    finally:
+        for fd in own.fds:
+            os.close(fd)
 
 
 def test_r6_a_request_for_a_launch_not_held_here_or_a_malformed_one_acts_on_nothing(tmp_path):

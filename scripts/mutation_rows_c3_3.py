@@ -207,6 +207,20 @@ ROWS = [
     # (C3-2b-5, Part 0, P6, from the deploy of 4d09c3a) with nothing held, node-held says whether a node runs here
     ('CL3', 'C3-2b-5 P6 node-held with nothing held asks whether a node runs here',
      '                running = reading or node_release.node_running(d)', '                running = reading'),
+    # (switch follow-ups, F4) with no node running, node-held and node-release say the location they read
+    ('CL3', 'switch follow-ups F4 node-held with nothing held and no node says where it read',
+     '                if not running:\n                    print(_where_read(d))',
+     '                if False:\n                    print(_where_read(d))'),
+    ('CL3', "switch follow-ups F4 node-held's stale view says where it read",
+     '            print("(no running node reads release requests here now: this view is from a node that has stopped)")'
+     '\n            print(_where_read(d))',
+     '            print("(no running node reads release requests here now: this view is from a node that has stopped)")'),
+    ('CL3', "switch follow-ups F4 node-held's stale closed-only view says where it read",
+     '                      "stopped)")\n                print(_where_read(d))', '                      "stopped)")'),
+    ('CL3', 'switch follow-ups F4 node-release with no node running says where it read',
+     '+ ("" if node_release.node_running(d) else "\\n" + _where_read(d)))', ')'),
+    ('CL3', 'switch follow-ups F4 the location said is the board home, the log directory and the resolved state',
+     '        state = supervisor_state.resolve(d).root', '        state = os.fspath(d)'),
     ('HS3', "C3-3 the hub shows a session's held launch",
      '    if held is not None:    # (C3-3)', '    if False:    # (C3-3)'),
 ]
