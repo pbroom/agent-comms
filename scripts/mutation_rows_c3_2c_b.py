@@ -89,8 +89,8 @@ ROWS = [
      '            self._durable()\n',
      '                raise ValueError("another launch\'s disposition is kept for this hub attempt")\n'),
     ('RO8', 'Sol 2079517 1 the record removal is asked only after the prepare returned',
-     '        self.prepare(d)\n        if not remove():\n            return None\n',
-     '        if not remove():\n            return None\n        self.prepare(d)\n'),
+     # (re-anchored for Sol's approval of b4136c0, finding 1: the acknowledgment is read into `ack`)
+     '        self.prepare(d)\n        ack = remove()\n', '        ack = remove()\n        self.prepare(d)\n'),
     ('RO8', 'Sol 2079517 4 a scan never removes a temporary file',
      '            if name == FINDER_FILE or _TMP.fullmatch(name):\n                continue',
      '            if _TMP.fullmatch(name):\n                os.unlink(os.path.join(self.directory, name))\n'
@@ -101,11 +101,22 @@ ROWS = [
      '                    pass\n                except OSError:\n                    pass\n\n    def reconcile'),
     ('RO8', 'Sol 2079517 4 each write has a temporary name of its own',
      'f".{secrets.token_hex(8)}.tmp"', '".0000000000000000.tmp"'),
-    ('RA8', 'Sol 2079517 3 the supervised marker is ownership, whatever its identity',
-     '    return isinstance(r, dict) and r.get("supervised") not in (None, False)', '    return identity_ok(r)'),
+    ('RA8', 'Sol 2079517 3 the supervised marker is ownership, whatever its identity',     # (re-anchored: b4136c0 2)
+     '    return isinstance(r, dict) and marker is not None and marker is not False', '    return identity_ok(r)'),
     ('RA8', 'Sol 2079517 3 an invalid identity takes no report',
      '    if not identity_ok(r):\n        return r, INVALID', '    if False:\n        return r, INVALID'),
     ('RA8', 'Sol 2079517 3 an invalid identity never settles',
      '        return identity_ok(r) and released(r) and r.get("state") == "ended"',
      '        return released(r) and r.get("state") == "ended"'),
+    # Sol's approval of b4136c0
+    ('RO8', 'Sol b4136c0 1 only the explicit acknowledgment of a durable removal makes a disposition sendable',
+     '        if not (type(ack) is str and ack == RECORD_REMOVED):', '        if not ack:'),
+    ('RA8', 'Sol b4136c0 2 the ownership marker is checked by identity, never equality',
+     '    return isinstance(r, dict) and marker is not None and marker is not False',
+     '    return isinstance(r, dict) and marker not in (None, False)'),
+    ('RO8', 'Sol b4136c0 3 the retry path sweeps nothing (only the start-up reconciliation does)',
+     '        entries, _problems = self.load()', '        self.sweep_temporaries()\n        entries, _problems = self.load()'),
+    ('RO8', 'Sol b4136c0 3 the retry path resumes only the attempts it is given',
+     '            if d.phase == PREPARED and (only is None or d.hub_attempt in only):',
+     '            if d.phase == PREPARED:'),
 ]

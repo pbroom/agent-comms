@@ -248,7 +248,7 @@ def test_c3_2c_b_a_failed_sync_after_the_rename_blocks_the_records_removal_until
 
     def remove():
         removals.append(1)
-        return True
+        return run_outbox.RECORD_REMOVED
     for _ in range(2):
         with pytest.raises(OSError):
             box.release(dispo(), remove)
@@ -265,7 +265,42 @@ def test_c3_2c_b_release_keeps_the_order_prepare_remove_sendable(tmp_path):
     seen = []
     assert box.release(dispo(), lambda: seen.append(box.get(A1).phase) or False) is None
     assert seen == [PREPARED] and box.get(A1).phase == PREPARED
-    assert box.release(dispo(), lambda: True).phase == SENDABLE
+    assert box.release(dispo(), lambda: run_outbox.RECORD_REMOVED).phase == SENDABLE
+
+
+@pytest.mark.parametrize("answer", [shimlaunch.KEPT, shimlaunch.REMOVED, shimlaunch.RELEASED, True, 1, "removed",
+                                    run_outbox.RECORD_REMOVED.encode()],
+                         ids=["kept", "removed", "released", "true", "one", "text", "bytes"])
+def test_c3_2c_b_only_the_explicit_acknowledgment_of_a_durable_removal_makes_a_disposition_sendable(tmp_path, answer):
+    """(Sol's approval of b4136c0, finding 1) `release` takes exactly RECORD_REMOVED as the removal's acknowledgment: any
+    other answer, truthy ones included (shimlaunch's KEPT above all: no evidence yet, or the removal failed), leaves the
+    disposition PREPARED and never sendable. The caller maps its own outcomes to the acknowledgment (PR 2)."""
+    box = Outbox(tmp_path / "run-outbox")
+    assert box.release(dispo(), lambda: answer) is None
+    assert box.get(A1).phase == PREPARED
+
+
+def test_c3_2c_b_a_prepared_disposition_is_resumed_after_a_failed_start_up_sync_without_a_restart(tmp_path, monkeypatch):
+    """(Sol's approval of b4136c0, finding 3) The start-up reconciliation finds a prepared disposition whose record is
+    gone, and the journal directory's sync fails: it stays prepared. Later, in the same process (no restart, no restored
+    launch), `resume` retries once the sync works: SENDABLE. It sweeps nothing: a write in flight then is left alone;
+    `only` limits it to the attempts the caller names."""
+    j = Journal(tmp_path / "shim-journal")
+    j.commit(record())
+    j.remove(L1)
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    real = shimjournal._sync_dir
+    monkeypatch.setattr(shimjournal, "_sync_dir", lambda p: (_ for _ in ()).throw(OSError(5, "sync")))
+    (d,) = box.reconcile(j)
+    assert d.phase == PREPARED
+    monkeypatch.setattr(shimjournal, "_sync_dir", real)
+    in_flight = Path(box.directory) / f"{A2}.json.{'0' * 16}.tmp"
+    in_flight.write_text("a write in flight")
+    (d,) = box.resume(j, only={A2})
+    assert d.phase == PREPARED, "not named: left to its owner"
+    (d,) = box.resume(j)
+    assert d.phase == SENDABLE and box.get(A1).phase == SENDABLE and in_flight.exists()
 
 
 # ---------------------------------------------------------------- the hub's attempt decisions
@@ -320,9 +355,9 @@ def test_c3_2c_b_silence_never_settles_a_supervised_run_and_an_ordinary_one_is_m
 
 
 @pytest.mark.parametrize("bad", [{"attempt": None}, {"attempt": "not-hex"}, {"attempt": 7}, {"attempt": A1.upper()},
-                                 {"supervised": "yes"}, {"supervised": 1}],
+                                 {"supervised": "yes"}, {"supervised": 1}, {"supervised": 0}, {"supervised": 0.0}],
                          ids=["attempt-missing", "attempt-not-hex", "attempt-not-text", "attempt-uppercase",
-                              "marker-text", "marker-number"])
+                              "marker-text", "marker-number", "marker-zero", "marker-zero-float"])
 def test_c3_2c_b_a_malformed_persisted_supervised_record_stays_owned_and_takes_no_report(bad):
     """(Sol's review of 2079517, finding 3) A record that carries the supervised marker but whose own identity is
     malformed (as persisted, whatever the publisher did): still OWNED (silence never ends it; nothing settles it, even

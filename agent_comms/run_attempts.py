@@ -51,7 +51,10 @@ def supervised(r: Any) -> bool:
     marker that is not exactly `true`) is still owned (silence never ends it, nothing settles it) and its identity is
     invalid (`identity_ok`: every report refused). Only a record without the marker (or with it null or false) is an
     ordinary run's, as on main."""
-    return isinstance(r, dict) and r.get("supervised") not in (None, False)
+    # (Sol's approval of b4136c0, finding 2) by IDENTITY, never equality: JSON 0 and 0.0 equal False, and are no
+    # ordinary run's marker
+    marker = r.get("supervised") if isinstance(r, dict) else None
+    return isinstance(r, dict) and marker is not None and marker is not False
 
 
 def identity_ok(r: Any) -> bool:

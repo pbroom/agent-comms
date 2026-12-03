@@ -51,6 +51,8 @@ OUTBOX_DIR = "run-outbox"       # under the node's data directory, beside shim-j
 PREPARED, SENDABLE, REFUSED = "prepared", "sendable", "refused"
 RELEASED = "released"
 BY_PROOF, BY_PERSON = "proof", "person"
+# (Sol's approval of b4136c0, finding 1) `release`'s one acknowledgment that the launch record's removal is durable
+RECORD_REMOVED = "run_outbox: the launch record's removal is durable"
 ENTRY_MAX = 4096                # bytes an entry may have (they are about 300)
 FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
@@ -217,11 +219,14 @@ class Outbox:
 
     def release(self, d: Disposition, remove: Callable[[], Any]) -> Disposition | None:
         """(B8) THE order, in one place: `d` prepared and durable (or this raises, and nothing else is done), THEN the
-        caller's durable removal of the launch record (`remove()`: truthy once the removal is durable; falsy or a raise:
-        nothing more, the disposition stays prepared and is never sent), THEN sendable. Returns the sendable
-        disposition, or None when the removal did not complete."""
+        caller's durable removal of the launch record, THEN sendable. (Sol's approval of b4136c0, finding 1) `remove()`
+        must answer exactly RECORD_REMOVED (the caller's explicit acknowledgment that the record's removal is durable;
+        the caller maps its own outcomes, e.g. shimlaunch's REMOVED or RELEASED, to it); ANY other answer, a truthy one
+        such as shimlaunch's KEPT included, or a raise: nothing more, the disposition stays prepared and is never sent.
+        Returns the sendable disposition, or None when the removal was not acknowledged."""
         self.prepare(d)
-        if not remove():
+        ack = remove()
+        if not (type(ack) is str and ack == RECORD_REMOVED):
             return None
         return self.sendable(d.hub_attempt)
 
@@ -290,17 +295,24 @@ class Outbox:
                     pass
 
     def reconcile(self, journal: "shimjournal.Journal") -> list[Disposition]:
-        """(A restart, before anything is sent) every PREPARED entry resumed from its side of the record's removal:
+        """(A restart, before anything is sent) `sweep_temporaries`, then `resume`: START-UP ONLY, before any worker
+        can write. Returns every entry afterwards."""
+        self.sweep_temporaries()
+        return self.resume(journal)
+
+    def resume(self, journal: "shimjournal.Journal", only: Any = None) -> list[Disposition]:
+        """Every PREPARED entry (of `only`'s hub attempts, when given) resumed from its side of the record's removal:
         its launch record still in the journal: it stays prepared (the record's owner, the restore watch, removes it
         on its proof and then makes it sendable); the record gone: the journal's directory synced (completing an
         unlink whose sync failed), then SENDABLE. A record that cannot be looked at, or a sync that fails, leaves it
-        prepared. Returns every entry afterwards. It begins with `sweep_temporaries`: like it, START-UP ONLY, before
-        any worker can write."""
-        self.sweep_temporaries()
+        prepared. Returns every entry afterwards. (Sol's approval of b4136c0, finding 3) The RETRY path: it sweeps
+        nothing and needs no restored launch, so it can be called again at any time after the start (a directory sync
+        that failed at the start is retried here without restarting the node); for an attempt whose removal a live
+        owner of this process may still be making, the caller leaves it out (`only`)."""
         entries, _problems = self.load()
         out = []
         for d in entries:
-            if d.phase == PREPARED:
+            if d.phase == PREPARED and (only is None or d.hub_attempt in only):
                 try:
                     gone = journal.get(d.launch_id) is None
                     if gone:

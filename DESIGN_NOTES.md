@@ -26204,3 +26204,29 @@ Ruling on the cut: split (option A); this branch is the first PR. All four findi
   temporary name of its own". NOT done here (the second PR's): the integration's serialization of one attempt's
   mutations (its one owner) and its pin; the outbox has no lock and says so.
 - **Production:** unchanged (node_runs only with the seam set; the two modules imported by nothing).
+
+### Sol's approval of b4136c0 (three shoulds)
+
+All three held against the code. Rows "Sol b4136c0 N ...", each applied by hand.
+- **1 An explicit acknowledgment.** `release` took any truthy `remove()` answer, and shimlaunch's KEPT and REMOVED are
+  both truthy strings. It now takes exactly `run_outbox.RECORD_REMOVED` (a str equal to it); anything else leaves the
+  disposition prepared. Pin `test_c3_2c_b_only_the_explicit_acknowledgment_of_a_durable_removal_makes_a_disposition_
+  sendable[kept|removed|released|true|one|text|bytes]`. Row "only the explicit acknowledgment ..." (`if not ack`: kept,
+  removed, released, true, one, text failed). "the record removal is asked only after the prepare returned" re-anchored
+  (`ack = remove()`); both its pins fail.
+- **2 The marker by identity.** `marker not in (None, False)` took JSON 0 and 0.0 for False (equality). Now `marker is
+  not None and marker is not False`. Pin: the malformed-record pin gains `[marker-zero|marker-zero-float]`. Row "the
+  ownership marker is checked by identity, never equality" (those two fail). "the supervised marker is ownership"
+  re-anchored (eight cases fail).
+- **3 A retry path.** `reconcile` is now `sweep_temporaries` + `resume`; `resume(journal, only=None)` is the retry: no
+  sweep, no restored launch needed, callable at any time after the start, limited to the hub attempts the caller names.
+  Pin `test_c3_2c_b_a_prepared_disposition_is_resumed_after_a_failed_start_up_sync_without_a_restart` (the start-up
+  sync fails: prepared; later, same process: `resume(only={other})` leaves it, `resume()` makes it sendable; a
+  temporary file in flight survives). Rows "the retry path sweeps nothing", "the retry path resumes only the attempts
+  it is given".
+- **For PR 2 (only the integration can do these):** call `reconcile` once at the node's start, before any worker
+  (the restore watch's, the run owner's) can write; call `resume(journal, only=...)` on later passes (e.g. the node's
+  loop, at the outbox's replay cadence) with exactly the prepared attempts that NO live owner in this process is still
+  removing (the run owner's and the restore watch's attempts in flight left out), so one attempt's mutations stay
+  serialized; map `shimlaunch.remove_record`'s REMOVED, `release_if_abandoned`'s RELEASED and ALREADY_RELEASED, and
+  shimrestore's proved and operator removals, to `RECORD_REMOVED`, never KEPT, SKIPPED or BUSY; pin each.
