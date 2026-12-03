@@ -999,18 +999,21 @@ def test_c3_2c_b_p0_1_no_go_while_the_run_owners_thread_is_not_alive(w, monkeypa
     assert _owner_threads() == [owner.thread]
 
 
-def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unreported(w, monkeypatch, caplog):
+@pytest.mark.parametrize("faults", [1, 2], ids=["once", "again-in-the-recovery"])
+def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unreported(w, monkeypatch, caplog, faults):
     """(P0-2; B3) A step after the supervised launch returned (here: publishing the started attempt, before its
     acceptance) raises. Nothing reaches `Node._start`'s failure handler: no `ended` report and no browser output removed
     before the proof; the attempt keeps ONE owner (parked: never accepted), is released on its proof, and only then
-    reported ended, once, with the failure's type and not its text."""
+    reported ended, once, with the failure's type and not its text. (Sol's review of 2079517, finding 2) `again-in-the-
+    recovery`: the same fault strikes the recovery's publication too; still nothing reaches that handler, and the next
+    pass publishes the parked owner."""
     import logging
     caplog.set_level(logging.INFO, logger="agent_comms")
     real = node_runs.publish
     raised: list = []
 
     def late(node):
-        if "r1" in node.running and not raised:
+        if ("r1" in node.running or "r1" in node.sup_parked) and len(raised) < faults:
             raised.append(1)
             raise RuntimeError("SECRET-LATE-TEXT")
         return real(node)
@@ -1026,7 +1029,7 @@ def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unrep
     w.hub.assign("r1", f"hold {w.tmp / 'never'}")
     w.node.tick()
     sr = w.node.sup_parked.get("r1")
-    assert raised and sr is not None and not sr.accepting and "r1" not in w.node.running
+    assert len(raised) == faults and sr is not None and not sr.accepting and "r1" not in w.node.running
     assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
     assert [s.run_id for s in w.node.sup_attempts()] == ["r1"]
     assert w.tick_until(lambda: w.hub.ended("r1"))

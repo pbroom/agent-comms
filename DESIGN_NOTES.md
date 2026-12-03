@@ -26082,8 +26082,8 @@ records a restart restores (C3-3) and are sent best-effort.
   body. Pin `..._a_restart_resumes_from_either_side_of_the_records_removal[before-the-removal|after-the-removal|unlink-
   then-failed-sync|after-the-hubs-commit-before-its-ack]`.
 - A permanent refusal (4xx) is kept, REFUSED, visible, never sent again. Pin `..._a_permanently_refused_disposition_
-  stays_visible`. An unreadable entry is kept and named (path, never content); a temporary file a write left goes. Pin
-  `..._an_unreadable_entry_is_kept_and_said_and_a_left_temporary_file_goes`.
+  stays_visible`. An unreadable entry is kept and named (path, never content). Pin `..._an_unreadable_entry_is_kept_
+  and_said`. (Temporary files: see Sol's review of 2079517, finding 4, below.)
 - The launch journal keeps its meaning: the outbox is never read by the restore, so an unacknowledged disposition never
   fences a proved and released checkout. run_outbox imports shimjournal's id shapes and durability helpers only, and of
   a journal it is handed calls only `get` and `remove(..., unlink=False)` (tests/test_shim_static.py: the importers'
@@ -26169,3 +26169,38 @@ Each applied by hand on its key's test files; every one failed:
 | a confirmed no-GO is released as stopped before start | the no-GO pin |
 
 Re-anchored: C3-2c-a "Sol b61c43c 1 no GO without a running run owner" (the liveness check's text): its pin fails.
+
+### Sol's review of 2079517
+
+Ruling on the cut: split (option A); this branch is the first PR. All four findings held against the code. Rows
+"Sol 2079517 N ...", each applied by hand.
+- **1 (blocker) Durability of an entry found in place.** `_store` could rename and then fail its directory sync; the
+  next `prepare` found the entry and answered success without syncing, so a caller could remove the launch record with
+  neither file durable. Now every answer of an EXISTING entry as success (`prepare`, `sendable`, `refused`) first
+  re-establishes durability (`_durable`: the directory, and its parent until once synced; a failure raises). And B8's
+  order is now code, in one place: `Outbox.release(d, remove)`: prepared and durable (or it raises), THEN the caller's
+  durable record removal, THEN sendable. Pins `test_c3_2c_b_a_failed_sync_after_the_rename_blocks_the_records_removal_
+  until_a_sync_succeeds` (two failing syncs: `release` raises, `remove` never asked; then it runs once, sendable),
+  `test_c3_2c_b_release_keeps_the_order_prepare_remove_sendable`. Rows: "an existing entry is made durable before it is
+  answered as success" (the removal was asked), "the record removal is asked only after the prepare returned".
+- **2 (blocker) The P0-2 recovery.** `_contained`'s recovery (`_recover`) is itself guarded: a fault that strikes
+  again there is said by type and goes no further; the owner is recorded (`sup_parked`, `accepting` False) before the
+  publication that can fail, and the loop's next pass publishes it. Pin: the P0-2 pin, parametrized
+  `[once|again-in-the-recovery]` (publication fails at the hand-off AND in the recovery: no `ended` before the record's
+  removal, one after). Row "the P0-2 recovery is guarded too" ([again-in-the-recovery] got "RuntimeError: SECRET-LATE-
+  TEXT" reported at once).
+- **3 (should) Ownership apart from identity.** `run_attempts.supervised` is the marker alone (any value but absent,
+  null or false); `identity_ok` is the marker exactly `true` with a well-formed attempt. A marked record with a bad
+  identity stays owned (`lost_ends` False, `may_settle` False even ended and released) and takes no report (`INVALID`,
+  before any other check but the marker). Pin `test_c3_2c_b_a_malformed_persisted_supervised_record_stays_owned_and_
+  takes_no_report[attempt-missing|attempt-not-hex|attempt-not-text|attempt-uppercase|marker-text|marker-number]`. Rows
+  "the supervised marker is ownership, whatever its identity", "an invalid identity takes no report", "an invalid
+  identity never settles" (all six cases fail under each); "a supervised run settles only once its attempt is
+  released" re-anchored (its line now begins with `identity_ok(r)`; the silence pin fails).
+- **4 (should) Temporary files.** Each write has a temporary name of its own (`<attempt>.json.<16 hex>.tmp`); `load`
+  (a scan) never removes one; only `sweep_temporaries`, which `reconcile` calls first, removes them: START-UP ONLY,
+  before any worker writes. Pin `test_c3_2c_b_a_scan_never_removes_a_temporary_file_and_only_the_start_up_sweep_does`.
+  Rows "a scan never removes a temporary file", "the start-up sweep removes a left temporary file", "each write has a
+  temporary name of its own". NOT done here (the second PR's): the integration's serialization of one attempt's
+  mutations (its one owner) and its pin; the outbox has no lock and says so.
+- **Production:** unchanged (node_runs only with the seam set; the two modules imported by nothing).

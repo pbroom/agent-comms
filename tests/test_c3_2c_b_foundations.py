@@ -194,17 +194,78 @@ def test_c3_2c_b_a_permanently_refused_disposition_stays_visible(tmp_path):
     assert d.phase == REFUSED and d.refused_status == 404 and problems == []
 
 
-def test_c3_2c_b_an_unreadable_entry_is_kept_and_said_and_a_left_temporary_file_goes(tmp_path):
+def test_c3_2c_b_an_unreadable_entry_is_kept_and_said(tmp_path):
     box = Outbox(tmp_path / "run-outbox")
     box.prepare(dispo())
     bad = Path(box.directory) / f"{A2}.json"
     bad.write_text("{not json\n")
     os.chmod(bad, 0o600)
-    tmp = Path(box.directory) / f"{A2}.json.tmp"
-    tmp.write_text("partial")
     entries, problems = box.load()
     assert [d.hub_attempt for d in entries] == [A1] and len(problems) == 1 and str(bad) in problems[0]
-    assert "not json" not in problems[0] and bad.exists() and not tmp.exists()
+    assert "not json" not in problems[0] and bad.exists()
+
+
+def test_c3_2c_b_a_scan_never_removes_a_temporary_file_and_only_the_start_up_sweep_does(tmp_path, monkeypatch):
+    """(Sol's review of 2079517, finding 4) A write in flight (its temporary file present) while the outbox is scanned:
+    `load` leaves it alone and does not take it for an entry. Each write has a temporary name of its own. Only the
+    start-up reconciliation (`sweep_temporaries`, before any worker) removes a left one."""
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    names = []
+    real = os.replace
+
+    def replace(src, dst):
+        names.append(os.path.basename(src))
+        return real(src, dst)
+    monkeypatch.setattr(run_outbox.os, "replace", replace)
+    box.prepare(dispo(hub_attempt=A2))
+    box.sendable(A2)
+    assert len(names) == 2 and len(set(names)) == 2 and all(run_outbox._TMP.fullmatch(n) for n in names)
+    in_flight = Path(box.directory) / names[0]
+    in_flight.write_text("a write in flight")
+    entries, problems = box.load()
+    assert in_flight.exists() and problems == [] and {d.hub_attempt for d in entries} == {A1, A2}
+    box.reconcile(Journal(tmp_path / "shim-journal"))
+    assert not in_flight.exists()
+
+
+def test_c3_2c_b_a_failed_sync_after_the_rename_blocks_the_records_removal_until_a_sync_succeeds(tmp_path, monkeypatch):
+    """(Sol's review of 2079517, finding 1; B8) The prepared entry's rename returns and the directory's sync then fails:
+    its existence is not durable. A retry finds the entry and must re-establish durability before it answers: while the
+    sync keeps failing, `release` raises and the launch record's removal is never asked; once a sync succeeds, the
+    removal runs and the disposition becomes sendable."""
+    box = Outbox(tmp_path / "run-outbox")
+    box._make()
+    failing = [True]
+    real = run_outbox._sync_dir
+
+    def sync(path):
+        if failing and os.path.abspath(path) == box.directory:
+            raise OSError(5, "sync")
+        return real(path)
+    monkeypatch.setattr(run_outbox, "_sync_dir", sync)
+    removals = []
+
+    def remove():
+        removals.append(1)
+        return True
+    for _ in range(2):
+        with pytest.raises(OSError):
+            box.release(dispo(), remove)
+        assert (Path(box.directory) / f"{A1}.json").exists() and removals == []
+    failing.clear()
+    d = box.release(dispo(), remove)
+    assert removals == [1] and d is not None and d.phase == SENDABLE
+
+
+def test_c3_2c_b_release_keeps_the_order_prepare_remove_sendable(tmp_path):
+    """(B8) A removal that does not complete leaves the disposition prepared (never sendable); one that does makes it
+    sendable; the entry was prepared and durable before the removal was asked."""
+    box = Outbox(tmp_path / "run-outbox")
+    seen = []
+    assert box.release(dispo(), lambda: seen.append(box.get(A1).phase) or False) is None
+    assert seen == [PREPARED] and box.get(A1).phase == PREPARED
+    assert box.release(dispo(), lambda: True).phase == SENDABLE
 
 
 # ---------------------------------------------------------------- the hub's attempt decisions
@@ -256,6 +317,22 @@ def test_c3_2c_b_silence_never_settles_a_supervised_run_and_an_ordinary_one_is_m
     assert run_attempts.lost_ends(ordinary) and not run_attempts.may_settle(ordinary)
     assert run_attempts.may_settle(ordinary | {"state": "ended"})
     assert not run_attempts.lost_ends(sup()) and not run_attempts.may_settle(sup(state="ended"))
+
+
+@pytest.mark.parametrize("bad", [{"attempt": None}, {"attempt": "not-hex"}, {"attempt": 7}, {"attempt": A1.upper()},
+                                 {"supervised": "yes"}, {"supervised": 1}],
+                         ids=["attempt-missing", "attempt-not-hex", "attempt-not-text", "attempt-uppercase",
+                              "marker-text", "marker-number"])
+def test_c3_2c_b_a_malformed_persisted_supervised_record_stays_owned_and_takes_no_report(bad):
+    """(Sol's review of 2079517, finding 3) A record that carries the supervised marker but whose own identity is
+    malformed (as persisted, whatever the publisher did): still OWNED (silence never ends it; nothing settles it, even
+    ended and released) and no report is applied to it, whatever attempt it names."""
+    for r in (sup(**bad), sup(**bad, state="ended", disposition={"state": RELEASED})):
+        assert run_attempts.supervised(r) and not run_attempts.identity_ok(r)
+        assert not run_attempts.lost_ends(r) and not run_attempts.may_settle(r)
+        for named in (r.get("attempt"), A1):
+            out, why = run_attempts.apply(r, "ended", 9.0, attempt=named, disposition=RELEASED, exit_code=0)
+            assert why == run_attempts.INVALID and out is r
 
 
 def test_c3_2c_b_a_stop_of_a_supervised_run_is_an_intent_never_an_end():

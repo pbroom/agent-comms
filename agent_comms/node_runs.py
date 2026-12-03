@@ -493,7 +493,10 @@ def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: fl
     already made, if it was handed over; else the one made but still `accepting` (never accepted: as a refused
     acceptance, `abandon` and `let_go`), parked; else a new one, parked. A launch that committed nothing
     (NOT_ADMITTED) owns nothing. The parked owner is released on its proof and only then reported, ended with the
-    failure's type (never its text)."""
+    failure's type (never its text). (Sol's review of 2079517, finding 2) The recovery itself is guarded too: a fault
+    that interrupted the hand-off and strikes again in the recovery (a publication that keeps failing) is said by type
+    and goes no further; the owner is recorded (`sup_parked`) before anything that can fail, and the loop's next pass
+    publishes it (`reap`)."""
     try:
         step()
         return
@@ -501,6 +504,16 @@ def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: fl
         log.warning("run %s: a step after its supervised launch raised (%s): the attempt stays owned until its proof",
                     rid, hostlog.facts(e))
         why = f"its supervised start failed after its launch ({type(e).__name__})"
+    try:
+        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)
+    except Exception as e:
+        log.warning("run %s: keeping its supervised launch owned raised (%s): it is published on the next pass",
+                    rid, hostlog.facts(e))
+
+
+def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: float, bound: Any,
+             browser_out: str | None, cwd: str) -> None:
+    """(`_contained`'s recovery) One owner for the launch, parked and handed to the run owner (see `_contained`)."""
     if getattr(la, "outcome", None) == shimlaunch.NOT_ADMITTED:
         return
     sr = _owner_of(node, la)

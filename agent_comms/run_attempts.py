@@ -33,6 +33,7 @@ REASON_LIMIT = 300
 STALE = "stale"                 # a report or stop that names another attempt: refused, nothing changed
 NOT_SUPERVISED = "not_supervised"   # a report naming an attempt for a run that has none
 MISSING = "missing_attempt"     # a supervised run's report that names no attempt
+INVALID = "invalid_record"      # a supervised run's record whose own identity is malformed: owned, nothing applied
 
 
 def new_attempt() -> str:
@@ -45,8 +46,16 @@ def is_attempt(value: Any) -> bool:
 
 
 def supervised(r: Any) -> bool:
-    """The record is a supervised run's: marked so, with a well-formed attempt (anything else is ordinary: B6's
-    fail-closed side is the publisher's, which never publishes a supervised assignment without one)."""
+    """The record is OWNED as a supervised run's: it carries the marker, whatever its value or its attempt. (Sol's
+    review of 2079517, finding 3) Ownership is apart from identity: a marker with a missing or malformed attempt (or a
+    marker that is not exactly `true`) is still owned (silence never ends it, nothing settles it) and its identity is
+    invalid (`identity_ok`: every report refused). Only a record without the marker (or with it null or false) is an
+    ordinary run's, as on main."""
+    return isinstance(r, dict) and r.get("supervised") not in (None, False)
+
+
+def identity_ok(r: Any) -> bool:
+    """A supervised record's identity is well-formed: the marker exactly `true` and a well-formed attempt."""
     return isinstance(r, dict) and r.get("supervised") is True and is_attempt(r.get("attempt"))
 
 
@@ -61,7 +70,7 @@ def may_settle(r: Any) -> bool:
     if not isinstance(r, dict):
         return False
     if supervised(r):
-        return released(r) and r.get("state") == "ended"
+        return identity_ok(r) and released(r) and r.get("state") == "ended"
     return r.get("state") == "ended"
 
 
@@ -103,6 +112,8 @@ def apply(r: dict, state: str, now: float, *, attempt: Any = None, disposition: 
     (`nodes.report`), untouched. The checks run IDENTITY FIRST (B2), then terminal idempotency."""
     if not supervised(r):
         return r, NOT_SUPERVISED
+    if not identity_ok(r):
+        return r, INVALID       # (finding 3: owned, its identity unusable: nothing a node says is applied)
     if attempt is None:
         return r, MISSING
     if attempt != r["attempt"]:

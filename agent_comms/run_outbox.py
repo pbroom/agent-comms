@@ -28,16 +28,20 @@ renamed, the directory synced; only a write that RETURNS is durable), none of it
 
 One file per hub attempt, `<hub attempt>.json`. No lock: an attempt has one owner at a time (its proof worker
 prepares, then the node's loop makes it sendable, sends it and removes it), and different attempts never share a
-file. No logging here: errors are raised (the caller logs facts only).
+file. (Sol's review of 2079517, finding 4) Each write has a temporary name of its own, a scan (`load`) never removes
+one, and only `sweep_temporaries` (start-up, before any worker) does; the integration (C3-2c-b's second PR) must still
+serialize the mutations of one attempt (its one owner) and pin that. No logging here: errors are raised (the caller
+logs facts only).
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import secrets
 import stat
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Callable
 
 from . import shimjournal
 from .shimjournal import _check_private, _fullsync, _sync_dir, _write_all
@@ -50,7 +54,7 @@ BY_PROOF, BY_PERSON = "proof", "person"
 ENTRY_MAX = 4096                # bytes an entry may have (they are about 300)
 FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
-_TMP = re.compile(r"([0-9a-f]{32})\.json\.tmp")
+_TMP = re.compile(r"([0-9a-f]{32})\.json\.[0-9a-f]{16}\.tmp")     # (one per write: finding 4)
 _KEYS = frozenset({"v", "run_id", "hub_attempt", "launch_id", "phase", "disposition", "exit_code", "go", "by",
                    "refused_status"})
 
@@ -146,7 +150,8 @@ class Outbox:
         if len(data) > ENTRY_MAX:
             raise ValueError("the entry is too large")
         self._make()
-        path, tmp = self._path(d.hub_attempt), self._path(d.hub_attempt, ".tmp")
+        # (Sol's review of 2079517, finding 4) a temporary name of this write's own: two writes never share one
+        path, tmp = self._path(d.hub_attempt), self._path(d.hub_attempt, f".{secrets.token_hex(8)}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
@@ -176,13 +181,22 @@ class Outbox:
         except FileNotFoundError:
             return None
 
+    def _durable(self) -> None:
+        """(Sol's review of 2079517, finding 1) An entry found in place may be one whose rename returned and whose
+        directory sync then FAILED: its existence is not yet durable. Before an existing entry is answered as success,
+        the directory (and, until once synced, its parent) is synced again; a sync that fails raises."""
+        self._make()
+        _sync_dir(self.directory)
+
     def prepare(self, d: Disposition) -> Disposition:
         """(BEFORE the launch record's removal) `d`, PREPARED, durable. Idempotent: an entry already there for this
-        attempt is kept as it is (a sendable or refused one never goes back to prepared) and returned."""
+        attempt is kept as it is (a sendable or refused one never goes back to prepared) and returned, once its
+        durability is re-established (`_durable`)."""
         old = self.get(d.hub_attempt)
         if old is not None:
             if old.launch_id != d.launch_id or old.run_id != d.run_id:
                 raise ValueError("another launch's disposition is kept for this hub attempt")
+            self._durable()
             return old
         d = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None}))
         self._store(d)
@@ -190,13 +204,26 @@ class Outbox:
 
     def sendable(self, hub_attempt: str) -> Disposition | None:
         """(AFTER the launch record's durable removal) the prepared entry made SENDABLE, durable; one already sendable
-        or refused is returned as it is; None when there is none."""
+        or refused is returned as it is, once durable (`_durable`); None when there is none."""
         old = self.get(hub_attempt)
-        if old is None or old.phase != PREPARED:
+        if old is None:
+            return None
+        if old.phase != PREPARED:
+            self._durable()
             return old
         new = Disposition(**(asdict(old) | {"phase": SENDABLE}))
         self._store(new)
         return new
+
+    def release(self, d: Disposition, remove: Callable[[], Any]) -> Disposition | None:
+        """(B8) THE order, in one place: `d` prepared and durable (or this raises, and nothing else is done), THEN the
+        caller's durable removal of the launch record (`remove()`: truthy once the removal is durable; falsy or a raise:
+        nothing more, the disposition stays prepared and is never sent), THEN sendable. Returns the sendable
+        disposition, or None when the removal did not complete."""
+        self.prepare(d)
+        if not remove():
+            return None
+        return self.sendable(d.hub_attempt)
 
     def taken(self, hub_attempt: str) -> None:
         """(The hub acknowledged this exact attempt) removed: unlinked, then the directory synced. One already gone is
@@ -216,7 +243,10 @@ class Outbox:
     def refused(self, hub_attempt: str, status: int) -> Disposition | None:
         """(The hub refused it for good: a 4xx) kept, REFUSED, with the status: visible, never sent again."""
         old = self.get(hub_attempt)
-        if old is None or old.phase != SENDABLE:
+        if old is None:
+            return None
+        if old.phase != SENDABLE:
+            self._durable()
             return old
         new = Disposition(**(asdict(old) | {"phase": REFUSED, "refused_status": int(status)}))
         self._store(new)
@@ -224,8 +254,9 @@ class Outbox:
 
     def load(self) -> tuple[list[Disposition], list[str]]:
         """Every entry, and the reasons of those that cannot be read (named by path, never by content): an unreadable
-        entry is kept, never removed or skipped silently. A temporary file a write left is removed (it is this
-        outbox's own, in its private directory, and was never renamed: nothing durable). Absent directory: nothing."""
+        entry is kept, never removed or skipped silently. A temporary file is not an entry and is LEFT ALONE: a scan
+        can run while a write is in flight (Sol's review of 2079517, finding 4); only `sweep_temporaries`, at the
+        start, removes one. Absent directory: nothing."""
         try:
             os.lstat(self.directory)
         except FileNotFoundError:
@@ -233,13 +264,7 @@ class Outbox:
         _check_private(self.directory)
         out, problems = [], []
         for name in sorted(os.listdir(self.directory)):
-            if name == FINDER_FILE:
-                continue
-            if _TMP.fullmatch(name):
-                try:
-                    os.unlink(os.path.join(self.directory, name))
-                except OSError:
-                    pass
+            if name == FINDER_FILE or _TMP.fullmatch(name):
                 continue
             try:
                 out.append(self._read(name))
@@ -248,12 +273,30 @@ class Outbox:
                 problems.append(f"run outbox entry {os.path.join(self.directory, name)!r}: {what}")
         return out, problems
 
+    def sweep_temporaries(self) -> None:
+        """(START-UP ONLY, before any worker of this outbox runs: Sol's review of 2079517, finding 4) Every temporary
+        file a write of an earlier process left (never renamed: nothing durable) removed. Never called while a write
+        can be in flight."""
+        try:
+            names = os.listdir(self.directory)
+        except FileNotFoundError:
+            return
+        _check_private(self.directory)
+        for name in names:
+            if _TMP.fullmatch(name):
+                try:
+                    os.unlink(os.path.join(self.directory, name))
+                except OSError:
+                    pass
+
     def reconcile(self, journal: "shimjournal.Journal") -> list[Disposition]:
         """(A restart, before anything is sent) every PREPARED entry resumed from its side of the record's removal:
         its launch record still in the journal: it stays prepared (the record's owner, the restore watch, removes it
         on its proof and then makes it sendable); the record gone: the journal's directory synced (completing an
         unlink whose sync failed), then SENDABLE. A record that cannot be looked at, or a sync that fails, leaves it
-        prepared. Returns every entry afterwards."""
+        prepared. Returns every entry afterwards. It begins with `sweep_temporaries`: like it, START-UP ONLY, before
+        any worker can write."""
+        self.sweep_temporaries()
         entries, _problems = self.load()
         out = []
         for d in entries:
