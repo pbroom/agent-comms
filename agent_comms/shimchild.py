@@ -693,16 +693,17 @@ class ShimChild:
                     # (F6) the node closed the endpoint itself: the expected order (before GO: not)
                     self._closed_expected = self._cmd is None and self._went
                     return CLOSED
+                # (F6; Sol's review) the facts of THIS command, taken under its lock just before its write: a CLOSED
+                # answer is the expected order only if this handle had already observed its shim's exit with a status
+                # it gives only after publishing its marker (EXPECTED_EXITS); one observed later, or any other status
+                # (a crash, a signal, no proof, UNKNOWN), is not. (Read by `let_go` only after a CLOSED answer.)
+                status = self._status
+                self._closed_expected = type(status) is int and status in EXPECTED_EXITS
                 try:
                     os.write(self._cmd, word + b"\n")
                 except BlockingIOError:
                     return PENDING
                 except OSError:
-                    # (F6; Sol's review) the expected order only if, AT this write, this handle had already observed
-                    # its shim's exit with a status it gives only after publishing its marker (EXPECTED_EXITS); one
-                    # observed later, or any other status (a crash, a signal, no proof, UNKNOWN), is not
-                    status = self._status
-                    self._closed_expected = type(status) is int and status in EXPECTED_EXITS
                     return CLOSED
                 return QUEUED
             finally:
