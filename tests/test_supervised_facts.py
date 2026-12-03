@@ -4798,7 +4798,8 @@ def test_sd19_an_ordinary_run_unproved_all_window_never_stops_the_supervised_wat
         sleep=sleep, signal_runs=lambda: None, runs_alive=lambda: False, kill_runs=lambda: None,
         running={"run-1": object()}, _proved_gone=proved_gone, report_stopped=lambda: None, stop_all=lambda: None,
         # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
-        request_status_stop=lambda: None, join_status=lambda timeout: None)
+        request_status_stop=lambda: None, join_status=lambda timeout: None,
+        run_owner=None, sup_parked={})     # (C3-2c-a: a production node's, no supervised run seam)
     fake.await_kills = lambda others=None, supervised=None: node_mod.Node.await_kills(fake, others, supervised)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
@@ -4825,7 +4826,7 @@ def test_sd20_a_node_with_no_supervision_keeps_mains_post_kill_window(tmp_path):
     assert runner.watches_supervised() is False
     gone, asked = [False], []
     fake = SimpleNamespace(running={"run-1": object()}, _proved_gone=lambda local: gone[0], clock=time.monotonic,
-                           sleep=time.sleep)
+                           sleep=time.sleep, sup_parked={})    # (C3-2c-a: no supervised run seam)
 
     def others(budget):
         asked.append(budget)
@@ -4865,7 +4866,8 @@ def test_sd12_a_pending_term_is_retried_on_every_grace_step_while_an_ordinary_ru
         await_kills=lambda others, supervised=None: time.monotonic(), report_stopped=lambda: None,
         stop_all=lambda: None,
         # (a Node's status-owner stop, as shut_down asks and joins it: this stand-in runs no status thread)
-        request_status_stop=lambda: None, join_status=lambda timeout: None)
+        request_status_stop=lambda: None, join_status=lambda timeout: None,
+        run_owner=None, sup_parked={})     # (C3-2c-a: a production node's, no supervised run seam)
     try:
         assert w.until(lambda: w.s.begun), "its turn runs"
         threading.Thread(target=lock, daemon=True).start()
