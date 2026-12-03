@@ -67,11 +67,19 @@ class ShimCommands:
     """(C3-2b-4b-1, S1) A running supervised CLI's stop, and NOTHING ELSE: TERM and KILL as commands to its
     supervisor, each ONE non-blocking attempt (`ShimChild.try_command`: QUEUED, PENDING or CLOSED; it never waits for
     a lock and never raises an OSError). No pid, no signal, no process object, no pipe of the CLI: the only way the
-    session host stops a supervised CLI (S4)."""
-    __slots__ = ("_send",)
+    session host stops a supervised CLI (S4).
 
-    def __init__(self, send: Callable[[bytes], str]):
+    (Switch follow-ups, F6) And one fact, for what is SAID of a CLOSED answer only: `let_go()`, whether the node closed
+    the channel itself or its handle has already observed its supervisor's exit (`ShimChild.let_go`, memory only). It
+    decides nothing: a CLOSED answer is handled the same either way."""
+    __slots__ = ("_send", "_let_go")
+
+    def __init__(self, send: Callable[[bytes], str], let_go: Callable[[], bool] | None = None):
         self._send = send
+        self._let_go = let_go
+
+    def let_go(self) -> bool:
+        return self._let_go is not None and bool(self._let_go())
 
     def term(self) -> str:
         return self._send(b"TERM")
@@ -690,7 +698,14 @@ class ShimChild:
     @property
     def commands(self) -> "ShimCommands":
         """(C3-2b-4b-1, S1) The narrow command capability for the session host (`ShimCommands`)."""
-        return ShimCommands(self.try_command)
+        return ShimCommands(self.try_command, self.let_go)
+
+    def let_go(self) -> bool:
+        """(Switch follow-ups, F6) Whether a CLOSED command channel is the expected order: the node closed it itself
+        (`close_commands`, `close`), or this handle has already OBSERVED its shim's own exit status (an int, reaped by
+        it: the supervisor ended on its own, as after a TERM it obeyed). Memory only: two attribute reads, no lock, no
+        I/O (the deadline watchdog and the runner lock may ask it). A status someone else reaped (UNKNOWN) is not."""
+        return self._cmd is None or type(self._status) is int
 
     def terminate(self) -> None:
         self._command(b"TERM")

@@ -3793,8 +3793,16 @@ class SessionHost:
             s.killed = True
         if answer == shimchild.CLOSED:
             s.sup_over_since = now if s.sup_over_since is None else s.sup_over_since   # (L4 runs from here)
-            log.warning("session %s: its supervisor's command channel is closed: its stop is left to its proof",
-                        s.session_id)
+            # (Switch follow-ups, F6) what is SAID only, the handling the same: the expected order (the node closed
+            # the channel itself, or its supervisor already ended on its own, as at a clean node stop: `alive` reaped
+            # it after the TERM it obeyed, and `kill` then owed KILL) at INFO; a channel found closed otherwise, WARNING
+            let_go = getattr(s.sup_commands, "let_go", None)
+            if let_go is not None and let_go():
+                log.info("session %s: its supervisor's command channel is closed: its supervisor had already ended, "
+                         "or the node let it go; its stop is left to its proof", s.session_id)
+            else:
+                log.warning("session %s: its supervisor's command channel is closed: its stop is left to its proof",
+                            s.session_id)
 
     def _stop_from(self, s: Session, now: float, steering: bool) -> None:
         """A single-session path's stop (R8-01): dated at its SIGTERM when `steering` (this call drained a live

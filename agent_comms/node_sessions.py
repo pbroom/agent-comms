@@ -242,10 +242,12 @@ class SessionRunner:
         if sup is not None and sup.refusal is not None:
             # (K2) said ONCE, at the start; every hosted start is then refused with it (never started unsupervised).
             # (Switch follow-ups, F2) cleaned by the one cleaner the hello and the hub use: a reason naming a path can
-            # carry a newline or a bidi override, which would forge or disguise a log line
+            # carry a newline or a bidi override, which would forge or disguise a log line (cleaned before the call:
+            # nothing is formatted at a log call, hostlog)
+            said = clean_refusal(sup.refusal)
             log.error("[dispatch.sessions] supervisor = true, but this node cannot supervise: %s. Every hosted "
                       "session start is refused until that is fixed and the node restarted (dispatched runs and the "
-                      "restore of held launches go on)", clean_refusal(sup.refusal))
+                      "restore of held launches go on)", said)
         for line in (sup.diagnostics if sup is not None else ()):
             # (K2) said once each, at the start: a supervised start there is refused by its launch's own check.
             # (Switch follow-ups, F5) a checkout a session can be started in, never a checkout root itself; the state

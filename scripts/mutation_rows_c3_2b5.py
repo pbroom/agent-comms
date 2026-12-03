@@ -7,14 +7,17 @@ _SWITCH = ["tests/test_supervisor_switch.py", "tests/test_supervised_launch.py"]
 FILES = {"DC5": "agent_comms/dispatch.py", "SH5": "agent_comms/session_host.py", "NS5": "agent_comms/node_sessions.py",
          "SC5": "agent_comms/shimchild.py", "N5": "agent_comms/node.py", "ND5": "agent_comms/nodes.py",
          "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py",
-         "SL5": "agent_comms/shimlaunch.py", "RD5": "agent_comms/report_delivery.py", "CL5": "agent_comms/cli.py"}
+         "SL5": "agent_comms/shimlaunch.py", "RD5": "agent_comms/report_delivery.py", "CL5": "agent_comms/cli.py",
+         # (switch follow-ups, F6) run against their own small file only
+         "SH6": "agent_comms/session_host.py", "SC6": "agent_comms/shimchild.py"}
 
 ONLY = {"DC5": _SWITCH, "SH5": _SWITCH, "NS5": _SWITCH, "SC5": ["tests/test_supervisor_switch.py"],
         "N5": ["tests/test_supervisor_switch.py"], "ND5": ["tests/test_supervisor_switch.py"],
         "IL5": ["tests/test_supervisor_layout.py"], "HS5": ["tests/test_supervisor_switch.py"],
         "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"],
         "SL5": ["tests/test_supervisor_switch.py"], "RD5": ["tests/test_delivery_supervised.py"],
-        "CL5": ["tests/test_supervisor_switch.py"]}
+        "CL5": ["tests/test_supervisor_switch.py"], "SH6": ["tests/test_switch_followups.py"],
+        "SC6": ["tests/test_switch_followups.py"]}
 
 ROWS = [
     # K1: the key and the one construction point
@@ -98,8 +101,8 @@ ROWS = [
      '    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]',
      '    return text[:REFUSAL_LIMIT]'),
     ('NS5', "switch follow-ups F2 the node's start-up line says the refusal cleaned",
-     'restore of held launches go on)", clean_refusal(sup.refusal))',
-     'restore of held launches go on)", sup.refusal)'),
+     '            said = clean_refusal(sup.refusal)\n            log.error(',
+     '            said = sup.refusal\n            log.error('),
     # (switch follow-ups, F3) a reason that is not text: the capability kept, the reason omitted
     ('ND5', 'switch follow-ups F3 the hub keeps a valid capability whose reason is not text',
      '    why = value.get("refused")\n    why = clean_refusal(why)',
@@ -199,6 +202,17 @@ ROWS = [
     ('RD5', "switch follow-ups F1 the rebuild after a restart drops a field the hub does not take",
      '{k: v for k, v in e.items() if k not in drop} for e in held[:attempt.events]]}',
      'e for e in held[:attempt.events]]}'),
+    # (switch follow-ups, F6) a CLOSED command channel: INFO in the expected order, WARNING otherwise
+    ('SH6', 'switch follow-ups F6 a channel closed in the expected order is not a warning',
+     '            if let_go is not None and let_go():', '            if False:'),
+    ('SH6', 'switch follow-ups F6 a channel closed otherwise is still a warning',
+     '            if let_go is not None and let_go():', '            if True:'),
+    ('SC6', "switch follow-ups F6 the capability carries the handle's fact",
+     '        return ShimCommands(self.try_command, self.let_go)', '        return ShimCommands(self.try_command)'),
+    ('SC6', "switch follow-ups F6 a supervisor's observed exit is the expected order",
+     '        return self._cmd is None or type(self._status) is int', '        return self._cmd is None'),
+    ('SC6', "switch follow-ups F6 the node's own close is the expected order",
+     '        return self._cmd is None or type(self._status) is int', '        return type(self._status) is int'),
     # (review of #147, R9) `board session show` says supervision in one line
     ('CL5', 'C3-2b-5 review R9 session show says supervision in one plain line',
      '    if s.get("supervised") is True or isinstance(sup, dict):', '    if False:'),
