@@ -25955,3 +25955,22 @@ All five checked against the code; all held, but finding 5's premise (see there)
 - Re-anchored, the same mutants, each caught: "Sol 6 the running report carries no pid" (the `_post` call), "a launch
   withdrawn at the GO boundary starts no CLI" (the contact half now records the uncertain answer).
 - **Production:** nothing new runs there (no seam: no `_post`, `publish` or owner; `sup_snapshot` stays `()`).
+
+### Sol's review of b61c43c
+
+All three held. Rows "Sol b61c43c N ..."; the two "Sol 6120165 2" rows re-checked against the restated pin.
+- **1 (blocker) No GO without the run owner.** The GO boundary (`proceed`) starts the run owner first; if its thread
+  is not running, GO stays closed as without the hub's word: no CLI, the attempt parked with `retry`, never reported,
+  released once an owner runs (every pass of the loop tries to start one), then the run starts again. So a CLI never
+  runs without the owner of its timeout, its lost-contact stop and its stops. Pin
+  `test_sol_6120165_2_a_run_owner_that_cannot_start_lets_no_cli_run_and_the_run_stays_retryable` (restated: `node-runs`
+  fails on every try; no CLI, empty run log, record kept, no report; then it can start: the run completes once). Row
+  "Sol b61c43c 1": the attempt is not parked (`sr.retry` False after a GO without an owner).
+- **2 (should) Only a well-formed listing is the hub's word.** At GO, a response that is not an object, has no `runs`
+  list, lists this run more than once, or lists it without a text state is treated as no word (as a failed read):
+  parked with `retry`, released on its proof unreported, retried. Only a well-formed listing that does not list the run
+  assigned and unstopped is a withdrawal. Pin `test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal[no-runs|
+  runs-not-a-list|not-an-object|listed-twice|state-not-text]`. Row "Sol b61c43c 2": all five fail (`sr.retry` False).
+- **3 (nit)** `_post`'s docstring now says what changed: one WARNING with the exception's facts and no traceback
+  (hostlog never rendered the exception's text).
+- **Not proved:** a run owner that can never be started leaves its parked attempt (no CLI) owned for the process's life.
