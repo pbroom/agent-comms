@@ -161,9 +161,18 @@ class RunOwner:
         self.ended = False
 
     def start(self) -> None:
-        if self.thread is None and not self.ended:
-            self.thread = threading.Thread(target=self._owner_loop, name="node-runs", daemon=True)
-            self.thread.start()
+        """Started once; never raises. (Sol's review of 6120165, finding 2) A thread that cannot be started is not
+        kept: the next call (every pass of the node's loop, `reap`) tries again, and the attempts stay owned meanwhile
+        (their supervisors keep their own clocks: a stop is asked, and acted on once the owner runs)."""
+        if self.thread is not None or self.ended:
+            return
+        t = threading.Thread(target=self._owner_loop, name="node-runs", daemon=True)
+        try:
+            t.start()
+        except Exception as e:
+            log.warning("the run owner could not be started (%s); the next pass tries again", hostlog.facts(e))
+            return
+        self.thread = t
 
     def end(self, timeout: float = OWNER_JOIN_SECONDS) -> None:
         """Asked to end, and joined within `timeout` (a daemon: it cannot keep the process alive)."""
@@ -194,6 +203,8 @@ class RunOwner:
             return      # (finding 1: not handed over yet; or nothing left to do)
         if sr.result is not None:
             self._take(sr, now)
+            if sr.state == RELEASED or sr.final:
+                return      # (Sol's review of 6120165, finding 4: a terminal transition; no further proof work)
         if sr.lift_owed:
             self._lift(sr)
             return
@@ -329,22 +340,27 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     sup = node.run_sup
     if sup.refusal is not None:
         node._remove_browser_output(rid, browser_out)
-        node._report(rid, "ended", error=f"supervised runs are refused on this node: {sup.refusal}"[:300])
+        _post(node, rid, {"state": "ended", "error": f"supervised runs are refused on this node: {sup.refusal}"[:300]})
         return
     before = {la.launch_id for la in sup.owners.parked()}
     bound = sup.proof_seconds
+    uncertain: list = []    # (Sol's review of 6120165, finding 1) why GO stayed closed without the hub's word
 
     def proceed(_la: Any) -> bool:
         """(The GO boundary; Sol's review of 859f45b, finding 3) GO only for an assignment the hub STILL lists as this
         run's, assigned and not stopped, read now (one hub call, after the record's commit, before any byte of GO), and
-        with hub contact. Anything else, the call failing included, withdraws: no GO, no CLI. (A hub stop that comes
-        after this answer and before GO is not seen here; the `running` report's answer stops it then, as main's does:
-        the window 2c-b's attempt-scoped authorization must close before enablement.)"""
+        with hub contact. Anything else withdraws: no GO, no CLI. (A hub stop that comes after this answer and before GO
+        is not seen here; the `running` report's answer stops it then, as main's does: the window 2c-b's attempt-scoped
+        authorization must close before enablement.) (Sol's review of 6120165, finding 1) Without the hub's word (no
+        contact, or the read failed) GO stays closed too, but that is NOT a withdrawal: the attempt is released on its
+        proof unreported, and the assignment is started again on a later pass."""
         if node.lost_contact(node.clock()):
+            uncertain.append("no hub contact")
             return False
         try:
             runs = node._call("GET", "/api/nodes/assignments").get("runs", [])
         except Exception:
+            uncertain.append("the assignment could not be read")
             return False
         mine = [x for x in runs if isinstance(x, dict) and x.get("run_id") == rid]
         return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
@@ -364,19 +380,21 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         log.warning("could not start run %s: %s", rid, hostlog.facts(e))
         if not left:    # (a): nothing exists, as main's failed spawn
             node._remove_browser_output(rid, browser_out)
-            node._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
+            _post(node, rid, {"state": "ended", "error": f"{type(e).__name__}: {e}"[:300]})
         return
     if la.outcome == shimlaunch.NOT_ADMITTED:
         node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
         node._remove_browser_output(rid, browser_out)
         return
-    if la.outcome == shimlaunch.REFUSED_AFTER_COMMIT:
+    if la.outcome == shimlaunch.REFUSED_AFTER_COMMIT or (la.outcome == shimlaunch.WITHDRAWN and uncertain):
         # (Sol's review of 859f45b, finding 5) a fence that came between the first look and the admission, after the
-        # record's commit: no GO, no CLI. As main's refused spawn, the run WAITS: owned until its proof, never reported;
-        # once released, the empty run log this attempt made is removed so the next attempt can make its own
+        # record's commit, or (of 6120165, finding 1) GO kept closed without the hub's word: no GO, no CLI. As main's
+        # refused spawn, the run WAITS: owned until its proof, never reported; once released, the empty run log this
+        # attempt made is removed so the next attempt can make its own
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
                            retry=True, proof_seconds=bound))
-        node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
+        node._say_wait(rid, "run %s waits: its supervised launch was not started (a fence, or no word from the hub); "
+                            "it starts again after its proof (checkout %s)", cwd)
         return
     if la.outcome != shimlaunch.STARTED:
         # withdrawn at GO, or GO failed or ambiguous: owned (parked) until its proof, then reported ended
@@ -392,6 +410,7 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
                 proof_seconds=bound)
     local = _Local(rid, None, sr.started, timeout, grace, cwd=cwd, browser_out=browser_out, key=la.key, sup=sr)
     node.running[rid] = local       # (A1: stored where the stops and the shutdown find it, BEFORE `accept`)
+    publish(node)
     try:
         try:
             ok = la.accept(node.groups)
@@ -405,22 +424,44 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
                       error="its supervised start was refused at acceptance")
             node.sup_parked[rid] = sr       # (the same owner, parked; then out of `running`)
             node.running.pop(rid, None)
+            publish(node)                   # (finding 3: one snapshot, one entry for it)
     finally:
         sr.accepting = False            # (handed to the run owner, whatever the acceptance did)
-        node.run_owner.start()
+        node.run_owner.start()          # (never raises: finding 2)
     if not ok:
         return
     # (Sol's review of 859f45b, finding 6) `running` means GO was confirmed whole; it is NOT evidence that the CLI
-    # exec'd (its STARTED event is read asynchronously), so it carries no pid; an exec outcome on the wire is 2c-b's
-    ack = node._report(rid, "running", pid=None)
+    # exec'd (its STARTED event is read asynchronously), so it carries no pid; an exec outcome on the wire is 2c-b's.
+    # (Sol's review of 6120165, finding 5) sent here, not through `Node._report`, so a failure says its type only
+    ack = _post(node, rid, {"state": "running", "pid": None})
     if isinstance(ack, dict) and ack.get("state") == "ended":
         sr.ask("terminate", "the hub stopped it while it started")
     log.info("started %s for thread %s (run %s)", r.get("agent"), r.get("thread_id"), rid)
 
 
+def _post(node: Any, rid: str, body: dict) -> Any:
+    """(Sol's review of 6120165, finding 5) One report of the supervised path, not through `Node._report` (whose
+    `log.exception` carries the exception's text): a failure is said with the exception's reviewed facts only, and
+    None is returned, as `_report` returns it."""
+    try:
+        return node._call("POST", f"/api/nodes/runs/{rid}", json=body)
+    except Exception as e:
+        log.warning("could not report run %s as %s (%s)", rid, body.get("state"), hostlog.facts(e))
+        return None
+
+
+def publish(node: Any) -> None:
+    """(The node's loop, the only writer of `running` and `sup_parked`; Sol's review of 6120165, finding 3) The ONE
+    snapshot of the supervised attempts, replaced whole after each hand-off, so the run owner and the status reader
+    see each launch once (`Node.sup_attempts`)."""
+    node.sup_snapshot = tuple([l.sup for l in node.running.values() if l.sup is not None]
+                              + list(node.sup_parked.values()))
+
+
 def _park(node: Any, sr: SupRun) -> None:
     shimlaunch.let_go(sr.launch)        # (idempotent: the supervisor takes the closed writer as the node letting go)
     node.sup_parked[sr.run_id] = sr
+    publish(node)
     node.run_owner.start()
 
 
@@ -463,6 +504,9 @@ def reap(node: Any, final: bool = False) -> None:
         node._remove_browser_output(sr.run_id, sr.browser_out)
         c = checkout_state(sr.cwd) if sr.attached else None
         node.sup_unreported[sr.run_id] = fields | ({"checkout": c} if c is not None else {})
+    publish(node)       # (finding 3: the released ones out of the one snapshot)
+    if node.sup_snapshot:
+        node.run_owner.start()      # (finding 2: an owner that could not be started is tried again on every pass)
     for rid, fields in list(node.sup_unreported.items()):
         try:
             node._call("POST", f"/api/nodes/runs/{rid}", json={"state": "ended", **fields})

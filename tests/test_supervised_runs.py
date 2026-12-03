@@ -65,6 +65,7 @@ class Hub:
         self.gate: threading.Event | None = None
         self.in_call = threading.Event()
         self.down = False
+        self.fail_running = False   # a `running` report fails with a distinctive text
 
     def assign(self, rid: str, prompt: str, **over) -> None:
         self.runs[rid] = {"run_id": rid, "state": "assigned", "agent": "runner", "runtime": "runner",
@@ -81,8 +82,8 @@ class Hub:
             return Resp({"node": "laptop", "projects": [PROJECT], "runners": ["runner"]})
         if path.startswith("/api/nodes/runs/"):
             self.tried.append((path.rsplit("/", 1)[1], dict(json)))
-            if self.down:
-                raise httpx.ConnectError("down")
+            if self.down or (self.fail_running and json.get("state") == "running"):
+                raise httpx.ConnectError("down: SECRET-RUNNING-TEXT")
             rid = path.rsplit("/", 1)[1]
             self.reports.append((rid, dict(json)))
             r = self.runs.get(rid)
@@ -536,20 +537,61 @@ def test_c3_2c_a_a_proof_whose_record_removal_fails_keeps_everything_until_it_su
     assert w.journal_ids() == []
 
 
+def lose_contact_once(w):
+    """At the next launch's admission (after its commit): contact lost, once."""
+    def hook(la):
+        w.at.clear()
+        w.node.last_contact = w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS
+    w.at["admitted"] = hook
+
+
+def withdraw_once(w, rid):
+    """At the next launch's admission (after its commit): the hub withdraws the assignment, once."""
+    def hook(la):
+        w.at.clear()
+        w.hub.runs.pop(rid)
+    w.at["admitted"] = hook
+
+
 def test_c3_2c_a_a_launch_withdrawn_after_its_commit_starts_nothing_and_stays_owned(w):
-    """(A6) Contact lost while the launch is under way, after its record is committed: the GO boundary withdraws it, no
-    CLI runs; the record stays, owned (parked) and fenced, until its supervisor's never-started proof releases it; only
-    then is the run reported ended."""
-    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    """(A6) Contact lost while the launch is under way, after its record is committed: the GO boundary keeps GO closed,
+    no CLI runs; the record stays, owned (parked) and fenced, until its supervisor's never-started proof releases it.
+    (Sol's review of 6120165, finding 1) Without the hub's word that is no withdrawal: nothing is reported, the empty
+    run log goes, and once contact is back the run starts again and completes."""
+    lose_contact_once(w)
     w.hub.assign("r1", "out ran")
     w.node.tick()
     sr = w.node.sup_parked.get("r1")
-    assert sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and sr.retry and "r1" not in w.node.running
     assert sr.launch.handle.cli_pid is None
     w.node.last_contact = w.node.clock()
+    assert w.tick_until(lambda: "r1" not in w.node.sup_parked)
+    assert [b for _r, b in w.hub.tried if b["state"] == "ended"] == [], "not reported"
     assert w.tick_until(lambda: w.hub.ended("r1"))
-    assert w.hub.ended("r1") == [{"state": "ended", "error": node_runs.STOPPED_BEFORE_GO}]
-    assert w.log("r1") == b"" and w.journal_ids() == [] and not w.node.groups.blocked(w.work)
+    assert w.hub.ended("r1")[0]["exit_code"] == 0 and w.log("r1") == b"ran\n" and w.journal_ids() == []
+
+
+def test_sol_6120165_1_a_failed_read_at_go_keeps_go_closed_and_the_run_starts_again(w, monkeypatch):
+    """(Sol's review of 6120165, finding 1) The GO boundary's read of the assignment fails once: GO stays closed (no
+    CLI), but that is no withdrawal. Released on its proof, unreported; the hub's next listing still assigns the run,
+    which starts again and completes."""
+    real = w.node._call
+    failed = []
+
+    def call(method, path, **kw):
+        if path == "/api/nodes/assignments" and w.node.sup_parked == {} and "r1" not in w.node.running \
+                and w.seen and not failed:
+            failed.append(path)
+            raise httpx.ConnectError("hub unreachable for a moment")
+        return real(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    w.hub.assign("r1", "out ran")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert failed and sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and sr.retry
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 0, "checkout": node_mod.checkout_state(w.work)}]
+    assert w.log("r1") == b"ran\n"
 
 
 def test_c3_2c_a_shutdown_waits_for_parked_and_running_attempts_within_its_bounds(w):
@@ -557,11 +599,9 @@ def test_c3_2c_a_shutdown_waits_for_parked_and_running_attempts_within_its_bound
     shutdown's budgets, both reported; then a supervisor that never proves: the shutdown still returns within its
     bounds, reports nothing for it, and its record stays in the journal for the next start."""
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
-    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    withdraw_once(w, "r2")
     w.hub.assign("r2", "out ran")
     w.node.tick()
-    w.at.clear()
-    w.node.last_contact = w.node.clock()
     parked = w.node.sup_parked["r2"]
     shut_down(w.node)
     assert sr.state == parked.state == node_runs.RELEASED
@@ -571,11 +611,9 @@ def test_c3_2c_a_shutdown_waits_for_parked_and_running_attempts_within_its_bound
 def test_c3_2c_a_shutdown_watches_a_parked_attempt_past_its_grace(w, monkeypatch):
     """(A3, A9: parked ownership) A parked attempt whose proof lands after the shutdown's grace but inside its post-KILL
     window is still released and reported by that shutdown: the window watches parked attempts as it watches runs."""
-    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    withdraw_once(w, "r2")
     w.hub.assign("r2", "out ran")
     w.node.tick()
-    w.at.clear()
-    w.node.last_contact = w.node.clock()
     parked = w.node.sup_parked["r2"]
     real = shimchild.read_proof
 
@@ -778,3 +816,89 @@ def test_sol7_the_run_owners_log_lines_carry_no_exception_text():
                 bad.append((n.lineno, "exception"))
             bad += [(n.lineno, a.id) for a in n.args if isinstance(a, ast.Name) and a.id in bound]
     assert bound and bad == [], bad
+
+
+# ---------------------------------------------------------------- Sol's review of 6120165
+
+
+def _threads(monkeypatch, fail: set | None = None) -> list:
+    """node_runs' threads through a stand-in module: each start recorded by name; a name in `fail` fails ONCE."""
+    import types
+    real = threading.Thread
+    starts: list = []
+
+    class Thread(real):
+        def start(self):
+            if fail and self.name in fail:
+                fail.discard(self.name)
+                raise RuntimeError("can't start new thread")
+            starts.append(self.name)
+            return super().start()
+    monkeypatch.setattr(node_runs, "threading", types.SimpleNamespace(
+        Thread=Thread, Lock=threading.Lock, current_thread=threading.current_thread))
+    return starts
+
+
+def test_sol_6120165_2_a_run_owner_that_cannot_start_is_started_again_and_nothing_is_reported_early(w, monkeypatch):
+    """(Finding 2; apart from the proof worker's pin) The run owner's thread (`node-runs`) fails to start after GO and
+    acceptance: the start is not handed to the ordinary spawn-failure handler (no early `ended`, no browser output
+    removed), the owner is started on a later pass, and the run is proved, released and reported once, its exit code."""
+    fail = {"node-runs"}
+    starts = _threads(monkeypatch, fail)
+    w.hub.assign("r1", "out x exit 3")
+    w.node.tick()
+    assert fail == set() and "r1" in w.node.running     # (the start failed; the same pass's reap started it again)
+    assert w.hub.ended("r1") == [] and starts.count("node-runs") == 1
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert "node-runs" in starts
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+
+
+def test_sol_6120165_3_one_snapshot_has_each_launch_once_across_a_refused_acceptance(w, monkeypatch):
+    """(Finding 3) A refused acceptance moves the attempt from `running` to `sup_parked`; whoever reads the attempts at
+    any point of that move sees it once (the ONE published snapshot), and it is then released and reported once."""
+    seen: list = []
+
+    class Watching(dict):
+        def __setitem__(self, k, v):
+            super().__setitem__(k, v)
+            seen.append([sr.run_id for sr in w.node.sup_attempts()])
+    w.node.sup_parked = Watching()
+    monkeypatch.setattr(shimlaunch.Launch, "accept", lambda self, groups, pause=None: False)
+    w.hub.assign("r1", "out x")
+    w.node.tick()
+    assert seen == [["r1"]], seen
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "error": "its supervised start was refused at acceptance"}]
+
+
+@pytest.mark.parametrize("end", ["released", "held"])
+def test_sol_6120165_4_a_terminal_transition_starts_no_further_proof_worker(w, monkeypatch, end):
+    """(Finding 4) Once its result makes an attempt RELEASED (a parked one) or finally HELD (no proof can come), the run
+    owner starts no further proof worker for it: one proof worker, however many steps follow."""
+    starts = _threads(monkeypatch)
+    if end == "released":
+        withdraw_once(w, "r1")
+        w.hub.assign("r1", "out never")
+        w.node.tick()
+        assert w.tick_until(lambda: w.hub.ended("r1"))
+    else:
+        monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: shimchild.ProofRead(snap, "lost", None))
+        sr = started(w, "r1", "out x")
+        assert wait_for(lambda: sr.state == node_runs.HELD and sr.final)
+    time.sleep(10 * node_runs.STEP_SECONDS)
+    assert starts.count("node-run-proof") == 1, starts
+
+
+def test_sol_6120165_5_a_failed_running_report_is_said_by_type_only(w, caplog):
+    """(Finding 5) The supervised `running` report fails with a distinctive text: the node says it by type only (no
+    message, no traceback), and the run goes on to its end."""
+    import logging
+    caplog.set_level(logging.INFO, logger="agent_comms")
+    w.hub.fail_running = True
+    started(w, "r1", "out x")
+    w.hub.fail_running = False
+    assert wait_for(lambda: any("as running" in r.getMessage() for r in caplog.records))
+    assert all("SECRET-RUNNING-TEXT" not in r.getMessage() and r.exc_info is None for r in caplog.records), \
+        [r.getMessage() for r in caplog.records]
+    assert w.tick_until(lambda: w.hub.ended("r1"))

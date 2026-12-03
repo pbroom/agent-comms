@@ -80,8 +80,9 @@ ROWS = [
      '        elif kind == "answer" and answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED, shimlaunch.KEPT):'),
     ('NR7', 'C3-2c-a a launch withdrawn at the GO boundary starts no CLI',
      # (re-anchored for Sol's finding 3: the contact half of the GO boundary's check)
-     '        if node.lost_contact(node.clock()):\n            return False',
-     '        if False:\n            return False'),
+     # (re-anchored again for Sol's review of 6120165, finding 1: the uncertain answer is recorded)
+     '        if node.lost_contact(node.clock()):\n            uncertain.append("no hub contact")\n            return False',
+     '        if False:\n            uncertain.append("no hub contact")\n            return False'),
     ('NR7', "C3-2c-a the run log is the CLI's merged output at main's path",
      '            stderr_log=str(node.log_dir / f"{rid}.log"),', '            stderr_log=str(node.log_dir / f"{rid}.out"),'),
     # shutdown and parked ownership
@@ -108,8 +109,27 @@ ROWS = [
      '                _remove_empty_log(node.log_dir / f"{sr.run_id}.log")\n', ''),
     ('NR7', 'Sol 5 a genuine failure after the commit is parked and reported after its release',
      '        if left:        # (b): committed and fenced', '        if False:        # (b): committed and fenced'),
-    ('NR7', 'Sol 6 the running report carries no pid',
-     '    ack = node._report(rid, "running", pid=None)', '    ack = node._report(rid, "running", pid=la.handle.cli_pid)'),
+    ('NR7', 'Sol 6 the running report carries no pid',     # (re-anchored for Sol's review of 6120165, finding 5)
+     '    ack = _post(node, rid, {"state": "running", "pid": None})',
+     '    ack = _post(node, rid, {"state": "running", "pid": la.handle.cli_pid})'),
     ('NR7', "Sol 7 the step's log line carries the exception's facts only",
      '                            sr.run_id, hostlog.facts(e))', '                            sr.run_id, e)'),
+    # Sol's review of 6120165
+    ('NR7', 'Sol 6120165 1 GO kept closed without the hub\'s word waits, never reported',
+     '    if la.outcome == shimlaunch.REFUSED_AFTER_COMMIT or (la.outcome == shimlaunch.WITHDRAWN and uncertain):',
+     '    if la.outcome == shimlaunch.REFUSED_AFTER_COMMIT:'),
+    ('NR7', 'Sol 6120165 2 an owner that cannot start is not kept, and its start never raises',
+     '        except Exception as e:\n            log.warning("the run owner could not be started (%s); the next pass '
+     'tries again", hostlog.facts(e))\n            return\n',
+     '        except Exception as e:\n            self.thread = t\n            raise\n'),
+    ('NR7', 'Sol 6120165 2 every pass starts the owner again while it owns attempts',
+     '    if node.sup_snapshot:\n        node.run_owner.start()', '    if False:\n        node.run_owner.start()'),
+    ('N7', 'Sol 6120165 3 the attempts are read from the one published snapshot',
+     '        return list(self.sup_snapshot)',
+     '        return [l.sup for l in list(self.running.values()) if l.sup is not None] + list(self.sup_parked.values())'),
+    ('NR7', 'Sol 6120165 4 no proof work after a terminal transition',
+     '            if sr.state == RELEASED or sr.final:\n                return      # (Sol\'s review of 6120165, finding 4',
+     '            if False:\n                return      # (Sol\'s review of 6120165, finding 4'),
+    ('NR7', 'Sol 6120165 5 the running report is said by type only',
+     '    ack = _post(node, rid, {"state": "running", "pid": None})', '    ack = node._report(rid, "running", pid=None)'),
 ]

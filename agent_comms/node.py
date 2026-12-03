@@ -195,6 +195,7 @@ class Node:
         self.run_owner = None if self.run_sup is None else node_runs.RunOwner(self)
         self.sup_parked: dict[str, Any] = {}        # run id -> a supervised attempt that never reached its receiver
         self.sup_unreported: dict[str, dict] = {}   # run id -> a released attempt's ended report, not yet taken
+        self.sup_snapshot: tuple = ()               # (node_runs.publish) the supervised attempts, one entry each
 
     # ------------------------------------------------------------ local state (survives a node restart)
 
@@ -501,8 +502,9 @@ class Node:
         return now - self.last_contact >= SELF_STOP_SECONDS
 
     def sup_attempts(self) -> list:
-        """(The run owner's thread) every supervised attempt this node owns: a copy, memory only."""
-        return [l.sup for l in list(self.running.values()) if l.sup is not None] + list(self.sup_parked.values())
+        """(The run owner's thread, the status reader) every supervised attempt this node owns, from the ONE snapshot
+        the loop publishes at each hand-off (node_runs.publish: one attribute read, each launch once). Memory only."""
+        return list(self.sup_snapshot)
 
     def _sup_owns(self, rid: str) -> bool:
         """(C3-2c-a, A4) Whether a supervised attempt of this run is still owned here without a `_Local`: never
