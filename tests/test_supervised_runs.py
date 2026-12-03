@@ -863,8 +863,10 @@ def test_sol_6120165_2_a_run_owner_that_cannot_start_lets_no_cli_run_and_the_run
 
 @pytest.mark.parametrize("body", [{}, {"runs": "r1"}, "the listing",
                                   {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
-                                  {"runs": [{"run_id": "r1", "state": 7}]}],
-                         ids=["no-runs", "runs-not-a-list", "not-an-object", "listed-twice", "state-not-text"])
+                                  {"runs": [{"run_id": "r1", "state": 7}]}, {"runs": [{}]}, {"runs": ["r1"]},
+                                  {"runs": [{"run_id": 7, "state": "assigned"}]}],
+                         ids=["no-runs", "runs-not-a-list", "not-an-object", "listed-twice", "state-not-text",
+                              "entry-without-run-id", "entry-not-an-object", "run-id-not-text"])
 def test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal(w, monkeypatch, body):
     """(Sol's review of b61c43c, finding 2) The GO boundary's read answers with a listing that is not well-formed: it is
     not the hub's word. GO stays closed, the attempt is released on its proof unreported, and the run starts again on a

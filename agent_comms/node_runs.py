@@ -370,9 +370,16 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
             uncertain.append("the assignment could not be read")
             return False
         runs = got.get("runs") if isinstance(got, dict) else None
-        mine = [x for x in runs if isinstance(x, dict) and x.get("run_id") == rid] if isinstance(runs, list) else None
-        if mine is None or len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):
-            uncertain.append("the hub's listing was not well-formed")
+        if not isinstance(runs, list):
+            uncertain.append("the hub's listing was not well-formed (its shape)")
+            return False
+        # (Sol's approval of ae066d3) every entry an object with a text run id, so an absence is the hub's own word
+        if not all(isinstance(x, dict) and isinstance(x.get("run_id"), str) for x in runs):
+            uncertain.append("the hub's listing was not well-formed (an entry)")
+            return False
+        mine = [x for x in runs if x["run_id"] == rid]
+        if len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):
+            uncertain.append("the hub's listing was not well-formed (this run's entry)")
             return False
         return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
     try:

@@ -136,8 +136,16 @@ ROWS = [
     ('NR7', 'Sol b61c43c 1 no GO without a running run owner',
      '        if node.run_owner.thread is None:\n            uncertain.append("the run owner could not be started")',
      '        if False:\n            uncertain.append("the run owner could not be started")'),
-    ('NR7', "Sol b61c43c 2 only a well-formed listing is the hub's word",
-     '        if mine is None or len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):\n'
-     '            uncertain.append("the hub\'s listing was not well-formed")\n',
-     '        if mine is None:\n'),
+    # (re-anchored for Sol's approval of ae066d3: the guard is now three, one row each)
+    ('NR7', "Sol b61c43c 2 only a well-formed listing is the hub's word (this run's entry)",
+     '        if len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):\n'
+     '            uncertain.append("the hub\'s listing was not well-formed (this run\'s entry)")\n            return False',
+     '        if False:\n'
+     '            uncertain.append("the hub\'s listing was not well-formed (this run\'s entry)")\n            return False'),
+    ('NR7', "Sol ae066d3 2 only a well-formed listing is the hub's word (its shape)",
+     '        if not isinstance(runs, list):\n            uncertain.append(',
+     '        if False:\n            uncertain.append('),
+    ('NR7', "Sol ae066d3 1 only a well-formed listing is the hub's word (every entry's run id)",
+     '        if not all(isinstance(x, dict) and isinstance(x.get("run_id"), str) for x in runs):',
+     '        if False:'),
 ]
