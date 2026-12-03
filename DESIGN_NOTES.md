@@ -25756,9 +25756,11 @@ true for every production node after this PR.
   STOPPING, HELD with `reason`, RELEASED: the ownership); `Node.run_ownership()` gives both, node state only. A live
   held or stopping run's checkout is said in `held_checkouts` (its reason text names the run: `fence_reason`); no new
   wire field.
-- **Locks.** None new: the owner and its worker coordinate by attribute writes and one `queue.SimpleQueue`; the locks
-  they take are existing host locks (the registry's, a launch's, a handle's). tests/test_hostlog.py lists node_runs.py
-  as host-side, its logger and its two threads; all of it passes.
+- **Locks.** One new (corrected by C3-2c-b, P0-4: this said "none new"): `SupRun._lock`, each attempt's own, memory
+  only (no log call, no I/O, no other lock under it), added by Sol's review of 859f45b (finding 2) and reviewed in
+  test_hostlog's NOT_BOUNDARIES. Otherwise the owner and its worker coordinate by attribute writes and one
+  `queue.SimpleQueue`; the other locks they take are existing host locks (the registry's, a launch's, a handle's).
+  tests/test_hostlog.py lists node_runs.py as host-side, its logger and its two threads; all of it passes.
 
 ### Part 0 (the review of #148)
 
@@ -25817,11 +25819,12 @@ Every edit on a path a production node runs, and why it behaves as on main there
 - Not pinned with real processes: GO failed or ambiguous, a launch that raised after its commit (an interrupt
   included: the `BaseException` path parks what the launch left, from the owners' table), a start refused at
   acceptance. Their parking reuses shimlaunch's own state rules, pinned there.
-- A launch refused after its commit (a fence that came between the first look and the admission) leaves its run log
-  (O_EXCL) behind: the run is reported ended once released, instead of waiting as main's refused spawn does.
-- No proof-pending bound for a LIVE node: an attempt whose supervisor never ends stays stopping until the shutdown,
-  which then keeps it held (sessions have L4's bound; runs do not yet).
-- The `running` report's pid is the CLI's when its STARTED event was already read, else none (diagnostic only).
+- (Three bullets here contradicted the code as merged, corrected by C3-2c-b, P0-4.) A launch refused after its
+  commit (a fence that came between the first look and the admission) WAITS, as main's refused spawn does: parked with
+  `retry`, released on its proof unreported, its empty run log removed, then started again (Sol's review of 859f45b,
+  finding 5). A LIVE node has a proof-pending bound: a stopping attempt unproved for `RunSupervision.proof_seconds` is
+  HELD with the EXPIRED reason, visibly, and a later proof still releases it (finding 4). The `running` report's pid is
+  ALWAYS None: it means GO was confirmed whole, not that the CLI exec'd (finding 6).
 - A leader that exits with no member left can be sent a TERM in the instant before its supervisor exits (harmless:
   the group is empty).
 - A version-3 record is unreadable to code from before this PR: rolling back after a seam-set run closes admission

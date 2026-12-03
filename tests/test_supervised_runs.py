@@ -939,3 +939,116 @@ def test_sol_6120165_5_a_failed_running_report_is_said_by_type_only(w, caplog):
     assert all("SECRET-RUNNING-TEXT" not in r.getMessage() and r.exc_info is None and not getattr(r, "exc_text", None)
                for r in caplog.records), [(r.getMessage(), getattr(r, "exc_text", None)) for r in caplog.records]
     assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+# ---------------------------------------------------------------- C3-2c-b, Part 0 (the review of #149)
+
+
+def _owner_threads() -> list:
+    return [t for t in threading.enumerate() if t.name == "node-runs" and t.is_alive()]
+
+
+def test_c3_2c_b_p0_1_a_run_owner_thread_that_died_is_replaced_by_one_owner(w, monkeypatch):
+    """(P0-1; B3) The run owner's thread dies (its step raises out of its loop). The next start replaces it (liveness,
+    not existence, decides): the next run is owned, completes and is reported once, and ONE `node-runs` thread runs."""
+    started(w, "r0", "out first")
+    assert w.tick_until(lambda: w.hub.ended("r0"))
+    owner = w.node.run_owner
+    first = owner.thread
+    assert first is not None and first.is_alive()
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)     # (the planted death, not a test failure)
+    real = w.node.sup_attempts
+    died: list = []
+
+    def dies():
+        if not died:
+            died.append(threading.current_thread().name)
+            raise RuntimeError("the owner's step raised out of its loop")
+        return real()
+    monkeypatch.setattr(w.node, "sup_attempts", dies)
+    assert wait_for(lambda: not first.is_alive()) and died == ["node-runs"]
+    w.hub.assign("r1", "out x exit 3")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+    assert owner.thread is not first and _owner_threads() == [owner.thread]
+
+
+def test_c3_2c_b_p0_1_no_go_while_the_run_owners_thread_is_not_alive(w, monkeypatch):
+    """(P0-1) The owner's thread starts but is dead by the GO boundary (it exits at once): GO stays closed as without
+    an owner (no CLI, parked with `retry`, nothing reported); once an owner runs, the attempt is released unreported and
+    the run starts again and completes once."""
+    owner = w.node.run_owner
+    real_loop, real_start = owner._owner_loop, owner.start
+    dying = [True]
+
+    def start_then_die():
+        real_start()
+        if dying and owner.thread is not None:
+            owner.thread.join(5)        # (dead, deterministically, before anything looks at it)
+    monkeypatch.setattr(owner, "_owner_loop", lambda: None if dying else real_loop())
+    monkeypatch.setattr(owner, "start", start_then_die)
+    w.hub.assign("r1", "out x exit 3")
+    for _ in range(3):
+        w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.retry and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert sr.launch.handle.cli_pid is None and w.log("r1") == b"" and w.hub.ended("r1") == []
+    dying.clear()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+    assert _owner_threads() == [owner.thread]
+
+
+def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unreported(w, monkeypatch, caplog):
+    """(P0-2; B3) A step after the supervised launch returned (here: publishing the started attempt, before its
+    acceptance) raises. Nothing reaches `Node._start`'s failure handler: no `ended` report and no browser output removed
+    before the proof; the attempt keeps ONE owner (parked: never accepted), is released on its proof, and only then
+    reported ended, once, with the failure's type and not its text."""
+    import logging
+    caplog.set_level(logging.INFO, logger="agent_comms")
+    real = node_runs.publish
+    raised: list = []
+
+    def late(node):
+        if "r1" in node.running and not raised:
+            raised.append(1)
+            raise RuntimeError("SECRET-LATE-TEXT")
+        return real(node)
+    monkeypatch.setattr(node_runs, "publish", late)
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    w.hub.assign("r1", f"hold {w.tmp / 'never'}")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert raised and sr is not None and not sr.accepting and "r1" not in w.node.running
+    assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
+    assert [s.run_id for s in w.node.sup_attempts()] == ["r1"]
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended",
+                                  "error": "its supervised start failed after its launch (RuntimeError)"}]
+    assert seen == [[]], "reported only once its record was removed"
+    assert all("SECRET-LATE-TEXT" not in r.getMessage() for r in caplog.records)
+
+
+def test_c3_2c_b_p0_3_the_shutdown_waits_its_grace_for_a_supervised_attempt_before_any_kill(w):
+    """(P0-3; B3) Shutdown with a running supervised attempt that ends on TERM: the grace wait observes it still owned
+    (not released) with only a terminate asked, and it is released within the grace: no KILL is ever asked of it."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    seen = []
+    real = w.node.sleep
+
+    def sleep(s):
+        seen.append((sr.view()["state"], sr.wanted()))
+        real(s)
+    w.node.sleep = sleep
+    shut_down(w.node)
+    assert any(state != node_runs.RELEASED and want == "term" for state, want in seen), seen
+    assert sr.wanted() == "term" and sr.state == node_runs.RELEASED
+    assert len(w.hub.ended("r1")) == 1 and w.hub.ended("r1")[0]["error"] == "node shut down"
