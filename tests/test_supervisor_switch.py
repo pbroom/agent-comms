@@ -282,9 +282,79 @@ def test_k2_a_known_checkout_that_overlaps_the_runtime_is_said_once_at_the_start
                       worktrees={PROJECT: str(env.work), P2: str(repo), P3: str(env.work)})
     env.node = node = make_node(env, config=cfg, log_dir=env.tmp / "diag-logs")
     said = [r.getMessage() for r in caplog.records if "overlaps the supervisor's runtime" in r.getMessage()]
-    assert said == [f"[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime, so a "
-                    f"session there is refused: project {P2}: {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})"], said
+    assert said == [f"[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime or its "
+                    f"state, so a session there is refused: project {P2}: {shimtrust.HOLDS_PACKAGE_ROOT} "
+                    f"({shimtrust.PACKAGE_ROOT})"], said
     assert node.sessions.host.supervision.refusal is None, "a diagnostic, not a refusal of the node"
+
+
+def _f5_tree(tmp_path, monkeypatch):
+    """(F5) A checkout root R (as `checkout_roots = ["~"]`: the installed runtime under it, projects beside it): the
+    runtime's package root at R/runtimes/c1 (its package directory and files, NOT a checkout, as an installed snapshot
+    is), and a project R/proj (a Git checkout) beside it. The tests' package root is pointed there."""
+    from agent_comms import shimtrust as st
+    root = tmp_path.resolve() / "home"
+    pkg = root / "runtimes" / "c1"
+    (pkg / st.PACKAGE).mkdir(parents=True)
+    for name in st.SHIM_PACKAGE_FILES:
+        (pkg / st.PACKAGE / name).write_text("")
+    (root / "proj" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(pkg))
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    return root, pkg
+
+
+def _f5_diagnostics(tmp_path, cfg, log_dir=None) -> tuple:
+    from agent_comms import supervisor_state
+    log_dir = log_dir or tmp_path / "f5-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(log_dir))
+    assert sup.refusal is None
+    return sup.diagnostics
+
+
+def test_sw_f5_a_root_holding_the_runtime_with_a_project_beside_it_says_nothing(tmp_path, monkeypatch):
+    """(Switch follow-ups, F5; found at the real switch-on with `checkout_roots = ["~"]`) A checkout ROOT is not a
+    checkout: a hosted session's checkout is `checkout_for`, a Git checkout STRICTLY inside a root
+    (`discovered_checkout`), never the root itself. So a root that holds the installed runtime, with a project beside
+    it, yields NO line (it said "checkout root 1: checkout-holds-package-root" at every start). A root that is itself a
+    Git checkout is no session's directory either, and says nothing too. The project beside it starts supervised (its
+    launch's own check, B1, passes)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    assert cfg.checkout_for(str(root)) is None and cfg.checkout_for(str(root / "proj")) == str(root / "proj")
+    assert _f5_diagnostics(tmp_path, cfg) == (), "a root only containing the runtime and projects is not judged"
+    assert shimtrust.shares_checkout(str(root / "proj"), str(pkg), sys.executable) is None, \
+        "a session in the project beside the runtime passes its launch's own check"
+    (root / ".git").mkdir()
+    assert cfg.checkout_for(str(root)) is None, "a root that is itself a checkout is still no session's directory"
+    assert _f5_diagnostics(tmp_path, cfg) == ()
+
+
+def test_sw_f5_a_checkout_that_holds_the_runtime_or_the_state_is_said(tmp_path, monkeypatch):
+    """(Switch follow-ups, F5) What a session CAN be started in is judged as its launch judges it: a Git checkout in a
+    root that holds the runtime (here R/runtimes, made a checkout) is said once, by path; so is a configured project
+    that holds the node's supervision state (its journal and marker directory: B1 judges them too)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    holder = str(root / "runtimes")
+    assert cfg.checkout_for(holder) == holder, "a session can be started there"
+    assert _f5_diagnostics(tmp_path, cfg) == (
+        f"checkout {holder} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})",)
+    holds_state = tmp_path.resolve() / "state-proj"
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
+                      worktrees={PROJECT: str(holds_state), P2: str(env.work), P3: str(env.work)})
+    assert _f5_diagnostics(tmp_path, cfg, holds_state / "logs") == (
+        f"project {PROJECT}: {shimtrust.HOLDS_JOURNAL} ({shimtrust.JOURNAL})",), "the state, as the launch judges it"
+    # ... and a checkout in a root that holds the state (not the runtime) is found there too
+    (root / "proj" / "data").mkdir()
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    assert _f5_diagnostics(tmp_path, cfg, root / "proj" / "data" / "logs") == (
+        f"checkout {root / 'proj'} (in a checkout root): {shimtrust.HOLDS_JOURNAL} ({shimtrust.JOURNAL})",
+        f"checkout {holder} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})")
 
 
 def test_k2_the_preflight_judges_the_machine_wide_readiness(monkeypatch):

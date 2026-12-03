@@ -247,9 +247,11 @@ class SessionRunner:
                       "session start is refused until that is fixed and the node restarted (dispatched runs and the "
                       "restore of held launches go on)", clean_refusal(sup.refusal))
         for line in (sup.diagnostics if sup is not None else ()):
-            # (K2) said once each, at the start: a supervised start there is refused by its launch's own check
-            log.warning("[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime, "
-                        "so a session there is refused: %s", line)
+            # (K2) said once each, at the start: a supervised start there is refused by its launch's own check.
+            # (Switch follow-ups, F5) a checkout a session can be started in, never a checkout root itself; the state
+            # is judged too, as the launch judges it
+            log.warning("[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime or "
+                        "its state, so a session there is refused: %s", line)
         # (Review round 5, ruling X) the host keeps what it published until this node took it (`_deliver`): every
         # handoff is a put by the event's identity, then the source's removal; `receipts` are the identities taken
         # and not yet removed from their source (a second put of one is a no-op)

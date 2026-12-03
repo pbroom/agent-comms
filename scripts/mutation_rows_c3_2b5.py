@@ -58,9 +58,26 @@ ROWS = [
     ('SC5', "C3-2b-5 K2 a marker directory its owner cannot write is refused, at the start and before a launch",
      '    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):',
      '    if False:'),
-    ('SH5', 'C3-2b-5 K2 the known checkouts are checked for diagnostics',
-     '    diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()',
-     '    diagnostics = ()'),
+    ('SH5', 'C3-2b-5 K2 the known checkouts are checked for diagnostics',     # (re-anchored: switch follow-ups F5)
+     '        diagnostics = tuple(shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, '
+     'marker_dir=marker))',
+     '        diagnostics = ()'),
+    # (switch follow-ups, F5) what a session can be started in, judged as its launch judges it
+    ('SH5', 'switch follow-ups F5 a checkout root itself is not judged',
+     '            known |= shimlaunch.checkouts_in_roots(',
+     '            known |= {f"checkout root {i + 1}": v for i, v in enumerate(config.checkout_roots)}\n'
+     '            known |= shimlaunch.checkouts_in_roots('),
+    ('SH5', 'switch follow-ups F5 the checkouts in the roots that hold a component are judged',
+     '        if getattr(config, "checkout_roots", None) and discovered is not None:', '        if False:'),
+    ('SL5', "switch follow-ups F5 only a directory a session can be started in is taken from a root",
+     '                if here not in out.values() and discovered(here):',
+     '                if here not in out.values() and os.path.isdir(here):'),
+    ('SL5', "switch follow-ups F5 a checkout in a root holding the state is found",
+     '             + shimtrust.state_components(journal_dir, marker_dir))', '             + [])'),
+    ('SL5', "switch follow-ups F5 the diagnostics judge the state as the launch does",
+     'python or sys.executable,\n                                              journal_dir=journal_dir, '
+     'marker_dir=marker_dir)',
+     'python or sys.executable)'),
     # K4: status
     ('N5', 'C3-2b-5 K4 the hello carries the capability only with the key on',
      '        if sup is not None and not self._supervisor_refused:', '        if False:'),

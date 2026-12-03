@@ -366,16 +366,48 @@ def node_supervision_parts(state: Any, python: str | None = None) -> tuple[Journ
     return journal, owners, marker, refusal
 
 
-def checkout_diagnostics(dirs: dict, python: str | None = None) -> list[str]:
+def checkouts_in_roots(discovered: Callable[[str], bool], python: str | None = None, *, journal_dir: str | None = None,
+                       marker_dir: str | None = None) -> dict:
+    """(Switch follow-ups, F5) The checkouts inside the node's checkout roots that a session can be started in AND that
+    hold a B1 component (the runtime's, or the node's supervision state's): each directory from a component's resolved
+    path up to `/` that `discovered` accepts (`DispatchConfig.discovered_checkout`: an existing Git checkout STRICTLY
+    inside a root, as its own real path; a hosted session's checkout is `checkout_for`, which takes nothing else from a
+    root). A root itself is never a session's directory, so it is not judged: `checkout_roots = ["~"]` holds the
+    installed runtime, but a session in a project under it does not. Named by path -> path, for
+    `checkout_diagnostics`. Only checkouts that HOLD a component are found; a discovered checkout INSIDE the package
+    root or a state directory is not looked for (the launch's own check judges it)."""
+    comps = (shimtrust.runtime_components(shimchild._PACKAGE_ROOT, python or sys.executable)
+             + shimtrust.state_components(journal_dir, marker_dir))
+    out: dict = {}
+    for _what, path, _holds, _inside in comps:
+        here = path
+        while True:
+            try:
+                if here not in out.values() and discovered(here):
+                    out[f"checkout {here} (in a checkout root)"] = here
+            except Exception:
+                pass        # (diagnostics only: a directory that cannot be looked at is the launch's to judge)
+            parent = os.path.dirname(here)
+            if parent == here:
+                break
+            here = parent
+    return out
+
+
+def checkout_diagnostics(dirs: dict, python: str | None = None, *, journal_dir: str | None = None,
+                         marker_dir: str | None = None) -> list[str]:
     """(Ownership C3-2b-5, K2; Sol's plan check 2) The trust boundary's B1 (the runtime and a checkout must not overlap)
-    over the node's KNOWN checkout directories (`dirs`: a name for each, its configured project or checkout root ->
-    its path), for its start-up diagnostics only: one line per directory that overlaps the runtime, with the fixed
-    reason (`shimtrust.shares_checkout`). A launch in such a directory is refused by its own check, which every launch
-    still makes (a dynamically resolved checkout too); nothing here allows or refuses anything."""
+    over the node's KNOWN checkout directories (`dirs`: a name for each -> its path: its configured projects, and since
+    the switch follow-ups (F5) the checkouts in its roots that `checkouts_in_roots` finds, never a root itself), for its
+    start-up diagnostics only: one line per directory that overlaps the runtime or (F5) the node's supervision state
+    (`journal_dir`, `marker_dir`: the launch's own check judges both), with the fixed reason
+    (`shimtrust.shares_checkout`). A launch in such a directory is refused by its own check, which every launch still
+    makes (a dynamically resolved checkout too); nothing here allows or refuses anything."""
     out = []
     for name, path in sorted(dirs.items()):
         try:
-            found = shimtrust.shares_checkout(str(path), shimchild._PACKAGE_ROOT, python or sys.executable)
+            found = shimtrust.shares_checkout(str(path), shimchild._PACKAGE_ROOT, python or sys.executable,
+                                              journal_dir=journal_dir, marker_dir=marker_dir)
         except Exception as e:
             found = ("not checked", type(e).__name__)
         if found is not None:

@@ -232,9 +232,17 @@ def node_supervision(config: DispatchConfig, state: Any = None, log_dir: Any = N
         from . import supervisor_state
         state = supervisor_state.resolve(log_dir)
     journal, owners, marker, refusal = shimlaunch.node_supervision_parts(state)
-    known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
-    known |= {f"checkout root {i + 1}": v for i, v in enumerate(getattr(config, "checkout_roots", None) or ())}
-    diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()
+    # (Switch follow-ups, F5) what a session can be started in: the configured projects, and the checkouts in the
+    # roots that hold the runtime or the state (`checkouts_in_roots`); a root itself is never one (a session's
+    # checkout is `checkout_for`: a Git checkout STRICTLY inside a root), so a root only containing projects is not
+    # said. Judged as the launch judges (B1): the runtime and the supervision state
+    diagnostics = ()
+    if refusal is None:
+        known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
+        discovered = getattr(config, "discovered_checkout", None)
+        if getattr(config, "checkout_roots", None) and discovered is not None:
+            known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker)
+        diagnostics = tuple(shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, marker_dir=marker))
     return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal,
                        diagnostics=diagnostics)
 
