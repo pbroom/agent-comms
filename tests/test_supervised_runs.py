@@ -21,7 +21,7 @@ if sys.platform != "darwin":
     pytest.skip("the shim is macOS-only (kqueue, libproc)", allow_module_level=True)
 
 from agent_comms import node as node_mod, node_runs, shimchild, shimjournal, shimlaunch, shimrestore  # noqa: E402
-from agent_comms import supervisor_state  # noqa: E402
+from agent_comms import node_release, supervisor_state  # noqa: E402
 from agent_comms.dispatch import DispatchConfig, child_env, render_argv, spawn_process  # noqa: E402
 from agent_comms.node import Node, shut_down  # noqa: E402
 
@@ -60,6 +60,7 @@ class Hub:
     def __init__(self):
         self.runs: dict[str, dict] = {}
         self.reports: list[tuple[str, dict]] = []
+        self.tried: list[tuple[str, dict]] = []     # every report sent, taken or not
         self.gate: threading.Event | None = None
         self.in_call = threading.Event()
         self.down = False
@@ -78,6 +79,7 @@ class Hub:
         if path == "/api/nodes/hello":
             return Resp({"node": "laptop", "projects": [PROJECT], "runners": ["runner"]})
         if path.startswith("/api/nodes/runs/"):
+            self.tried.append((path.rsplit("/", 1)[1], dict(json)))
             if self.down:
                 raise httpx.ConnectError("down")
             rid = path.rsplit("/", 1)[1]
@@ -375,6 +377,8 @@ def test_c3_2c_a_a_supervised_runs_pid_never_enters_the_legacy_state_and_recover
     held, = w2.node.restored.held()
     assert held["run"] == "r1" and held["session"] is None
     w2.node.tick()
+    assert wait_for(lambda: (w2.node.status_step(), (node_release.held(w2.log_dir) or [{}])[0].get("run"))[1] == "r1"), \
+        "board node-held's view names the run"
     assert w2.hub.ended("r1") == [], "held: not said ended"
     hello = w2.node._snapshot()["held_launches"]
     assert [set(h) for h in hello] == [{"launch", "checkout", "session", "reason", "final"}], "the hello as before"
@@ -382,6 +386,22 @@ def test_c3_2c_a_a_supervised_runs_pid_never_enters_the_legacy_state_and_recover
     assert wait_for(lambda: (w2.node.status_step(), w2.node.restored.held_runs() == set())[1])
     assert w2.tick_until(lambda: w2.hub.ended("r1"))
     assert w2.hub.ended("r1") == [{"state": "ended", "error": "node restarted while the run was going"}]
+
+
+def test_c3_2c_a_a_released_run_whose_report_is_owed_is_never_said_restarted(w):
+    """(A4) Released on its proof while the hub takes no report: it has no `_Local` any more, and the hub still lists it
+    running; tick's "running with no local child" branch says nothing of it, and its own ended report (its exit code)
+    is sent again until the hub takes it."""
+    started(w, "r1", "out x exit 4")
+    w.hub.down = True
+    assert w.tick_until(lambda: "r1" in w.node.sup_unreported and "r1" not in w.node.running)
+    for _ in range(3):
+        w.node.tick()
+    assert [b for _r, b in w.hub.tried if b.get("error") == "node restarted while the run was going"] == []
+    w.hub.down = False
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 4, "checkout": node_mod.checkout_state(w.work)}]
+    assert w.node.sup_unreported == {}
 
 
 # ---------------------------------------------------------------- clocks
@@ -541,6 +561,27 @@ def test_c3_2c_a_shutdown_waits_for_parked_and_running_attempts_within_its_bound
     shut_down(w.node)
     assert sr.state == parked.state == node_runs.RELEASED
     assert w.hub.ended("r1") and w.hub.ended("r2") and w.journal_ids() == []
+
+
+def test_c3_2c_a_shutdown_watches_a_parked_attempt_past_its_grace(w, monkeypatch):
+    """(A3, A9: parked ownership) A parked attempt whose proof lands after the shutdown's grace but inside its post-KILL
+    window is still released and reported by that shutdown: the window watches parked attempts as it watches runs."""
+    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    w.hub.assign("r2", "out ran")
+    w.node.tick()
+    w.at.clear()
+    w.node.last_contact = w.node.clock()
+    parked = w.node.sup_parked["r2"]
+    real = shimchild.read_proof
+
+    def slow(snap):
+        if snap.marker == parked.launch.handle.marker:
+            time.sleep(1.4)     # (after the 1 s grace, inside the 1 s window that follows it)
+        return real(snap)
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", slow)
+    shut_down(w.node)
+    assert parked.state == node_runs.RELEASED and w.hub.ended("r2") == [
+        {"state": "ended", "error": node_runs.STOPPED_BEFORE_GO}]
 
 
 def test_c3_2c_a_shutdown_with_an_unprovable_run_is_bounded_and_keeps_its_record(worlds, monkeypatch):
