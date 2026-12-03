@@ -114,8 +114,9 @@ ROWS = [
      '    why = why[:300] if isinstance(why, str) else None'),
     # (switch follow-ups, F2) one cleaner for the log line, the hello and the hub
     ('ND5', 'switch follow-ups F2 the shared cleaner drops every C* character',
-     '    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]',
-     '    return text[:REFUSAL_LIMIT]'),
+     # (re-anchored for C3-2c-a P0-3: the bounded scan; the same mutant, every character kept)
+     '        if not unicodedata.category(c).startswith("C"):\n            kept.append(c)',
+     '        if True:\n            kept.append(c)'),
     ('NS5', "switch follow-ups F2 the node's start-up line says the refusal cleaned",
      '            said = clean_refusal(sup.refusal)\n            log.error(',
      '            said = sup.refusal\n            log.error('),

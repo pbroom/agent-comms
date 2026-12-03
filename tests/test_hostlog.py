@@ -170,7 +170,8 @@ def test_the_host_side_modules_take_their_loggers_from_hostlog():
     names = {"session_host.py": "agent_comms.session_host", "node_sessions.py": "agent_comms.node_sessions",
              "node.py": "agent_comms.node", "providers/claude.py": "agent_comms.providers.claude",
              "providers/codex.py": "agent_comms.providers.codex", "node_groups.py": None,
-             "providers/__init__.py": None, "shimchild.py": None, "shimjournal.py": None, "shimlaunch.py": None}
+             "providers/__init__.py": None, "shimchild.py": None, "shimjournal.py": None, "shimlaunch.py": None,
+             "node_runs.py": "agent_comms.node_runs"}
     emitting = {"getLogger", "debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log",
                 "basicConfig"}
     for rel, name in names.items():
@@ -228,7 +229,9 @@ def _line():
 HOST_SIDE = ["session_host.py", "node_sessions.py", "node.py", "node_groups.py", "providers/__init__.py",
              "providers/claude.py", "providers/codex.py", "hostlog.py",
              # (Ownership C3-2b-1) the supervisor's node-side handle, and the journal (host-side, never logging)
-             "shimchild.py", "shimjournal.py", "shimlaunch.py"]
+             "shimchild.py", "shimjournal.py", "shimlaunch.py",
+             # (Ownership C3-2c-a) a supervised dispatched run's owner (no lock of its own)
+             "node_runs.py"]
 LOCK_KINDS = {"Lock", "RLock", "Condition", "Semaphore", "BoundedSemaphore", "Event", "Barrier"}
 # (Review round 1, R1) The locks of the host-side modules under which no line can be logged, each with why; every
 # other lock constructed there is a HOST lock (BOUNDARIES): a native lock, entered only as
@@ -273,6 +276,9 @@ NOT_BOUNDARIES = {
     # counted here; that lock is held only inside set/is_set/wait (nothing logged, no I/O, no other lock under it)
     ("node.py", "self._status_stop"): "an Event: its lock is held only inside set/is_set/wait (the status loop's "
                                       "bounded wait, and stop_status)",
+    # (Ownership C3-2c-a; Sol's review of 859f45b, finding 2) a supervised run attempt's own lock (a `SupRun` field)
+    ("node_runs.py", "self._lock"): "held only to check and write a run attempt's stop request and to read or write "
+                                    "its ownership fields together (nothing logged, no I/O, no lock taken under it)",
     ("hostlog.py", "_LOCK"): "the queue's own lock (raw, entered only as `with _LOCK:`): never held across a handler, "
                              "a log call or foreign code",
     ("hostlog.py", "_cond"): "built on `_LOCK`: the writer's own idle wait and the notifies only",
@@ -1147,7 +1153,11 @@ THREADS = {"hosted-sessions": ("run_forever", "the session loop"),
            # (Supervisor review fixes, R5 S4) the node's status owner, and its one writer of the person's view: started
            # once, joined (bounded) at the node's shutdown, daemons, never a hub call (tests/test_review_fixes_status.py)
            "node-status": ("_status_loop", "the node's status owner"),
-           "node-status-publish": ("_status_publish", "the status view's writer")}
+           "node-status-publish": ("_status_publish", "the status view's writer"),
+           # (Ownership C3-2c-a) the run owner (a supervised dispatched run's clocks, commands and lift), and its proof
+           # worker (one per attempt at a time: the marker read and the record's removal); daemons, never a hub call
+           "node-runs": ("_owner_loop", "the node's run owner"),
+           "node-run-proof": ("_proof_job", "a supervised run's proof worker")}
 
 
 def test_every_thread_the_host_side_modules_start_is_a_lifecycle_thread():

@@ -107,7 +107,10 @@ def publish(data_dir: Any, held: list[dict], checkouts: list[dict] | None = None
     each only when there is one (a reader from before them reads the held launches as ever)."""
     d = Path(data_dir)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    body: dict = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS} for h in held]}
+    # (C3-2c-a) a dispatched run's restored attempt carries its run id (only then: a session's entry is as before)
+    body: dict = {"v": STATUS_VERSION, "held": [{k: h.get(k) for k in _HELD_KEYS}
+                                                | ({"run": h["run"]} if isinstance(h.get("run"), str) else {})
+                                                for h in held]}
     if checkouts:
         # (C3-2b-6, Part 0, P4) with how many waiters the node left out of a list, only when it left some out
         body["checkouts"] = [{k: c.get(k) for k in _CHECKOUT_KEYS}

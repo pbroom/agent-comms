@@ -65,6 +65,14 @@ def test_sw_f6_a_channel_the_node_closed_itself_is_said_at_info(world, caplog):
     assert len(_lines(caplog, logging.INFO)) == 1
 
 
+def test_c3_2c_a_p0_1_the_expected_exits_are_exactly_the_proof_bearing_ones():
+    """(C3-2c-a, P0-1) Widening EXPECTED_EXITS (1, 4 or 5, say) failed no test, and would let a supervisor that ended
+    abnormally be said at INFO. The set is exactly the statuses the shim gives only after publishing its marker; the
+    abnormal-exit pin below complements it."""
+    from agent_comms import groupshim
+    assert shimchild.EXPECTED_EXITS == {groupshim.EXIT_EMPTY, groupshim.EXIT_NOGO, groupshim.EXIT_UNSYNCED}
+
+
 def test_sw_f6_sol_an_abnormal_observed_exit_still_warns(world, caplog):
     """(Switch follow-ups, F6; Sol's review, blocker) A supervisor that ENDED ABNORMALLY (here killed by a signal: no
     marker), its exit already observed by its handle before the next command: the command's CLOSED is NOT the expected

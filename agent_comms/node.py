@@ -28,7 +28,7 @@ import httpx
 
 import threading
 
-from . import access, hostlog, node_release, shimjournal, supervisor_state
+from . import access, hostlog, node_release, node_runs, shimjournal, supervisor_state
 from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_conflict, headless_browser_overrides,
                        plain_origins, probe_process, process_start, remove_browser_output, render_argv,
                        browser_output_path, make_browser_output,
@@ -84,6 +84,9 @@ class _Local:
     exit_code: int | None = None    # its leader's, once it went while members of its group were left
     terminating: bool = False       # SIGTERM sent
     key: Any = None                 # (C1, A3) its checkout's registry key, the one its entry was made under
+    # (C3-2c-a) a supervised attempt's owner (node_runs.SupRun; `child` None): stopped by command only, judged gone by
+    # its supervisor's proof only. None (every production node): an ordinary child, as on main
+    sup: Any = None
 
 
 def checkout_state(cwd: str | None) -> dict | None:
@@ -106,7 +109,8 @@ class Node:
                  signal_group: Callable[[int, int], None] = _signal_group, sleep: Callable[[float], None] = time.sleep,
                  session_spawner: Callable[..., Any] = spawn_piped,
                  session_group_alive: Callable[[int], bool] | None = None,
-                 state: "supervisor_state.State | None" = None):
+                 state: "supervisor_state.State | None" = None,
+                 supervised_runs: "node_runs.RunSupervision | None" = None):
         self.client, self.config, self.log_dir, self.spawner, self.clock = client, config, log_dir, spawner, clock
         # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
         # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
@@ -183,6 +187,15 @@ class Node:
         self.last_contact = clock()
         self.unreported: list[str] = []   # runs recover() ended locally, to report once the hub answers
         self.unreported_cwd: dict[str, str] = {}   # their checkouts, from the state file, inspected for that report
+        # (Ownership C3-2c-a) THE seam for supervised dispatched runs (node_runs.py): TEST-ONLY. No production
+        # construction point passes it (`_run` builds `Node(client, config, log_dir, state=state)`), so on every
+        # production node `run_sup` is None, nothing of it is built or started, and every run path is main's
+        self.run_sup = None if supervised_runs is None else node_runs.resolve(
+            supervised_runs, self.state, self.sessions.host.supervision if self.sessions is not None else None)
+        self.run_owner = None if self.run_sup is None else node_runs.RunOwner(self)
+        self.sup_parked: dict[str, Any] = {}        # run id -> a supervised attempt that never reached its receiver
+        self.sup_unreported: dict[str, dict] = {}   # run id -> a released attempt's ended report, not yet taken
+        self.sup_snapshot: tuple = ()               # (node_runs.publish) the supervised attempts, one entry each
 
     # ------------------------------------------------------------ local state (survives a node restart)
 
@@ -198,10 +211,13 @@ class Node:
 
     def _save_state(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # (C3-2c-a, A4) a supervised attempt never enters the legacy recovery inputs (no pid, no start identity, no
+        # checkout, no browser output): its journal record is its restart's (C3-3). With the seam unset every `sup` is
+        # None, so the file is main's
         data = {rid: {"pid": getattr(l.child, "pid", None),
                       "proc_start": getattr(l, "proc_start", None), "cwd": l.cwd,
                       **({"browser_out": l.browser_out} if l.browser_out else {})}
-                for rid, l in self.running.items()}
+                for rid, l in self.running.items() if l.sup is None}
         tmp = self._state_path().with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         os.replace(tmp, self._state_path())
@@ -454,13 +470,16 @@ class Node:
                 local = self.running.get(rid)
                 if r.get("state") == "assigned" and local is None:
                     if r.get("stop"):
-                        self._report(rid, "ended", error="stopped before start")
+                        if not self._sup_owns(rid):     # (C3-2c-a: an attempt still owned is reported at its release)
+                            self._report(rid, "ended", error="stopped before start")
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):
                     self._stop(local, r["stop"])
-                elif r.get("state") == "running" and local is None:
+                elif r.get("state") == "running" and local is None and not self._sup_owns(rid):
                     # Started by an earlier node process here and not in our state file: nothing left to stop.
+                    # (C3-2c-a, A4) Not a supervised attempt still owned here: restored and not yet released, never
+                    # accepted and not yet released, or released with its own ended report still owed
                     self._report(rid, "ended", error="node restarted while the run was going")
             for rid, local in list(self.running.items()):
                 if rid not in listed:
@@ -474,6 +493,30 @@ class Node:
             # no-op once the `node-status` thread runs (production); the step itself while no such thread exists (tests)
             self.status_step()
             self._reap()
+
+    # ------------------------------------------------------------ (C3-2c-a) supervised runs: the node's side
+
+    def lost_contact(self, now: float) -> bool:
+        """No hub contact for SELF_STOP_SECONDS: the node stops its own runs (tick's `finally`; a supervised run's
+        owner asks it on its own clock, whatever a hub call is doing)."""
+        return now - self.last_contact >= SELF_STOP_SECONDS
+
+    def sup_attempts(self) -> list:
+        """(The run owner's thread, the status reader) every supervised attempt this node owns, from the ONE snapshot
+        the loop publishes at each hand-off (node_runs.publish: one attribute read, each launch once). Memory only."""
+        return list(self.sup_snapshot)
+
+    def _sup_owns(self, rid: str) -> bool:
+        """(C3-2c-a, A4) Whether a supervised attempt of this run is still owned here without a `_Local`: never
+        accepted (parked), released with its ended report owed, or restored at this node's start and not released.
+        On a node without supervised runs and without a run's record in its journal: False, as main."""
+        return (rid in self.sup_parked or rid in self.sup_unreported
+                or (self.restored is not None and rid in self.restored.held_runs()))
+
+    def run_ownership(self) -> list[dict]:
+        """(C3-2c-a, item 7) The node's word on each supervised attempt it owns: stopping, held (with why) or released,
+        and its exit code apart (node state only: nothing new goes to the hub)."""
+        return [sr.view() for sr in self.sup_attempts()]
 
     # ------------------------------------------------------------ the status owner (R2, R5 S1 and S4)
 
@@ -562,10 +605,13 @@ class Node:
                 owner[s.group_token] = sid
         by_key: dict = {}
         by_token: dict = {}     # (one entry per group, under every key it fences: a restored launch has two)
+        runs = {sr.launch.token: sr for sr in self.sup_attempts()}     # (C3-2c-a; none without the seam)
         for k, state, token, cwd in self.groups.fenced():
             if isinstance(token, tuple) and token[:1] == (WORKTREE_TOKEN,):
                 continue        # (a worktree's maintenance lasts one git call)
-            if token in restored:
+            if token in runs:
+                sid, reason = None, node_runs.fence_reason(runs[token])
+            elif token in restored:
                 sid, why_held = restored[token]
                 reason = f"a supervised launch restored at this node's start is held there: {why_held}"[:300]
             else:
@@ -675,6 +721,8 @@ class Node:
 
     def _start(self, r: dict) -> None:
         rid, agent, project = r["run_id"], r.get("agent"), r.get("project")
+        if self.run_sup is not None and self._sup_owns(rid):
+            return      # (C3-2c-a) an attempt of this run is still owned here: none other starts until it is released
         made = False        # this start made the run's browser output directory: only then may it remove it
         try:
             template = self.config.runner_for(agent, r.get("runtime"))
@@ -748,6 +796,11 @@ class Node:
             if fresh:
                 make_browser_output(self.config, out_dir)   # validated, then made exclusively
                 made = True
+            if self.run_sup is not None:
+                # (C3-2c-a) THE seam, unset on every production node: main's spawn below runs there unchanged
+                node_runs.start(self, r, argv, child_env(agent, self.config, runtime=r.get("runtime")), cwd,
+                                str(out_dir) if made else None)
+                return
             k = key(cwd)
             started, child = self.groups.start(cwd, ("run", rid), lambda: self.spawner(
                 argv, cwd=cwd, env=child_env(agent, self.config, runtime=r.get("runtime")),
@@ -794,6 +847,11 @@ class Node:
                                "headless_browser": {"output_dir": str(out)}}, logger=DISPATCH_LOG)
 
     def _stop(self, local: _Local, how: str) -> None:
+        if local.sup is not None:
+            # (C3-2c-a) a supervised attempt: only ASKED here; its owner fences it and sends the command to its
+            # supervisor (never a number), on its own thread
+            local.sup.ask(how, "the node stopped it")
+            return
         if not self.groups.may_signal(("run", local.run_id)):
             # (C1, R2) HELD (or vetoed): proof-only; no signal and no signal clock. Returning before `stopping` is
             # harmless (review round 4, nit): a HELD entry already fences its checkout, and a vetoed one was marked
@@ -817,7 +875,11 @@ class Node:
         leader that exits (on its own, or on SIGTERM) while members of its group are left keeps the run tracked, its
         group stopped (SIGTERM, then SIGKILL after the grace) and its checkout held in the registry (node_groups)."""
         now = self.clock()
+        if self.run_owner is not None:
+            node_runs.reap(self)    # (C3-2c-a) what the run owner released (its proof first), then reported
         for rid, local in list(self.running.items()):
+            if local.sup is not None:
+                continue        # (C3-2c-a: its owner observes it and keeps its clocks; reported above once released)
             code = local.child.poll()
             if code is not None and self.group_alive(local.child.pid) and self.groups.may_signal(("run", rid)):
                 if local.exit_code is None:
@@ -860,16 +922,25 @@ class Node:
             self._stop(local, "terminate")
 
     def runs_alive(self) -> bool:
-        return any(l.child.poll() is None for l in self.running.values())
+        # (C3-2c-a) a supervised attempt counts until released on its proof (a parked one too): never a number's probe
+        return (any((l.sup.state != node_runs.RELEASED) if l.sup is not None else l.child.poll() is None
+                    for l in self.running.values())
+                or any(sr.state != node_runs.RELEASED for sr in self.sup_parked.values()))
 
     def kill_runs(self) -> None:
         for local in self.running.values():
-            if local.child.poll() is None:
+            if local.sup is not None:
+                if local.sup.state != node_runs.RELEASED:
+                    self._stop(local, "kill")       # (C3-2c-a: a KILL command; its supervisor keeps the grace)
+            elif local.child.poll() is None:
                 self._stop(local, "kill")
 
     def _proved_gone(self, local: _Local) -> bool:
         """The proof the release rule asks for (`_release`), as an observation only: the leader's exit seen by its
-        own handle AND a complete listing of its group with no member (`group_absent`). Nothing is signalled."""
+        own handle AND a complete listing of its group with no member (`group_absent`). Nothing is signalled.
+        (C3-2c-a) A supervised attempt: only its owner's release on its supervisor's proof."""
+        if local.sup is not None:
+            return local.sup.state == node_runs.RELEASED
         try:
             return local.child.poll() is not None and self.group_absent(local.child.pid) is True
         except Exception:
@@ -895,7 +966,8 @@ class Node:
         cadence and the window its one deadline."""
         deadline = self.clock() + POST_KILL_SECONDS
         for _ in range(int(POST_KILL_SECONDS / POST_KILL_STEP) + 1):
-            waiting = [rid for rid, local in self.running.items() if not self._proved_gone(local)]
+            waiting = [rid for rid, local in self.running.items() if not self._proved_gone(local)] + [
+                rid for rid, sr in self.sup_parked.items() if sr.state != node_runs.RELEASED]    # (C3-2c-a)
             left = deadline - self.clock()
             if not waiting and not (others is not None and others(max(left, 0.0))):
                 break
@@ -924,7 +996,13 @@ class Node:
         return released
 
     def report_stopped(self) -> None:
+        if self.run_owner is not None:
+            # (C3-2c-a) every attempt released on its proof is reported ended; one not proved is NOT reported and stays
+            # held: its record is the next start's (C3-3), never the legacy state's
+            node_runs.reap(self, final=True)
         for rid, local in list(self.running.items()):
+            if local.sup is not None:
+                continue
             if not self._release(rid, local, final=True):
                 # (C1) its group is not proved gone at shutdown (a member survived its SIGKILL): the run keeps its
                 # registry entry (HELD), its handle and its state entry (saved below), and is not reported ended
@@ -1007,6 +1085,9 @@ def shut_down(node: Node) -> None:
                 # (R5 S4; Sol's review of 16d6c16, finding 1) the status threads, asked to stop at the start, joined
                 # within what is left of the shutdown's grace and of their own bound: by now usually long gone
                 quietly(lambda: node.join_status(min(STATUS_JOIN_SECONDS, max(0.0, status_until - node.clock()))))
+                if node.run_owner is not None:
+                    # (C3-2c-a) the run owner last (bounded): what it could not prove stays held in the journal
+                    quietly(lambda: node.run_owner.end(node_runs.OWNER_JOIN_SECONDS))
 
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
