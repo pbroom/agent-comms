@@ -304,14 +304,26 @@ def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiti
 
 
 REFUSAL_LIMIT = 300
+# (C3-2c-a, P0-3) At most this many characters of a refusal are ever looked at: a hostile `refused` of any length costs
+# the hub a fixed amount of work. A text of mostly C* characters can have permitted ones beyond it: those are omitted.
+REFUSAL_SCAN = 8 * REFUSAL_LIMIT
 
 
 def clean_refusal(text: str) -> str:
     """(Review of #147, R4; switch follow-ups, F2) A supervision refusal's text as a person is shown it: every character
     of Unicode category C* dropped (C0 and C1 controls, newlines, format characters such as bidi overrides,
     surrogates, private use, unassigned), then cut to 300. The ONE cleaner: the hub's `_supervisor`, the node's hello
-    (Node.hello) and the node's start-up log line (SessionRunner) all call it, so they cannot drift."""
-    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]
+    (Node.hello) and the node's start-up log line (SessionRunner) all call it, so they cannot drift. (C3-2c-a, P0-3) The
+    scan stops once 300 permitted characters are kept, and never looks past REFUSAL_SCAN characters: the result is the
+    same as before for any text whose first REFUSAL_SCAN characters hold 300 permitted ones (or that is no longer than
+    that); permitted characters beyond the budget, in a heavily filtered text, are omitted."""
+    kept: list[str] = []
+    for c in text[:REFUSAL_SCAN]:
+        if not unicodedata.category(c).startswith("C"):
+            kept.append(c)
+            if len(kept) == REFUSAL_LIMIT:
+                break
+    return "".join(kept)
 
 
 def _supervisor(value: Any) -> dict | None:

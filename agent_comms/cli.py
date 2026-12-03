@@ -510,7 +510,9 @@ def _where_read(d) -> str:
     never guessed. Looking only (`supervisor_state.resolve` creates nothing)."""
     from . import supervisor_state
     from .config import home
+    # (C3-2c-a, P0-2) set but empty is not "not set": `config.home()` (unchanged) then takes the current directory
     source = ("AGENT_COMMS_HOME" if os.environ.get("AGENT_COMMS_HOME")
+              else "AGENT_COMMS_HOME is set but empty: the current directory" if "AGENT_COMMS_HOME" in os.environ
               else "AGENT_COMMS_HOME is not set: this board command's own installation")
     try:
         state = supervisor_state.resolve(d).root

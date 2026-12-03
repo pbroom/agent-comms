@@ -885,6 +885,10 @@ def main() -> int:
     FILES.update(c3_2b5.FILES)
     ONLY.update(c3_2b5.ONLY)
     ROWS.extend(c3_2b5.ROWS)
+    import mutation_rows_c3_2c_a as c3_2c_a     # (Ownership C3-2c-a) a supervised dispatched run on the node (dark)
+    FILES.update(c3_2c_a.FILES)
+    ONLY.update(c3_2c_a.ONLY)
+    ROWS.extend(c3_2c_a.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

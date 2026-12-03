@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -131,17 +132,22 @@ def _where(home, log_dir, source, state=None) -> str:
             "that node's board home (the AGENT_COMMS_HOME its LaunchAgent sets)")
 
 
-@pytest.mark.parametrize("home_set", [True, False], ids=["home-set", "home-unset"])
+@pytest.mark.parametrize("home_set", [True, False, ""], ids=["home-set", "home-unset", "home-empty"])
 def test_sw_f4_node_held_with_no_node_running_says_where_it_read_and_how_to_point_it(tmp_path, capsys, monkeypatch,
                                                                                     home_set):
     """(Switch follow-ups, F4) `board node-held` run without AGENT_COMMS_HOME from outside the node's checkout read
     another installation's location and said "(no node runs here now)" while a node ran. Which installation was meant is
     not guessed: whenever it finds no running node it says the location it read (the board home and where that came
     from, the node log directory, the supervision state directory as `supervisor_state.resolve` puts it) and how to
-    point it at another. While a node runs there, nothing more is said (test_p6_...)."""
+    point it at another. While a node runs there, nothing more is said (test_p6_...). (C3-2c-a, P0-2) Set but EMPTY,
+    the home is the current directory (`config.home()`, unchanged): said so, never "is not set"."""
     from agent_comms import config, supervisor_state
     monkeypatch.delenv(supervisor_state.ENV, raising=False)
-    if home_set:
+    if home_set == "":
+        monkeypatch.setenv("AGENT_COMMS_HOME", "")
+        home, source = Path("."), "AGENT_COMMS_HOME is set but empty: the current directory"
+        assert config.home() == home
+    elif home_set:
         monkeypatch.setenv("AGENT_COMMS_HOME", str(tmp_path / "home"))
         home, source = tmp_path / "home", "AGENT_COMMS_HOME"
     else:

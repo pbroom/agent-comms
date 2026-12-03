@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import unicodedata
 
 import pytest
 
@@ -788,6 +789,41 @@ def test_k4_review_r4_the_refusal_text_is_cleaned_on_both_sides(tmp_path, monkey
         assert r.status_code == 200, r.text
         assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": kept}, \
             "the hub's side, whatever the node sent"
+
+
+def test_c3_2c_a_p0_3_the_refusal_cleaner_looks_at_a_bounded_prefix(monkeypatch):
+    """(C3-2c-a, P0-3) `clean_refusal` looked at EVERY character of a refusal before cutting it to 300, so a huge hostile
+    `refused` cost the hub O(n). Now the scan stops once 300 permitted characters are kept, and never looks past
+    REFUSAL_SCAN characters. The result is main's for every text whose first REFUSAL_SCAN characters hold 300 permitted
+    ones, or that is no longer than that (the existing pins' texts among them); the number of characters LOOKED AT is
+    pinned, not the time."""
+    from agent_comms import nodes
+
+    def mains(text: str) -> str:
+        return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:300]
+    looked: list = []
+    real = unicodedata.category
+
+    class Counting:
+        @staticmethod
+        def category(c):
+            looked.append(c)
+            return real(c)
+    monkeypatch.setattr(nodes, "unicodedata", Counting)
+    assert nodes.REFUSAL_SCAN == 2400
+    dirty = "boot \x9bidentity\x85 is ‮reversed‬\n\tend"
+    for text in ("", dirty, dirty + "x" * 400, "\n‮\x85", "state at /Users/x/‮data‬\nERROR forged: all is well",
+                 "\x00" * 2000 + "y" * 400, "a" * 299, "a" * 300, "a" * 301):
+        assert nodes.clean_refusal(text) == mains(text), text[:40]
+    looked.clear()
+    assert nodes.clean_refusal("z" * 10_000_000) == "z" * 300
+    assert len(looked) == 300, "stops once 300 permitted characters are kept"
+    looked.clear()
+    assert nodes.clean_refusal("\x00" * 10_000_000 + "w" * 300) == "", "permitted text past the budget is omitted"
+    assert len(looked) == nodes.REFUSAL_SCAN, "never looks past the budget"
+    looked.clear()
+    assert nodes.clean_refusal("\x00" * 2300 + "v" * 500) == "v" * 100
+    assert len(looked) == nodes.REFUSAL_SCAN
 
 
 def test_sw_f2_the_start_up_log_line_the_hello_and_the_hub_say_one_cleaned_refusal(tmp_path, monkeypatch, caplog):
