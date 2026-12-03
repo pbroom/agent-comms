@@ -276,6 +276,9 @@ NOT_BOUNDARIES = {
     # counted here; that lock is held only inside set/is_set/wait (nothing logged, no I/O, no other lock under it)
     ("node.py", "self._status_stop"): "an Event: its lock is held only inside set/is_set/wait (the status loop's "
                                       "bounded wait, and stop_status)",
+    # (Ownership C3-2c-a; Sol's review of 859f45b, finding 2) a supervised run attempt's own lock (a `SupRun` field)
+    ("node_runs.py", "self._lock"): "held only to check and write a run attempt's stop request and to read or write "
+                                    "its ownership fields together (nothing logged, no I/O, no lock taken under it)",
     ("hostlog.py", "_LOCK"): "the queue's own lock (raw, entered only as `with _LOCK:`): never held across a handler, "
                              "a log call or foreign code",
     ("hostlog.py", "_cond"): "built on `_LOCK`: the writer's own idle wait and the notifies only",

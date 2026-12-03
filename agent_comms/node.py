@@ -469,7 +469,8 @@ class Node:
                 local = self.running.get(rid)
                 if r.get("state") == "assigned" and local is None:
                     if r.get("stop"):
-                        self._report(rid, "ended", error="stopped before start")
+                        if not self._sup_owns(rid):     # (C3-2c-a: an attempt still owned is reported at its release)
+                            self._report(rid, "ended", error="stopped before start")
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):

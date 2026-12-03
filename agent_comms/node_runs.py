@@ -48,7 +48,10 @@ OWNER_JOIN_SECONDS = 2.0    # the bound on joining the run owner at the node's s
 # Why an attempt stays held, in a person's words (fixed texts: nothing of a message or an exception)
 LOST = "its supervisor ended without proving its process group gone"
 UNKNOWN_EXIT = "its supervisor's exit could not be observed"
+EXPIRED = "its supervisor did not prove its process group gone within {seconds:g} s of its stop"
 STOPPED_BEFORE_GO = "stopped before start (its supervised launch was withdrawn before GO)"
+# (Sol's review of 859f45b, finding 3) the proof bound's default: the restore watch's (its grace, repeated, + a margin)
+PROOF_ROUNDS, PROOF_MARGIN = 3, 30.0
 
 
 @dataclass
@@ -62,6 +65,9 @@ class RunSupervision:
     test_gate: str | None = None
     pause: Callable[[str, Any], None] | None = None    # shimlaunch.launch's test-only pauses
     refusal: str | None = None
+    # (Sol's review of 859f45b, finding 4) how long a stopping attempt may go unproved before it is HELD, visibly (its
+    # fence and record kept; a later proof still releases it). None: PROOF_ROUNDS x its grace + PROOF_MARGIN
+    proof_seconds: float | None = None
 
 
 def resolve(seam: RunSupervision, state: Any, sessions: Any = None) -> RunSupervision:
@@ -81,17 +87,29 @@ def resolve(seam: RunSupervision, state: Any, sessions: Any = None) -> RunSuperv
 
 
 class SupRun:
-    """ONE supervised attempt of a dispatched run (attempt id: its launch id). The run owner's thread writes everything
-    but `want`/`why`, which the node's loop asks through `ask` (a stop only ever escalates)."""
+    """ONE supervised attempt of a dispatched run (attempt id: its launch id), and its ONE owner from the launch's
+    return to its release: the node's loop holds it while `accepting` (its receiver's `accept()` under way: the run
+    owner does not touch it), then hands it to the run owner, attached or parked, as the SAME object. The run owner's
+    thread writes everything but the stop request, which the node's loop asks through `ask`. (Sol's review of
+    859f45b, finding 2) The stop request and the ownership fields are changed and read under `_lock`, a memory-only
+    lock (no log call, no I/O, no other lock under it), so a stop only ever escalates and `view` is one snapshot."""
 
     def __init__(self, run_id: str, launch: Any, grace: float, timeout: float, started: float, *, attached: bool,
-                 error: str | None = None, browser_out: str | None = None, cwd: str | None = None):
+                 error: str | None = None, browser_out: str | None = None, cwd: str | None = None,
+                 accepting: bool = False, retry: bool = False, proof_seconds: float | None = None):
+        self._lock = threading.Lock()
         self.run_id, self.launch, self.attempt = run_id, launch, launch.launch_id
         self.grace, self.timeout, self.started = grace, timeout, started
         self.attached = attached        # accepted by its receiver (else parked: a launch that never reached it)
+        self.accepting = accepting      # (finding 1) handed to the run owner only once this is False
         self.error = error              # (parked) the ended report's error once released; None: reported as stopped
+        # (finding 5) refused at its admission after its commit: released, it is NOT reported; the assignment waits
+        self.retry = retry
         self.browser_out, self.cwd = browser_out, cwd
         self.state = RUNNING if attached else STOPPING
+        self.since: float | None = None if attached else started    # (finding 4) when it began stopping
+        self.bound = proof_seconds if proof_seconds is not None else PROOF_ROUNDS * grace + PROOF_MARGIN
+        self.final = False              # held with no proof possible (lost, or its exit unobserved)
         self.reason: str | None = None
         self.want: str | None = None    # None, "term" or "kill": a stop asked
         self.why: str | None = None
@@ -105,19 +123,32 @@ class SupRun:
         self.commands = launch.handle.commands if launch.handle is not None else None
 
     def ask(self, how: str, why: str) -> None:
-        """A stop: "terminate" (TERM) or "kill" (TERM, then KILL at once: the supervisor holds it to its grace)."""
-        if how == "kill":
-            self.want = "kill"
-        elif self.want is None:
-            self.want = "term"
-        if self.why is None:
-            self.why = why
+        """A stop: "terminate" (TERM) or "kill" (TERM, then KILL at once: the supervisor holds it to its grace). Checked
+        and written in one hold of `_lock`: a "kill" is never overwritten by a "term"."""
+        with self._lock:
+            if how == "kill":
+                self.want = "kill"
+            elif self.want is None:
+                self.want = "term"
+            if self.why is None:
+                self.why = why
+
+    def wanted(self) -> str | None:
+        with self._lock:
+            return self.want
+
+    def settle(self, **fields: Any) -> None:
+        """(The run owner) ownership fields changed together, in one hold of `_lock`."""
+        with self._lock:
+            for k, v in fields.items():
+                setattr(self, k, v)
 
     def view(self) -> dict:
-        """The node's word on this attempt (memory only): the run, its attempt, stopping/held/released and why, and its
-        exit code apart."""
-        return {"run": self.run_id, "attempt": self.attempt, "state": self.state, "reason": self.reason,
-                "exit_code": self.exit_code}
+        """The node's word on this attempt, one snapshot (memory only): the run, its attempt, stopping/held/released and
+        why, and its exit code apart."""
+        with self._lock:
+            return {"run": self.run_id, "attempt": self.attempt, "state": self.state, "reason": self.reason,
+                    "exit_code": self.exit_code}
 
 
 class RunOwner:
@@ -153,13 +184,14 @@ class RunOwner:
         for sr in self.node.sup_attempts():
             try:
                 self._step(sr, self.node.clock())
-            except Exception:
-                log.exception("run %s: its supervised attempt could not take a step; the next one tries again",
-                              sr.run_id)
+            except Exception as e:
+                # (Sol's review of 859f45b, finding 7) the exception's type and reviewed facts only, never its text
+                log.warning("run %s: its supervised attempt could not take a step (%s); the next one tries again",
+                            sr.run_id, hostlog.facts(e))
 
     def _step(self, sr: SupRun, now: float) -> None:
-        if sr.state == RELEASED:
-            return
+        if sr.accepting or sr.state == RELEASED or sr.final:
+            return      # (finding 1: not handed over yet; or nothing left to do)
         if sr.result is not None:
             self._take(sr, now)
         if sr.lift_owed:
@@ -168,39 +200,50 @@ class RunOwner:
         la, h = sr.launch, sr.launch.handle
         status = h.shim_poll()          # (non-blocking: a WNOHANG wait, a non-blocking pipe read)
         leader = h.leader_code
-        if sr.attached and sr.state != HELD:
+        if sr.attached:
             if leader is not None and sr.exit_code is None:
-                sr.exit_code = leader       # (A6: the observed exit code is kept, whatever the cleanup)
-            if sr.want is None:
-                if now - sr.started >= sr.timeout:
-                    sr.ask("terminate", "its timeout")
-                elif self.node.lost_contact(now):
-                    sr.ask("terminate", "no hub contact")
-                elif leader is not None and status is None:
-                    sr.ask("terminate", "its leader exited leaving members of its group")     # (A6: cleanup starts)
-            if sr.state == RUNNING and (sr.want is not None or status is not None or leader is not None):
+                sr.settle(exit_code=leader)     # (A6: the observed exit code is kept, whatever the cleanup)
+            if now - sr.started >= sr.timeout:
+                sr.ask("terminate", "its timeout")      # (each a no-op once a stop is asked: `ask` only escalates)
+            elif self.node.lost_contact(now):
+                sr.ask("terminate", "no hub contact")
+            elif leader is not None and status is None:
+                sr.ask("terminate", "its leader exited leaving members of its group")     # (A6: cleanup starts)
+            want = sr.wanted()
+            if sr.state == RUNNING and (want is not None or status is not None or leader is not None):
                 # fenced BEFORE any command (nothing starts in its checkout until the proof), the registry only tried
                 if self.node.groups.try_stopping(la.token) == node_groups.Groups.BUSY:
                     return
-                sr.state = STOPPING
-            if sr.want is not None and status is None and not sr.closed:
-                self._command(sr, now)
-        if status is None or sr.state == HELD or sr.job is not None or now < sr.retry_at:
+                sr.settle(state=STOPPING, since=now)
+            if want is not None and status is None and not sr.closed:
+                self._command(sr, want, now)
+        if sr.state == STOPPING and sr.since is not None and now - sr.since >= sr.bound:
+            # (finding 4) unproved for its bound (its supervisor never ending, a channel found closed, a proof read or a
+            # removal that never completes): HELD, visibly; its fence and its record kept; a later proof releases it
+            self._hold(sr, EXPIRED.format(seconds=sr.bound), final=False)
+        if status is None or sr.job is not None or now < sr.retry_at:
             return
         # The supervisor is over: its proof, never on this thread (a worker reads the marker and removes the record)
         if status == shimchild.STATUS_UNKNOWN:
-            self._hold(sr, UNKNOWN_EXIT)
+            self._hold(sr, UNKNOWN_EXIT, final=True)
             return
         evidence = shimlaunch.REFUSED_EVIDENCE if h.refused() else None
         snap = None if evidence is not None else h.proof_snapshot()
-        sr.job = threading.Thread(target=self._proof_job, args=(sr, evidence, snap), name="node-run-proof",
-                                  daemon=True)
-        sr.job.start()
+        job = threading.Thread(target=self._proof_job, args=(sr, evidence, snap), name="node-run-proof", daemon=True)
+        try:
+            job.start()
+        except Exception as e:
+            # (finding 4) no thread: nothing is outstanding, and the proof is asked again after RETRY_SECONDS
+            sr.retry_at = now + RETRY_SECONDS
+            log.warning("run %s: its proof worker could not be started (%s); asked again", sr.run_id,
+                        hostlog.facts(e))
+            return
+        sr.job = job
 
-    def _command(self, sr: SupRun, now: float) -> None:
+    def _command(self, sr: SupRun, want: str, now: float) -> None:
         """One command, through the capability alone (`ShimCommands`: never a wait, never a number). PENDING
         (backpressure, or the command lock held): asked again on the next step. CLOSED: no command is sent again; the
-        supervisor's end is observed and proved (or held) like any other."""
+        supervisor's end is observed and proved like any other, or the attempt is held at its bound."""
         if not sr.term_queued:
             got = sr.commands.term()
             if got == shimchild.QUEUED:
@@ -208,7 +251,7 @@ class RunOwner:
             elif got == shimchild.CLOSED:
                 sr.closed = True
             return
-        if not sr.kill_queued and (sr.want == "kill" or now - sr.term_at >= sr.grace):
+        if not sr.kill_queued and (want == "kill" or now - sr.term_at >= sr.grace):
             got = sr.commands.kill()        # (queued once: the supervisor alone repeats KILL)
             if got == shimchild.QUEUED:
                 sr.kill_queued = True
@@ -239,7 +282,7 @@ class RunOwner:
         kind, answer = sr.result
         sr.result, sr.job = None, None
         if kind == "lost":
-            self._hold(sr, LOST)
+            self._hold(sr, LOST, final=True)
         elif kind == "answer" and answer == shimlaunch.REMOVED:
             sr.lift_owed = True     # (the record durably gone, the fence kept: lifted by this thread, never waiting)
         elif kind == "answer" and answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
@@ -256,9 +299,8 @@ class RunOwner:
 
     def _released(self, sr: SupRun) -> None:
         h = sr.launch.handle
-        if sr.exit_code is None and h is not None:
-            sr.exit_code = h.leader_code        # (the proof's marker carries it when no LEADER_EXIT came)
-        sr.state = RELEASED
+        code = sr.exit_code if sr.exit_code is not None or h is None else h.leader_code    # (or the proof's marker's)
+        sr.settle(exit_code=code, state=RELEASED, reason=None)
         try:
             if h is not None:
                 h.close()       # (its supervisor is over: its pipes)
@@ -266,11 +308,13 @@ class RunOwner:
             pass
         self.done.put(sr)
 
-    def _hold(self, sr: SupRun, why: str) -> None:
-        sr.state, sr.reason = HELD, why
-        log.warning("run %s: its supervised process group could not be proved gone: its checkout stays held for the "
-                    "life of this node process, and its record for the next start (attempt %s)", sr.run_id,
-                    sr.attempt)
+    def _hold(self, sr: SupRun, why: str, final: bool) -> None:
+        """HELD, visibly (its fence and its record kept). `final`: no proof can come (lost, or its exit unobserved):
+        held for the life of this node process. Else (its bound passed) a later proof still releases it."""
+        sr.settle(state=HELD, reason=why, final=final)
+        log.warning("run %s: its supervised process group was not proved gone: its checkout stays held, and its record "
+                    "for the next start (attempt %s; %s)", sr.run_id, sr.attempt,
+                    "no proof can come" if final else "a later proof still releases it")
 
 
 # ---------------------------------------------------------------- the node's side (its loop thread)
@@ -288,18 +332,33 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         node._report(rid, "ended", error=f"supervised runs are refused on this node: {sup.refusal}"[:300])
         return
     before = {la.launch_id for la in sup.owners.parked()}
+    bound = sup.proof_seconds
+
+    def proceed(_la: Any) -> bool:
+        """(The GO boundary; Sol's review of 859f45b, finding 3) GO only for an assignment the hub STILL lists as this
+        run's, assigned and not stopped, read now (one hub call, after the record's commit, before any byte of GO), and
+        with hub contact. Anything else, the call failing included, withdraws: no GO, no CLI. (A hub stop that comes
+        after this answer and before GO is not seen here; the `running` report's answer stops it then, as main's does:
+        the window 2c-b's attempt-scoped authorization must close before enablement.)"""
+        if node.lost_contact(node.clock()):
+            return False
+        try:
+            runs = node._call("GET", "/api/nodes/assignments").get("runs", [])
+        except Exception:
+            return False
+        mine = [x for x in runs if isinstance(x, dict) and x.get("run_id") == rid]
+        return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
     try:
         la = shimlaunch.launch(
             groups=node.groups, journal=sup.journal, owners=sup.owners, marker_dir=sup.marker_dir, cwd=cwd, argv=argv,
             env=env, kill_grace=grace, log=str(node.log_dir / f"{rid}.shim.log"),
             stderr_log=str(node.log_dir / f"{rid}.log"), piped=False, python=sup.python, go_timeout=sup.go_timeout,
-            test_gate=sup.test_gate, pause=sup.pause, run=rid,
-            proceed=lambda _la: not node.lost_contact(node.clock()))     # (a confirmed withdrawal: no GO, no CLI)
+            test_gate=sup.test_gate, pause=sup.pause, run=rid, proceed=proceed)
     except BaseException as e:
         left = [la for la in sup.owners.parked() if la.launch_id not in before]
         if left:        # (b): committed and fenced, the writer closed: owned until its proof, reported after
             _park(node, SupRun(rid, left[0], grace, timeout, node.clock(), attached=False, browser_out=browser_out,
-                               cwd=cwd, error=f"{type(e).__name__}: {e}"[:300]))
+                               cwd=cwd, error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound))
         if not isinstance(e, Exception):
             raise
         log.warning("could not start run %s: %s", rid, hostlog.facts(e))
@@ -311,31 +370,49 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
         node._remove_browser_output(rid, browser_out)
         return
+    if la.outcome == shimlaunch.REFUSED_AFTER_COMMIT:
+        # (Sol's review of 859f45b, finding 5) a fence that came between the first look and the admission, after the
+        # record's commit: no GO, no CLI. As main's refused spawn, the run WAITS: owned until its proof, never reported;
+        # once released, the empty run log this attempt made is removed so the next attempt can make its own
+        _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
+                           retry=True, proof_seconds=bound))
+        node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
+        return
     if la.outcome != shimlaunch.STARTED:
-        # committed and not started (or GO ambiguous): owned (parked) until its proof, then reported ended
+        # withdrawn at GO, or GO failed or ambiguous: owned (parked) until its proof, then reported ended
         error = (f"{type(la.error).__name__}: {la.error}"[:300] if la.error is not None else STOPPED_BEFORE_GO)
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                           error=error))
+                           error=error, proof_seconds=bound))
         log.warning("run %s: its supervised launch did not start (%s): it is released on its proof", rid, la.outcome)
         return
     node.waits_said.discard(rid)
-    sr = SupRun(rid, la, grace, timeout, node.clock(), attached=True, browser_out=browser_out, cwd=cwd)
+    # (Sol's review of 859f45b, finding 1) ONE owner: this SupRun, held by this loop (`accepting`) until `accept()` has
+    # answered; then handed to the run owner, attached, or parked as the SAME object
+    sr = SupRun(rid, la, grace, timeout, node.clock(), attached=True, browser_out=browser_out, cwd=cwd, accepting=True,
+                proof_seconds=bound)
     local = _Local(rid, None, sr.started, timeout, grace, cwd=cwd, browser_out=browser_out, key=la.key, sup=sr)
     node.running[rid] = local       # (A1: stored where the stops and the shutdown find it, BEFORE `accept`)
-    node.run_owner.start()
     try:
-        ok = la.accept(node.groups)
-    except Exception:
-        log.exception("run %s: accepting its supervised start raised", rid)
-        ok = la.is_live(node.groups)
+        try:
+            ok = la.accept(node.groups)
+        except Exception as e:
+            log.warning("run %s: accepting its supervised start raised (%s)", rid, hostlog.facts(e))
+            ok = la.is_live(node.groups)
+        if not ok:
+            shimlaunch.abandon(node.groups, la)
+            shimlaunch.let_go(la)
+            sr.settle(attached=False, state=STOPPING, since=node.clock(),
+                      error="its supervised start was refused at acceptance")
+            node.sup_parked[rid] = sr       # (the same owner, parked; then out of `running`)
+            node.running.pop(rid, None)
+    finally:
+        sr.accepting = False            # (handed to the run owner, whatever the acceptance did)
+        node.run_owner.start()
     if not ok:
-        node.running.pop(rid, None)
-        shimlaunch.abandon(node.groups, la)
-        shimlaunch.let_go(la)
-        _park(node, SupRun(rid, la, grace, timeout, sr.started, attached=False, browser_out=browser_out, cwd=cwd,
-                           error="its supervised start was refused at acceptance"))
         return
-    ack = node._report(rid, "running", pid=la.handle.cli_pid)      # (the CLI's pid, for the human's view only)
+    # (Sol's review of 859f45b, finding 6) `running` means GO was confirmed whole; it is NOT evidence that the CLI
+    # exec'd (its STARTED event is read asynchronously), so it carries no pid; an exec outcome on the wire is 2c-b's
+    ack = node._report(rid, "running", pid=None)
     if isinstance(ack, dict) and ack.get("state") == "ended":
         sr.ask("terminate", "the hub stopped it while it started")
     log.info("started %s for thread %s (run %s)", r.get("agent"), r.get("thread_id"), rid)
@@ -345,6 +422,20 @@ def _park(node: Any, sr: SupRun) -> None:
     shimlaunch.let_go(sr.launch)        # (idempotent: the supervisor takes the closed writer as the node letting go)
     node.sup_parked[sr.run_id] = sr
     node.run_owner.start()
+
+
+def _remove_empty_log(path: Any) -> None:
+    """(Finding 5) The run log an attempt refused after its commit made (O_EXCL, before any GO: no CLI wrote it):
+    removed only while it is still an empty regular file, so the next attempt can create its own; anything else is left
+    (that attempt then fails as a launch that raised, and is reported)."""
+    import os
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+        if _stat.S_ISREG(st.st_mode) and st.st_size == 0:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def reap(node: Any, final: bool = False) -> None:
@@ -363,6 +454,11 @@ def reap(node: Any, final: bool = False) -> None:
             fields: dict = {"exit_code": sr.exit_code} | ({"error": "node shut down"} if final else {})
         else:
             node.sup_parked.pop(sr.run_id, None)
+            if sr.retry:
+                # (finding 5) no report: the assignment is still the hub's, and starts again on a later pass
+                node._remove_browser_output(sr.run_id, sr.browser_out)
+                _remove_empty_log(node.log_dir / f"{sr.run_id}.log")
+                continue
             fields = {"error": sr.error or STOPPED_BEFORE_GO}
         node._remove_browser_output(sr.run_id, sr.browser_out)
         c = checkout_state(sr.cwd) if sr.attached else None

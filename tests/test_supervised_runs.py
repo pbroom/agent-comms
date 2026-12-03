@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import signal
 import stat
 import sys
 import threading
@@ -107,7 +108,7 @@ def run_config(tmp: Path, grace: float = 1) -> DispatchConfig:
 class World:
     """One node, supervised (`sup`) or not, with its hub and the launches its seam saw."""
 
-    def __init__(self, tmp: Path, sup: bool = True, name: str = "node", **node_kw):
+    def __init__(self, tmp: Path, sup: bool = True, name: str = "node", seam_kw: dict | None = None, **node_kw):
         self.tmp, self.hub = tmp, Hub()
         self.config = run_config(tmp)
         self.work = str(tmp / "checkout")
@@ -115,7 +116,7 @@ class World:
         self.seen: list = []
         self.at: dict = {}
         self.signals: list = []
-        seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause) if sup else None
+        seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause, **(seam_kw or {})) if sup else None
         node_kw.setdefault("signal_group", lambda pid, sig: self.signals.append((pid, sig)))
         self.node = Node(self.hub, self.config, self.log_dir, supervised_runs=seam, **node_kw)
         self.node.last_hello = float("inf")      # (no hello: this hub's answer is fixed)
@@ -153,6 +154,10 @@ class World:
             h = la.handle
             if h is None:
                 continue
+            try:
+                h._kill_shim(signal.SIGCONT)        # (a supervisor a test paused: through its own handle)
+            except OSError:
+                pass
             if h.shim_poll() is None:
                 h.close_commands()
                 if not wait_for(lambda: h.shim_poll() is not None, 15):
@@ -598,3 +603,178 @@ def test_c3_2c_a_shutdown_with_an_unprovable_run_is_bounded_and_keeps_its_record
     assert took < 1 + 1 + node_mod.POST_KILL_SECONDS + node_runs.OWNER_JOIN_SECONDS + 2, took
     assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
     assert json.loads((w.log_dir / node_mod.STATE_FILE).read_text()) == {}
+
+
+# ---------------------------------------------------------------- Sol's review of 859f45b
+
+
+def test_sol1_a_fast_exit_racing_its_acceptance_has_one_owner_one_release_one_report(w, monkeypatch):
+    """(Finding 1) The CLI exits and its supervisor proves it gone WHILE the loop is still in `accept()` (the run owner
+    already running, from an earlier run). The run owner leaves the attempt alone until it is handed over, so the start
+    is accepted, then proved, released and reported ONCE, with its exit code; nothing is parked."""
+    started(w, "r0", "out first")
+    assert w.tick_until(lambda: w.hub.ended("r0"))
+    real = shimlaunch.Launch.accept
+
+    def late(self, groups, pause=None):
+        assert wait_for(lambda: self.handle.shim_poll() is not None), "its supervisor is over before the accept"
+        time.sleep(0.3)     # (the run owner takes several steps meanwhile)
+        return real(self, groups, pause)
+    monkeypatch.setattr(shimlaunch.Launch, "accept", late)
+    w.hub.assign("r1", "out x exit 2")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    for _ in range(10):
+        w.node.tick()
+        time.sleep(0.05)
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 2, "checkout": node_mod.checkout_state(w.work)}]
+    assert w.node.sup_parked == {} and w.journal_ids() == []
+
+
+def test_sol2_a_stop_request_is_checked_and_written_under_the_attempts_lock(w):
+    """(Finding 2) `ask` checks and writes the stop request in one hold of the attempt's lock: a "terminate" asked while
+    another thread holds it waits, and a "kill" written meanwhile is never overwritten by it."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    with sr._lock:
+        t = threading.Thread(target=lambda: sr.ask("terminate", "the owner's deadline"), daemon=True)
+        t.start()
+        t.join(0.2)
+        assert t.is_alive(), "the check and the write wait for the attempt's lock"
+        sr.want, sr.why = "kill", "the hub's kill"
+    t.join(5)
+    assert sr.wanted() == "kill" and sr.view()["state"] in (node_runs.RUNNING, node_runs.STOPPING)
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+@pytest.mark.parametrize("how", ["withdrawn", "stopped"])
+def test_sol3_an_assignment_withdrawn_or_stopped_before_go_starts_no_cli(w, how):
+    """(Finding 3) The hub withdraws the assignment, or asks it stopped, after the node fetched it and while its launch
+    is under way (after the record's commit): the GO boundary reads the assignment again and withdraws, so no CLI runs;
+    the record stays owned until its never-started proof; then the run is reported ended, stopped before start."""
+    def hub_side(la):
+        if how == "withdrawn":
+            w.hub.runs.pop("r1")
+        else:
+            w.hub.runs["r1"]["stop"] = "terminate"
+    w.at["admitted"] = hub_side
+    w.hub.assign("r1", "out ran")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "error": node_runs.STOPPED_BEFORE_GO}]
+    assert w.log("r1") == b"" and w.journal_ids() == []
+
+
+def test_sol4_a_supervisor_that_never_ends_is_held_visibly_at_its_bound_then_released_by_a_late_proof(worlds):
+    """(Finding 4) A stop whose supervisor never ends (paused, its command channel closed: CLOSED) is not left stopping
+    for ever: at its proof bound it is HELD, visibly (the node's word and its checkout's fence say so), its fence and
+    its record kept, nothing reported. A proof that comes later (the supervisor continued) still releases it."""
+    w = worlds(seam_kw={"proof_seconds": 1.0})
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    h = sr.launch.handle
+    h._kill_shim(signal.SIGSTOP)
+    try:
+        h.close_commands()
+        w.hub.runs["r1"]["stop"] = "terminate"
+        assert w.tick_until(lambda: sr.state == node_runs.HELD), sr.view()
+        assert sr.closed and sr.view()["reason"] == node_runs.EXPIRED.format(seconds=1.0)
+        assert [v["state"] for v in w.node.run_ownership()] == [node_runs.HELD]
+        assert w.node.groups.blocked(w.work) and w.journal_ids() == [sr.attempt] and w.hub.ended("r1") == []
+        assert "not proved gone" in w.node._held_checkouts()[0]["reason"]
+    finally:
+        h._kill_shim(signal.SIGCONT)
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.journal_ids() == [] and not w.node.groups.blocked(w.work)
+
+
+def test_sol4_a_proof_worker_that_cannot_start_is_asked_again(w, monkeypatch):
+    """(Finding 4) The proof worker's thread fails to start: nothing stays outstanding, the proof is asked again, and
+    the run is released and reported."""
+    import types
+    real = threading.Thread
+    failed = []
+
+    class Thread(real):
+        def start(self):
+            if self.name == "node-run-proof" and not failed:
+                failed.append(self.name)
+                raise RuntimeError("can't start new thread")
+            return super().start()
+    monkeypatch.setattr(node_runs, "threading", types.SimpleNamespace(
+        Thread=Thread, Lock=threading.Lock, current_thread=threading.current_thread))
+    started(w, "r1", "out x")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert failed == ["node-run-proof"] and w.journal_ids() == []
+
+
+def test_sol5_an_admission_race_after_the_commit_waits_and_starts_again(w):
+    """(Finding 5) Another group fences the checkout between the launch's first look and its admission (after its
+    record's commit): no CLI. As main's refused spawn, the run WAITS (never reported); its attempt is owned until its
+    proof, its empty run log removed; once the fence goes, the run starts again and completes."""
+    blocker = ("run", "blocker")
+
+    def fence(la):
+        w.at.clear()
+        w.node.groups.start(w.work, blocker, lambda: None)
+        w.node.groups.stopping(blocker)
+    w.at["committed"] = fence
+    w.hub.assign("r1", "out again")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.launch.outcome == shimlaunch.REFUSED_AFTER_COMMIT and sr.retry
+    assert w.tick_until(lambda: "r1" not in w.node.sup_parked)
+    w.node.tick()
+    assert w.hub.ended("r1") == [] and "r1" not in w.node.running and w.journal_ids() == []
+    assert not (w.log_dir / "r1.log").exists(), "the refused attempt's empty run log is gone"
+    w.node.groups.try_lift(blocker)
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1")[0]["exit_code"] == 0 and w.log("r1") == b"again\n"
+
+
+def test_sol5_a_genuine_failure_after_the_commit_is_reported_only_after_its_release(w, monkeypatch):
+    """(Finding 5, apart from the race) A launch that raises after its record's commit is a genuine failure: owned
+    (parked) until its proof, and only then reported ended with its error; nothing starts again."""
+    def boom(la):
+        raise RuntimeError("a failure after the commit")
+    w.at["admitted"] = boom
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    w.hub.assign("r1", "out never")
+    w.node.tick()
+    w.at.clear()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "error": "RuntimeError: a failure after the commit"}]
+    assert seen == [[]], "reported only once its record was removed"
+
+
+def test_sol6_the_running_report_says_go_was_confirmed_and_carries_no_pid(w):
+    """(Finding 6) A supervised run's `running` report means GO was confirmed whole, not that its CLI exec'd: it carries
+    no pid, even when the CLI's pid is already known (an exec outcome on the wire is 2c-b's)."""
+    def known(la):
+        la.handle.cli_pid = 4242
+    w.at["handed"] = known
+    started(w, "r1", "out x")
+    assert w.hub.reports[0] == ("r1", {"state": "running", "pid": None})
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+def test_sol7_the_run_owners_log_lines_carry_no_exception_text():
+    """(Finding 7) node_runs.py logs no exception's message: no `log.exception`, and no log call is given an exception
+    bound by an `except ... as` (only `hostlog.facts(e)` or a type name)."""
+    tree = ast.parse((ROOT / "agent_comms" / "node_runs.py").read_text())
+    bound = {n.name for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler) and n.name}
+    bad = []
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "log"):
+            if n.func.attr == "exception":
+                bad.append((n.lineno, "exception"))
+            bad += [(n.lineno, a.id) for a in n.args if isinstance(a, ast.Name) and a.id in bound]
+    assert bound and bad == [], bad
