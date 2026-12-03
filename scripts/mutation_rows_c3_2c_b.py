@@ -108,6 +108,14 @@ ROWS = [
     ('RA8', 'Sol 2079517 3 an invalid identity never settles',
      '        return identity_ok(r) and released(r) and r.get("state") == "ended"',
      '        return released(r) and r.get("state") == "ended"'),
+    # the lost report at shutdown (2c-a's code; Option A ruled)
+    ('NR8', 'C3-2c-b a released attempt is queued for the loop before it is seen RELEASED',
+     '        sr.settle(exit_code=code)\n        self.done.put(sr)\n        sr.settle(state=RELEASED, reason=None)\n'
+     '        try:\n            if h is not None:\n                h.close()       # (its supervisor is over: its pipes)\n'
+     '        except Exception:\n            pass',
+     '        sr.settle(exit_code=code)\n        sr.settle(state=RELEASED, reason=None)\n'
+     '        try:\n            if h is not None:\n                h.close()       # (its supervisor is over: its pipes)\n'
+     '        except Exception:\n            pass\n        self.done.put(sr)'),
     # Sol's approval of b4136c0
     ('RO8', 'Sol b4136c0 1 only the explicit acknowledgment of a durable removal makes a disposition sendable',
      '        if not (type(ack) is str and ack == RECORD_REMOVED):', '        if not ack:'),

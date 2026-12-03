@@ -1117,6 +1117,34 @@ def test_c3_2c_b_p0_3_the_shutdown_waits_its_grace_for_a_supervised_attempt_befo
     assert len(w.hub.ended("r1")) == 1 and w.hub.ended("r1")[0]["error"] == "node shut down"
 
 
+def test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed(w, monkeypatch):
+    """(C3-2c-b: the lost report at shutdown, in 2c-a's code) The owner releases the attempt during the shutdown and is
+    slow to close its supervisor's pipes: whatever saw it RELEASED (the grace wait, then `report_stopped`) finds it
+    queued, so it is reported ended ONCE, "node shut down" with its leader's exit code, and only after its record's
+    removal."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    real = shimchild.ShimChild.close
+
+    def slow(self):
+        time.sleep(0.5)
+        return real(self)
+    monkeypatch.setattr(shimchild.ShimChild, "close", slow)
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    shut_down(w.node)
+    assert sr.state == node_runs.RELEASED and isinstance(sr.exit_code, int)
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": sr.exit_code, "error": "node shut down",
+                                  "checkout": node_mod.checkout_state(w.work)}]
+    assert seen == [[]], "one report, after the record's removal"
+
+
 def test_c3_2c_b_a_launch_given_a_hub_attempt_commits_it_in_a_version_4_record_before_go(w):
     """(C3-2c-b, item 1 and B4; the foundation) A real supervised launch given the hub's attempt: its record, durable
     at the commit (before any GO), is version 4 with the run, this launch's id as its local attempt and the hub's

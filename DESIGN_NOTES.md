@@ -26230,3 +26230,24 @@ All three held against the code. Rows "Sol b4136c0 N ...", each applied by hand.
   removing (the run owner's and the restore watch's attempts in flight left out), so one attempt's mutations stay
   serialized; map `shimlaunch.remove_record`'s REMOVED, `release_if_abandoned`'s RELEASED and ALREADY_RELEASED, and
   shimrestore's proved and operator removals, to `RECORD_REMOVED`, never KEPT, SKIPPED or BUSY; pin each.
+
+### Two flaky 2c-a pins, and the lost report at shutdown (Option A ruled)
+
+- **The flaky pins (test races).** `test_c3_2c_a_backpressure_and_a_closed_channel` now pins the closed channel's two
+  legitimate orders apart (a paused supervisor: one write, answered CLOSED, never repeated; a supervisor already over:
+  no command at all); `[lost-hub]` awaits the report over passes. The file at `-n 4`: 0 failures in 30 runs.
+- **The window (a product race in 2c-a's code, reachable only with the seam set).** `RunOwner._released` made the
+  attempt RELEASED, then closed its supervisor's pipes, then queued it for the loop. At shutdown the grace wait and the
+  post-KILL window end on RELEASED, and `report_stopped` reads the queue once: an owner still closing the pipes then
+  left the attempt unqueued, so a released attempt (its record already removed) was never reported; the next start
+  said only "node restarted while the run was going", with no exit code. Now: exit code settled, QUEUED, then RELEASED,
+  then the pipes closed. Readers checked: `runs_alive` (the grace wait), `_proved_gone` and the parked half of
+  `await_kills` (the post-KILL window), `report_stopped` → `reap(final=True)`: whoever sees RELEASED finds it queued;
+  the loop's `reap` may take it a moment before RELEASED is set and reads only what was settled before the queueing
+  (exit code, attached/retry/error, browser output, checkout); a parked attempt's release is the same `_released`;
+  `_released` runs once per attempt on the owner's thread, after the proof, the record's durable removal and the
+  fence's lift, and its next step returns at RELEASED, so there is one terminal report, never before the removal; the
+  sole-writer `_sup_owns` sets (`sup_parked`, `sup_unreported`) are changed together in `reap`, on the loop's thread.
+  Pin `test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed` (a 0.5 s close:
+  one report, "node shut down" with its exit code, after the record's removal). Row "a released attempt is queued for
+  the loop before it is seen RELEASED" (the old order: `ended == []`).

@@ -317,15 +317,21 @@ class RunOwner:
         # (BUSY: a lock was held; asked again on the next step)
 
     def _released(self, sr: SupRun) -> None:
+        """Called once per attempt, on this thread, after its proof AND its record's durable removal (and the fence's
+        lift). (C3-2c-b: the lost report at shutdown) Its exit code is settled, THEN it is queued for the loop, THEN it is
+        made RELEASED, THEN its pipes are closed: whoever sees RELEASED (the shutdown's grace wait, its post-KILL window,
+        then `report_stopped`'s one read of the queue) finds it queued. The loop may take it from the queue a moment
+        before RELEASED is set; `reap` reads only what was settled before the queueing (its exit code and placement)."""
         h = sr.launch.handle
         code = sr.exit_code if sr.exit_code is not None or h is None else h.leader_code    # (or the proof's marker's)
-        sr.settle(exit_code=code, state=RELEASED, reason=None)
+        sr.settle(exit_code=code)
+        self.done.put(sr)
+        sr.settle(state=RELEASED, reason=None)
         try:
             if h is not None:
                 h.close()       # (its supervisor is over: its pipes)
         except Exception:
             pass
-        self.done.put(sr)
 
     def _hold(self, sr: SupRun, why: str, final: bool) -> None:
         """HELD, visibly (its fence and its record kept). `final`: no proof can come (lost, or its exit unobserved):
