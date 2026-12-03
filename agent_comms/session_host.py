@@ -212,6 +212,8 @@ class Supervision:
     # (C3-2b-5, K2) the node's known checkout directories that overlap the runtime (start-up diagnostics only: a launch
     # there is refused by its own check)
     diagnostics: tuple = ()
+    # (Switch follow-ups, F5; Sol's review) the known checkouts the diagnostics could not check (said apart)
+    unchecked: tuple = ()
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
@@ -233,18 +235,23 @@ def node_supervision(config: DispatchConfig, state: Any = None, log_dir: Any = N
         state = supervisor_state.resolve(log_dir)
     journal, owners, marker, refusal = shimlaunch.node_supervision_parts(state)
     # (Switch follow-ups, F5) what a session can be started in: the configured projects, and the checkouts in the
-    # roots that hold the runtime or the state (`checkouts_in_roots`); a root itself is never one (a session's
-    # checkout is `checkout_for`: a Git checkout STRICTLY inside a root), so a root only containing projects is not
-    # said. Judged as the launch judges (B1): the runtime and the supervision state
-    diagnostics = ()
+    # roots that hold the runtime or the state (`checkouts_in_roots`: what `discovered_checkout` accepts, so a root
+    # only by being nested strictly inside another root; a root by itself is no session's directory), so a root only
+    # containing projects is not said. Judged as the launch judges (B1): the runtime and the supervision state.
+    # (Sol's review) Advisory only: any failure is contained here and said as "not checked", never an abort
+    diagnostics, unchecked = (), ()
     if refusal is None:
-        known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
-        discovered = getattr(config, "discovered_checkout", None)
-        if getattr(config, "checkout_roots", None) and discovered is not None:
-            known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker)
-        diagnostics = tuple(shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, marker_dir=marker))
+        try:
+            known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
+            discovered = getattr(config, "discovered_checkout", None)
+            if getattr(config, "checkout_roots", None) and discovered is not None:
+                known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker)
+            overlaps, failed = shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, marker_dir=marker)
+            diagnostics, unchecked = tuple(overlaps), tuple(failed)
+        except Exception as e:
+            unchecked = (f"the known checkouts: {type(e).__name__}",)
     return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal,
-                       diagnostics=diagnostics)
+                       diagnostics=diagnostics, unchecked=unchecked)
 
 
 class _Attempt:
@@ -3793,9 +3800,10 @@ class SessionHost:
             s.killed = True
         if answer == shimchild.CLOSED:
             s.sup_over_since = now if s.sup_over_since is None else s.sup_over_since   # (L4 runs from here)
-            # (Switch follow-ups, F6) what is SAID only, the handling the same: the expected order (the node closed
-            # the channel itself, or its supervisor already ended on its own, as at a clean node stop: `alive` reaped
-            # it after the TERM it obeyed, and `kill` then owed KILL) at INFO; a channel found closed otherwise, WARNING
+            # (Switch follow-ups, F6) what is SAID only, the handling the same: the expected order, as captured at this
+            # very command (the node closed the channel itself, or its supervisor had already been seen to end with
+            # its marker published, as at a clean node stop: `alive` reaped it after the TERM it obeyed, and `kill`
+            # then owed KILL) at INFO; a channel found closed otherwise (an abnormal end included), WARNING
             let_go = getattr(s.sup_commands, "let_go", None)
             if let_go is not None and let_go():
                 log.info("session %s: its supervisor's command channel is closed: its supervisor had already ended, "

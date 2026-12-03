@@ -123,8 +123,10 @@ def test_p6_node_held_with_nothing_held_says_whether_a_node_runs_here(tmp_path, 
 
 def _where(home, log_dir, source, state=None) -> str:
     """(F4) The two lines `_where_read` says, spelt out here so the wording itself is pinned."""
-    return (f"  read here: board home {home} ({source}); node log directory {log_dir}; supervision state "
-            f"{state or os.path.realpath(log_dir)}\n"
+    shell = ("AGENT_COMMS_SUPERVISOR_STATE as set in this shell" if state else
+             "AGENT_COMMS_SUPERVISOR_STATE is not set in this shell; the node's LaunchAgent may set it")
+    return (f"  read here: board home {home} ({source}); node log directory {log_dir}; supervision state as "
+            f"resolved for this invocation {state or os.path.realpath(log_dir)} ({shell})\n"
             "  a node of another installation is not seen from here: run this again with AGENT_COMMS_HOME set to "
             "that node's board home (the AGENT_COMMS_HOME its LaunchAgent sets)")
 

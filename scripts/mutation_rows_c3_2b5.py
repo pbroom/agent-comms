@@ -62,19 +62,29 @@ ROWS = [
      '    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):',
      '    if False:'),
     ('SH5', 'C3-2b-5 K2 the known checkouts are checked for diagnostics',     # (re-anchored: switch follow-ups F5)
-     '        diagnostics = tuple(shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, '
-     'marker_dir=marker))',
-     '        diagnostics = ()'),
-    # (switch follow-ups, F5) what a session can be started in, judged as its launch judges it
+     '            overlaps, failed = shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, '
+     'marker_dir=marker)',
+     '            overlaps, failed = [], []'),
+    # (switch follow-ups, F5) what a session can be started in, judged as its launch judges it (re-anchored: Sol's
+    # review, the diagnostics contained)
     ('SH5', 'switch follow-ups F5 a checkout root itself is not judged',
-     '            known |= shimlaunch.checkouts_in_roots(',
-     '            known |= {f"checkout root {i + 1}": v for i, v in enumerate(config.checkout_roots)}\n'
-     '            known |= shimlaunch.checkouts_in_roots('),
+     '                known |= shimlaunch.checkouts_in_roots(',
+     '                known |= {f"checkout root {i + 1}": v for i, v in enumerate(config.checkout_roots)}\n'
+     '                known |= shimlaunch.checkouts_in_roots('),
     ('SH5', 'switch follow-ups F5 the checkouts in the roots that hold a component are judged',
-     '        if getattr(config, "checkout_roots", None) and discovered is not None:', '        if False:'),
+     '            if getattr(config, "checkout_roots", None) and discovered is not None:', '            if False:'),
+    ('SH5', "switch follow-ups F5 (Sol) the advisory diagnostics never abort the start",
+     '        except Exception as e:\n            unchecked = (f"the known checkouts:',
+     '        except ZeroDivisionError as e:\n            unchecked = (f"the known checkouts:'),
     ('SL5', "switch follow-ups F5 only a directory a session can be started in is taken from a root",
-     '                if here not in out.values() and discovered(here):',
-     '                if here not in out.values() and os.path.isdir(here):'),
+     '                if discovered(here):', '                if os.path.isdir(here):'),
+    ('SL5', "switch follow-ups F5 (Sol) each ancestor is looked at once",
+     '        while here not in seen:', '        while True:'),
+    ('SL5', "switch follow-ups F5 (Sol) a check that raised is said apart, never as an overlap",
+     '            unchecked.append(f"{name}: {type(e).__name__}")\n            continue',
+     '            overlaps.append(f"{name}: not checked ({type(e).__name__})")\n            continue'),
+    ('NS5', "switch follow-ups F5 (Sol) a known checkout not checked is said",
+     '        for line in (getattr(sup, "unchecked", ()) if sup is not None else ()):', '        for line in ():'),
     ('SL5', "switch follow-ups F5 a checkout in a root holding the state is found",
      '             + shimtrust.state_components(journal_dir, marker_dir))', '             + [])'),
     ('SL5', "switch follow-ups F5 the diagnostics judge the state as the launch does",
@@ -209,10 +219,19 @@ ROWS = [
      '            if let_go is not None and let_go():', '            if True:'),
     ('SC6', "switch follow-ups F6 the capability carries the handle's fact",
      '        return ShimCommands(self.try_command, self.let_go)', '        return ShimCommands(self.try_command)'),
-    ('SC6', "switch follow-ups F6 a supervisor's observed exit is the expected order",
-     '        return self._cmd is None or type(self._status) is int', '        return self._cmd is None'),
+    # (re-done for Sol's review: the facts captured at the command, an abnormal exit not the expected order)
+    ('SC6', "switch follow-ups F6 a supervisor seen to end with its marker is the expected order",
+     '                    self._closed_expected = type(status) is int and status in EXPECTED_EXITS',
+     '                    self._closed_expected = False'),
+    ('SC6', "switch follow-ups F6 an abnormal observed exit is not the expected order",
+     '                    self._closed_expected = type(status) is int and status in EXPECTED_EXITS',
+     '                    self._closed_expected = type(status) is int'),
+    ('SC6', "switch follow-ups F6 the facts are the command's, never recomputed after it",
+     '        return self._closed_expected\n',
+     '        return self._closed_expected or (type(self._status) is int and self._status in EXPECTED_EXITS)\n'),
     ('SC6', "switch follow-ups F6 the node's own close is the expected order",
-     '        return self._cmd is None or type(self._status) is int', '        return type(self._status) is int'),
+     '                    self._closed_expected = self._cmd is None and self._went',
+     '                    self._closed_expected = False'),
     # (review of #147, R9) `board session show` says supervision in one line
     ('CL5', 'C3-2b-5 review R9 session show says supervision in one plain line',
      '    if s.get("supervised") is True or isinstance(sup, dict):', '    if False:'),

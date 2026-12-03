@@ -219,6 +219,9 @@ ROWS = [
      '                      "stopped)")\n                print(_where_read(d))', '                      "stopped)")'),
     ('CL3', 'switch follow-ups F4 node-release with no node running says where it read',
      '+ ("" if node_release.node_running(d) else "\\n" + _where_read(d)))', ')'),
+    ('CL3', "switch follow-ups F4 (Sol) the state is labelled with this invocation's setting",
+     '    state_source = (f"{supervisor_state.ENV} as set in this shell" if os.environ.get(supervisor_state.ENV) is not '
+     'None', '    state_source = (f"{supervisor_state.ENV} as set in this shell" if False'),
     ('CL3', 'switch follow-ups F4 the location said is the board home, the log directory and the resolved state',
      '        state = supervisor_state.resolve(d).root', '        state = os.fspath(d)'),
     ('HS3', "C3-3 the hub shows a session's held launch",

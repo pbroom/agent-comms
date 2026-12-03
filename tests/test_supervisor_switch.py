@@ -332,6 +332,57 @@ def test_sw_f5_a_root_holding_the_runtime_with_a_project_beside_it_says_nothing(
     assert _f5_diagnostics(tmp_path, cfg) == ()
 
 
+def test_sw_f5_sol_a_root_nested_in_another_root_is_judged_as_its_checkout(tmp_path, monkeypatch):
+    """(F5; Sol's review, the notes' exception) `discovered_checkout` takes a directory that is one root when it is a
+    Git checkout strictly inside ANOTHER root: then a session can start there, and it is judged. Here root R and root
+    R/runtimes (a checkout, holding the runtime): one line, by path."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    inner = str(root / "runtimes")
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root), inner])
+    assert cfg.checkout_for(inner) == inner, "a root inside another root is a session's directory"
+    assert _f5_diagnostics(tmp_path, cfg) == (
+        f"checkout {inner} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})",)
+
+
+def test_sw_f5_sol_each_ancestor_is_looked_at_once(tmp_path, monkeypatch):
+    """(F5; Sol's review) The components share most of their ancestors: `checkouts_in_roots` asks `discovered` of each
+    directory at most ONCE, and only of the components' ancestors (never a scan of a root's contents)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    asked = []
+    shimlaunch.checkouts_in_roots(lambda d: asked.append(d) or False, journal_dir=str(tmp_path / "j"),
+                                  marker_dir=str(tmp_path / "m"))
+    assert asked and len(asked) == len(set(asked)), [d for d in set(asked) if asked.count(d) > 1]
+    assert str(root / "proj") not in asked, "a sibling of the runtime is never looked at"
+
+
+def test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start(tmp_path, monkeypatch, caplog):
+    """(F5; Sol's review) The diagnostics are advisory: a check of one directory that raises is said as NOT CHECKED,
+    apart from the overlap line; one that cannot even list the components is contained too. Either way the node
+    starts, supervising (no refusal)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    caplog.set_level(logging.WARNING, logger="agent_comms.node_sessions")
+    env = session_env(tmp_path)
+    real = shimtrust.shares_checkout
+
+    def flaky(cwd, *a, **k):
+        if cwd == str(env.work):
+            raise OSError("cannot look")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(shimtrust, "shares_checkout", flaky)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None and sup.diagnostics == ()
+    assert sup.unchecked == tuple(sorted(f"project {p}: OSError" for p in (PROJECT, P2, P3))), sup.unchecked
+    env.node = make_node(env, config=cfg, log_dir=env.tmp / "f5-unchecked")
+    said = [r.getMessage() for r in caplog.records if "[dispatch.sessions] supervisor = true: a known" in r.getMessage()]
+    assert said and all("could not be checked" in m and "overlaps" not in m for m in said), said
+    monkeypatch.setattr(shimtrust, "runtime_components", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None and sup.diagnostics == () and sup.unchecked == ("the known checkouts: RuntimeError",)
+
+
 def test_sw_f5_a_checkout_that_holds_the_runtime_or_the_state_is_said(tmp_path, monkeypatch):
     """(Switch follow-ups, F5) What a session CAN be started in is judged as its launch judges it: a Git checkout in a
     root that holds the runtime (here R/runtimes, made a checkout) is said once, by path; so is a configured project

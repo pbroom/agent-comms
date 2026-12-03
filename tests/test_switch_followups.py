@@ -15,7 +15,7 @@ if sys.platform != "darwin":
 from agent_comms import shimchild     # noqa: E402
 
 from test_supervised_facts import World, _node_shutdown, attached    # noqa: E402
-from test_supervised_launch import sup  # noqa: E402,F401  (the fixture)
+from test_supervised_launch import sup, wait_for  # noqa: E402,F401  (the fixture)
 
 CLOSED_LINE = "its supervisor's command channel is closed"
 
@@ -63,6 +63,51 @@ def test_sw_f6_a_channel_the_node_closed_itself_is_said_at_info(world, caplog):
         w.host._sup_deliver(w.s, w.host.clock())
     assert _lines(caplog, logging.WARNING) == [], [r.getMessage() for r in _lines(caplog)]
     assert len(_lines(caplog, logging.INFO)) == 1
+
+
+def test_sw_f6_sol_an_abnormal_observed_exit_still_warns(world, caplog):
+    """(Switch follow-ups, F6; Sol's review, blocker) A supervisor that ENDED ABNORMALLY (here killed by a signal: no
+    marker), its exit already observed by its handle before the next command: the command's CLOSED is NOT the expected
+    order, said at WARNING. Only an exit the shim makes after publishing its marker (EXPECTED_EXITS) is."""
+    import signal as sig
+    w = world
+    caplog.set_level(logging.INFO, logger="agent_comms.session_host")
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    try:
+        la.handle._kill_shim(sig.SIGKILL)
+        assert wait_for(lambda: la.handle.shim_poll() is not None), "its exit observed (reaped by its handle)"
+        assert la.handle.shim_poll() == -sig.SIGKILL and la.handle.shim_poll() not in shimchild.EXPECTED_EXITS
+        with w.runner.lock:
+            w.s.sup_cmd = "TERM"
+            w.host._sup_deliver(w.s, w.host.clock())
+        assert la.handle.let_go() is False
+        said = _lines(caplog, logging.WARNING)
+        assert len(said) == 1, [r.getMessage() for r in _lines(caplog)]
+        assert _lines(caplog, logging.INFO) == []
+    finally:
+        la.handle.close()       # (its CLI's stdin at EOF: the stand-in, no longer supervised, exits)
+
+
+def test_sw_f6_sol_an_exit_observed_only_after_the_write_is_not_the_expected_order(world, caplog):
+    """(Switch follow-ups, F6; Sol's review, blocker) The facts are taken AT the command: a supervisor that ended
+    normally (TERM, its marker published) but whose exit its handle had not yet observed when the write failed is said
+    at WARNING; reaping it afterwards does not turn that answer into the expected order."""
+    w = world
+    caplog.set_level(logging.INFO, logger="agent_comms.session_host")
+    w.send("one")
+    la = attached(w)
+    assert w.until(lambda: w.reported("turn_ended", 1))
+    assert la.handle.commands.term() == shimchild.QUEUED
+    assert wait_for(lambda: la.handle._pump()), "its event pipe at EOF: the shim exited (not reaped)"
+    assert la.handle._status is None, "not yet observed"
+    with w.runner.lock:
+        w.s.sup_cmd = "KILL"
+        w.host._sup_deliver(w.s, w.host.clock())
+    assert la.handle.shim_poll() in shimchild.EXPECTED_EXITS, "a normal end, observed only now"
+    assert la.handle.let_go() is False, "captured at the write, not recomputed"
+    assert len(_lines(caplog, logging.WARNING)) == 1, [r.getMessage() for r in _lines(caplog)]
 
 
 def test_sw_f6_a_channel_closed_that_the_node_did_not_close_is_still_a_warning(world, caplog):

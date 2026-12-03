@@ -25564,15 +25564,23 @@ off, every node-side edit here is on a path that does not run (said per item).
 - **Rows** (CL3, scripts/mutation_rows_c3_3.py, which owns cli.py's node-held rows): nothing held and no node; the
   stale view; the stale closed-only view; node-release; the resolved state in the location.
 - **Key off:** these are commands a person runs, not the node; their text grew only where no node is found.
+- **Sol's review of da93f70:** the held view and the locks are read in the log directory; the supervision root is
+  resolved apart, from this invocation's environment (which may differ from the node's LaunchAgent's), so it is now
+  labelled "as resolved for this invocation", with whether this shell sets AGENT_COMMS_SUPERVISOR_STATE. Only paths
+  and the setting's source are printed (no token, no journal contents). Pinned by the F4 wording pins (both cases).
 
 ### F5: the start-up diagnostics judge what a session can be started in
 
 - **What was true.** With `checkout_roots = ["~"]` the node warned at every start "checkout root 1:
   checkout-holds-package-root (package root)". The diagnostics judged each ROOT as if it were a checkout. A hosted
   session's checkout is `DispatchConfig.checkout_for`: a configured project, or a Git checkout STRICTLY inside a root
-  (`discovered_checkout`: `project != r`). A root, even one that is itself a Git checkout, is never a session's
-  directory, so the line was false. (The brief asked to keep judging a root that is itself a checkout; the code says
-  no session starts there, so it is not judged, and the pin states it.)
+  (`discovered_checkout`: `project != r`). A root BY ITSELF, even one that is a Git checkout, is no session's
+  directory, so the blanket root line was false. Two exceptions, both judged (Sol's review): `checkout_for` takes a
+  configured project first, so a root that is also a configured project is judged as that project; and
+  `discovered_checkout` takes a root that is a Git checkout strictly inside ANOTHER root, so a nested root is judged
+  as a discovered checkout (`checkouts_in_roots` asks `discovered_checkout` itself, so it finds it). (The brief asked
+  to keep judging a root that is itself a checkout; outside those exceptions no session starts there, so it is not
+  judged, and the pin states it.)
 - **What changed.** The diagnostics judge the configured projects and, for the roots, the checkouts in them that a
   session can be started in AND that hold a B1 component: each directory from a component's resolved path up to `/`
   that `discovered_checkout` accepts (`shimlaunch.checkouts_in_roots`), named by path. They now also judge the
@@ -25588,6 +25596,14 @@ off, every node-side edit here is on a path that does not run (said per item).
   re-anchored "C3-2b-5 K2 the known checkouts are checked for diagnostics"; SL5 "only a directory a session can be
   started in is taken from a root", "a checkout in a root holding the state is found", "the diagnostics judge the
   state as the launch does".
+- **Sol's review of da93f70:** the walk asks `discovered` of each directory ONCE (the components share most of their
+  ancestors; it never scans a root's contents); the whole advisory check is contained in `node_supervision` (a
+  failure, even listing the components, is said "could not be checked", never an abort of the start); a check that
+  raised is said apart from an overlap (`Supervision.unchecked`, its own log line). Pins:
+  `test_sw_f5_sol_a_root_nested_in_another_root_is_judged_as_its_checkout`, `test_sw_f5_sol_each_ancestor_is_looked_at_once`,
+  `test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start`. Rows: SH5 "the advisory diagnostics
+  never abort the start"; SL5 "each ancestor is looked at once", "a check that raised is said apart, never as an
+  overlap"; NS5 "a known checkout not checked is said"; three SH5/SL5 rows re-anchored.
 - **Key off:** `node_supervision` returns None before any of it.
 - **Not proved:** only checkouts that HOLD a component are found in a root; one INSIDE the package root or a state
   directory is not looked for (the launch judges it). A session's isolation worktree (under the worktree root) is not
@@ -25609,8 +25625,20 @@ off, every node-side edit here is on a path that does not run (said per item).
   close (INFO); CLOSED with the supervisor still running and no exit observed (WARNING once). test_supervised_facts'
   S1 slots pin restated deliberately (`_let_go` beside `_send`; it sends nothing).
 - **Rows** (new keys SH6, SC6, run against tests/test_switch_followups.py only): the expected order is not a
-  warning; otherwise still a warning; the capability carries the handle's fact; an observed exit is the expected
-  order; the node's own close is the expected order.
+  warning; otherwise still a warning; the capability carries the handle's fact; the node's own close is the expected
+  order.
+- **Sol's review of da93f70 (blocker), re-done.** `let_go` counted ANY observed exit, read after the write: a shim
+  killed, crashed or ended without a marker, or one reaped between the failed write and the question, was said at
+  INFO. Now `try_command` captures the facts AT the command, under its lock (`_closed_expected`): the node had closed
+  the endpoint, or the write failed with the handle having ALREADY observed an exit status the shim gives only after
+  publishing its marker (`EXPECTED_EXITS`: PROOF_PAIRS' statuses, 0, 3 and 6). `let_go` only reads that. Pins:
+  `test_sw_f6_sol_an_abnormal_observed_exit_still_warns` (the shim SIGKILLed, its exit observed, then a command:
+  WARNING), `test_sw_f6_sol_an_exit_observed_only_after_the_write_is_not_the_expected_order` (a normal end, not yet
+  reaped at the write: WARNING; reaping after does not change the answer). Rows (SC6): "a supervisor seen to end with
+  its marker is the expected order", "an abnormal observed exit is not the expected order", "the facts are the
+  command's, never recomputed after it", "the node's own close is the expected order" (re-anchored). Not proved: the
+  marker itself is not read at the command (the proof phase judges it); a normal end not yet observed at the write is
+  said at WARNING (conservative).
 - **Key off:** no session has a command capability; the line is never reached.
 
 ### F7: the restart send mode (investigated, text only)
@@ -25645,3 +25673,12 @@ In parallel (`-n 4`), on the code of 3a6ae51 (F1 to F7):
 
 Not run here: the whole suite, the serial chunks, the mutation script, the end-to-end scripts (the orchestrator runs
 them on the head handed back). Every new or changed row was applied by hand on its key's files: all caught.
+
+After Sol's review of da93f70 (`-n 4`): the switch, supervised-launch, follow-ups, shim-held, shim-trust,
+shim-static, shim-launch, shim-restart, supervised-facts, supervised-steering, two review-fixes, delivery-supervised,
+conftest-guard files and all of `test_hostlog` (log calls touched): 674 passed; `test_hosted_sessions` (end-to-end
+deselected), `test_session_host`, `test_node_log`, `test_nodes`, `test_shutdown_latch`: 224 passed; every row-anchor
+test last. `test_shim_held`'s `test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held` failed once more in
+a parallel run ("this launch is still being proved"): the test asks `node-release` right after `held_node`, before
+the PUBLISHED view says final (the others wait for it with `step`); a race in that test on a path these changes do
+not reach (a node reads requests there, so no new text), left as found.

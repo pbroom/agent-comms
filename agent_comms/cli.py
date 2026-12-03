@@ -516,8 +516,12 @@ def _where_read(d) -> str:
         state = supervisor_state.resolve(d).root
     except (OSError, ValueError) as e:
         state = f"(not resolved: {type(e).__name__})"
-    return (f"  read here: board home {home()} ({source}); node log directory {os.fspath(d)}; supervision state "
-            f"{state}\n"
+    # (Sol's review) the held view and the locks are read in the log directory; the supervision root is resolved apart,
+    # from THIS invocation's environment, which may differ from the node's LaunchAgent's: labelled so
+    state_source = (f"{supervisor_state.ENV} as set in this shell" if os.environ.get(supervisor_state.ENV) is not None
+                    else f"{supervisor_state.ENV} is not set in this shell; the node's LaunchAgent may set it")
+    return (f"  read here: board home {home()} ({source}); node log directory {os.fspath(d)}; supervision state as "
+            f"resolved for this invocation {state} ({state_source})\n"
             "  a node of another installation is not seen from here: run this again with AGENT_COMMS_HOME set to "
             "that node's board home (the AGENT_COMMS_HOME its LaunchAgent sets)")
 
