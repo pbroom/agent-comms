@@ -164,6 +164,10 @@ ROWS = [
     ('RD5', "C3-2b-5 review a journalled refusal of supervised is said as the journal decided",
      'self._said_unsupervised(sid, unsupervised, decision.kind == rj.FALLBACK)',
      'self._said_unsupervised(sid, unsupervised, True)'),
+    # (switch follow-ups, F1) the rebuild after a restart drops the fields the hub does not take, as `_body` does
+    ('RD5', "switch follow-ups F1 the rebuild after a restart drops a field the hub does not take",
+     '{k: v for k, v in e.items() if k not in drop} for e in held[:attempt.events]]}',
+     'e for e in held[:attempt.events]]}'),
     # (review of #147, R9) `board session show` says supervision in one line
     ('CL5', 'C3-2b-5 review R9 session show says supervision in one plain line',
      '    if s.get("supervised") is True or isinstance(sup, dict):', '    if False:'),
