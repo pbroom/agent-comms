@@ -83,6 +83,12 @@ ROWS = [
     ('SL5', "switch follow-ups F5 (Sol) a check that raised is said apart, never as an overlap",
      '            unchecked.append(f"{name}: {type(e).__name__}")\n            continue',
      '            overlaps.append(f"{name}: not checked ({type(e).__name__})")\n            continue'),
+    # (Sol's approval of 58787f4) a discovery probe that raised is said, never skipped silently
+    ('SL5', "switch follow-ups F5 (Sol) a discovery probe that raised is carried out",
+     '                if failed is not None:\n                    failed.append(',
+     '                if False:\n                    failed.append('),
+    ('SH5', "switch follow-ups F5 (Sol) a discovery probe that raised is said as not checked",
+     'unchecked = tuple(overlaps), tuple(probes) + tuple(failed)', 'unchecked = tuple(overlaps), tuple(failed)'),
     ('NS5', "switch follow-ups F5 (Sol) a known checkout not checked is said",
      '        for line in (getattr(sup, "unchecked", ()) if sup is not None else ()):', '        for line in ():'),
     ('SL5', "switch follow-ups F5 a checkout in a root holding the state is found",

@@ -273,6 +273,10 @@ def test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held(tmp_path, m
     monkeypatch.setattr(node_release, "processes_in", lambda checkout: [])
     env, node, sid, r, log_dir = held_node(tmp_path)
     assert node_release.consuming(log_dir), "a node reads requests while it holds a launch"
+    # (the PUBLISHED view, which `board node-release` reads, is written by a worker after the watch's own hold turns
+    # final: wait for it to say so, as a person waits for `board node-held` to list it "for a person")
+    assert step(env, node, lambda: [(h["launch"], h.get("final")) for h in node_release.held(log_dir) or []]
+                == [(r.launch_id, True)]), node_release.held(log_dir)
     cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
     assert step(env, node, lambda: r.launch_id in node.restored.released and not node_release.consuming(log_dir))
     assert node_release.held(log_dir) == []

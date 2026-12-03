@@ -25604,6 +25604,10 @@ off, every node-side edit here is on a path that does not run (said per item).
   `test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start`. Rows: SH5 "the advisory diagnostics
   never abort the start"; SL5 "each ancestor is looked at once", "a check that raised is said apart, never as an
   overlap"; NS5 "a known checkout not checked is said"; three SH5/SL5 rows re-anchored.
+- **Sol's approval of 58787f4 (its should):** a discovery probe that raised was still skipped silently. It is now
+  carried into `Supervision.unchecked` ("whether it is a checkout in a checkout root"), and the walk goes on with its
+  parent. Pin `test_sw_f5_sol_a_discovery_probe_that_fails_is_said_and_the_walk_goes_on`; rows SL5 "a discovery probe
+  that raised is carried out", SH5 "a discovery probe that raised is said as not checked".
 - **Key off:** `node_supervision` returns None before any of it.
 - **Not proved:** only checkouts that HOLD a component are found in a root; one INSIDE the package root or a state
   directory is not looked for (the launch judges it). A session's isolation worktree (under the worktree root) is not
@@ -25681,4 +25685,7 @@ deselected), `test_session_host`, `test_node_log`, `test_nodes`, `test_shutdown_
 test last. `test_shim_held`'s `test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held` failed once more in
 a parallel run ("this launch is still being proved"): the test asks `node-release` right after `held_node`, before
 the PUBLISHED view says final (the others wait for it with `step`); a race in that test on a path these changes do
-not reach (a node reads requests there, so no new text), left as found.
+not reach (a node reads requests there, so no new text). Since fixed in the test only: it now waits (`step`) for the
+published view to list that launch final before asking, as a person waits for `board node-held` to list it "for a
+person". Not a product race: the view is published by a worker after the watch's own hold turns final, by design, and
+the CLI's refusal says to wait for exactly that.

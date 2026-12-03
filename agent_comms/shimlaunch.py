@@ -367,7 +367,7 @@ def node_supervision_parts(state: Any, python: str | None = None) -> tuple[Journ
 
 
 def checkouts_in_roots(discovered: Callable[[str], bool], python: str | None = None, *, journal_dir: str | None = None,
-                       marker_dir: str | None = None) -> dict:
+                       marker_dir: str | None = None, failed: list | None = None) -> dict:
     """(Switch follow-ups, F5) The checkouts inside the node's checkout roots that a session can be started in AND that
     hold a B1 component (the runtime's, or the node's supervision state's): each directory from a component's resolved
     path up to `/` that `discovered` accepts (`DispatchConfig.discovered_checkout`: an existing Git checkout STRICTLY
@@ -379,7 +379,8 @@ def checkouts_in_roots(discovered: Callable[[str], bool], python: str | None = N
     (Sol's review: the components share most of their ancestors). Named by path -> path, for `checkout_diagnostics`.
     Only checkouts that HOLD a component are found; a discovered checkout INSIDE the package root or a state directory
     is not looked for (the launch's own check judges it). Raises only if the components cannot be listed (the caller
-    contains it: `session_host.node_supervision`)."""
+    contains it: `session_host.node_supervision`). (Sol's approval of 58787f4) A directory whose probe raises is added
+    to `failed` (said "could not be checked" by the caller), and the walk goes on with its parent."""
     comps = (shimtrust.runtime_components(shimchild._PACKAGE_ROOT, python or sys.executable)
              + shimtrust.state_components(journal_dir, marker_dir))
     out: dict = {}
@@ -391,8 +392,10 @@ def checkouts_in_roots(discovered: Callable[[str], bool], python: str | None = N
             try:
                 if discovered(here):
                     out[f"checkout {here} (in a checkout root)"] = here
-            except Exception:
-                pass        # (diagnostics only: a directory that cannot be looked at is the launch's to judge)
+            except Exception as e:
+                # (diagnostics only: the launch judges it; said, never skipped silently: Sol's approval of 58787f4)
+                if failed is not None:
+                    failed.append(f"{here} (whether it is a checkout in a checkout root): {type(e).__name__}")
             parent = os.path.dirname(here)
             if parent == here:
                 break

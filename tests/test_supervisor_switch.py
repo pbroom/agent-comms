@@ -383,6 +383,28 @@ def test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start(t
     assert sup.refusal is None and sup.diagnostics == () and sup.unchecked == ("the known checkouts: RuntimeError",)
 
 
+def test_sw_f5_sol_a_discovery_probe_that_fails_is_said_and_the_walk_goes_on(tmp_path, monkeypatch):
+    """(F5; Sol's approval of 58787f4) A discovery probe that raises for one ancestor (here the package root itself) is
+    said as NOT CHECKED (never skipped silently), and the walk goes on with its parent: R/runtimes, a checkout holding
+    the runtime, is still found and said as an overlap."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    real = cfg.discovered_checkout
+
+    def probe(d):
+        if d == str(pkg):
+            raise OSError("cannot look")
+        return real(d)
+    monkeypatch.setattr(cfg, "discovered_checkout", probe)
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None
+    assert sup.unchecked == (f"{pkg} (whether it is a checkout in a checkout root): OSError",), sup.unchecked
+    assert sup.diagnostics == (f"checkout {root / 'runtimes'} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} "
+                               f"({shimtrust.PACKAGE_ROOT})",), ("the walk went on to its parent", sup.diagnostics)
+
+
 def test_sw_f5_a_checkout_that_holds_the_runtime_or_the_state_is_said(tmp_path, monkeypatch):
     """(Switch follow-ups, F5) What a session CAN be started in is judged as its launch judges it: a Git checkout in a
     root that holds the runtime (here R/runtimes, made a checkout) is said once, by path; so is a configured project

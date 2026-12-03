@@ -244,10 +244,12 @@ def node_supervision(config: DispatchConfig, state: Any = None, log_dir: Any = N
         try:
             known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
             discovered = getattr(config, "discovered_checkout", None)
+            probes: list = []       # (Sol's approval of 58787f4) a directory whose discovery probe raised
             if getattr(config, "checkout_roots", None) and discovered is not None:
-                known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker)
+                known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker,
+                                                       failed=probes)
             overlaps, failed = shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, marker_dir=marker)
-            diagnostics, unchecked = tuple(overlaps), tuple(failed)
+            diagnostics, unchecked = tuple(overlaps), tuple(probes) + tuple(failed)
         except Exception as e:
             unchecked = (f"the known checkouts: {type(e).__name__}",)
     return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal,
