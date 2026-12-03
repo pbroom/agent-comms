@@ -25970,7 +25970,16 @@ All three held. Rows "Sol b61c43c N ..."; the two "Sol 6120165 2" rows re-checke
   list, lists this run more than once, or lists it without a text state is treated as no word (as a failed read):
   parked with `retry`, released on its proof unreported, retried. Only a well-formed listing that does not list the run
   assigned and unstopped is a withdrawal. Pin `test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal[no-runs|
-  runs-not-a-list|not-an-object|listed-twice|state-not-text]`. Row "Sol b61c43c 2": all five fail (`sr.retry` False).
+  runs-not-a-list|not-an-object|listed-twice|state-not-text]`. Row "Sol b61c43c 2" as first written (one guard; its
+  mutant also dropped the uncertainty, so each case became a withdrawal): all five failed (`sr.retry` False).
+- **Sol's approval of ae066d3 (two shoulds).** (1) Malformed ENTRIES were dropped before the absence check, so
+  `{"runs": [{}]}` read as "not listed": a withdrawal. Every entry must now be an object with a text run id, else the
+  listing is no word. Pin: the same test, three more cases (`entry-without-run-id`, `entry-not-an-object`,
+  `run-id-not-text`). (2) The guard is now three, one row each, each applied by hand (every failure `sr.retry` False):
+  "Sol ae066d3 2 ... (its shape)": `no-runs`, `not-an-object` fail (`runs-not-a-list` is then caught by the entry
+  guard: a string's characters are no objects); "Sol ae066d3 1 ... (every entry's run id)": `entry-without-run-id`,
+  `entry-not-an-object`, `run-id-not-text` fail; "Sol b61c43c 2 ... (this run's entry)" (re-anchored): `listed-twice`,
+  `state-not-text` fail.
 - **3 (nit)** `_post`'s docstring now says what changed: one WARNING with the exception's facts and no traceback
   (hostlog never rendered the exception's text).
 - **Not proved:** a run owner that can never be started leaves its parked attempt (no CLI) owned for the process's life.
