@@ -1052,3 +1052,27 @@ def test_c3_2c_b_p0_3_the_shutdown_waits_its_grace_for_a_supervised_attempt_befo
     assert any(state != node_runs.RELEASED and want == "term" for state, want in seen), seen
     assert sr.wanted() == "term" and sr.state == node_runs.RELEASED
     assert len(w.hub.ended("r1")) == 1 and w.hub.ended("r1")[0]["error"] == "node shut down"
+
+
+def test_c3_2c_b_a_launch_given_a_hub_attempt_commits_it_in_a_version_4_record_before_go(w):
+    """(C3-2c-b, item 1 and B4; the foundation) A real supervised launch given the hub's attempt: its record, durable
+    at the commit (before any GO), is version 4 with the run, this launch's id as its local attempt and the hub's
+    attempt apart. Withdrawn at GO here (no CLI), it is released on its never-started proof and its record removed."""
+    sup = w.node.run_sup
+    hub_attempt = "a" * 32
+    at = []
+    w.at["committed"] = lambda la: at.append(sup.journal.get(la.launch_id))
+    la = shimlaunch.launch(groups=w.node.groups, journal=sup.journal, owners=sup.owners, marker_dir=sup.marker_dir,
+                           cwd=w.work, argv=[sys.executable, "-c", "pass"], env=dict(os.environ), kill_grace=1,
+                           log=str(w.log_dir / "r1.shim.log"), stderr_log=str(w.tmp / "r1.out"), piped=False,
+                           python=sup.python, go_timeout=WAIT, pause=w._pause, run="r1", hub_attempt=hub_attempt,
+                           proceed=lambda la: False)
+    (rec,) = at
+    assert rec.version == shimjournal.HUB_RECORD_VERSION and rec.run == "r1" and rec.hub_attempt == hub_attempt
+    assert rec.launch_id == la.launch_id != hub_attempt
+    assert rec.to_json()["run"] == {"run_id": "r1", "attempt": la.launch_id, "hub_attempt": hub_attempt}
+    assert la.outcome == shimlaunch.WITHDRAWN and la.handle.cli_pid is None
+    assert wait_for(lambda: la.handle.shim_poll() is not None)
+    read = shimchild.read_proof(la.handle.proof_snapshot())
+    got = shimlaunch.release_if_abandoned(w.node.groups, sup.journal, sup.owners, la, evidence=read)
+    assert got in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and w.journal_ids() == []

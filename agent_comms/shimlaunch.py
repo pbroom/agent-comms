@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, Hashable
 
@@ -181,7 +182,7 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
            python: str | None = None, go_timeout: float = 5.0, start_of: Callable[[int], Any] = process_start,
            test_gate: str | None = None, pause: Callable[[str, Launch], None] | None = None,
            proceed: Callable[[Launch], bool] | None = None, session: str | None = None,
-           run: str | None = None) -> Launch:
+           run: str | None = None, hub_attempt: str | None = None) -> Launch:
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
     0. (The trust boundary's cheap checks, DESIGN_NOTES "The supervisor's trust boundary") `shimtrust.require`, before
@@ -232,12 +233,18 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
 
     `run` (Ownership C3-2c-a): the dispatched run this launch is an attempt of (its record is then version 3, with the
     run's id and this launch id as its attempt, and no session); a session's launch gives `session` instead, never
-    both (ValueError, right after the trust check, before anything is done)."""
+    both (ValueError, right after the trust check, before anything is done).
+
+    `hub_attempt` (Ownership C3-2c-b): the hub's attempt id for that run (32 lowercase hex), given only for a run the
+    hub assigned supervised: the record is then version 4, with it beside the run. Given without a run, or malformed:
+    ValueError, at the same point."""
     # (Supervisor review fixes, R3 (i)) the launch's own journal and marker directory are B1 components too
     shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,
                       marker_dir=marker_dir)
     if session is not None and run is not None:
         raise ValueError("a launch is a session's or a run's, never both")
+    if hub_attempt is not None and (run is None or not shimjournal.is_attempt_id(hub_attempt)):
+        raise ValueError("a hub attempt is a run's, and 32 lowercase hex digits")
     k = node_groups.key(cwd)
     lid = shimjournal.new_launch_id()
     out = Launch(launch_id=lid, token=shimjournal.token_of(lid), key=k, cwd=cwd, owners=owners)
@@ -261,6 +268,9 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
                             shim_pid=out.handle.pid, shim_start=start if isinstance(start, str) else None,
                             verifiers=restart_verifiers(lid, out.handle), session=session,
                             **({} if run is None else {"run": run, "version": shimjournal.RUN_RECORD_VERSION}))
+        if hub_attempt is not None:     # (C3-2c-b: the hub's attempt beside the run, version 4)
+            out.record = dataclasses.replace(out.record, hub_attempt=hub_attempt,
+                                             version=shimjournal.HUB_RECORD_VERSION)
         step = _COMMITTING
         journal.commit(out.record)
         out.committed = True    # (Part 0.2: the one fact `release` reads for "has a record")

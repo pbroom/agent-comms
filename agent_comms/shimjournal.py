@@ -50,6 +50,11 @@ RECORD_VERSION = 2
 # this launch id}, never a session's (its `session` is null). Written ONLY for a run (a session's record stays version
 # 2, byte for byte), so every record a node without supervised runs writes is readable by main's code.
 RUN_RECORD_VERSION = 3
+# (Ownership C3-2c-b) 4 adds the HUB's attempt to `run`: {"run_id", "attempt": this launch id, "hub_attempt": the id
+# the hub minted when it published the assignment supervised (32 lowercase hex)}. The hub attempt is apart from the
+# launch id (the local launch, its fence and its proof). Written ONLY for a run the hub assigned supervised; a version-3
+# record still loads, and is NEVER taken as carrying a hub attempt (`hub_attempt` None)
+HUB_RECORD_VERSION = 4
 RELEASING_OUTCOMES = ("empty", "never_started")     # the marker outcomes that prove the group gone (or never made)
 VERIFIER_DOMAIN = b"agent-comms shim-journal restart verifier v1\0"
 JOURNAL_DIR = "shim-journal"        # under the node's data directory (its log directory), beside node-sessions.json
@@ -100,6 +105,11 @@ def new_launch_id() -> str:
     return secrets.token_hex(16)
 
 
+def is_attempt_id(value: Any) -> bool:
+    """(C3-2c-b) A hub attempt id: 32 lowercase hex digits (as a launch id's shape; never the same value)."""
+    return type(value) is str and _ID.fullmatch(value) is not None
+
+
 def token_of(launch_id: str) -> tuple:
     """A supervised launch's registry token: its own kind, never a session's or a run's."""
     return (SUPERVISED, launch_id)
@@ -140,6 +150,9 @@ class Record:
     # (C3-2c-a) the owning dispatched run's id (a version-3 record only; its attempt is this launch id): a run's record
     # is told from a session's by THIS field, never by the text of an id
     run: str | None = None
+    # (C3-2c-b) the hub's attempt id of that run (a version-4 record only; None for every other record, a version-3
+    # run's included)
+    hub_attempt: str | None = None
 
     @property
     def token(self) -> tuple:
@@ -154,6 +167,8 @@ class Record:
             rec["session"] = self.session
         if self.version >= RUN_RECORD_VERSION:
             rec["run"] = {"run_id": self.run, "attempt": self.launch_id}
+        if self.version >= HUB_RECORD_VERSION:
+            rec["run"]["hub_attempt"] = self.hub_attempt
         return rec
 
     def check(self) -> None:
@@ -170,11 +185,12 @@ def _from_json(rec: Any, name: str) -> Record:
     if type(rec) is not dict or type(rec.get("v")) is not int:
         raise bad("not a record (its fields)")
     version = rec["v"]
-    if version not in (1, RECORD_VERSION, RUN_RECORD_VERSION):
+    if version not in (1, RECORD_VERSION, RUN_RECORD_VERSION, HUB_RECORD_VERSION):
         raise bad("an unknown record version")
-    if set(rec) != {1: _KEYS_V1, RECORD_VERSION: _KEYS, RUN_RECORD_VERSION: _KEYS_V3}[version]:
+    if set(rec) != {1: _KEYS_V1, RECORD_VERSION: _KEYS, RUN_RECORD_VERSION: _KEYS_V3,
+                    HUB_RECORD_VERSION: _KEYS_V3}[version]:
         raise bad("not a record (its fields)")
-    verifiers, session, run = None, None, None
+    verifiers, session, run, hub_attempt = None, None, None, None
     if version >= 2:
         # (C3-3) one verifier per releasing outcome, each 64 lowercase hex digits (or null: no restart evidence, held for
         # a person after a restart as a version-1 record is); the owning session's id or null
@@ -188,12 +204,18 @@ def _from_json(rec: Any, name: str) -> Record:
     launch_id = rec["launch_id"]
     if type(launch_id) is not str or not _ID.fullmatch(launch_id) or launch_id != m.group(1):
         raise bad("its launch id is not its name's")
-    if version == RUN_RECORD_VERSION:
-        # (C3-2c-a) a run's attempt: exactly its run id and this launch id, and never a session's too
+    if version >= RUN_RECORD_VERSION:
+        # (C3-2c-a) a run's attempt: exactly its run id and this launch id, and never a session's too. (C3-2c-b) a
+        # version-4 record: also the hub's attempt id, 32 lowercase hex (apart from the launch id)
         owner = rec["run"]
-        if (type(owner) is not dict or set(owner) != {"run_id", "attempt"} or type(owner["run_id"]) is not str
+        want = {"run_id", "attempt"} | ({"hub_attempt"} if version == HUB_RECORD_VERSION else set())
+        if (type(owner) is not dict or set(owner) != want or type(owner["run_id"]) is not str
                 or not RUN_ID.fullmatch(owner["run_id"]) or owner["attempt"] != launch_id):
             raise bad("its run is malformed")
+        if version == HUB_RECORD_VERSION:
+            if not is_attempt_id(owner["hub_attempt"]):
+                raise bad("its hub attempt is malformed")
+            hub_attempt = owner["hub_attempt"]
         if session is not None:
             raise bad("it names both a session and a run")
         run = owner["run_id"]
@@ -215,7 +237,7 @@ def _from_json(rec: Any, name: str) -> Record:
         raise bad("its shim start time is malformed")
     return Record(launch_id=launch_id, checkout_key=k, cwd=rec["cwd"], boot=rec["boot"], marker=rec["marker"],
                   shim_pid=pid, shim_start=start, verifiers=dict(verifiers) if verifiers is not None else None,
-                  session=session, version=version, run=run)
+                  session=session, version=version, run=run, hub_attempt=hub_attempt)
 
 
 def _fullsync(fd: int) -> None:

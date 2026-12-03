@@ -34,7 +34,10 @@ GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py", "node_runs.py"},
            "groupshim": {"shimchild.py", "shimrestore.py"},
            # (Supervisor review fixes, R3) supervisor_state names the journal's location only
            # (`test_the_state_resolver_uses_nothing_of_the_journal_but_its_location`)
-           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py"}}
+           # (C3-2c-b) run_outbox borrows the journal's durability helpers and checks ids with its shapes; it reads a
+           # record's presence and completes a removal's directory sync, never commits, loads or restores one
+           # (`test_the_run_outbox_uses_nothing_of_the_journal_but_its_helpers`)
+           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py", "run_outbox.py"}}
 
 
 def _modules():
@@ -146,7 +149,29 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
     assert importers == {"shimchild": {"shimlaunch.py", "session_host.py", "node_runs.py"},
                          "shimlaunch": {"session_host.py", "shimrestore.py", "node_runs.py"},
                          "groupshim": {"shimchild.py", "shimrestore.py"},
-                         "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py"}}, importers
+                         "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py",
+                                         "run_outbox.py"}}, importers
+
+
+def test_the_run_outbox_uses_nothing_of_the_journal_but_its_helpers():
+    """(C3-2c-b) run_outbox names nothing of shimjournal but its id shapes, the Finder name and its four durability
+    helpers; of a journal it is handed, only `get` (is the record still there) and `remove(..., unlink=False)` (the
+    directory's sync that completes an earlier removal): it never commits, loads, unlinks or restores a record."""
+    src = (PACKAGE / "run_outbox.py").read_text()
+    tree = ast.parse(src)
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "shimjournal"}
+    assert used <= {"is_attempt_id", "RUN_ID", "FINDER_FILE", "Journal"}, used
+    names = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and (n.module or "") == "shimjournal"
+             for a in n.names}
+    assert names <= {"_check_private", "_fullsync", "_sync_dir", "_write_all"}, names
+    on_journal = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and isinstance(n.func.value, ast.Name) and n.func.value.id == "journal"}
+    assert on_journal == {"get", "remove"}, on_journal
+    removes = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+               and isinstance(n.func.value, ast.Name) and n.func.value.id == "journal" and n.func.attr == "remove"]
+    assert removes and all(any(k.arg == "unlink" and isinstance(k.value, ast.Constant) and k.value.value is False
+                               for k in n.keywords) for n in removes)
 
 
 def test_the_state_resolver_uses_nothing_of_the_journal_but_its_location():
