@@ -20,7 +20,6 @@ import shutil
 import signal
 import sys
 import time
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -37,6 +36,7 @@ from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_co
                        with_headless_browser, with_managed_env, with_writable_roots)
 from .node_groups import POST_KILL_SECONDS, POST_KILL_STEP, key
 from .node_sessions import SessionRunner
+from .nodes import clean_refusal
 from .session_host import STATE_FILE as SESSION_STATE_FILE, SessionHost
 
 log = hostlog.get("agent_comms.node")     # (host-side logging: every line a deferred record, hostlog)
@@ -355,9 +355,9 @@ class Node:
             # (the takeover's merge review) the refusal as the hub takes it: at most 300 characters, no control
             # character (a resolver's reason names paths), so a long one is cut, never the whole capability dropped.
             # (Review of #147, R4) every character of Unicode category C* dropped: C0 and C1 controls, format characters
-            # (bidi overrides included), surrogates, private use, unassigned
-            said = None if sup.refusal is None else "".join(
-                c for c in sup.refusal if not unicodedata.category(c).startswith("C"))[:300]
+            # (bidi overrides included), surrogates, private use, unassigned. (Switch follow-ups, F2) by the hub's own
+            # cleaner, the one the start-up log line uses too
+            said = None if sup.refusal is None else clean_refusal(sup.refusal)
             body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
         optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
                                 "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422

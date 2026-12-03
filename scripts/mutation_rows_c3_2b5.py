@@ -68,12 +68,26 @@ ROWS = [
      # (re-anchored after the merge of main: the list spans two lines, the supervisor status still first)
      'optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
      'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
-    ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',     # (re-anchored: review R4)
-     '                c for c in sup.refusal if not unicodedata.category(c).startswith("C"))[:300]',
-     '                c for c in sup.refusal if not (ord(c) < 32 or ord(c) == 127))[:300]'),
+    ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',
+     # (re-anchored: review R4; switch follow-ups F2, the one shared cleaner)
+     '            said = None if sup.refusal is None else clean_refusal(sup.refusal)',
+     '            said = None if sup.refusal is None else sup.refusal'),
     ('ND5', 'C3-2b-5 review R4 the hub cleans a refusal itself, whatever the node sent',
-     '        why = "".join(c for c in why if not unicodedata.category(c).startswith("C"))[:300]',
-     '        why = why[:300]'),
+     # (re-anchored: switch follow-ups F2 and F3)
+     '    why = clean_refusal(why) if isinstance(why, str) else None',
+     '    why = why[:300] if isinstance(why, str) else None'),
+    # (switch follow-ups, F2) one cleaner for the log line, the hello and the hub
+    ('ND5', 'switch follow-ups F2 the shared cleaner drops every C* character',
+     '    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]',
+     '    return text[:REFUSAL_LIMIT]'),
+    ('NS5', "switch follow-ups F2 the node's start-up line says the refusal cleaned",
+     'restore of held launches go on)", clean_refusal(sup.refusal))',
+     'restore of held launches go on)", sup.refusal)'),
+    # (switch follow-ups, F3) a reason that is not text: the capability kept, the reason omitted
+    ('ND5', 'switch follow-ups F3 the hub keeps a valid capability whose reason is not text',
+     '    why = value.get("refused")\n    why = clean_refusal(why)',
+     '    why = value.get("refused")\n    if why is not None and not isinstance(why, str):\n        return None\n'
+     '    why = clean_refusal(why)'),
     ('ND5', 'C3-2b-5 K4 the hub drops a malformed capability',
      '    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:',
      '    if not isinstance(value, dict):'),

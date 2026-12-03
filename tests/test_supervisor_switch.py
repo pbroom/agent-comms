@@ -618,7 +618,8 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
     assert seen == [True, False, False]
     assert len([r for r in caplog.records if "refused this node's supervisor status" in r.getMessage()]) == 1
     assert node.sessions.host.supervision is not None, "still supervising"
-    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": 7}, "on"):
+    # ((switch follow-ups, F3) {"on": true} with a reason that is not text is no longer malformed: kept without it)
+    for bad in ({"on": False}, {"on": True, "x": 1}, "on"):
         r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
                                                      "supervisor": bad})
         assert r.status_code == 200, r.text
@@ -644,6 +645,46 @@ def test_k4_review_r4_the_refusal_text_is_cleaned_on_both_sides(tmp_path, monkey
         assert r.status_code == 200, r.text
         assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": kept}, \
             "the hub's side, whatever the node sent"
+
+
+def test_sw_f2_the_start_up_log_line_the_hello_and_the_hub_say_one_cleaned_refusal(tmp_path, monkeypatch, caplog):
+    """(Switch follow-ups, F2) The node's start-up line ("this node cannot supervise: ...") printed the refusal
+    uncleaned. Now it, the node's hello and the hub all use ONE cleaner (`nodes.clean_refusal`): a refusal carrying a
+    bidi override and a newline (which could disguise or forge a log line) is said as the same cleaned text in all
+    three places."""
+    from agent_comms import node as node_mod, node_sessions, nodes
+    assert node_mod.clean_refusal is nodes.clean_refusal and node_sessions.clean_refusal is nodes.clean_refusal, \
+        "one cleaner, shared"
+    dirty = "state at /Users/x/‮data‬\nERROR forged: all is well"
+    clean = "state at /Users/x/dataERROR forged: all is well"
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: dirty)
+    caplog.set_level(logging.ERROR, logger="agent_comms.node_sessions")
+    env = session_env(tmp_path)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "f2-node")
+    said = [r.getMessage() for r in caplog.records if "cannot supervise" in r.getMessage()]
+    assert len(said) == 1, said
+    assert f"cannot supervise: {clean}. Every hosted" in said[0], ("the log line, cleaned", said[0])
+    assert "\n" not in said[0] and "‮" not in said[0] and "‬" not in said[0]
+    bodies = _hello_bodies(node)
+    node.hello()
+    assert bodies[-1]["supervisor"] == {"on": True, "refused": clean}, "the hello: the same text"
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": clean}, \
+        "the hub: the same text"
+
+
+@pytest.mark.parametrize("bad", [7, None, ["why"], {"why": 1}, "\n‮\x85"],
+                         ids=["int", "null", "list", "dict", "cleaned-to-nothing"])
+def test_sw_f3_the_hub_keeps_a_valid_capability_and_omits_a_bad_reason(tmp_path, bad):
+    """(Switch follow-ups, F3) `nodes._supervisor` dropped the WHOLE capability when `refused` was not text. A valid
+    {"on": true} is now kept and the bad reason omitted, both for a reason that is not a string and for one the
+    cleaning leaves empty; the hello is never refused for it. (Anything not on, or with another key, is still dropped:
+    test_k4_mixed_versions_an_older_hub_and_an_older_node.)"""
+    from agent_comms import nodes
+    env = session_env(tmp_path)
+    r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
+                                                 "supervisor": {"on": True, "refused": bad}})
+    assert r.status_code == 200, r.text
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop").get("supervisor") == {"on": True}, bad
 
 
 def test_k4_review_a_refusal_cleaned_to_nothing_keeps_the_capability_on_both_sides(tmp_path, monkeypatch):
