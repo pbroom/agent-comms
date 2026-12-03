@@ -25866,5 +25866,17 @@ owning session" (SL3: the record's call goes on; 18 and 5 failures in the shim l
 
 ### Runs
 
-See the hand-back of this PR's head for the counts (the new file, its neighbours, all of `test_hostlog`, every
-row-anchor test last).
+In parallel (`-n 4`), foreground, in chunks:
+- `test_supervised_runs`, `test_shim_trust`, all of `test_hostlog`: 235 passed (after moving `launch`'s session-or-run
+  check to just after the trust check, which test_shim_trust's evidence-6 pin requires to stay first);
+- `test_shim_journal`, `test_shim_restore`, `test_shim_held`, `test_shim_static`, `test_switch_followups`: 90 passed;
+- `test_shim_launch`, `test_shim_restart`: 104 passed; `test_supervised_launch`, `test_supervisor_switch`,
+  `test_groupshim`: 228 passed; `test_supervised_facts`: 150 passed (three of its hand-built stand-in nodes given the
+  two new attributes, a production node's values);
+- `test_review_fixes_status`, `test_ownership_c1`, `test_nodes`, the other node files, `test_dispatch`,
+  `test_shutdown_latch`, `test_spawn_discipline`: 479 passed; `test_hosted_sessions` (end-to-end deselected),
+  `test_codex_steering`, `test_session_host`, the other review-fixes files: 626 passed;
+- every row-anchor test, last.
+One combined run of the first five chunks did not finish within 10 minutes (piped, no output); stopped by its own
+task id; not reproduced in the chunks above (each under a minute). Not run here: the whole suite, the serial chunks,
+the mutation script, the end-to-end scripts.

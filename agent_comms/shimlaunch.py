@@ -232,12 +232,12 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
 
     `run` (Ownership C3-2c-a): the dispatched run this launch is an attempt of (its record is then version 3, with the
     run's id and this launch id as its attempt, and no session); a session's launch gives `session` instead, never
-    both (ValueError, before anything is done)."""
-    if session is not None and run is not None:
-        raise ValueError("a launch is a session's or a run's, never both")
+    both (ValueError, right after the trust check, before anything is done)."""
     # (Supervisor review fixes, R3 (i)) the launch's own journal and marker directory are B1 components too
     shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,
                       marker_dir=marker_dir)
+    if session is not None and run is not None:
+        raise ValueError("a launch is a session's or a run's, never both")
     k = node_groups.key(cwd)
     lid = shimjournal.new_launch_id()
     out = Launch(launch_id=lid, token=shimjournal.token_of(lid), key=k, cwd=cwd, owners=owners)
