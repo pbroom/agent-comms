@@ -1,0 +1,559 @@
+"""Ownership C3-2c-a: a supervised DISPATCHED run on the node, behind a test seam (dark). DESIGN_NOTES "Ownership
+C3-2c-a: a supervised dispatched run on the node (dark)". The node is real (node.py `Node`, through its seam
+`supervised_runs`), its supervisors REAL shims, its CLI the run stand-in (tests/stand_in_run.py); only the hub is a
+small fake client (`Hub`), so a blocked or lost hub can be made exactly. Every supervisor is stopped through its own
+handle at the test's end (`World.cleanup`)."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("the shim is macOS-only (kqueue, libproc)", allow_module_level=True)
+
+from agent_comms import node as node_mod, node_runs, shimchild, shimjournal, shimlaunch, shimrestore  # noqa: E402
+from agent_comms import supervisor_state  # noqa: E402
+from agent_comms.dispatch import DispatchConfig, child_env, render_argv, spawn_process  # noqa: E402
+from agent_comms.node import Node, shut_down  # noqa: E402
+
+from conftest import PROJECT  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+STAND_IN = str(Path(__file__).with_name("stand_in_run.py"))
+WAIT = 20.0
+
+
+def wait_for(pred, timeout: float = WAIT, step: float = 0.02) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
+
+
+class Resp:
+    def __init__(self, body: dict, status: int = 200):
+        self.body, self.status_code = body, status
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError("refused", request=None, response=self)
+
+    def json(self) -> dict:
+        return self.body
+
+
+class Hub:
+    """The node's client: assignments it is given (`assign`), every report it took (`reports`), a gate that BLOCKS the
+    assignments call (`block`), and a hub that is down for reports (`down`)."""
+
+    def __init__(self):
+        self.runs: dict[str, dict] = {}
+        self.reports: list[tuple[str, dict]] = []
+        self.gate: threading.Event | None = None
+        self.in_call = threading.Event()
+        self.down = False
+
+    def assign(self, rid: str, prompt: str, **over) -> None:
+        self.runs[rid] = {"run_id": rid, "state": "assigned", "agent": "runner", "runtime": "runner",
+                          "project": PROJECT, "prompt": prompt, "thread_id": 1, "timeout_seconds": 60,
+                          "kill_grace_seconds": 1} | over
+
+    def request(self, method, path, json=None, **kw):
+        if path == "/api/nodes/assignments":
+            if self.gate is not None:
+                self.in_call.set()
+                self.gate.wait(60)
+            return Resp({"runs": [dict(r) for r in self.runs.values()]})
+        if path == "/api/nodes/hello":
+            return Resp({"node": "laptop", "projects": [PROJECT], "runners": ["runner"]})
+        if path.startswith("/api/nodes/runs/"):
+            if self.down:
+                raise httpx.ConnectError("down")
+            rid = path.rsplit("/", 1)[1]
+            self.reports.append((rid, dict(json)))
+            r = self.runs.get(rid)
+            if r is not None and r["state"] != "ended":
+                r["state"] = json["state"]
+                if json["state"] == "ended":
+                    del self.runs[rid]
+            return Resp({"state": json["state"]})
+        raise AssertionError(path)
+
+    def ended(self, rid: str) -> list[dict]:
+        return [b for r, b in self.reports if r == rid and b["state"] == "ended"]
+
+
+def run_config(tmp: Path, grace: float = 1) -> DispatchConfig:
+    work = tmp / "checkout"
+    work.mkdir(exist_ok=True)
+    return DispatchConfig.from_dict({"runners": {"runner": [sys.executable, STAND_IN, "{prompt}"]},
+                                     "worktrees": {PROJECT: str(work)}, "timeout_minutes": 30,
+                                     "kill_grace_seconds": grace})
+
+
+class World:
+    """One node, supervised (`sup`) or not, with its hub and the launches its seam saw."""
+
+    def __init__(self, tmp: Path, sup: bool = True, name: str = "node", **node_kw):
+        self.tmp, self.hub = tmp, Hub()
+        self.config = run_config(tmp)
+        self.work = str(tmp / "checkout")
+        self.log_dir = tmp / name / "node-logs"
+        self.seen: list = []
+        self.at: dict = {}
+        self.signals: list = []
+        seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause) if sup else None
+        node_kw.setdefault("signal_group", lambda pid, sig: self.signals.append((pid, sig)))
+        self.node = Node(self.hub, self.config, self.log_dir, supervised_runs=seam, **node_kw)
+        self.node.last_hello = float("inf")      # (no hello: this hub's answer is fixed)
+
+    def _pause(self, step, la):
+        if la not in self.seen:
+            self.seen.append(la)
+        hook = self.at.get(step)
+        if hook is not None:
+            hook(la)
+
+    def tick_until(self, pred, timeout: float = WAIT) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.node.tick()
+            if pred():
+                return True
+            time.sleep(0.02)
+        return bool(pred())
+
+    def sr(self, rid: str):
+        local = self.node.running.get(rid)
+        return local.sup if local is not None else self.node.sup_parked.get(rid)
+
+    def journal_ids(self) -> list:
+        return [r.launch_id for r in self.node.run_sup.journal.load()]
+
+    def log(self, rid: str) -> bytes:
+        return (self.log_dir / f"{rid}.log").read_bytes()
+
+    def cleanup(self) -> None:
+        if self.node.run_owner is not None:
+            self.node.run_owner.end(5)
+        for la in self.seen:
+            h = la.handle
+            if h is None:
+                continue
+            if h.shim_poll() is None:
+                h.close_commands()
+                if not wait_for(lambda: h.shim_poll() is not None, 15):
+                    h._kill_shim()
+            wait_for(lambda: h.shim_poll() is not None, 10)
+            h.close()
+
+
+@pytest.fixture
+def worlds(tmp_path, monkeypatch):
+    monkeypatch.delenv(supervisor_state.ENV, raising=False)
+    made: list = []
+
+    def make(sup: bool = True, name: str = "node", **kw) -> World:
+        w = World(tmp_path, sup=sup, name=name, **kw)
+        made.append(w)
+        return w
+    try:
+        yield make
+    finally:
+        for w in made:
+            w.cleanup()
+
+
+@pytest.fixture
+def w(worlds):
+    return worlds()
+
+
+def numeric(monkeypatch, pids: set) -> list:
+    """Every os.kill / os.killpg this process makes at a pid (or group) in `pids` (filled in by the test): recorded,
+    then made as asked."""
+    seen: list = []
+    real_kill, real_killpg = os.kill, os.killpg
+
+    def kill(pid, sig):
+        if pid in pids:
+            seen.append(("kill", pid, sig))
+        return real_kill(pid, sig)
+
+    def killpg(pg, sig):
+        if pg in pids:
+            seen.append(("killpg", pg, sig))
+        return real_killpg(pg, sig)
+    monkeypatch.setattr(os, "kill", kill)
+    monkeypatch.setattr(os, "killpg", killpg)
+    return seen
+
+
+def started(w: World, rid: str, prompt: str, **over) -> object:
+    w.hub.assign(rid, prompt, **over)
+    assert w.tick_until(lambda: rid in w.node.running), w.hub.reports
+    return w.node.running[rid].sup
+
+
+# ---------------------------------------------------------------- the seam: dark
+
+
+def test_c3_2c_a_no_production_construction_point_sets_the_seam():
+    """The ONE way in is `Node(supervised_runs=...)`: no code under agent_comms/ passes it or builds a
+    `RunSupervision`, and `_run` builds its node without it (pinned on its call, as #146 and #147 pinned theirs)."""
+    found = []
+    for path in (ROOT / "agent_comms").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                if any(k.arg == "supervised_runs" for k in n.keywords):
+                    found.append((path.name, n.lineno, "supervised_runs="))
+                if ast.unparse(n.func).endswith("RunSupervision") and path.name != "node_runs.py":
+                    found.append((path.name, n.lineno, "RunSupervision"))
+    assert found == [], found
+    assert "node = Node(client, config, log_dir, state=state)\n" in (ROOT / "agent_comms" / "node.py").read_text()
+
+
+def test_c3_2c_a_with_the_seam_unset_a_run_is_mains_spawn_exactly(worlds):
+    """(A9) The seam unset: main's spawn, its argv, environment and log path; the log's bytes and mode; the legacy state
+    with its pid; the reports' shape. Nothing of supervision is built, started or written."""
+    calls = []
+
+    def spawner(argv, *, cwd, env, log_path):
+        calls.append((argv, cwd, env, log_path))
+        return spawn_process(argv, cwd=cwd, env=env, log_path=log_path)
+    u = worlds(sup=False, name="plain", spawner=spawner)
+    assert u.node.run_sup is None and u.node.run_owner is None
+    prompt = "out one err two stdin out three exit 3"
+    u.hub.assign("r1", prompt)
+    assert u.tick_until(lambda: "r1" in u.node.running)
+    pid = u.node.running["r1"].child.pid
+    saved = json.loads((u.log_dir / node_mod.STATE_FILE).read_text())
+    assert saved == {"r1": {"pid": pid, "proc_start": u.node.running["r1"].proc_start, "cwd": u.work}}
+    assert u.tick_until(lambda: u.hub.ended("r1"))
+    assert calls == [(render_argv([sys.executable, STAND_IN, "{prompt}"], prompt=prompt, project=u.work, thread_id=1),
+                      u.work, child_env("runner", u.config, runtime="runner"), u.log_dir / "r1.log")]
+    assert u.log("r1") == b"one\ntwo\nstdin:0\nthree\n"
+    assert stat.S_IMODE(os.stat(u.log_dir / "r1.log").st_mode) == 0o600
+    assert u.hub.reports[0] == ("r1", {"state": "running", "pid": pid})
+    c = node_mod.checkout_state(u.work)
+    assert u.hub.reports[1:] == [("r1", {"state": "ended", "exit_code": 3, "checkout": c})]
+    assert not os.path.exists(u.node.state.journal) and not any(t.name.startswith("node-run")
+                                                                for t in threading.enumerate())
+
+
+def test_c3_2c_a_a_supervised_run_writes_the_same_log_and_reports_the_same_end(w, worlds):
+    """(Items 1 and 5, A1, A9) The same stand-in, supervised and not: the run log's bytes (stdout and stderr merged,
+    stdin closed), its path and mode, the exit code and the checkout reported are the same; the supervised one's end is
+    reported only once its supervisor proved its group gone and its record is removed."""
+    prompt = "out one err two stdin out three exit 3"
+    u = worlds(sup=False, name="plain")
+    u.hub.assign("r1", prompt)
+    assert u.tick_until(lambda: u.hub.ended("r1"))
+    started(w, "r1", prompt)
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.log("r1") == u.log("r1") == b"one\ntwo\nstdin:0\nthree\n"
+    assert stat.S_IMODE(os.stat(w.log_dir / "r1.log").st_mode) == 0o600
+    assert w.hub.ended("r1") == u.hub.ended("r1") == [{"state": "ended", "exit_code": 3,
+                                                        "checkout": node_mod.checkout_state(w.work)}]
+    assert w.journal_ids() == [] and "r1" not in w.node.running and not w.node.groups.blocked(w.work)
+
+
+# ---------------------------------------------------------------- identity
+
+
+def test_c3_2c_a_the_record_is_the_runs_attempt_and_durable_before_go(w):
+    """(Items 1 and 2) At GO's boundary the attempt's record is already durable: version 3, the run's id and this
+    launch's id as its attempt, no session; no CLI has run yet."""
+    at_go = []
+    w.at["go"] = lambda la: at_go.append((w.node.run_sup.journal.get(la.launch_id), w.log("r1")))
+    started(w, "r1", "out hello")
+    (rec, log_then), = at_go
+    la = w.node.running["r1"].sup.launch
+    assert rec is not None and rec.version == shimjournal.RUN_RECORD_VERSION and rec.run == "r1"
+    assert rec.session is None and rec.to_json()["run"] == {"run_id": "r1", "attempt": la.launch_id}
+    assert log_then == b"", "nothing ran before GO"
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+def test_c3_2c_a_a_session_and_a_run_with_the_same_text_never_share_ownership(tmp_path):
+    """(A5) A hosted session's record and a run's with the SAME textual id: each restored as its own (the session's
+    names its session and no run; the run's names its run and no session); only the run's owns the run at the node; a
+    record naming both, or a session's (version 2) carrying a run, is refused whole."""
+    from agent_comms.node_groups import Groups
+    same = "12345678-1234-1234-1234-123456789abc"
+    base = dict(checkout_key=("path", str(tmp_path)), cwd=str(tmp_path), boot="12345678-1234-1234-1234-123456789abc",
+                marker=str(tmp_path / "m"), shim_pid=None, shim_start=None)
+    j = shimjournal.journal_for(tmp_path / "d")
+    a, b = shimjournal.new_launch_id(), shimjournal.new_launch_id()
+    j.commit(shimjournal.Record(launch_id=a, session=same, **base))
+    j.commit(shimjournal.Record(launch_id=b, run=same, version=shimjournal.RUN_RECORD_VERSION, **base))
+    got = {r.launch_id: r for r in j.load()}
+    assert (got[a].session, got[a].run, got[a].version) == (same, None, 2)
+    assert (got[b].session, got[b].run, got[b].version) == (None, same, 3)
+    records: list = []
+    shimjournal.restore(Groups(), tmp_path / "d", records)
+    watch = shimrestore.Restored(Groups(), j, records, None, time.monotonic, 1)
+    held = {h["launch"]: h for h in watch.held()}
+    assert "run" not in held[a] and held[a]["session"] == same
+    assert held[b]["run"] == same and held[b]["session"] is None
+    assert watch.held_runs() == {same}
+    both = got[b].to_json() | {"session": same}
+    with pytest.raises(ValueError, match="both a session and a run"):
+        shimjournal._from_json(both, f"{b}.json")
+    v2 = got[a].to_json() | {"run": {"run_id": same, "attempt": a}}
+    with pytest.raises(ValueError, match="its fields"):
+        shimjournal._from_json(v2, f"{a}.json")
+    other = got[b].to_json() | {"run": {"run_id": same, "attempt": a}}
+    with pytest.raises(ValueError, match="its run is malformed"):
+        shimjournal._from_json(other, f"{b}.json")
+
+
+# ---------------------------------------------------------------- no number
+
+
+@pytest.mark.parametrize("how", ["hub-terminate", "hub-kill", "timeout", "lost-hub", "missing-assignment",
+                                 "shutdown"])
+def test_c3_2c_a_every_stop_of_a_supervised_run_is_a_command_never_a_number(w, monkeypatch, how):
+    """(Item 3) Stopped by the hub (terminate, kill), its timeout, lost hub contact, a missing assignment, or the node's
+    shutdown: no signal by number reaches the CLI or its group from this process (the node's own signaller is never
+    called, and no os.kill/os.killpg names the CLI's pid); it is stopped by its supervisor, proved gone, released, and
+    reported ended."""
+    hold = w.tmp / "never"
+    sr = started(w, "r1", f"out up hold {hold}", **({"timeout_seconds": 1} if how == "timeout" else {}))
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    pids = {sr.launch.handle.cli_pid}
+    seen = numeric(monkeypatch, pids)
+    if how == "hub-terminate":
+        w.hub.runs["r1"]["stop"] = "terminate"
+    elif how == "hub-kill":
+        w.hub.runs["r1"]["stop"] = "kill"
+    elif how == "lost-hub":
+        w.node.last_contact = w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS
+    elif how == "missing-assignment":
+        del w.hub.runs["r1"]
+    if how == "shutdown":
+        shut_down(w.node)
+    elif how == "lost-hub":
+        assert wait_for(lambda: sr.state == node_runs.RELEASED), "the owner alone (no tick)"
+        w.hub.down = False
+        w.node.tick()
+    else:
+        assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") and sr.state == node_runs.RELEASED and w.journal_ids() == []
+    assert seen == [] and w.signals == []
+
+
+def test_c3_2c_a_a_supervised_runs_pid_never_enters_the_legacy_state_and_recover_signals_nothing(worlds, monkeypatch):
+    """(Item 3, A4) The legacy state never holds a supervised attempt (no pid, no checkout, no browser output), and a
+    node started after it reads nothing of it: its `recover` signals nothing and reports nothing; the attempt's record
+    is restored HELD instead (C3-3), with its run named, and tick's "running with no local child" says nothing of it
+    while it is held."""
+    w = worlds()
+    hold = w.tmp / "never"
+    sr = started(w, "r1", f"hold {hold}")
+    w.node._save_state()
+    assert json.loads((w.log_dir / node_mod.STATE_FILE).read_text()) == {}
+    w.node.run_owner.end(5)     # (the node "crashes": its owner gone, its supervisor left running)
+    w2 = worlds(name="node")    # the same directories
+    w2.hub.runs = w.hub.runs
+    calls = []
+    w2.node.probe = lambda *a: calls.append(a) or "gone"
+    assert w2.node.recover() == [] and calls == [] and w2.signals == []
+    assert w2.node.restored is not None and w2.node.restored.held_runs() == {"r1"}
+    held, = w2.node.restored.held()
+    assert held["run"] == "r1" and held["session"] is None
+    w2.node.tick()
+    assert w2.hub.ended("r1") == [], "held: not said ended"
+    hello = w2.node._snapshot()["held_launches"]
+    assert [set(h) for h in hello] == [{"launch", "checkout", "session", "reason", "final"}], "the hello as before"
+    sr.launch.handle.close_commands()       # its supervisor let go: it stops its group and proves it
+    assert wait_for(lambda: (w2.node.status_step(), w2.node.restored.held_runs() == set())[1])
+    assert w2.tick_until(lambda: w2.hub.ended("r1"))
+    assert w2.hub.ended("r1") == [{"state": "ended", "error": "node restarted while the run was going"}]
+
+
+# ---------------------------------------------------------------- clocks
+
+
+def test_c3_2c_a_term_then_kill_by_the_supervisors_clock(w):
+    """(Item 4) The hub's kill: TERM, then KILL queued at once; the supervisor holds the KILL to its own grace after
+    its first TERM, so a member that ignores TERM lives a full grace (1 s) after the TERM it got. A stop without a kill:
+    the node asks KILL once its grace has passed since its TERM was queued (the supervisor's clock still decides)."""
+    for rid, stop in (("r1", "kill"), ("r2", "terminate")):
+        m = w.tmp / f"member-{rid}"
+        sr = started(w, rid, f"member {m} hold {w.tmp / 'never'}")
+        assert wait_for(lambda: (m.parent / (m.name + ".pid")).exists())
+        w.hub.runs[rid]["stop"] = stop
+        assert w.tick_until(lambda: sr.state == node_runs.RELEASED), rid
+        released = time.time()
+        term = float((m.parent / (m.name + ".term")).read_text().split()[0])
+        assert sr.term_queued and sr.kill_queued
+        assert released - term >= 0.9, "the member lived its grace after its TERM"
+        assert w.tick_until(lambda: w.hub.ended(rid))
+
+
+def test_c3_2c_a_deadlines_progress_while_a_hub_call_blocks(w):
+    """(Item 4, A3) The node's loop blocked in a hub call: the run's timeout still stops it, by command, and it is
+    proved gone and released by its owner meanwhile; only its report waits for the loop."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}", timeout_seconds=1)
+    w.hub.gate = threading.Event()
+    t = threading.Thread(target=w.node.tick, daemon=True)
+    t.start()
+    try:
+        assert w.hub.in_call.wait(5)
+        assert wait_for(lambda: sr.state == node_runs.RELEASED), (sr.state, sr.want)
+        assert sr.term_queued and w.hub.ended("r1") == []
+    finally:
+        w.hub.gate.set()
+        t.join(10)
+    w.hub.gate = None
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+def test_c3_2c_a_backpressure_and_a_closed_channel(w):
+    """(A3) A full command pipe (PENDING) is asked again on the next step, never waited on; a channel found CLOSED is not
+    written again, and the supervisor's own end (it takes the closed channel as the node letting go) is proved."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    answers = [shimchild.PENDING, shimchild.PENDING]
+    real = sr.commands
+
+    class Full:
+        def term(self):
+            return answers.pop(0) if answers else real.term()
+
+        def kill(self):
+            return real.kill()
+    sr.commands = Full()
+    w.hub.runs["r1"]["stop"] = "terminate"
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert answers == [] and sr.term_queued
+    sr2 = started(w, "r2", f"ignore-term {w.tmp / 'terms'} hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr2.launch.handle.cli_pid is not None)
+    sr2.launch.handle.close_commands()
+    w.hub.runs["r2"]["stop"] = "terminate"
+    assert w.tick_until(lambda: w.hub.ended("r2"))
+    assert sr2.closed and not sr2.term_queued
+
+
+# ---------------------------------------------------------------- proof before release
+
+
+def test_c3_2c_a_a_natural_leader_exit_with_a_survivor_is_held_until_the_proof(w):
+    """(Item 5, A6) The CLI exits (code 5) leaving a member that ignores TERM: no end yet. Its checkout admits nothing,
+    cleanup starts by command (the member gets a TERM), and only after the KILL its supervisor holds to its grace is it
+    proved, released and reported, with the exit code observed at the leader's exit. A second run in the same checkout
+    waits for that, then starts."""
+    m = w.tmp / "member"
+    sr = started(w, "r1", f"member {m} out bye exit 5")
+    assert wait_for(lambda: sr.exit_code == 5)
+    w.hub.assign("r2", "out second")
+    assert wait_for(lambda: (m.parent / "member.term").exists()), "cleanup by command started"
+    w.node.tick()
+    assert w.hub.ended("r1") == [] and w.node.groups.blocked(w.work) and "r2" not in w.node.running
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1")[0]["exit_code"] == 5
+    assert w.tick_until(lambda: w.hub.ended("r2")), "admitted after the proof"
+
+
+def test_c3_2c_a_proof_comes_before_the_release_the_browser_outputs_removal_and_the_report(w, monkeypatch):
+    """(Item 5) When the browser output is removed and when the end is reported, the record is gone from the journal
+    and the checkout's fence lifted."""
+    seen = []
+    real_remove, real_call = w.node._remove_browser_output, w.node._call
+
+    def remove(rid, out):
+        seen.append(("remove", w.journal_ids(), w.node.groups.blocked(w.work), out))
+        return real_remove(rid, out)
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(("report", w.journal_ids(), w.node.groups.blocked(w.work)))
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_remove_browser_output", remove)
+    monkeypatch.setattr(w.node, "_call", call)
+    started(w, "r1", "out x")
+    w.node.running["r1"].sup.browser_out = "marker"
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert seen == [("remove", [], False, "marker"), ("report", [], False)]
+
+
+def test_c3_2c_a_a_proof_whose_record_removal_fails_keeps_everything_until_it_succeeds(w, monkeypatch):
+    """(A6) The proof taken, the journal's removal fails: nothing is released (the record stays, the checkout fenced,
+    no report); asked again, it succeeds, and only then is the run released and reported."""
+    journal = w.node.run_sup.journal
+    real = journal.remove
+    fails = [1]
+
+    def remove(launch_id, unlink=True):
+        if fails:
+            fails.pop()
+            raise OSError(5, "a removal that failed")
+        return real(launch_id, unlink)
+    monkeypatch.setattr(journal, "remove", remove)
+    sr = started(w, "r1", "out x")
+    assert wait_for(lambda: fails == [] and sr.retry_at > float("-inf"))
+    w.node.tick()
+    assert w.hub.ended("r1") == [] and sr.state != node_runs.RELEASED and w.journal_ids() == [sr.attempt]
+    assert w.node.groups.blocked(w.work)
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.journal_ids() == []
+
+
+def test_c3_2c_a_a_launch_withdrawn_after_its_commit_starts_nothing_and_stays_owned(w):
+    """(A6) Contact lost while the launch is under way, after its record is committed: the GO boundary withdraws it, no
+    CLI runs; the record stays, owned (parked) and fenced, until its supervisor's never-started proof releases it; only
+    then is the run reported ended."""
+    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    w.hub.assign("r1", "out ran")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert sr.launch.handle.cli_pid is None
+    w.node.last_contact = w.node.clock()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "error": node_runs.STOPPED_BEFORE_GO}]
+    assert w.log("r1") == b"" and w.journal_ids() == [] and not w.node.groups.blocked(w.work)
+
+
+def test_c3_2c_a_shutdown_waits_for_parked_and_running_attempts_within_its_bounds(w):
+    """(Item 6, A3) Shutdown with a running attempt and a parked one: both stopped by command and proved within the
+    shutdown's budgets, both reported; then a supervisor that never proves: the shutdown still returns within its
+    bounds, reports nothing for it, and its record stays in the journal for the next start."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    w.at["admitted"] = lambda la: setattr(w.node, "last_contact", w.node.clock() - 10 * node_mod.SELF_STOP_SECONDS)
+    w.hub.assign("r2", "out ran")
+    w.node.tick()
+    w.at.clear()
+    w.node.last_contact = w.node.clock()
+    parked = w.node.sup_parked["r2"]
+    shut_down(w.node)
+    assert sr.state == parked.state == node_runs.RELEASED
+    assert w.hub.ended("r1") and w.hub.ended("r2") and w.journal_ids() == []
+
+
+def test_c3_2c_a_shutdown_with_an_unprovable_run_is_bounded_and_keeps_its_record(worlds, monkeypatch):
+    w = worlds()
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    stuck = threading.Event()
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: stuck.wait(60) or None)
+    t0 = time.monotonic()
+    try:
+        shut_down(w.node)
+        took = time.monotonic() - t0
+    finally:
+        stuck.set()
+    assert took < 1 + 1 + node_mod.POST_KILL_SECONDS + node_runs.OWNER_JOIN_SECONDS + 2, took
+    assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
+    assert json.loads((w.log_dir / node_mod.STATE_FILE).read_text()) == {}

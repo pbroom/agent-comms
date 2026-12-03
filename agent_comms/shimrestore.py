@@ -311,10 +311,16 @@ class Restored:
             if lid in self.waiting and lid in self._last_bad:
                 return f"{WAITING} (its last read: {self._last_bad[lid]})"
             return self.final.get(lid, WAITING)
+        # (C3-2c-a) a dispatched run's record says its run (only then: a session's entry is as before)
         return [{"launch": lid, "checkout": r.cwd, "session": r.session, "reason": reason(lid),
                  "final": lid in self.final and lid not in self.removing and lid not in self.lift_owed,
                  "shim_pid": r.shim_pid, "release_token": self.token_of(lid), "request": self._refusal.get(lid)}
+                | ({"run": r.run} if r.run is not None else {})
                 for lid, r in sorted(self.pending.items())]
+
+    def held_runs(self) -> set[str]:
+        """(C3-2c-a) The dispatched runs whose restored attempt is not released yet (memory only; a copy)."""
+        return {r.run for r in list(self.pending.values()) if r.run is not None}
 
     def _refused(self, launch_id: str, token: Any) -> str | None:
         """(R8; area C N1) Why a person's request will not be acted on, or None (then `release_by_person` decides)."""

@@ -27,7 +27,10 @@ import ast
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "agent_comms"
-GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py"}, "shimlaunch": {"session_host.py", "shimrestore.py"},
+# (Ownership C3-2c-a) node_runs.py: a supervised dispatched run, reached only through the node's test seam
+# (tests/test_supervised_runs.py pins that no production construction point sets it)
+GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py", "node_runs.py"},
+           "shimlaunch": {"session_host.py", "shimrestore.py", "node_runs.py"},
            "groupshim": {"shimchild.py", "shimrestore.py"},
            # (Supervisor review fixes, R3) supervisor_state names the journal's location only
            # (`test_the_state_resolver_uses_nothing_of_the_journal_but_its_location`)
@@ -140,8 +143,8 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
     importers = {mod: {rel for rel, src in _modules() if any(m == mod for m, _ in _imports(src))} for mod in GUARDED}
     # (C3-3) shimrestore, the restore after restart, reads markers and records and removes records: it starts nothing
     # (`test_the_restore_after_restart_uses_nothing_of_shimlaunch_but_its_restart_proof`)
-    assert importers == {"shimchild": {"shimlaunch.py", "session_host.py"},
-                         "shimlaunch": {"session_host.py", "shimrestore.py"},
+    assert importers == {"shimchild": {"shimlaunch.py", "session_host.py", "node_runs.py"},
+                         "shimlaunch": {"session_host.py", "shimrestore.py", "node_runs.py"},
                          "groupshim": {"shimchild.py", "shimrestore.py"},
                          "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py"}}, importers
 

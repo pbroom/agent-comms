@@ -180,7 +180,8 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
            argv: list[str], env: dict[str, str], kill_grace: float, log: str, stderr_log: str, piped: bool = True,
            python: str | None = None, go_timeout: float = 5.0, start_of: Callable[[int], Any] = process_start,
            test_gate: str | None = None, pause: Callable[[str, Launch], None] | None = None,
-           proceed: Callable[[Launch], bool] | None = None, session: str | None = None) -> Launch:
+           proceed: Callable[[Launch], bool] | None = None, session: str | None = None,
+           run: str | None = None) -> Launch:
     """Start one supervised launch, TRANSACTIONALLY. Call it with no host lock held.
 
     0. (The trust boundary's cheap checks, DESIGN_NOTES "The supervisor's trust boundary") `shimtrust.require`, before
@@ -227,7 +228,13 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
     there, so it has it from that moment whatever follows.
 
     `pause(step, launch)`: TEST-ONLY (the node never passes it), at "started", "committed", "admitted", "go", "went"
-    and "handed"."""
+    and "handed".
+
+    `run` (Ownership C3-2c-a): the dispatched run this launch is an attempt of (its record is then version 3, with the
+    run's id and this launch id as its attempt, and no session); a session's launch gives `session` instead, never
+    both (ValueError, before anything is done)."""
+    if session is not None and run is not None:
+        raise ValueError("a launch is a session's or a run's, never both")
     # (Supervisor review fixes, R3 (i)) the launch's own journal and marker directory are B1 components too
     shimtrust.require(cwd, shimchild._PACKAGE_ROOT, python or sys.executable, journal_dir=journal.directory,
                       marker_dir=marker_dir)
@@ -252,7 +259,8 @@ def launch(*, groups: node_groups.Groups, journal: Journal, owners: Owners, mark
         # secret, which stays in the handle) and the owning session: durable before GO, like the record itself
         out.record = Record(launch_id=lid, checkout_key=k, cwd=cwd, boot=out.handle.boot, marker=out.handle.marker,
                             shim_pid=out.handle.pid, shim_start=start if isinstance(start, str) else None,
-                            verifiers=restart_verifiers(lid, out.handle), session=session)
+                            verifiers=restart_verifiers(lid, out.handle), session=session,
+                            **({} if run is None else {"run": run, "version": shimjournal.RUN_RECORD_VERSION}))
         step = _COMMITTING
         journal.commit(out.record)
         out.committed = True    # (Part 0.2: the one fact `release` reads for "has a record")

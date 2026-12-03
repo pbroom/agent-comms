@@ -567,6 +567,7 @@ def _node_held(a, out, data_dir=None) -> None:
         for h in held or []:
             print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
                   f"{h.get('reason')}" + (f"  (session {h['session']})" if h.get("session") else "")
+                  + (f"  (run {h['run']})" if isinstance(h.get("run"), str) else "")
                   + (f"  (supervisor pid was {h['shim_pid']}: diagnostic only, it may be reused)"
                      if h.get("shim_pid") else ""))
             if h.get("request"):
