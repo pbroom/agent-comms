@@ -356,7 +356,9 @@ def test_c3_2c_a_every_stop_of_a_supervised_run_is_a_command_never_a_number(w, m
     elif how == "lost-hub":
         assert wait_for(lambda: sr.state == node_runs.RELEASED), "the owner alone (no tick)"
         w.hub.down = False
-        w.node.tick()
+        # (C3-2c-b, the flaky pin) RELEASED is visible a moment before the owner hands the attempt to the loop (its
+        # supervisor's pipes are closed in between): its report may take one more pass
+        assert w.tick_until(lambda: w.hub.ended("r1"))
     else:
         assert w.tick_until(lambda: w.hub.ended("r1"))
     assert w.hub.ended("r1") and sr.state == node_runs.RELEASED and w.journal_ids() == []
@@ -448,9 +450,29 @@ def test_c3_2c_a_deadlines_progress_while_a_hub_call_blocks(w):
     assert w.tick_until(lambda: w.hub.ended("r1"))
 
 
-def test_c3_2c_a_backpressure_and_a_closed_channel(w):
+class _Recording:
+    """An attempt's command capability, every write and its answer recorded."""
+
+    def __init__(self, real):
+        self.real, self.calls = real, []
+
+    def term(self):
+        got = self.real.term()
+        self.calls.append(("term", got))
+        return got
+
+    def kill(self):
+        got = self.real.kill()
+        self.calls.append(("kill", got))
+        return got
+
+
+def test_c3_2c_a_backpressure_and_a_closed_channel(w, monkeypatch):
     """(A3) A full command pipe (PENDING) is asked again on the next step, never waited on; a channel found CLOSED is not
-    written again, and the supervisor's own end (it takes the closed channel as the node letting go) is proved."""
+    written again, and the supervisor's own end (it takes the closed channel as the node letting go) is proved.
+    (C3-2c-b, the flaky pin) The closed channel's two legitimate orders are each made deterministic: (r2) the stop is
+    asked while the supervisor cannot end (paused): ONE write, answered CLOSED, never repeated; (r3) the supervisor is
+    already over (its end observed, its proof under way) when the stop is asked: no command is written at all."""
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
     answers = [shimchild.PENDING, shimchild.PENDING]
     real = sr.commands
@@ -465,12 +487,50 @@ def test_c3_2c_a_backpressure_and_a_closed_channel(w):
     w.hub.runs["r1"]["stop"] = "terminate"
     assert w.tick_until(lambda: w.hub.ended("r1"))
     assert answers == [] and sr.term_queued
+    # (r2) a write that finds the channel closed: the supervisor paused, so it cannot end before the owner writes
     sr2 = started(w, "r2", f"ignore-term {w.tmp / 'terms'} hold {w.tmp / 'never'}")
-    assert wait_for(lambda: sr2.launch.handle.cli_pid is not None)
-    sr2.launch.handle.close_commands()
-    w.hub.runs["r2"]["stop"] = "terminate"
+    h2 = sr2.launch.handle
+    assert wait_for(lambda: h2.cli_pid is not None)
+    rec2 = sr2.commands = _Recording(sr2.commands)
+    h2._kill_shim(signal.SIGSTOP)
+    try:
+        h2.close_commands()
+        w.hub.runs["r2"]["stop"] = "terminate"
+        w.node.tick()
+        assert wait_for(lambda: sr2.closed)
+        time.sleep(10 * node_runs.STEP_SECONDS)
+        assert rec2.calls == [("term", shimchild.CLOSED)] and not sr2.term_queued
+    finally:
+        h2._kill_shim(signal.SIGCONT)
     assert w.tick_until(lambda: w.hub.ended("r2"))
-    assert sr2.closed and not sr2.term_queued
+    assert rec2.calls == [("term", shimchild.CLOSED)], "never written again"
+    # (r3) the supervisor already over (its proof held under way) when the stop is asked: no command at all
+    sr3 = started(w, "r3", f"hold {w.tmp / 'never'}")
+    h3 = sr3.launch.handle
+    assert wait_for(lambda: h3.cli_pid is not None)
+    rec3 = sr3.commands = _Recording(sr3.commands)
+    gate = threading.Event()
+    real_read = shimchild.read_proof
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: gate.wait(30) and real_read(snap))
+    # (the owner kept from looking until the supervisor is over: a leader seen gone while its supervisor still runs is
+    # cleaned up BY COMMAND, legitimately, which is not the order this half pins)
+    hidden = [True]
+    real_attempts = w.node.sup_attempts
+    monkeypatch.setattr(w.node, "sup_attempts", lambda: [] if hidden else real_attempts())
+    try:
+        h3.close_commands()     # (it takes the closed channel as the node letting go, and ends)
+        assert wait_for(lambda: h3.shim_poll() is not None), "its supervisor is over"
+        hidden.clear()
+        assert wait_for(lambda: sr3.job is not None), "the owner observed its end"
+        w.hub.runs["r3"]["stop"] = "terminate"
+        w.node.tick()
+        assert sr3.wanted() == "term"
+        time.sleep(10 * node_runs.STEP_SECONDS)
+        assert rec3.calls == [] and not sr3.closed and not sr3.term_queued
+    finally:
+        gate.set()
+    assert w.tick_until(lambda: w.hub.ended("r3"))
+    assert rec3.calls == []
 
 
 # ---------------------------------------------------------------- proof before release
