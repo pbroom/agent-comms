@@ -215,6 +215,10 @@ allow_full_access = false
 # Built with it on: every hosted session's turns, close, cancel, turn timeout, the restart send mode, the node's
 # shutdown and restart, and STEERING for both providers (a Claude steer taken in N's turn, or N's end held and
 # checkpointed while S runs as its own turn; a Codex steer in N's turn), every stop by command to the supervisor.
+# The restart send mode stops nothing, with the key on or off: the CLI's own in-band interrupt ends the turn and the
+# same process goes on (Claude's `interrupt`, Codex's `turn/interrupt`), so a tool command the interrupted turn ran
+# keeps running unless the CLI ends it itself (seen with Codex: a `sleep` still running 20 s after the new turn
+# answered).
 # A steer is refused, as for any session, when its CLI cannot steer or the node's write authority is absent.
 # What stays refused with it on: supervised dispatched runs (`board node` runs are started as before; a later PR).
 # The limits, stated: the node, its supervisors and every supervised CLI run as the same macOS user. It protects
@@ -241,7 +245,9 @@ supervisor = false
 # session of its own (observed on this machine's Claude Code), so that command and anything it starts (a background
 # task, a dev server, a watcher) are outside its supervisor's stop and outside its proof. A release on proof says the
 # CLI's group is gone, not that nothing of the session still runs in the checkout. Before you reuse a checkout such a
-# session worked in, check for leftovers yourself (`lsof +D <checkout>`, or `ps`).
+# session worked in, check for leftovers yourself (`lsof +D <checkout>`, or `ps`). The same holds for a supervised Codex
+# session: its tool command was seen leading a process group of its own (at the first real switch-on), outside its
+# supervisor's stop and proof.
 # A checkout held in a LIVE node (a supervised CLI not proved gone: its supervisor was lost, or its turn expired)
 # admits no work there for the life of that node process; `board node-held` lists it, with the work waiting on it, and
 # the hub shows that work's reason. To free it: make sure no process of it is left, restart the node, then follow

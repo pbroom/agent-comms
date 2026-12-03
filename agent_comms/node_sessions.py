@@ -94,6 +94,7 @@ import httpx
 from . import hostlog, session_access, session_worktrees
 from .core import Conflict
 from .dispatch import DispatchConfig
+from .nodes import clean_refusal
 from .session_host import (STEER_CONTACT_SECONDS, WATCH_THREADS, HostEvent, SessionHost, SupervisedRouteUnfinished,
                            node_supervision)
 
@@ -239,14 +240,24 @@ class SessionRunner:
         self.host = host or SessionHost(config, self.log_dir, clock=clock, **host_kw)
         sup = self.host.supervision
         if sup is not None and sup.refusal is not None:
-            # (K2) said ONCE, at the start; every hosted start is then refused with it (never started unsupervised)
+            # (K2) said ONCE, at the start; every hosted start is then refused with it (never started unsupervised).
+            # (Switch follow-ups, F2) cleaned by the one cleaner the hello and the hub use: a reason naming a path can
+            # carry a newline or a bidi override, which would forge or disguise a log line (cleaned before the call:
+            # nothing is formatted at a log call, hostlog)
+            said = clean_refusal(sup.refusal)
             log.error("[dispatch.sessions] supervisor = true, but this node cannot supervise: %s. Every hosted "
                       "session start is refused until that is fixed and the node restarted (dispatched runs and the "
-                      "restore of held launches go on)", sup.refusal)
+                      "restore of held launches go on)", said)
         for line in (sup.diagnostics if sup is not None else ()):
-            # (K2) said once each, at the start: a supervised start there is refused by its launch's own check
-            log.warning("[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime, "
-                        "so a session there is refused: %s", line)
+            # (K2) said once each, at the start: a supervised start there is refused by its launch's own check.
+            # (Switch follow-ups, F5) a checkout a session can be started in (a root only as `discovered_checkout`
+            # takes one); the state is judged too, as the launch judges it
+            log.warning("[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime or "
+                        "its state, so a session there is refused: %s", line)
+        for line in (getattr(sup, "unchecked", ()) if sup is not None else ()):
+            # (F5, Sol's review) a check that raised is said apart, never as an overlap
+            log.warning("[dispatch.sessions] supervisor = true: a known checkout could not be checked at the start "
+                        "(diagnostics only: a session there is judged by its launch's own check): %s", line)
         # (Review round 5, ruling X) the host keeps what it published until this node took it (`_deliver`): every
         # handoff is a put by the event's identity, then the source's removal; `receipts` are the identities taken
         # and not yet removed from their source (a second put of one is a no-op)

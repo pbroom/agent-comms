@@ -503,6 +503,29 @@ def _stdin_session_id() -> str | None:
         return None
 
 
+def _where_read(d) -> str:
+    """(Switch follow-ups, F4) Said whenever `board node-held` / `board node-release` find no running node: the location
+    they READ, which another installation's node does not use (a `board` run without AGENT_COMMS_HOME from outside the
+    node's checkout resolves its own board home), and how to point them at another. Which installation was meant is
+    never guessed. Looking only (`supervisor_state.resolve` creates nothing)."""
+    from . import supervisor_state
+    from .config import home
+    source = ("AGENT_COMMS_HOME" if os.environ.get("AGENT_COMMS_HOME")
+              else "AGENT_COMMS_HOME is not set: this board command's own installation")
+    try:
+        state = supervisor_state.resolve(d).root
+    except (OSError, ValueError) as e:
+        state = f"(not resolved: {type(e).__name__})"
+    # (Sol's review) the held view and the locks are read in the log directory; the supervision root is resolved apart,
+    # from THIS invocation's environment, which may differ from the node's LaunchAgent's: labelled so
+    state_source = (f"{supervisor_state.ENV} as set in this shell" if os.environ.get(supervisor_state.ENV) is not None
+                    else f"{supervisor_state.ENV} is not set in this shell; the node's LaunchAgent may set it")
+    return (f"  read here: board home {home()} ({source}); node log directory {os.fspath(d)}; supervision state as "
+            f"resolved for this invocation {state} ({state_source})\n"
+            "  a node of another installation is not seen from here: run this again with AGENT_COMMS_HOME set to "
+            "that node's board home (the AGENT_COMMS_HOME its LaunchAgent sets)")
+
+
 def _node_held(a, out, data_dir=None) -> None:
     """(Ownership C3-3, R4) `board node-held` and `board node-release`: node-local, through the files the running node's
     restore watch writes and reads (node_release.py). Never the hub, never a signal.
@@ -532,9 +555,12 @@ def _node_held(a, out, data_dir=None) -> None:
                 running = reading or node_release.node_running(d)
                 print("no supervised launch is held on this machine"
                       + (": the node running here holds nothing" if running else " (no node runs here now)"))
+                if not running:
+                    print(_where_read(d))       # (switch follow-ups, F4)
             elif not node_release.node_running(d) and not reading:      # (nit 6: a stale closed-only view too)
                 print("(no running node reads release requests here now: this view is from a node that has "
                       "stopped)")
+                print(_where_read(d))
             return
         for h in held or []:
             print(f"{h['launch']}  {h['checkout']}  {'for a person' if h.get('final') else 'being proved'}: "
@@ -554,13 +580,16 @@ def _node_held(a, out, data_dir=None) -> None:
         # (The independent reviewer's nit 6) whenever the view is stale, whatever it shows: its node no longer runs
         if not node_release.node_running(d) and not reading:
             print("(no running node reads release requests here now: this view is from a node that has stopped)")
+            print(_where_read(d))
         return
     if not a.confirm_gone:
         raise SystemExit("not asked: first check that no process of this launch is left (none runs in its checkout), "
                          "then run this again with --confirm-gone")
+    # (Switch follow-ups, F4) the same trap as node-held's: with no node running at the location read, say where
     if not reading:
         raise SystemExit("not asked: no running node on this machine reads release requests (a node that starts "
-                         "restores its launches and proves them itself; ask again once it lists one for a person)")
+                         "restores its launches and proves them itself; ask again once it lists one for a person)"
+                         + ("" if node_release.node_running(d) else "\n" + _where_read(d)))
     checkout = os.path.realpath(a.checkout)
     entry = next((h for h in held or [] if h["launch"] == a.launch and os.path.realpath(h["checkout"]) == checkout),
                  None)

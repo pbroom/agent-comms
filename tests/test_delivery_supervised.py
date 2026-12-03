@@ -298,11 +298,13 @@ def test_c3_2b5_review_only_a_report_carrying_supervised_keeps_its_first_form(js
         assert delivery.origin.kept == [], ("nothing kept for a report without supervised", case)
 
 
-def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, forget_first):
+def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, forget_first, untaken=None):
     """A supervised session whose live process says the Claude pair (`steer`, `held`), its status reported; then the
     hub refuses (422) ONLY a body carrying `supervised` (an older hub that steers), and a turn's end with S's
     `next_turn` outcome is made durable. Every body without `supervised` is recorded and answered 503 (it is what the
-    pin reads). `forget_first`: the first form of the report is not known here (as after a node restart)."""
+    pin reads). `forget_first`: the first form of the report is not known here (as after a node restart).
+    `untaken` (F1): an optional event field the hub, once armed, does not take: its listing no longer names it, the
+    stored end carries it, and any report whose events carry it is refused 422 (recorded in the third list)."""
     import httpx
     runner, senv = jsup.runner, jsup.senv
     delivery = runner.delivery
@@ -311,11 +313,20 @@ def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, fo
     monkeypatch.setattr(runner.host, "modes", lambda s: tuple(dict.fromkeys(own(s) + ("restart", "steer", "held")))
                         if own(s) else ())
     real = runner.client.request
-    armed, refused, unsupervised = [], [], []
+    armed, refused, unsupervised, untaken_refused = [], [], [], []
+    feature = runner.OPTIONAL_FIELDS.get(untaken)
 
     def older_hub(method, path, **kw):
+        if armed and untaken and method == "GET" and path == "/api/nodes/sessions":
+            out = real(method, path, **kw)
+            data = out.json()
+            data["features"] = [f for f in data.get("features", []) if f != feature]
+            return httpx.Response(out.status_code, request=out.request, json=data)
         if armed and method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None:
             body = json.loads(kw["content"])
+            if untaken and any(untaken in e for e in body.get("events", [])):
+                untaken_refused.append(body)
+                return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
             if "supervised" in body:
                 refused.append(body)
                 if forget_first:
@@ -323,7 +334,13 @@ def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, fo
                 return httpx.Response(422, request=httpx.Request(method, "http://hub" + path), json={"detail": []})
             unsupervised.append(body)
             return httpx.Response(503, request=httpx.Request(method, "http://hub" + path))
-        return real(method, path, **kw)
+        out = real(method, path, **kw)
+        if (method == "POST" and path.startswith("/api/nodes/sessions/") and kw.get("content") is not None
+                and out.status_code == 200
+                and any(e.get("kind") == "turn_started" for e in json.loads(kw["content"]).get("events", []))):
+            started.append(True)
+        return out
+    started: list = []
     runner.client = type("C", (), {"request": staticmethod(older_hub)})()
     hold = tmp_path / "hold"
     sid = start(senv, f"hold {hold}")["session_id"]
@@ -333,12 +350,27 @@ def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, fo
         runner.pass_once()
         delivery.send_once()
     assert wait_for(lambda: (step(), len(runner.status.get(sid) or ()) > 5 and runner.status[sid][5]
-                             and show(senv, sid).get("supervised") is True and _settled(jsup, sid))[1], 30)
+                             and show(senv, sid).get("supervised") is True and _settled(jsup, sid)
+                             # (F1) and its turn's start taken before arming: else its report, not the end's, may
+                             # take the refusal and clear the capability first, and the end never reaches the rebuild
+                             and (not untaken or bool(started)))[1], 30)
     armed.append(True)
     end = {"kind": "turn_ended", "message": 99, "steer": {"outcome": "next_turn"}}
+    if untaken:
+        assert wait_for(lambda: (step(), runner.features_known and feature not in runner.hub_features)[1], 20), \
+            "the hub's listing no longer names the field"
+        end[untaken] = True
     delivery.journal.commit(sid, [(report_delivery.SYNTH_GEN, 10 ** 6, end)])
-    assert wait_for(lambda: (step(), bool(unsupervised))[1], 40), (refused, delivery.journal.view())
+    def arrived():
+        if not untaken:
+            return bool(unsupervised)
+        # (F1: the end's report, not a status report the changed listing asked for meanwhile; or the field refused)
+        return bool(untaken_refused) or any(e.get("message") == 99 for b in unsupervised for e in b["events"])
+    assert wait_for(lambda: (step(), arrived())[1], 40), (refused, untaken_refused, delivery.journal.view())
     hold.write_text("")
+    if untaken:
+        return refused, [b for b in unsupervised if any(e.get("message") == 99 for e in b["events"])], \
+            untaken_refused
     return refused, unsupervised
 
 
@@ -372,6 +404,23 @@ def test_c3_2b5_review_after_a_restart_the_rung_without_supervised_keeps_every_s
     refused, unsupervised = _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, True)
     assert any(not _next_turn(b) for b in refused), "its mode rung (without the outcome), refused"
     assert _next_turn(unsupervised[0]), ("the outcome kept, from the journal", unsupervised[0])
+
+
+def test_sw_f1_after_a_restart_the_rebuilt_report_goes_without_a_field_the_hub_does_not_take(jsup, tmp_path,
+                                                                                            monkeypatch):
+    """(Switch follow-ups, F1) The report's first form not known here (as after a node restart), and its stored end
+    carrying an optional field (`answered`) the hub does not take now (its listing no longer names it): the rung
+    without `supervised`, rebuilt from the journal's stored events, goes WITHOUT that field (`_unreduced`'s filter,
+    the same rule as `_body`'s), so the hub takes its shape at once: no report carrying the field is ever sent, so no
+    extra 422 round for it."""
+    refused, unsupervised, untaken_refused = _next_turn_to_a_hub_refusing_only_supervised(
+        jsup, tmp_path, monkeypatch, True, untaken="answered")
+    assert refused, "the report carrying supervised was refused"
+    assert untaken_refused == [], ("no report carried the field the hub does not take: no extra 422 round",
+                                   untaken_refused)
+    first = unsupervised[0]
+    assert _next_turn(first), ("the rebuilt rung keeps S's outcome", first)
+    assert not any("answered" in e for e in first["events"]), ("the untaken field dropped", first)
 
 
 def test_c3_2b5_review_a_doubtful_supervised_report_is_quarantined_never_sent_under_a_new_id(jsup, caplog):

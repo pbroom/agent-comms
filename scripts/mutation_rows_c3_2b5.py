@@ -7,14 +7,17 @@ _SWITCH = ["tests/test_supervisor_switch.py", "tests/test_supervised_launch.py"]
 FILES = {"DC5": "agent_comms/dispatch.py", "SH5": "agent_comms/session_host.py", "NS5": "agent_comms/node_sessions.py",
          "SC5": "agent_comms/shimchild.py", "N5": "agent_comms/node.py", "ND5": "agent_comms/nodes.py",
          "IL5": "scripts/install-launchagents.py", "HS5": "agent_comms/hosted.py", "AP5": "agent_comms/api.py",
-         "SL5": "agent_comms/shimlaunch.py", "RD5": "agent_comms/report_delivery.py", "CL5": "agent_comms/cli.py"}
+         "SL5": "agent_comms/shimlaunch.py", "RD5": "agent_comms/report_delivery.py", "CL5": "agent_comms/cli.py",
+         # (switch follow-ups, F6) run against their own small file only
+         "SH6": "agent_comms/session_host.py", "SC6": "agent_comms/shimchild.py"}
 
 ONLY = {"DC5": _SWITCH, "SH5": _SWITCH, "NS5": _SWITCH, "SC5": ["tests/test_supervisor_switch.py"],
         "N5": ["tests/test_supervisor_switch.py"], "ND5": ["tests/test_supervisor_switch.py"],
         "IL5": ["tests/test_supervisor_layout.py"], "HS5": ["tests/test_supervisor_switch.py"],
         "AP5": ["tests/test_supervisor_switch.py", "tests/test_delivery_d1.py"],
         "SL5": ["tests/test_supervisor_switch.py"], "RD5": ["tests/test_delivery_supervised.py"],
-        "CL5": ["tests/test_supervisor_switch.py"]}
+        "CL5": ["tests/test_supervisor_switch.py"], "SH6": ["tests/test_switch_followups.py"],
+        "SC6": ["tests/test_switch_followups.py"]}
 
 ROWS = [
     # K1: the key and the one construction point
@@ -58,9 +61,42 @@ ROWS = [
     ('SC5', "C3-2b-5 K2 a marker directory its owner cannot write is refused, at the start and before a launch",
      '    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700 or not os.access(path, os.R_OK | os.W_OK | os.X_OK):',
      '    if False:'),
-    ('SH5', 'C3-2b-5 K2 the known checkouts are checked for diagnostics',
-     '    diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()',
-     '    diagnostics = ()'),
+    ('SH5', 'C3-2b-5 K2 the known checkouts are checked for diagnostics',     # (re-anchored: switch follow-ups F5)
+     '            overlaps, failed = shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, '
+     'marker_dir=marker)',
+     '            overlaps, failed = [], []'),
+    # (switch follow-ups, F5) what a session can be started in, judged as its launch judges it (re-anchored: Sol's
+    # review, the diagnostics contained)
+    ('SH5', 'switch follow-ups F5 a checkout root itself is not judged',
+     '                known |= shimlaunch.checkouts_in_roots(',
+     '                known |= {f"checkout root {i + 1}": v for i, v in enumerate(config.checkout_roots)}\n'
+     '                known |= shimlaunch.checkouts_in_roots('),
+    ('SH5', 'switch follow-ups F5 the checkouts in the roots that hold a component are judged',
+     '            if getattr(config, "checkout_roots", None) and discovered is not None:', '            if False:'),
+    ('SH5', "switch follow-ups F5 (Sol) the advisory diagnostics never abort the start",
+     '        except Exception as e:\n            unchecked = (f"the known checkouts:',
+     '        except ZeroDivisionError as e:\n            unchecked = (f"the known checkouts:'),
+    ('SL5', "switch follow-ups F5 only a directory a session can be started in is taken from a root",
+     '                if discovered(here):', '                if os.path.isdir(here):'),
+    ('SL5', "switch follow-ups F5 (Sol) each ancestor is looked at once",
+     '        while here not in seen:', '        while True:'),
+    ('SL5', "switch follow-ups F5 (Sol) a check that raised is said apart, never as an overlap",
+     '            unchecked.append(f"{name}: {type(e).__name__}")\n            continue',
+     '            overlaps.append(f"{name}: not checked ({type(e).__name__})")\n            continue'),
+    # (Sol's approval of 58787f4) a discovery probe that raised is said, never skipped silently
+    ('SL5', "switch follow-ups F5 (Sol) a discovery probe that raised is carried out",
+     '                if failed is not None:\n                    failed.append(',
+     '                if False:\n                    failed.append('),
+    ('SH5', "switch follow-ups F5 (Sol) a discovery probe that raised is said as not checked",
+     'unchecked = tuple(overlaps), tuple(probes) + tuple(failed)', 'unchecked = tuple(overlaps), tuple(failed)'),
+    ('NS5', "switch follow-ups F5 (Sol) a known checkout not checked is said",
+     '        for line in (getattr(sup, "unchecked", ()) if sup is not None else ()):', '        for line in ():'),
+    ('SL5', "switch follow-ups F5 a checkout in a root holding the state is found",
+     '             + shimtrust.state_components(journal_dir, marker_dir))', '             + [])'),
+    ('SL5', "switch follow-ups F5 the diagnostics judge the state as the launch does",
+     'python or sys.executable,\n                                              journal_dir=journal_dir, '
+     'marker_dir=marker_dir)',
+     'python or sys.executable)'),
     # K4: status
     ('N5', 'C3-2b-5 K4 the hello carries the capability only with the key on',
      '        if sup is not None and not self._supervisor_refused:', '        if False:'),
@@ -68,12 +104,26 @@ ROWS = [
      # (re-anchored after the merge of main: the list spans two lines, the supervisor status still first)
      'optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
      'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
-    ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',     # (re-anchored: review R4)
-     '                c for c in sup.refusal if not unicodedata.category(c).startswith("C"))[:300]',
-     '                c for c in sup.refusal if not (ord(c) < 32 or ord(c) == 127))[:300]'),
+    ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',
+     # (re-anchored: review R4; switch follow-ups F2, the one shared cleaner)
+     '            said = None if sup.refusal is None else clean_refusal(sup.refusal)',
+     '            said = None if sup.refusal is None else sup.refusal'),
     ('ND5', 'C3-2b-5 review R4 the hub cleans a refusal itself, whatever the node sent',
-     '        why = "".join(c for c in why if not unicodedata.category(c).startswith("C"))[:300]',
-     '        why = why[:300]'),
+     # (re-anchored: switch follow-ups F2 and F3)
+     '    why = clean_refusal(why) if isinstance(why, str) else None',
+     '    why = why[:300] if isinstance(why, str) else None'),
+    # (switch follow-ups, F2) one cleaner for the log line, the hello and the hub
+    ('ND5', 'switch follow-ups F2 the shared cleaner drops every C* character',
+     '    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]',
+     '    return text[:REFUSAL_LIMIT]'),
+    ('NS5', "switch follow-ups F2 the node's start-up line says the refusal cleaned",
+     '            said = clean_refusal(sup.refusal)\n            log.error(',
+     '            said = sup.refusal\n            log.error('),
+    # (switch follow-ups, F3) a reason that is not text: the capability kept, the reason omitted
+    ('ND5', 'switch follow-ups F3 the hub keeps a valid capability whose reason is not text',
+     '    why = value.get("refused")\n    why = clean_refusal(why)',
+     '    why = value.get("refused")\n    if why is not None and not isinstance(why, str):\n        return None\n'
+     '    why = clean_refusal(why)'),
     ('ND5', 'C3-2b-5 K4 the hub drops a malformed capability',
      '    if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:',
      '    if not isinstance(value, dict):'),
@@ -164,6 +214,30 @@ ROWS = [
     ('RD5', "C3-2b-5 review a journalled refusal of supervised is said as the journal decided",
      'self._said_unsupervised(sid, unsupervised, decision.kind == rj.FALLBACK)',
      'self._said_unsupervised(sid, unsupervised, True)'),
+    # (switch follow-ups, F1) the rebuild after a restart drops the fields the hub does not take, as `_body` does
+    ('RD5', "switch follow-ups F1 the rebuild after a restart drops a field the hub does not take",
+     '{k: v for k, v in e.items() if k not in drop} for e in held[:attempt.events]]}',
+     'e for e in held[:attempt.events]]}'),
+    # (switch follow-ups, F6) a CLOSED command channel: INFO in the expected order, WARNING otherwise
+    ('SH6', 'switch follow-ups F6 a channel closed in the expected order is not a warning',
+     '            if let_go is not None and let_go():', '            if False:'),
+    ('SH6', 'switch follow-ups F6 a channel closed otherwise is still a warning',
+     '            if let_go is not None and let_go():', '            if True:'),
+    ('SC6', "switch follow-ups F6 the capability carries the handle's fact",
+     '        return ShimCommands(self.try_command, self.let_go)', '        return ShimCommands(self.try_command)'),
+    # (re-done for Sol's review: the facts captured at the command, an abnormal exit not the expected order)
+    ('SC6', "switch follow-ups F6 a supervisor seen to end with its marker is the expected order",
+     '                self._closed_expected = type(status) is int and status in EXPECTED_EXITS',
+     '                self._closed_expected = False'),
+    ('SC6', "switch follow-ups F6 an abnormal observed exit is not the expected order",
+     '                self._closed_expected = type(status) is int and status in EXPECTED_EXITS',
+     '                self._closed_expected = type(status) is int'),
+    ('SC6', "switch follow-ups F6 the facts are the command's, never recomputed after it",
+     '        return self._closed_expected\n',
+     '        return self._closed_expected or (type(self._status) is int and self._status in EXPECTED_EXITS)\n'),
+    ('SC6', "switch follow-ups F6 the node's own close is the expected order",
+     '                    self._closed_expected = self._cmd is None and self._went',
+     '                    self._closed_expected = False'),
     # (review of #147, R9) `board session show` says supervision in one line
     ('CL5', 'C3-2b-5 review R9 session show says supervision in one plain line',
      '    if s.get("supervised") is True or isinstance(sup, dict):', '    if False:'),

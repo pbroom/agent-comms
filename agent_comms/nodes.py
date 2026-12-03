@@ -303,20 +303,28 @@ def waiting_on_node(info: Any, session_id: Any = None, run_id: Any = None, waiti
     return None
 
 
+REFUSAL_LIMIT = 300
+
+
+def clean_refusal(text: str) -> str:
+    """(Review of #147, R4; switch follow-ups, F2) A supervision refusal's text as a person is shown it: every character
+    of Unicode category C* dropped (C0 and C1 controls, newlines, format characters such as bidi overrides,
+    surrogates, private use, unassigned), then cut to 300. The ONE cleaner: the hub's `_supervisor`, the node's hello
+    (Node.hello) and the node's start-up log line (SessionRunner) all call it, so they cannot drift."""
+    return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:REFUSAL_LIMIT]
+
+
 def _supervisor(value: Any) -> dict | None:
-    """(C3-2b-5, K4) A node's supervision capability: exactly {"on": true} or {"on": true, "refused": why (text)}. For
-    the human's view only, so anything else is DROPPED (None), never a refusal of the hello. (Review of #147, R4) The
-    refusal's text is cleaned HERE, whatever the node did: every character of Unicode category C* dropped (C0 and C1
-    controls, format characters such as bidi overrides, surrogates, private use, unassigned), then cut to 300. (Sol's
-    review of e7420b5, finding 3) One left empty is no reason: the capability is kept as {"on": true}, as the node
-    says it when its own cleaning leaves nothing (Node.hello), so both sides agree."""
+    """(C3-2b-5, K4) A node's supervision capability: {"on": true}, or {"on": true, "refused": why (text)}. For the
+    human's view only, so anything else (not on, or another key) is DROPPED (None), never a refusal of the hello. (Review of #147, R4) The
+    refusal's text is cleaned HERE, whatever the node did (`clean_refusal`). (Sol's review of e7420b5, finding 3) One
+    left empty is no reason: the capability is kept as {"on": true}, as the node says it when its own cleaning leaves
+    nothing (Node.hello), so both sides agree. (Switch follow-ups, F3) A reason that is not text is no reason either:
+    the valid {"on": true} is kept and the bad reason omitted, never the whole capability dropped."""
     if not isinstance(value, dict) or value.get("on") is not True or not set(value) <= {"on", "refused"}:
         return None
     why = value.get("refused")
-    if why is not None:
-        if not isinstance(why, str):
-            return None
-        why = "".join(c for c in why if not unicodedata.category(c).startswith("C"))[:300]
+    why = clean_refusal(why) if isinstance(why, str) else None
     return {"on": True} | ({"refused": why} if why else {})
 
 

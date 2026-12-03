@@ -3103,7 +3103,11 @@ def test_s1_the_command_capability_never_waits_contention_is_pending(world):
     la = attached(w)
     assert w.until(lambda: w.reported("turn_ended", 1))
     cmds = la.handle.commands
-    assert not hasattr(cmds, "pid") and not hasattr(cmds, "handle") and set(type(cmds).__slots__) == {"_send"}
+    # ((switch follow-ups, F6: restated deliberately) one more slot, `_let_go`: a memory-only fact for what a CLOSED
+    # answer is SAID as; it sends nothing and decides nothing)
+    assert not hasattr(cmds, "pid") and not hasattr(cmds, "handle") and set(type(cmds).__slots__) == {"_send",
+                                                                                                    "_let_go"}
+    assert cmds.let_go() is False, "the channel open, no exit observed"
     held, release = threading.Event(), threading.Event()
 
     def hold():
@@ -3124,6 +3128,7 @@ def test_s1_the_command_capability_never_waits_contention_is_pending(world):
     assert cmds.term() == shimchild.QUEUED
     assert wait_for(lambda: la.handle.shim_poll() is not None), "the CLI stopped through its supervisor"
     assert cmds.term() == shimchild.CLOSED and cmds.kill() == shimchild.CLOSED
+    assert cmds.let_go() is True, "(F6) its supervisor's exit observed: the expected order"
     la.handle.close_commands()
     assert cmds.term() == shimchild.CLOSED
 

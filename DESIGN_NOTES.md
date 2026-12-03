@@ -21487,9 +21487,11 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
       construction point, its journal and markers where `supervisor_state.resolve` puts them (the location the node's
       restore read: `AGENT_COMMS_SUPERVISOR_STATE`, else the node's data directory);
     - its process group is stopped by command (TERM, then KILL a full grace later by the supervisor's own clock) and
-      PROVED gone before its checkout is released: on a close, a cancel, a turn timeout, the restart send mode, a CLI
-      that exits leaving a member (C3-2b-4c, Q1) and the node's shutdown (C3-2b-4b-2); a stop whose supervisor never
-      reports an end is bounded, the session ended and its checkout HELD (C3-2b-6);
+      PROVED gone before its checkout is released: on a close, a cancel, a turn timeout, a CLI that exits leaving a
+      member (C3-2b-4c, Q1) and the node's shutdown (C3-2b-4b-2); a stop whose supervisor never reports an end is
+      bounded, the session ended and its checkout HELD (C3-2b-6). (Switch follow-ups, F7) The restart send mode is NOT
+      a stop, with the key on or off: the CLI's own in-band interrupt ends the turn and the same process goes on
+      (`_restart_pass`; "Restarting a running turn"), so nothing of its group is stopped then;
     - STEERING, for both providers (C3-2b-6): a Claude steer is taken in N's own turn, or N's end is held and
       checkpointed while S runs as its own turn; a Codex steer is taken in N's turn; every steering stop (a partial
       frame's cut, a held end's cut, a cancel, a timeout, a broken pipe) is a stop by command. A steer is refused, as
@@ -21513,7 +21515,11 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     - a launch from before a reboot stays held (a reboot is not proof; a reboot-based proof rule is for a separately
       reviewed PR);
     - a stop reaches a CLI's descendants only while they stay in its process group (Claude Code's Bash commands run
-      in a group of their own: board.toml says so);
+      in a group of their own, and (switch follow-ups, F7) so did a Codex tool command at the first real switch-on:
+      board.toml says both);
+    - (switch follow-ups, F7) a restart stops nothing (above): a tool command the interrupted turn ran keeps running
+      unless the CLI ends it itself (seen with Codex: `sleep 31`, in a group of its own, alive 20 s after the new turn
+      answered); the same is true with the key off;
     - a session's pipe reads stay under the node's runner lock, as on main;
     - `board node-release` is an operator override within the same-user trust boundary: it does not authenticate a
       person;
@@ -25080,7 +25086,9 @@ its changes are marked "takeover" below, and its own section, "The takeover", fo
   and after a mode change after its start, with no supervisor (so no CLI) started and nothing journalled.
 - **The runtime-overlap check (B1) is per checkout.** Each launch still makes it, so a dynamically resolved checkout
   is judged too. At the start the node also checks its KNOWN checkouts (configured projects, checkout roots) and warns
-  once for each that overlaps the runtime; that is diagnostics only.
+  once for each that overlaps the runtime; that is diagnostics only. (Switch follow-ups, F5) Not a root itself, which
+  no session is started in: the checkouts in the roots that hold the runtime or the supervision state, judged with the
+  state as the launch judges it.
 - **Off over a journal with records:** see K1.
 - Pins: a refusing machine says so once and starts nothing (no spawn, no record); the readiness checks one by one; a
   known overlapping checkout is said once.
@@ -25171,7 +25179,9 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
   - an older hub refuses the hello field (422): the node sends it again without it, says so once, and stops sending
     it;
   - an older node sends none, so nothing is shown;
-  - a malformed value is dropped by the hub, never a refusal of the hello.
+  - a malformed value is dropped by the hub, never a refusal of the hello. (Switch follow-ups, F3) A capability that
+    is ON with a reason that is not text is not malformed: the hub keeps `{"on": true}` and omits the reason, as for
+    a reason the cleaning leaves empty.
 - **Found by the end-to-end group:** a supervised process's view carries no pid at all, deliberately, so that no
   numeric signal or probe can reach its group on the node. So the hub was told none, and could never label it. The
   runner now REPORTS the CLI's pid as its supervisor reported it (the handle's `cli_pid`), for the human's view only;
@@ -25490,3 +25500,192 @@ and delivery-supervised files: 790 passed; every steering and correlation file, 
 files: 685 passed, 3 failed (tests/test_hosted_spawn.py's `r2_s2`, `r2_s20`, `r2_s21`, which fail in a shell that
 is itself a hosted session); `test_dispatch`, the delivery end-to-end and layout files, `test_report_held`,
 `test_report_journal`, `test_hostlog`, `test_shutdown_latch`: 345 passed; every row-anchor test, last.
+
+## Switch follow-ups (after the first real switch-on)
+
+What the review of #147 and the first real switch-on (`supervisor = true` for hosted sessions on the main laptop)
+found. Each claim was checked first (a failing test where one could be written), then fixed or stated. With the key
+off, every node-side edit here is on a path that does not run (said per item).
+
+### F1: the after-restart rebuild drops what the hub does not take
+
+- **What was true.** `Delivery._unreduced`, after a restart (its first form lost), rebuilds the rung without
+  `supervised` from the journal's stored events and drops the optional fields the hub does not take now (`k not in
+  drop`, `_body`'s rule). Removing that filter failed no test.
+- **What changed.** Nothing in the code: the filter is pinned.
+  `test_sw_f1_after_a_restart_the_rebuilt_report_goes_without_a_field_the_hub_does_not_take`
+  (tests/test_delivery_supervised.py): the hub's listing stops naming `answered`, a stored end carries it, the first
+  form is forgotten (as after a restart), and the hub refuses `supervised`. The rebuilt report goes without
+  `answered`, with S's outcome, and no report carrying the field is ever sent (no extra 422 round). The pin waits for
+  the turn's own start to be taken before it arms the hub, so the end's report, not the start's, meets the refusal
+  (found under `-n 4`, where the start's report sometimes took the refusal first).
+- **Row** (RD5): "switch follow-ups F1 the rebuild after a restart drops a field the hub does not take".
+- **Key off:** no report carries `supervised`, so `_unreduced` is never reached.
+
+### F2: one refusal cleaner
+
+- **What was true.** The node's start-up line ("this node cannot supervise: %s") printed the refusal raw; the hello
+  (node.py) and the hub (nodes.py) each had their own copy of the cleaning.
+- **What changed.** `nodes.clean_refusal` (every Unicode C* character dropped, cut to 300) is the ONE cleaner: the
+  hub's `_supervisor`, `Node.hello` and the start-up line call it (the line takes it before the log call: nothing is
+  formatted at a log call, hostlog).
+- **Pin:** `test_sw_f2_the_start_up_log_line_the_hello_and_the_hub_say_one_cleaned_refusal`: a refusal with a bidi
+  override and a newline is said as the same cleaned text in the log line, the hello and the hub; the three modules
+  share the one function.
+- **Rows:** ND5 "switch follow-ups F2 the shared cleaner drops every C* character"; NS5 "switch follow-ups F2 the
+  node's start-up line says the refusal cleaned"; re-anchored "C3-2b-5 K4 the node cuts and cleans its refusal as the
+  hub keeps it" (N5) and "C3-2b-5 review R4 the hub cleans a refusal itself" (ND5).
+- **Key off:** the node has no supervision, so neither the line nor the hello's field is made; the hub's
+  `_supervisor(None)` returns first.
+
+### F3: the hub keeps a valid capability whose reason is not text
+
+- **What was true.** `nodes._supervisor` dropped the whole capability when `refused` was not a string.
+- **What changed.** `{"on": true}` is kept and the bad reason omitted, as for a reason cleaned to nothing. K4's
+  mixed-versions sentence says so; the mixed-versions pin no longer lists `{"on": true, "refused": 7}` as malformed.
+- **Pin:** `test_sw_f3_the_hub_keeps_a_valid_capability_and_omits_a_bad_reason` (an int, null, a list, a dict, a text
+  cleaned to nothing).
+- **Row** (ND5): "switch follow-ups F3 the hub keeps a valid capability whose reason is not text".
+- **Key off:** the hub runs this only for a hello carrying `supervisor`, which a key-off node never sends.
+
+### F4: `board node-held` and `board node-release` say where they read
+
+- **What was true.** Run without AGENT_COMMS_HOME from outside the node's installation, `board node-held` resolved
+  its own board home (`config.home()`: the checkout this `board` belongs to) and said "(no node runs here now)" while
+  the node ran elsewhere. `board node-release`'s "no running node ... reads release requests" had the same trap.
+- **What changed.** Which installation was meant is not guessed. Whenever either command finds no running node at the
+  location it read, it says that location (the board home and where it came from, the node log directory, the
+  supervision state directory as `supervisor_state.resolve` gives it) and how to point it at another (AGENT_COMMS_HOME
+  set to that node's board home, as its LaunchAgent sets it). With a node running there, nothing more is said.
+- **Pins** (tests/test_shim_held.py): `test_sw_f4_node_held_with_no_node_running_says_where_it_read_and_how_to_point_it`
+  (AGENT_COMMS_HOME set and unset; an external state; a stale closed-only view; a stale held view, each wording
+  exact), `test_sw_f4_node_release_with_no_node_running_says_where_it_read` (no node; a node that reads no requests:
+  as before), and the P6 pin's exact output.
+- **Rows** (CL3, scripts/mutation_rows_c3_3.py, which owns cli.py's node-held rows): nothing held and no node; the
+  stale view; the stale closed-only view; node-release; the resolved state in the location.
+- **Key off:** these are commands a person runs, not the node; their text grew only where no node is found.
+- **Sol's review of da93f70:** the held view and the locks are read in the log directory; the supervision root is
+  resolved apart, from this invocation's environment (which may differ from the node's LaunchAgent's), so it is now
+  labelled "as resolved for this invocation", with whether this shell sets AGENT_COMMS_SUPERVISOR_STATE. Only paths
+  and the setting's source are printed (no token, no journal contents). Pinned by the F4 wording pins (both cases).
+
+### F5: the start-up diagnostics judge what a session can be started in
+
+- **What was true.** With `checkout_roots = ["~"]` the node warned at every start "checkout root 1:
+  checkout-holds-package-root (package root)". The diagnostics judged each ROOT as if it were a checkout. A hosted
+  session's checkout is `DispatchConfig.checkout_for`: a configured project, or a Git checkout STRICTLY inside a root
+  (`discovered_checkout`: `project != r`). A root BY ITSELF, even one that is a Git checkout, is no session's
+  directory, so the blanket root line was false. Two exceptions, both judged (Sol's review): `checkout_for` takes a
+  configured project first, so a root that is also a configured project is judged as that project; and
+  `discovered_checkout` takes a root that is a Git checkout strictly inside ANOTHER root, so a nested root is judged
+  as a discovered checkout (`checkouts_in_roots` asks `discovered_checkout` itself, so it finds it). (The brief asked
+  to keep judging a root that is itself a checkout; outside those exceptions no session starts there, so it is not
+  judged, and the pin states it.)
+- **What changed.** The diagnostics judge the configured projects and, for the roots, the checkouts in them that a
+  session can be started in AND that hold a B1 component: each directory from a component's resolved path up to `/`
+  that `discovered_checkout` accepts (`shimlaunch.checkouts_in_roots`), named by path. They now also judge the
+  supervision state (journal and marker directory), as the launch's own check does; the line says "the supervisor's
+  runtime or its state". Each launch's own check (`shimtrust.require`, B1) is unchanged.
+- **Pins** (tests/test_supervisor_switch.py): `test_sw_f5_a_root_holding_the_runtime_with_a_project_beside_it_says_nothing`
+  (no line; the project beside it passes B1; a root that is itself a checkout: still no line, and `checkout_for` of it
+  is None); `test_sw_f5_a_checkout_that_holds_the_runtime_or_the_state_is_said` (a checkout in the root holding the
+  runtime: one line; a configured project holding the journal: one line; a checkout in a root holding the journal:
+  one line). The K2 diagnostics pin's text, and test_shim_trust's evidence-6 pin (two more calls into shimtrust, both
+  in `checkouts_in_roots`, both only listing B1's paths), restated deliberately.
+- **Rows:** SH5 "a checkout root itself is not judged", "the checkouts in the roots that hold a component are judged",
+  re-anchored "C3-2b-5 K2 the known checkouts are checked for diagnostics"; SL5 "only a directory a session can be
+  started in is taken from a root", "a checkout in a root holding the state is found", "the diagnostics judge the
+  state as the launch does".
+- **Sol's review of da93f70:** the walk asks `discovered` of each directory ONCE (the components share most of their
+  ancestors; it never scans a root's contents); the whole advisory check is contained in `node_supervision` (a
+  failure, even listing the components, is said "could not be checked", never an abort of the start); a check that
+  raised is said apart from an overlap (`Supervision.unchecked`, its own log line). Pins:
+  `test_sw_f5_sol_a_root_nested_in_another_root_is_judged_as_its_checkout`, `test_sw_f5_sol_each_ancestor_is_looked_at_once`,
+  `test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start`. Rows: SH5 "the advisory diagnostics
+  never abort the start"; SL5 "each ancestor is looked at once", "a check that raised is said apart, never as an
+  overlap"; NS5 "a known checkout not checked is said"; three SH5/SL5 rows re-anchored.
+- **Sol's approval of 58787f4 (its should):** a discovery probe that raised was still skipped silently. It is now
+  carried into `Supervision.unchecked` ("whether it is a checkout in a checkout root"), and the walk goes on with its
+  parent. Pin `test_sw_f5_sol_a_discovery_probe_that_fails_is_said_and_the_walk_goes_on`; rows SL5 "a discovery probe
+  that raised is carried out", SH5 "a discovery probe that raised is said as not checked".
+- **Key off:** `node_supervision` returns None before any of it.
+- **Not proved:** only checkouts that HOLD a component are found in a root; one INSIDE the package root or a state
+  directory is not looked for (the launch judges it). A session's isolation worktree (under the worktree root) is not
+  in the diagnostics either; its launch judges it.
+
+### F6: a command channel closed in the expected order is not a warning
+
+- **What was true** (reproduced with a real supervisor, `test_sw_f6_a_clean_node_stop_with_an_idle_supervised_session_
+  says_no_warning`, which failed on main's code with the WARNING). At a clean node stop with an idle supervised
+  session: `signal` queues TERM; the supervisor stops its group and EXITS; the grace wait (`alive`) reaps it off the
+  lock through its handle and ends; `kill` then owes KILL (`sup_shutdown_stops(kill=True)`), because the session's
+  cached view (`shim_status`) is applied only by the loop's proof phase, which no longer runs; the KILL write meets
+  EPIPE: CLOSED, logged as a WARNING. That is the expected order, not a fault: nothing to fix in the stop itself.
+- **What changed** (what is SAID only; the handling is the same): the command capability carries one memory-only fact,
+  `ShimCommands.let_go()` (`ShimChild.let_go`: the node closed the channel itself, or this handle has observed its
+  shim's own exit status). CLOSED with it true is said at INFO ("its supervisor had already ended, or the node let it
+  go"); otherwise the WARNING stays. A status reaped by someone else (UNKNOWN) is not the expected order.
+- **Pins** (tests/test_switch_followups.py, a real supervisor): the clean stop (INFO once, no WARNING); the node's own
+  close (INFO); CLOSED with the supervisor still running and no exit observed (WARNING once). test_supervised_facts'
+  S1 slots pin restated deliberately (`_let_go` beside `_send`; it sends nothing).
+- **Rows** (new keys SH6, SC6, run against tests/test_switch_followups.py only): the expected order is not a
+  warning; otherwise still a warning; the capability carries the handle's fact; the node's own close is the expected
+  order.
+- **Sol's review of da93f70 (blocker), re-done.** `let_go` counted ANY observed exit, read after the write: a shim
+  killed, crashed or ended without a marker, or one reaped between the failed write and the question, was said at
+  INFO. Now `try_command` captures the facts AT the command, under its lock (`_closed_expected`): the node had closed
+  the endpoint, or the write failed with the handle having ALREADY observed an exit status the shim gives only after
+  publishing its marker (`EXPECTED_EXITS`: PROOF_PAIRS' statuses, 0, 3 and 6). `let_go` only reads that. Pins:
+  `test_sw_f6_sol_an_abnormal_observed_exit_still_warns` (the shim SIGKILLed, its exit observed, then a command:
+  WARNING), `test_sw_f6_sol_an_exit_observed_only_after_the_write_is_not_the_expected_order` (a normal end, not yet
+  reaped at the write: WARNING; reaping after does not change the answer). Rows (SC6): "a supervisor seen to end with
+  its marker is the expected order", "an abnormal observed exit is not the expected order", "the facts are the
+  command's, never recomputed after it", "the node's own close is the expected order" (re-anchored). Not proved: the
+  marker itself is not read at the command (the proof phase judges it); a normal end not yet observed at the write is
+  said at WARNING (conservative).
+- **Key off:** no session has a command capability; the line is never reached.
+
+### F7: the restart send mode (investigated, text only)
+
+- **Restart is an in-protocol interrupt** for both providers (`_restart_pass` writes the provider's `interrupt_turn`:
+  Claude's `control_request` `interrupt`, Codex's `turn/interrupt`), and the same CLI process goes on, by design
+  ("Restarting a running turn": "a restart writes the provider's in-band interrupt, keeps the process"). No stop is
+  asked, so no group stop happens, supervised or not: `_restart_pass` has no supervised branch, and the result is the
+  same with the key off. Whether the interrupted turn's tool command is ended is the CLI's own doing; Codex left its
+  `sleep 31` (in a process group of its own) running. Not a fault of ours: no code changed.
+- **What the text said:** "What is true when the switch is on" listed the restart send mode among the stops by
+  command (inexact); board.toml said a descendant outside the group is outside the stop, and named Claude's Bash
+  commands only; neither said a restart stops nothing.
+- **What changed:** both now say the restart send mode stops nothing, key on or off, and that a tool command the
+  interrupted turn ran keeps running unless the CLI ends it; and that a Codex tool command was seen leading a group of
+  its own, as Claude's do.
+- **Not proved:** whether Codex ever ends an interrupted turn's command itself (it was gone when the session closed,
+  which the 31 s sleep's own end also explains).
+
+### Runs
+
+In parallel (`-n 4`), on the code of 3a6ae51 (F1 to F7):
+- the switch, supervised-launch, follow-ups, delivery-supervised, every shim file, the review-fixes files,
+  `test_supervised_facts`, `test_sup_steering`, `test_conftest_guard`, `test_supervisor_layout`, `test_hostlog`,
+  `test_groupshim`: 930 passed, 2 failed. `test_supervised_facts`'s S1 slots pin (restated above, then passed);
+  `test_shim_held`'s `test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held`, which passed alone and in
+  two reruns of its file (a real-time bound under load, as P8);
+- `test_hosted_sessions` (the end-to-end test deselected), `test_session_host`, the node files, `test_dispatch`, the
+  delivery and report-journal files, `test_read_path`, `test_final_reads`, `test_shutdown_latch`,
+  `test_ownership_c1`, every steering file, `test_spawn_discipline`, `test_structured_results`: 1955 passed;
+- every row-anchor test, last.
+
+Not run here: the whole suite, the serial chunks, the mutation script, the end-to-end scripts (the orchestrator runs
+them on the head handed back). Every new or changed row was applied by hand on its key's files: all caught.
+
+After Sol's review of da93f70 (`-n 4`): the switch, supervised-launch, follow-ups, shim-held, shim-trust,
+shim-static, shim-launch, shim-restart, supervised-facts, supervised-steering, two review-fixes, delivery-supervised,
+conftest-guard files and all of `test_hostlog` (log calls touched): 674 passed; `test_hosted_sessions` (end-to-end
+deselected), `test_session_host`, `test_node_log`, `test_nodes`, `test_shutdown_latch`: 224 passed; every row-anchor
+test last. `test_shim_held`'s `test_review_s5_the_node_lets_go_of_requests_once_nothing_is_held` failed once more in
+a parallel run ("this launch is still being proved"): the test asks `node-release` right after `held_node`, before
+the PUBLISHED view says final (the others wait for it with `step`); a race in that test on a path these changes do
+not reach (a node reads requests there, so no new text). Since fixed in the test only: it now waits (`step`) for the
+published view to list that launch final before asking, as a person waits for `board node-held` to list it "for a
+person". Not a product race: the view is published by a worker after the watch's own hold turns final, by design, and
+the CLI's refusal says to wait for exactly that.

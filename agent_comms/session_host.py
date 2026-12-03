@@ -212,6 +212,8 @@ class Supervision:
     # (C3-2b-5, K2) the node's known checkout directories that overlap the runtime (start-up diagnostics only: a launch
     # there is refused by its own check)
     diagnostics: tuple = ()
+    # (Switch follow-ups, F5; Sol's review) the known checkouts the diagnostics could not check (said apart)
+    unchecked: tuple = ()
 
     def selects(self, s: "Session") -> bool:
         return self.select is None or bool(self.select(s))
@@ -232,11 +234,26 @@ def node_supervision(config: DispatchConfig, state: Any = None, log_dir: Any = N
         from . import supervisor_state
         state = supervisor_state.resolve(log_dir)
     journal, owners, marker, refusal = shimlaunch.node_supervision_parts(state)
-    known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
-    known |= {f"checkout root {i + 1}": v for i, v in enumerate(getattr(config, "checkout_roots", None) or ())}
-    diagnostics = tuple(shimlaunch.checkout_diagnostics(known)) if refusal is None else ()
+    # (Switch follow-ups, F5) what a session can be started in: the configured projects, and the checkouts in the
+    # roots that hold the runtime or the state (`checkouts_in_roots`: what `discovered_checkout` accepts, so a root
+    # only by being nested strictly inside another root; a root by itself is no session's directory), so a root only
+    # containing projects is not said. Judged as the launch judges (B1): the runtime and the supervision state.
+    # (Sol's review) Advisory only: any failure is contained here and said as "not checked", never an abort
+    diagnostics, unchecked = (), ()
+    if refusal is None:
+        try:
+            known = {f"project {k}": v for k, v in (getattr(config, "worktrees", None) or {}).items()}
+            discovered = getattr(config, "discovered_checkout", None)
+            probes: list = []       # (Sol's approval of 58787f4) a directory whose discovery probe raised
+            if getattr(config, "checkout_roots", None) and discovered is not None:
+                known |= shimlaunch.checkouts_in_roots(discovered, journal_dir=journal.directory, marker_dir=marker,
+                                                       failed=probes)
+            overlaps, failed = shimlaunch.checkout_diagnostics(known, journal_dir=journal.directory, marker_dir=marker)
+            diagnostics, unchecked = tuple(overlaps), tuple(probes) + tuple(failed)
+        except Exception as e:
+            unchecked = (f"the known checkouts: {type(e).__name__}",)
     return Supervision(journal=journal, owners=owners, marker_dir=marker or "", refusal=refusal,
-                       diagnostics=diagnostics)
+                       diagnostics=diagnostics, unchecked=unchecked)
 
 
 class _Attempt:
@@ -3785,8 +3802,17 @@ class SessionHost:
             s.killed = True
         if answer == shimchild.CLOSED:
             s.sup_over_since = now if s.sup_over_since is None else s.sup_over_since   # (L4 runs from here)
-            log.warning("session %s: its supervisor's command channel is closed: its stop is left to its proof",
-                        s.session_id)
+            # (Switch follow-ups, F6) what is SAID only, the handling the same: the expected order, as captured at this
+            # very command (the node closed the channel itself, or its supervisor had already been seen to end with
+            # its marker published, as at a clean node stop: `alive` reaped it after the TERM it obeyed, and `kill`
+            # then owed KILL) at INFO; a channel found closed otherwise (an abnormal end included), WARNING
+            let_go = getattr(s.sup_commands, "let_go", None)
+            if let_go is not None and let_go():
+                log.info("session %s: its supervisor's command channel is closed: its supervisor had already ended, "
+                         "or the node let it go; its stop is left to its proof", s.session_id)
+            else:
+                log.warning("session %s: its supervisor's command channel is closed: its stop is left to its proof",
+                            s.session_id)
 
     def _stop_from(self, s: Session, now: float, steering: bool) -> None:
         """A single-session path's stop (R8-01): dated at its SIGTERM when `steering` (this call drained a live

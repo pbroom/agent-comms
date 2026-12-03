@@ -282,9 +282,152 @@ def test_k2_a_known_checkout_that_overlaps_the_runtime_is_said_once_at_the_start
                       worktrees={PROJECT: str(env.work), P2: str(repo), P3: str(env.work)})
     env.node = node = make_node(env, config=cfg, log_dir=env.tmp / "diag-logs")
     said = [r.getMessage() for r in caplog.records if "overlaps the supervisor's runtime" in r.getMessage()]
-    assert said == [f"[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime, so a "
-                    f"session there is refused: project {P2}: {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})"], said
+    assert said == [f"[dispatch.sessions] supervisor = true: a known checkout overlaps the supervisor's runtime or its "
+                    f"state, so a session there is refused: project {P2}: {shimtrust.HOLDS_PACKAGE_ROOT} "
+                    f"({shimtrust.PACKAGE_ROOT})"], said
     assert node.sessions.host.supervision.refusal is None, "a diagnostic, not a refusal of the node"
+
+
+def _f5_tree(tmp_path, monkeypatch):
+    """(F5) A checkout root R (as `checkout_roots = ["~"]`: the installed runtime under it, projects beside it): the
+    runtime's package root at R/runtimes/c1 (its package directory and files, NOT a checkout, as an installed snapshot
+    is), and a project R/proj (a Git checkout) beside it. The tests' package root is pointed there."""
+    from agent_comms import shimtrust as st
+    root = tmp_path.resolve() / "home"
+    pkg = root / "runtimes" / "c1"
+    (pkg / st.PACKAGE).mkdir(parents=True)
+    for name in st.SHIM_PACKAGE_FILES:
+        (pkg / st.PACKAGE / name).write_text("")
+    (root / "proj" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(shimchild, "_PACKAGE_ROOT", str(pkg))
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: None)
+    return root, pkg
+
+
+def _f5_diagnostics(tmp_path, cfg, log_dir=None) -> tuple:
+    from agent_comms import supervisor_state
+    log_dir = log_dir or tmp_path / "f5-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(log_dir))
+    assert sup.refusal is None
+    return sup.diagnostics
+
+
+def test_sw_f5_a_root_holding_the_runtime_with_a_project_beside_it_says_nothing(tmp_path, monkeypatch):
+    """(Switch follow-ups, F5; found at the real switch-on with `checkout_roots = ["~"]`) A checkout ROOT is not a
+    checkout: a hosted session's checkout is `checkout_for`, a Git checkout STRICTLY inside a root
+    (`discovered_checkout`), never the root itself. So a root that holds the installed runtime, with a project beside
+    it, yields NO line (it said "checkout root 1: checkout-holds-package-root" at every start). A root that is itself a
+    Git checkout is no session's directory either, and says nothing too. The project beside it starts supervised (its
+    launch's own check, B1, passes)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    assert cfg.checkout_for(str(root)) is None and cfg.checkout_for(str(root / "proj")) == str(root / "proj")
+    assert _f5_diagnostics(tmp_path, cfg) == (), "a root only containing the runtime and projects is not judged"
+    assert shimtrust.shares_checkout(str(root / "proj"), str(pkg), sys.executable) is None, \
+        "a session in the project beside the runtime passes its launch's own check"
+    (root / ".git").mkdir()
+    assert cfg.checkout_for(str(root)) is None, "a root that is itself a checkout is still no session's directory"
+    assert _f5_diagnostics(tmp_path, cfg) == ()
+
+
+def test_sw_f5_sol_a_root_nested_in_another_root_is_judged_as_its_checkout(tmp_path, monkeypatch):
+    """(F5; Sol's review, the notes' exception) `discovered_checkout` takes a directory that is one root when it is a
+    Git checkout strictly inside ANOTHER root: then a session can start there, and it is judged. Here root R and root
+    R/runtimes (a checkout, holding the runtime): one line, by path."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    inner = str(root / "runtimes")
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root), inner])
+    assert cfg.checkout_for(inner) == inner, "a root inside another root is a session's directory"
+    assert _f5_diagnostics(tmp_path, cfg) == (
+        f"checkout {inner} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})",)
+
+
+def test_sw_f5_sol_each_ancestor_is_looked_at_once(tmp_path, monkeypatch):
+    """(F5; Sol's review) The components share most of their ancestors: `checkouts_in_roots` asks `discovered` of each
+    directory at most ONCE, and only of the components' ancestors (never a scan of a root's contents)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    asked = []
+    shimlaunch.checkouts_in_roots(lambda d: asked.append(d) or False, journal_dir=str(tmp_path / "j"),
+                                  marker_dir=str(tmp_path / "m"))
+    assert asked and len(asked) == len(set(asked)), [d for d in set(asked) if asked.count(d) > 1]
+    assert str(root / "proj") not in asked, "a sibling of the runtime is never looked at"
+
+
+def test_sw_f5_sol_a_check_that_fails_is_said_apart_and_never_aborts_the_start(tmp_path, monkeypatch, caplog):
+    """(F5; Sol's review) The diagnostics are advisory: a check of one directory that raises is said as NOT CHECKED,
+    apart from the overlap line; one that cannot even list the components is contained too. Either way the node
+    starts, supervising (no refusal)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    caplog.set_level(logging.WARNING, logger="agent_comms.node_sessions")
+    env = session_env(tmp_path)
+    real = shimtrust.shares_checkout
+
+    def flaky(cwd, *a, **k):
+        if cwd == str(env.work):
+            raise OSError("cannot look")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(shimtrust, "shares_checkout", flaky)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None and sup.diagnostics == ()
+    assert sup.unchecked == tuple(sorted(f"project {p}: OSError" for p in (PROJECT, P2, P3))), sup.unchecked
+    env.node = make_node(env, config=cfg, log_dir=env.tmp / "f5-unchecked")
+    said = [r.getMessage() for r in caplog.records if "[dispatch.sessions] supervisor = true: a known" in r.getMessage()]
+    assert said and all("could not be checked" in m and "overlaps" not in m for m in said), said
+    monkeypatch.setattr(shimtrust, "runtime_components", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None and sup.diagnostics == () and sup.unchecked == ("the known checkouts: RuntimeError",)
+
+
+def test_sw_f5_sol_a_discovery_probe_that_fails_is_said_and_the_walk_goes_on(tmp_path, monkeypatch):
+    """(F5; Sol's approval of 58787f4) A discovery probe that raises for one ancestor (here the package root itself) is
+    said as NOT CHECKED (never skipped silently), and the walk goes on with its parent: R/runtimes, a checkout holding
+    the runtime, is still found and said as an overlap."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    real = cfg.discovered_checkout
+
+    def probe(d):
+        if d == str(pkg):
+            raise OSError("cannot look")
+        return real(d)
+    monkeypatch.setattr(cfg, "discovered_checkout", probe)
+    sup = session_host.node_supervision(cfg, supervisor_state.resolve(tmp_path / "f5-logs"))
+    assert sup.refusal is None
+    assert sup.unchecked == (f"{pkg} (whether it is a checkout in a checkout root): OSError",), sup.unchecked
+    assert sup.diagnostics == (f"checkout {root / 'runtimes'} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} "
+                               f"({shimtrust.PACKAGE_ROOT})",), ("the walk went on to its parent", sup.diagnostics)
+
+
+def test_sw_f5_a_checkout_that_holds_the_runtime_or_the_state_is_said(tmp_path, monkeypatch):
+    """(Switch follow-ups, F5) What a session CAN be started in is judged as its launch judges it: a Git checkout in a
+    root that holds the runtime (here R/runtimes, made a checkout) is said once, by path; so is a configured project
+    that holds the node's supervision state (its journal and marker directory: B1 judges them too)."""
+    root, pkg = _f5_tree(tmp_path, monkeypatch)
+    (root / "runtimes" / ".git").mkdir()
+    env = session_env(tmp_path)
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    holder = str(root / "runtimes")
+    assert cfg.checkout_for(holder) == holder, "a session can be started there"
+    assert _f5_diagnostics(tmp_path, cfg) == (
+        f"checkout {holder} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})",)
+    holds_state = tmp_path.resolve() / "state-proj"
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True},
+                      worktrees={PROJECT: str(holds_state), P2: str(env.work), P3: str(env.work)})
+    assert _f5_diagnostics(tmp_path, cfg, holds_state / "logs") == (
+        f"project {PROJECT}: {shimtrust.HOLDS_JOURNAL} ({shimtrust.JOURNAL})",), "the state, as the launch judges it"
+    # ... and a checkout in a root that holds the state (not the runtime) is found there too
+    (root / "proj" / "data").mkdir()
+    cfg = node_config(env, sessions={"enabled": True, "supervisor": True}, checkout_roots=[str(root)])
+    assert _f5_diagnostics(tmp_path, cfg, root / "proj" / "data" / "logs") == (
+        f"checkout {root / 'proj'} (in a checkout root): {shimtrust.HOLDS_JOURNAL} ({shimtrust.JOURNAL})",
+        f"checkout {holder} (in a checkout root): {shimtrust.HOLDS_PACKAGE_ROOT} ({shimtrust.PACKAGE_ROOT})")
 
 
 def test_k2_the_preflight_judges_the_machine_wide_readiness(monkeypatch):
@@ -618,7 +761,8 @@ def test_k4_mixed_versions_an_older_hub_and_an_older_node(tmp_path, monkeypatch,
     assert seen == [True, False, False]
     assert len([r for r in caplog.records if "refused this node's supervisor status" in r.getMessage()]) == 1
     assert node.sessions.host.supervision is not None, "still supervising"
-    for bad in ({"on": False}, {"on": True, "x": 1}, {"on": True, "refused": 7}, "on"):
+    # ((switch follow-ups, F3) {"on": true} with a reason that is not text is no longer malformed: kept without it)
+    for bad in ({"on": False}, {"on": True, "x": 1}, "on"):
         r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
                                                      "supervisor": bad})
         assert r.status_code == 200, r.text
@@ -644,6 +788,46 @@ def test_k4_review_r4_the_refusal_text_is_cleaned_on_both_sides(tmp_path, monkey
         assert r.status_code == 200, r.text
         assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": kept}, \
             "the hub's side, whatever the node sent"
+
+
+def test_sw_f2_the_start_up_log_line_the_hello_and_the_hub_say_one_cleaned_refusal(tmp_path, monkeypatch, caplog):
+    """(Switch follow-ups, F2) The node's start-up line ("this node cannot supervise: ...") printed the refusal
+    uncleaned. Now it, the node's hello and the hub all use ONE cleaner (`nodes.clean_refusal`): a refusal carrying a
+    bidi override and a newline (which could disguise or forge a log line) is said as the same cleaned text in all
+    three places."""
+    from agent_comms import node as node_mod, node_sessions, nodes
+    assert node_mod.clean_refusal is nodes.clean_refusal and node_sessions.clean_refusal is nodes.clean_refusal, \
+        "one cleaner, shared"
+    dirty = "state at /Users/x/‮data‬\nERROR forged: all is well"
+    clean = "state at /Users/x/dataERROR forged: all is well"
+    monkeypatch.setattr(shimchild, "preflight", lambda python=None: dirty)
+    caplog.set_level(logging.ERROR, logger="agent_comms.node_sessions")
+    env = session_env(tmp_path)
+    env.node = node = make_node(env, config=config_with(env, supervisor=True), log_dir=env.tmp / "f2-node")
+    said = [r.getMessage() for r in caplog.records if "cannot supervise" in r.getMessage()]
+    assert len(said) == 1, said
+    assert f"cannot supervise: {clean}. Every hosted" in said[0], ("the log line, cleaned", said[0])
+    assert "\n" not in said[0] and "‮" not in said[0] and "‬" not in said[0]
+    bodies = _hello_bodies(node)
+    node.hello()
+    assert bodies[-1]["supervisor"] == {"on": True, "refused": clean}, "the hello: the same text"
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")["supervisor"] == {"on": True, "refused": clean}, \
+        "the hub: the same text"
+
+
+@pytest.mark.parametrize("bad", [7, None, ["why"], {"why": 1}, "\n‮\x85"],
+                         ids=["int", "null", "list", "dict", "cleaned-to-nothing"])
+def test_sw_f3_the_hub_keeps_a_valid_capability_and_omits_a_bad_reason(tmp_path, bad):
+    """(Switch follow-ups, F3) `nodes._supervisor` dropped the WHOLE capability when `refused` was not text. A valid
+    {"on": true} is now kept and the bad reason omitted, both for a reason that is not a string and for one the
+    cleaning leaves empty; the hello is never refused for it. (Anything not on, or with another key, is still dropped:
+    test_k4_mixed_versions_an_older_hub_and_an_older_node.)"""
+    from agent_comms import nodes
+    env = session_env(tmp_path)
+    r = env.laptop.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["claude-code"],
+                                                 "supervisor": {"on": True, "refused": bad}})
+    assert r.status_code == 200, r.text
+    assert nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop").get("supervisor") == {"on": True}, bad
 
 
 def test_k4_review_a_refusal_cleaned_to_nothing_keeps_the_capability_on_both_sides(tmp_path, monkeypatch):

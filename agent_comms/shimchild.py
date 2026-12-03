@@ -67,11 +67,19 @@ class ShimCommands:
     """(C3-2b-4b-1, S1) A running supervised CLI's stop, and NOTHING ELSE: TERM and KILL as commands to its
     supervisor, each ONE non-blocking attempt (`ShimChild.try_command`: QUEUED, PENDING or CLOSED; it never waits for
     a lock and never raises an OSError). No pid, no signal, no process object, no pipe of the CLI: the only way the
-    session host stops a supervised CLI (S4)."""
-    __slots__ = ("_send",)
+    session host stops a supervised CLI (S4).
 
-    def __init__(self, send: Callable[[bytes], str]):
+    (Switch follow-ups, F6) And one fact, for what is SAID of a CLOSED answer only: `let_go()`, whether the last CLOSED
+    answer was the expected order, as captured at that command (`ShimChild.let_go`, memory only). It decides nothing:
+    a CLOSED answer is handled the same either way."""
+    __slots__ = ("_send", "_let_go")
+
+    def __init__(self, send: Callable[[bytes], str], let_go: Callable[[], bool] | None = None):
         self._send = send
+        self._let_go = let_go
+
+    def let_go(self) -> bool:
+        return self._let_go is not None and bool(self._let_go())
 
     def term(self) -> str:
         return self._send(b"TERM")
@@ -226,6 +234,9 @@ PROOF_PAIRS = frozenset({(groupshim.EXIT_EMPTY, "empty"), (groupshim.EXIT_NOGO, 
 # The statuses the shim returns only before any fork, with no marker: nothing was ever started. (EXIT_ORIGIN: its
 # bootstrap refused before the shim's module ran.)
 REFUSED_EXITS = frozenset({groupshim.EXIT_USAGE, groupshim.EXIT_NOSECRET, EXIT_ORIGIN})
+# (Switch follow-ups, F6) The statuses the shim exits with only after publishing its marker (PROOF_PAIRS' statuses): a
+# command channel found closed after one of them is the expected order (`ShimChild.let_go`)
+EXPECTED_EXITS = frozenset(status for status, _outcome in PROOF_PAIRS)
 
 
 @dataclass(frozen=True)
@@ -472,6 +483,9 @@ class ShimChild:
         self._evt_buf = b""
         self._went = False
         self._go_attempted = False      # (C3-2b-1) set under `_wlock` before GO's first byte
+        # (Switch follow-ups, F6; Sol's review) whether the LAST command answered CLOSED was the expected order, from
+        # the facts at that command, under `_wlock` (`try_command`; read by `let_go`)
+        self._closed_expected = False
         self.events: list[tuple[str, ...]] = []     # every event seen, in order (diagnostics and tests)
         self.cli_pid: int | None = None
         self.start_errno: int | None = None     # START_FAILED: positive evidence the CLI never exec'd
@@ -676,7 +690,15 @@ class ShimChild:
                 return PENDING
             try:
                 if self._cmd is None or not self._went:
+                    # (F6) the node closed the endpoint itself: the expected order (before GO: not)
+                    self._closed_expected = self._cmd is None and self._went
                     return CLOSED
+                # (F6; Sol's review) the facts of THIS command, taken under its lock just before its write: a CLOSED
+                # answer is the expected order only if this handle had already observed its shim's exit with a status
+                # it gives only after publishing its marker (EXPECTED_EXITS); one observed later, or any other status
+                # (a crash, a signal, no proof, UNKNOWN), is not. (Read by `let_go` only after a CLOSED answer.)
+                status = self._status
+                self._closed_expected = type(status) is int and status in EXPECTED_EXITS
                 try:
                     os.write(self._cmd, word + b"\n")
                 except BlockingIOError:
@@ -690,7 +712,17 @@ class ShimChild:
     @property
     def commands(self) -> "ShimCommands":
         """(C3-2b-4b-1, S1) The narrow command capability for the session host (`ShimCommands`)."""
-        return ShimCommands(self.try_command)
+        return ShimCommands(self.try_command, self.let_go)
+
+    def let_go(self) -> bool:
+        """(Switch follow-ups, F6; Sol's review) Whether the LAST command answered CLOSED was the expected order, as
+        `try_command` captured it at that very command (under its lock): the node had closed the endpoint itself
+        (`close_commands`, `close`), or the write failed with this handle having ALREADY observed its shim's exit with a
+        status it gives only after publishing its marker (EXPECTED_EXITS: the supervisor ended on its own, as after a
+        TERM it obeyed). A crash, a signal, an exit without a marker, UNKNOWN, or an exit observed only after the write
+        is not. The marker itself is not read here (the proof phase judges it). Memory only: one attribute read, no lock,
+        no I/O; asked by the caller of that command, right after it (under the runner lock)."""
+        return self._closed_expected
 
     def terminate(self) -> None:
         self._command(b"TERM")

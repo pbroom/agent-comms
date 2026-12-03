@@ -953,7 +953,9 @@ def test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step():
     (Ownership C3-2b-5, the switch) Two more calls, each of a PART of the checks and neither able to allow a launch:
     the node's start-up readiness (`shimchild.preflight`: B2, `writable_runtime`, which can only REFUSE every hosted
     start) and its known-checkout diagnostics (`shimlaunch.checkout_diagnostics`: B1, `shares_checkout`, which only
-    warns). Every launch still makes its own full check, first."""
+    warns). Every launch still makes its own full check, first. (Switch follow-ups, F5: restated deliberately) Two more,
+    in the diagnostics' `shimlaunch.checkouts_in_roots`: `runtime_components` and `state_components`, which only LIST
+    B1's paths (to find the checkouts in the node's roots that hold one); neither judges nor allows anything."""
     calls = []
     for rel, src in _modules():
         tree = ast.parse(src)
@@ -964,6 +966,8 @@ def test_evidence_6_the_launch_helper_calls_the_check_once_as_its_first_step():
                     calls.append((rel, fn.name, n.func.attr))
     assert sorted(calls) == [("shimchild.py", "preflight", "writable_runtime"),
                              ("shimlaunch.py", "checkout_diagnostics", "shares_checkout"),
+                             ("shimlaunch.py", "checkouts_in_roots", "runtime_components"),
+                             ("shimlaunch.py", "checkouts_in_roots", "state_components"),
                              ("shimlaunch.py", "launch", "require")], calls
     tree = ast.parse((Path(shimlaunch.__file__)).read_text())
     [fn] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "launch"]
