@@ -21487,9 +21487,11 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
       construction point, its journal and markers where `supervisor_state.resolve` puts them (the location the node's
       restore read: `AGENT_COMMS_SUPERVISOR_STATE`, else the node's data directory);
     - its process group is stopped by command (TERM, then KILL a full grace later by the supervisor's own clock) and
-      PROVED gone before its checkout is released: on a close, a cancel, a turn timeout, the restart send mode, a CLI
-      that exits leaving a member (C3-2b-4c, Q1) and the node's shutdown (C3-2b-4b-2); a stop whose supervisor never
-      reports an end is bounded, the session ended and its checkout HELD (C3-2b-6);
+      PROVED gone before its checkout is released: on a close, a cancel, a turn timeout, a CLI that exits leaving a
+      member (C3-2b-4c, Q1) and the node's shutdown (C3-2b-4b-2); a stop whose supervisor never reports an end is
+      bounded, the session ended and its checkout HELD (C3-2b-6). (Switch follow-ups, F7) The restart send mode is NOT
+      a stop, with the key on or off: the CLI's own in-band interrupt ends the turn and the same process goes on
+      (`_restart_pass`; "Restarting a running turn"), so nothing of its group is stopped then;
     - STEERING, for both providers (C3-2b-6): a Claude steer is taken in N's own turn, or N's end is held and
       checkpointed while S runs as its own turn; a Codex steer is taken in N's turn; every steering stop (a partial
       frame's cut, a held end's cut, a cancel, a timeout, a broken pipe) is a stop by command. A steer is refused, as
@@ -21513,7 +21515,11 @@ A STOP of a supervised process whose CLI still runs: `_unfinished` refuses only 
     - a launch from before a reboot stays held (a reboot is not proof; a reboot-based proof rule is for a separately
       reviewed PR);
     - a stop reaches a CLI's descendants only while they stay in its process group (Claude Code's Bash commands run
-      in a group of their own: board.toml says so);
+      in a group of their own, and (switch follow-ups, F7) so did a Codex tool command at the first real switch-on:
+      board.toml says both);
+    - (switch follow-ups, F7) a restart stops nothing (above): a tool command the interrupted turn ran keeps running
+      unless the CLI ends it itself (seen with Codex: `sleep 31`, in a group of its own, alive 20 s after the new turn
+      answered); the same is true with the key off;
     - a session's pipe reads stay under the node's runner lock, as on main;
     - `board node-release` is an operator override within the same-user trust boundary: it does not authenticate a
       person;
@@ -25080,7 +25086,9 @@ its changes are marked "takeover" below, and its own section, "The takeover", fo
   and after a mode change after its start, with no supervisor (so no CLI) started and nothing journalled.
 - **The runtime-overlap check (B1) is per checkout.** Each launch still makes it, so a dynamically resolved checkout
   is judged too. At the start the node also checks its KNOWN checkouts (configured projects, checkout roots) and warns
-  once for each that overlaps the runtime; that is diagnostics only.
+  once for each that overlaps the runtime; that is diagnostics only. (Switch follow-ups, F5) Not a root itself, which
+  no session is started in: the checkouts in the roots that hold the runtime or the supervision state, judged with the
+  state as the launch judges it.
 - **Off over a journal with records:** see K1.
 - Pins: a refusing machine says so once and starts nothing (no spawn, no record); the readiness checks one by one; a
   known overlapping checkout is said once.
@@ -25171,7 +25179,9 @@ In "What is true when the switch is on" and board.toml's paragraph (takeover: br
   - an older hub refuses the hello field (422): the node sends it again without it, says so once, and stops sending
     it;
   - an older node sends none, so nothing is shown;
-  - a malformed value is dropped by the hub, never a refusal of the hello.
+  - a malformed value is dropped by the hub, never a refusal of the hello. (Switch follow-ups, F3) A capability that
+    is ON with a reason that is not text is not malformed: the hub keeps `{"on": true}` and omits the reason, as for
+    a reason the cleaning leaves empty.
 - **Found by the end-to-end group:** a supervised process's view carries no pid at all, deliberately, so that no
   numeric signal or probe can reach its group on the node. So the hub was told none, and could never label it. The
   runner now REPORTS the CLI's pid as its supervisor reported it (the handle's `cli_pid`), for the human's view only;
