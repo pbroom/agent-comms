@@ -26400,6 +26400,10 @@ The real hub must: add these fields to `NodeReportIn` (attempt, disposition, rea
 `NodeHelloIn`; answer `report` with the record as `run_attempts.apply` leaves it; list `supervised` only for a marked
 run; keep a stop of a marked `assigned` run as intent (never "stopped before start" on the hub); and verify each of
 these against the real `nodes.report`, `assignments` and `request_stop`, end to end, with this file's scenarios.
+Entries the node keeps and never sends: REFUSED (the hub's 4xx), VOIDED (its record's removal refused after the release
+was prepared), an unreadable one, and two launches' releases colliding on one attempt. While one is there, the node
+never starts or no-GO reports that attempt, and the hub hears no release of it. A person settles each and deletes the
+file. See "The independent review of 06af4bf" and "The independent review of 6ba07fa".
 
 ### What a production hub, dispatcher and node run (nothing new)
 
@@ -26579,3 +26583,93 @@ NOT OK to merge on 06af4bf: one blocker (reproduced), four shoulds, two nits. Al
   between the worker's identity check and its unlink, so the record is read AGAIN after that write: gone, GONE;
   replaced, REPLACED, never unlinked; either way the prepared disposition is VOIDED. Pin N `..._a_record_replaced_while_
   its_disposition_is_written_is_never_unlinked`. Row: the re-read removed (the replacement unlinked).
+
+### The independent review of 6ba07fa
+
+NOT OK on 6ba07fa: one blocker with three reproductions, one should, two nits. All held. The reproductions were
+written as pins first and each failed on 6ba07fa (a second terminal report for the released attempt). Rows "Review
+6ba07fa ...", each applied by hand, each caught (N: tests/test_c3_2c_b_2_node.py; F: foundations).
+- **1 (blocker) The attempt fence failed open when the outbox could not be read.** RULED: fail closed, the family.
+  - **(a) No read, no marked start.** ONE read (`node_runs._read`) at the START of every pass (`read_outbox`, in
+    `tick` before any assignment is looked at) and again before the sends. `outbox_read` is True only when THIS pass's
+    read succeeded; until then no marked assignment is started (`_start`) and none is no-GO reported (tick's
+    stop-before-start branch); said once per run of failed reads, tried again on every pass. Unmarked assignments are
+    untouched. A read that succeeds fills the fence and the owned runs before that same pass's loop.
+  - **(b) An unreadable entry fences its attempt.** `load`'s reason for it (`run_outbox.Unreadable`, still a text) names
+    the attempt its file name names; `sup_unreadable_attempts`, replaced at each read, so it is fenced for as long as the
+    file is there. It owns no run (its run cannot be known). The attempt fence is enough: an entry is written only after
+    its launch's group was proved gone (`prepare` follows the proof), and while that launch's record is still in the
+    journal the restore watch owns the run. So the only harm left is to run THAT attempt again or to contradict it, and
+    the fence stops both. A new attempt of the run is a different attempt and depends on nothing in the file; the file
+    stays as evidence for a person (its release unsent).
+  - **(c) Order.** The fence and the owned runs are filled only by `_view`, at the start and at each read, before
+    anything consults them. The read takes the restored runs BEFORE it reads the entries, and `sup_outbox_runs` is the
+    owed runs plus the runs restored when the read began. So a restored launch released on the status owner's thread
+    during or after the read (its entry written after the read began, its record dropped from `pending`, its fence
+    lifted) is still owned on that pass. Its entry is written before its record leaves `pending`, so the next read sees
+    it. `send_dispositions` no longer sets `sup_outbox_runs`: only the loop consults it, after the next pass's read.
+  - **(d) The collision.** `prepare` meeting ANOTHER launch's entry for the same hub attempt raises `run_outbox.Collision`
+    (ids only); nothing is written or removed.
+    - Live: the attempt is HELD for a person (final, reason COLLISION): no proof or removal is tried again in this
+      process, and its record and fence are kept, so the next start restores it and holds it again. It is said once
+      with the run, both launch ids and the hub attempt. The other entry is never sent meanwhile (the loop sends no
+      attempt a live owner holds).
+    - Restored: `_remove` answers VOID with a reason naming both launches and the attempt. It is a person's (final, not
+      retried), the record and fence are kept, the other entry is neither voided nor resumed, and the node says the
+      final hold once.
+    - Hub contract: neither entry is ever sent as the other's; the hub hears nothing more of that attempt (a live one
+      stays `running` to it; a restored one is reported HELD with the reason). A person decides which launch's release
+      is right, deletes the other (`<data dir>/run-outbox/<attempt>.json`), and restarts the node.
+  - **(e) The sweep.** Four cases for each item derived from the outbox: [start] the outbox cannot be read at the start;
+    [entry] one entry is unreadable; [later] a later read raises in the same process; [restart] the first pass after a
+    restart.
+    - `outbox_read`: [start] False: nothing marked is started or no-GO reported. [entry] True: the read succeeded.
+      [later] False for that pass. [restart] set by that pass's own read, before its loop.
+    - `sup_done_attempts` (the attempt fence; never forgotten in the process): [start] empty until a read succeeds, and
+      not consulted meanwhile. [entry] the readable entries' attempts. [later] kept; it only grows. [restart] filled at
+      the start, and again by the first pass's read.
+    - `sup_unreadable_attempts`: [entry] that attempt, while its file is there. Otherwise as the fence. [later] the last
+      successful read's, not consulted.
+    - `sup_outbox_runs` (`_sup_owns`): [start] empty. [later] the last successful read's. Either way, marked starts and
+      no-GOs are already blocked. An UNMARKED assignment still consults it, untouched as ruled; the hub contract never
+      sends a supervised run's attempt unmarked. [entry] the readable owed runs; an unreadable entry owns none (b).
+      [restart] the start's view, then the first pass's.
+    - The owed runs and the `sup_unreported` drop (`send_dispositions`): only after a successful read. A failed read
+      sends nothing and drops no note, so the note's run stays owned. A note whose entry became unreadable is dropped:
+      its attempt stays fenced (b).
+    - `outbox_said`: each unreadable entry said once per process. `evidence_said`: each REFUSED or VOIDED entry said once
+      per process start, and a refusal when it happens. `outbox_unread_said`: once per run of failed reads. The live and
+      restored attempts: taken before each read.
+    - `_held_said` is not derived from the outbox (from the status snapshot): unchanged.
+- **2 (should) A VOIDED entry is said** once per node start (run, attempt, phase), as REFUSED is.
+  - Hub contract: VOIDED means this node prepared that attempt's release, then its record's removal was refused
+    (another hand removed or replaced the record). The node does NOT vouch for the release: it never sends it, and fences
+    the attempt. To the hub the attempt stays as it was (not released).
+  - Clearing: a person settles the attempt (its group gone; the hub's record ended by hand), then deletes the file and
+    restarts the node. A running node's fence forgets nothing, and a REFUSED entry clears the same way.
+- **3 (nit)** The duplicated comment is gone (the line is now `_view`'s).
+- **4 (nit)** `and ... not in live` is removed from the `sup_unreported` drop, because it cannot matter. `reap` writes a
+  note only for an attempt its owner RELEASED, and publishes the snapshot without it before `send_dispositions` runs.
+  No second owner of that attempt can start meanwhile, because the note itself owns the run.
+- **Pins** (N unless F):
+  - `..._a_sendable_release_is_never_launched_again_when_the_start_up_read_fails` (repro 1: one `ended`, delivered).
+  - `..._the_attempt_fence_holds_after_a_restart_when_the_outbox_cannot_be_read[reconcile-raises|every-read-raises-
+    then-recovers|entry-unreadable]` (repro 2; the entry clears when its file is deleted).
+  - `..._while_the_outbox_cannot_be_read_no_marked_assignment_starts_or_is_no_go_reported` (unmarked u1 runs; r1 and r2
+    wait; on recovery both act on that pass; reads failing again after a success are not trusted; said once each run).
+  - `..._a_restored_run_released_between_the_read_and_a_start_is_still_owned_on_that_pass[after-the-read|during-the-
+    read]`.
+  - `..._a_voided_entry_is_said_once_per_node_start_and_fences_its_attempt`.
+  - `..._a_live_release_meeting_another_launchs_entry_is_held_for_a_person_and_said_once`.
+  - `..._a_restored_release_meeting_another_launchs_entry_is_held_for_a_person_not_retried`.
+  - F: the unreadable-entry pin (its attempt; none for another name) and the idempotent-prepare pin (a `Collision` with
+    both ids).
+- **Rows, new:** read at each pass's start; no marked start without the read; no no-GO without it; a raised read leaves
+  no earlier view trusted; said once; said again after a success; the unreadable entry's attempt kept, and fenced
+  (F: named by its file name); the restored runs owned on that pass, and taken before the entries; the collision its
+  own error (F), taken as one, held not retried, restored a person's; a voided entry said; said at the start.
+- **Rows, re-anchored:** a refused entry owns no run, is said, said once per start, and not again after its refusal; the
+  fence never starts again, never no-GOs, grows with each read; "a note no entry will ever take"; "Sol 17814fa 2"
+  (inside its `try`). The unchanged "a refused or taken release owns its run no more" was re-applied: still caught.
+- **Not proved:** the live collision is reachable only from a state the fence now excludes (its pin writes the other
+  entry by hand); the race pins stand in for the status owner's thread with hooks, not a real interleaving.

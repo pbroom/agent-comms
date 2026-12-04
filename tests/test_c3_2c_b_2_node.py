@@ -966,7 +966,9 @@ def test_c3_2c_b_2_a_restored_run_released_between_the_read_and_a_start_is_still
         monkeypatch.setattr(run_outbox.Outbox, "load", load)
     n = len(w2.hub.tried)
     w2.node.tick()
-    assert [b for b in _tried_since(w2, n, a) if b.get("disposition") is None] == [], w2.hub.tried[n:]
+    # (only the restored attempt's own hold may be said: no `running` of a new launch, no no-GO release)
+    assert [b for b in _tried_since(w2, n, a) if b.get("disposition") not in ("stopping", "held")] == [], \
+        w2.hub.tried[n:]
     assert w2.node.running == {} and w2.node.sup_snapshot == ()
     sr.launch.handle.close_commands()
 
