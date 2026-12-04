@@ -26318,3 +26318,115 @@ tests/test_supervised_runs.py; rows in scripts/mutation_rows_c3_2c_b.py ("C3-2c-
   `_read_frame` checks for a stop before taking a frame already buffered, so a stop signal in the shim's first
   milliseconds yields no never-started proof, and the launch is held for a person instead of released.
 
+### Rulings on the split (the owner's, after Sol's structure check)
+
+1. With the seam set, ONLY an assignment the hub explicitly marked supervised with one valid attempt runs supervised;
+   an ordinary one is main's byte for byte; a marked one without one valid attempt never falls through; no dispatched
+   launch writes a version-3 record (version-3 records still restore, with no hub identity).
+2. This PR is Part 0 plus the whole NODE side, against an attempt-aware fake hub. The hub's publication, its acceptance
+   of attempt reports, the dispatcher's guards, cleanup and the status view are the NEXT PR. Title: "Ownership
+   C3-2c-b-2: the node side of the hub owning a supervised run's attempt (dark)".
+
+### Part 1: the node side (pins in tests/test_c3_2c_b_2_node.py, "N" below, and tests/test_supervised_runs.py)
+
+**(a) Which assignments run supervised.** `Node._start` reads the assignment's own `supervised` mark:
+`node_runs.hub_attempt_of(r)` is the attempt only for exactly `{"attempt": 32 lowercase hex}`. Unmarked: main's path,
+seam or not (N `..._an_ordinary_assignment_with_the_seam_set_is_mains_spawn_exactly`: argv, environment, log path,
+legacy state and reports, byte for byte). Marked with anything else, or marked on a node without the seam: refused, said
+once (WARNING, the run and a fixed reason), nothing started, nothing sent, on every pass (N `..._a_supervised_mark_
+without_one_valid_attempt_fails_closed[8]`, `..._on_a_node_without_the_seam_fails_closed`: it also sends nothing, not
+even a failed start's report). A no-seam node refusing a valid mark is a change on an input no production hub sends.
+Every dispatched launch passes the hub attempt (N `..._no_dispatched_launch_writes_a_version_3_record`; the record pin
+of 2c-a now asserts version 4).
+
+**(b) The attempt through GO, stops and reports.**
+- GO (B5): the boundary's read must list the run assigned, unstopped and marked with exactly THIS attempt; another
+  attempt (or none) is a withdrawal (N `..._the_go_read_requires_this_very_attempt`); a mark that is not one attempt is
+  no word: uncertain, released unreported, started again (N `..._a_malformed_mark_at_go_is_no_word_...`). A stop before
+  the read: no CLI, released with no GO (N `..._a_stop_before_the_final_go_read_...`). The read and the GO byte cannot be
+  one atomic step across the wire: a stop committed between them is carried by the `running` report's answer (the hub
+  returns the record with its `stop`) and asked of the owner at once (N `..._a_stop_after_the_final_go_read_is_seen_at_
+  the_running_answer`), else on the next pass.
+- Stops (B6): a listed stop is taken only when the entry names the owned attempt (N `..._a_stop_naming_another_attempt_
+  is_ignored`). A run listed stopped and never started here: released with no GO, "stopped before start", naming the
+  attempt (N `..._a_stop_listed_before_any_start_is_a_no_go_release_naming_the_attempt`).
+- Reports: `running` carries the attempt (2c-a's pin restated); every release carries `attempt`, `disposition:
+  released`, the leader's observed exit code or none, `go`, `released_by` and, as main, `error` or `checkout` (N
+  `..._every_report_names_the_attempt_and_the_release_says_it_all`). Releases that committed nothing (refused at the
+  start, a launch that left nothing, stopped before start) go directly (`node_runs.no_go`): nothing local is owed, and
+  the next pass says it again while the hub lists the run. The node never says "node restarted" of a marked run: it
+  vouches only for what it proved.
+
+**(c) Prepare, durable removal, sendable.** The proof worker builds the disposition (`node_runs.disposition`) and calls
+`Outbox.release`: prepared and durable, then the removal (`remove_record` for an attached attempt,
+`release_if_abandoned` for a parked one), then sendable; only REMOVED, RELEASED or ALREADY_RELEASED map to
+RECORD_REMOVED (KEPT, SKIPPED or BUSY never). A retried attempt (the admission race, no word at GO) writes no
+disposition and is never reported. Restored records (version 4) do the same in `shimrestore._remove`, for both of its
+paths (proved; a person's, `released_by: person`); a removal voided (replaced, gone, reappeared) leaves the
+disposition prepared. Pins: N `..._a_live_release_prepares_before_the_removal_and_sends_only_after_it`, `..._a_removal_
+that_is_kept_is_never_an_acknowledgment`, `..._a_parked_release_goes_through_the_outbox_too`, `..._a_restored_attempt_
+says_stopping_then_is_released_through_the_outbox` (exit code none after a restart: B9), `..._an_operator_release_of_a_
+restored_attempt_is_the_same_disposition_by_a_person`.
+
+**(d) Reconciliation, resume, replay.** `Node.__init__` reconciles the outbox ONCE, before any worker (its temporaries
+swept). Each pass (`node_runs.send_dispositions`, from `reap`): the attempts a live owner holds (the run owner's, the
+restore watch's) are left alone; the other PREPARED ones are resumed (`resume(only=...)`); every SENDABLE one not held
+is sent, the same body each time, and taken only when the hub's answer names that attempt and its release; a 4xx keeps
+it REFUSED, visible, never sent again; unreadable entries are said once each. One attempt's outbox writes are thus its
+live owner's, then the loop's, never both. `_sup_owns` counts a run with any outbox entry, so no other attempt starts
+meanwhile. Pins: N `..._a_node_dead_between_the_removal_and_its_report_delivers_the_release_after_restart` (and its
+temporary swept at the start), `..._an_acknowledgment_lost_after_the_commit_is_replayed_the_same_and_taken_once`,
+`..._an_answer_that_does_not_acknowledge_the_exact_attempt_takes_nothing`, `..._a_failed_start_up_sync_is_resumed_on_a_
+later_pass_without_a_restart`, `..._a_release_the_hub_refuses_for_good_...`, `..._one_attempts_outbox_writes_happen_one_
+at_a_time`, `..._the_loop_never_writes_or_sends_an_attempt_its_owner_still_holds[before-sendable|after-sendable]`.
+
+**Restore and the hello (item 5, B12).** A restored version-4 record's run, listed marked with that attempt, is reported
+`running` with `disposition` STOPPING (still watched) or HELD (a person's) and its reason, once per change; its release
+comes through the outbox. The hello names held runs APART, `held_runs: [{launch, run, attempt}]`, sent only when there
+is one, newest of the optional fields (a hub that refuses it, 422, gets the hello again without it and not again);
+`held_launches` keeps its exact keys. Diagnostic only. Pin N `..._the_hello_names_a_held_run_apart_...`.
+
+### The fake hub is the contract the next PR's hub must keep
+
+tests/test_supervised_runs.py `Hub`: an assignment marked supervised carries an attempt minted and kept BEFORE it is
+listed (`supervised: {"attempt": ...}` on the listing entry); every report about it must name exactly that attempt, else
+409 and nothing changes; a stop is an intent on the record, listed with the attempt, and returned in the `running`
+answer; `running` moves an assigned record to running; `running` with `disposition` stopping/held records it; `ended`
+(released) ends it and is answered with the record naming the attempt and `disposition: {state: released, ...}`; a
+duplicate release is answered with that committed record, unchanged; a held/stopping after a release changes nothing.
+The real hub must: add these fields to `NodeReportIn` (attempt, disposition, reason, go, released_by) and `held_runs` to
+`NodeHelloIn`; answer `report` with the record as `run_attempts.apply` leaves it; list `supervised` only for a marked
+run; keep a stop of a marked `assigned` run as intent (never "stopped before start" on the hub); and verify each of
+these against the real `nodes.report`, `assignments` and `request_stop`, end to end, with this file's scenarios.
+
+### What a production hub, dispatcher and node run (nothing new)
+
+Hub, dispatcher, API: unchanged. The node, with no seam and an unmarked assignment (every production case): `_start`'s
+new branch needs a mark; the spawn's condition (`hub_attempt is not None`) is False; tick's `marked` is False, so the
+stop, restart and stop-before-start branches are main's; `report_held` needs the seam; `_sup_owns` adds an empty set;
+`Node.__init__` makes no outbox; the hello sends `held_runs` only for a restored run's record, which no production node
+writes; the snapshot gains an empty `held_runs`; shimrestore's outbox is None. node_runs and run_outbox run only with
+the seam.
+
+### Rows (scripts/mutation_rows_c3_2c_b.py, keys N9, NR9, SR9; each applied by hand, each caught)
+
+Selection: an unmarked assignment is main's (the ordinary pin); a marked one without a valid attempt fails closed (8
+cases); a marked one on a no-seam node fails closed (first SURVIVED: the start crashed and its report was refused, the
+same visible outcome; the pin now also requires nothing sent and the refusal said, and fails). GO: the exact attempt;
+a malformed mark is no word; the running answer's stop. Stops: another attempt's ignored; a stop before any start is a
+no-GO release. Outbox: live/parked releases through it; only a durable removal acknowledges (`'sendable' != 'prepared'`);
+restored releases through it; restored sendable only on a confirmed removal. Replay: reconciled at the start (the
+temporary left); the loop resumes / sends no live attempt ([before-sendable] / [after-sendable]); taken only on the
+exact acknowledgment; a refusal kept. Restore and hello: held reported once per change; held runs named; a refusing
+hub not sent them again. Re-anchored and re-applied: C3-2c-a "seam unset", "held or owed" (both guards dropped; the
+report-owed pin fails), "Sol 3", "Sol 6", "Sol 6120165 5"; C3-2b-5 K4 (two cases fail); P4.
+
+### Not proved
+
+- Against the real hub: nothing of the hub side exists yet (next PR); the fake hub is the contract.
+- `released_by` is None for a release that committed nothing; "node shut down" is added only when the release is sent
+  by the shutting-down process (a replay after a restart says no error).
+- A restored record whose `_remove` succeeded and whose `release` failed stays prepared until its launch leaves the
+  restore watch; the loop's `resume` then completes it.
+- Power loss: the outbox's durability is pinned by restarts within the process and injected sync failures only.
+

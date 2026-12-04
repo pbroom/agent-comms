@@ -78,15 +78,19 @@ def test_c3_2c_b_2_a_supervised_mark_without_one_valid_attempt_fails_closed(worl
     assert len(said) == 1 and "r1" in said[0].getMessage()
 
 
-def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_closed(worlds):
+def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_closed(worlds, caplog):
     """(Ruling 1.2) A node that cannot supervise (no seam: every production node) given a VALID supervised assignment:
-    refused, nothing started; never main's spawn (the hub would hold an attempt that ran unsupervised)."""
+    refused and said, nothing started, nothing sent (not even a failed start's report); never main's spawn (the hub
+    would hold an attempt that ran unsupervised)."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
     spawned = []
     u = worlds(sup=False, name="plain", spawner=lambda *a, **k: spawned.append(a))
     u.hub.assign("r1", "out x", supervised=True)
     for _ in range(3):
         u.node.tick()
-    assert spawned == [] and u.hub.reports == [] and u.node.running == {}
+    assert spawned == [] and u.hub.tried == [] and u.node.running == {}
+    said = [r.getMessage() for r in caplog.records if "r1" in r.getMessage()]
+    assert len(said) == 1 and "cannot run supervised" in said[0] and "no supervision here" in said[0], said
 
 
 def test_c3_2c_b_2_no_dispatched_launch_writes_a_version_3_record():
@@ -150,6 +154,97 @@ def test_c3_2c_b_2_a_stop_after_the_final_go_read_is_seen_at_the_running_answer(
     assert sr.wanted() == "term", "asked at the running report's answer, before any later pass"
     assert w.tick_until(lambda: w.hub.ended("r1"))
     assert released_body(w, "r1")["go"] is True and len(w.hub.ended("r1")) == 1
+
+
+def test_c3_2c_b_2_the_go_read_requires_this_very_attempt(w):
+    """(B5) At the GO boundary the hub lists the run under ANOTHER attempt: that is the hub's word that this attempt is
+    not its own: withdrawn, no CLI, released with no GO, nothing started for it."""
+    def other(la):
+        w.at.clear()
+        w.hub.runs["r1"]["supervised"] = {"attempt": "b" * 32}
+    w.at["go"] = other
+    w.hub.assign("r1", "out ran")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.launch.outcome == shimlaunch.WITHDRAWN and not sr.retry and w.log("r1") == b""
+
+
+def test_c3_2c_b_2_a_malformed_mark_at_go_is_no_word_and_the_run_starts_again(w):
+    """(B5) At the GO boundary the run's mark is not one well-formed attempt: no word from the hub (as a failed read):
+    GO closed, the attempt released unreported, and the run starts again on a well-formed listing and completes."""
+    a = w.hub.assign("r1", "out ran")
+
+    def garbled(la):
+        w.at.clear()
+        w.hub.runs["r1"]["supervised"] = "garbled"
+    w.at["go"] = garbled
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.retry and w.log("r1") == b""
+    w.hub.runs["r1"]["supervised"] = {"attempt": a}
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert released_body(w, "r1")["go"] is True
+
+
+def test_c3_2c_b_2_a_stop_listed_before_any_start_is_a_no_go_release_naming_the_attempt(w):
+    """(B2) A supervised assignment listed stopped, never started here (nothing committed): released with no GO,
+    "stopped before start", naming its attempt; nothing is launched."""
+    a = w.hub.assign("r1", "out x", stop="terminate")
+    w.node.tick()
+    assert released_body(w, "r1") == {"state": "ended", "attempt": a, "disposition": "released", "exit_code": None,
+                                      "go": False, "released_by": None, "error": "stopped before start"}
+    assert w.journal_ids() == [] and w.node.sup_snapshot == ()
+
+
+@pytest.mark.parametrize("held", ["before-sendable", "after-sendable"])
+def test_c3_2c_b_2_the_loop_never_writes_or_sends_an_attempt_its_owner_still_holds(w, monkeypatch, held):
+    """(Ruling 8) The proof worker is held just before (or just after) making the disposition sendable, its record
+    already removed: while it holds the attempt, the node's loop neither resumes it (`only` leaves it out) nor sends
+    it; once the worker is done, it is sent once."""
+    gate = threading.Event()
+    box = outbox_of(w)
+    real = box._sendable
+
+    def held_sendable(hub_attempt):
+        if held == "before-sendable":
+            gate.wait(30)
+            return real(hub_attempt)
+        got = real(hub_attempt)
+        gate.wait(30)
+        return got
+    monkeypatch.setattr(box, "_sendable", held_sendable)
+    sr = started(w, "r1", "out x")
+    try:
+        assert wait_for(lambda: w.journal_ids() == [] and sr.job is not None)
+        for _ in range(5):
+            w.node.tick()
+            time.sleep(0.02)
+        assert w.hub.ended("r1") == []
+        assert [d.phase for d in box.load()[0]] == [
+            run_outbox.PREPARED if held == "before-sendable" else run_outbox.SENDABLE]
+    finally:
+        gate.set()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert len(w.hub.ended("r1")) == 1
+
+
+def test_c3_2c_b_2_an_answer_that_does_not_acknowledge_the_exact_attempt_takes_nothing(w, monkeypatch):
+    """(B9) The hub's answer to the release does not name the attempt's committed release (an older shape): the
+    disposition is kept and sent again, the same body, until an answer acknowledges it."""
+    real = w.hub.request
+    bare = [1]
+
+    def request(method, path, json=None, **kw):
+        got = real(method, path, json=json, **kw)
+        if path.startswith("/api/nodes/runs/") and json.get("state") == "ended" and bare:
+            bare.clear()
+            return Resp({"state": "ended"})
+        return got
+    monkeypatch.setattr(w.hub, "request", request)
+    started(w, "r1", "out x")
+    assert w.tick_until(lambda: len(w.hub.ended("r1")) == 2 and outbox_of(w).load() == ([], []))
+    bodies = [b for r, b in w.hub.reports if r == "r1" and b["state"] == "ended"]
+    assert bodies[0] == bodies[1]
 
 
 def test_c3_2c_b_2_a_stop_naming_another_attempt_is_ignored(w):
@@ -300,7 +395,11 @@ def test_c3_2c_b_2_a_node_dead_between_the_removal_and_its_report_delivers_the_r
     assert wait_for(lambda: sr.state == node_runs.RELEASED)
     assert [d.phase for d in outbox_of(w).load()[0]] == [run_outbox.SENDABLE] and w.journal_ids() == []
     w.node.run_owner.end(5)
+    left = os.path.join(outbox_of(w).directory, f"{'f' * 32}.json.{'0' * 16}.tmp")
+    with open(left, "w") as f:
+        f.write("a write the dead process left")
     w2 = worlds(name="node")
+    assert not os.path.exists(left), "reconciled at the start, before any worker: its temporaries swept"
     w2.hub.runs, w2.hub.attempts = w.hub.runs, w.hub.attempts
     assert w2.tick_until(lambda: w2.hub.ended("r1"))
     assert w2.tick_until(lambda: outbox_of(w2).load() == ([], []))

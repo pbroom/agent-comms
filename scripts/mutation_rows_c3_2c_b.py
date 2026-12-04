@@ -12,6 +12,11 @@ FILES = {"N8": "agent_comms/node.py", "NR8": "agent_comms/node_runs.py",
 
 ONLY = {"N8": _RUNS, "NR8": _RUNS, "SJ8": _FOUND, "SL8": _FOUND + _RUNS, "RO8": _FOUND, "RA8": _FOUND}
 
+# (C3-2c-b-2, Part 1) the node side wired: each row against the PR's node-side pins and 2c-a's
+_NODE = ["tests/test_c3_2c_b_2_node.py", "tests/test_supervised_runs.py"]
+FILES |= {"N9": "agent_comms/node.py", "NR9": "agent_comms/node_runs.py", "SR9": "agent_comms/shimrestore.py"}
+ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
+
 ROWS = [
     # Part 0, from the independent review of #149
     ('NR8', 'C3-2c-b P0-1 a run owner thread that died is replaced (liveness, not existence)',
@@ -162,4 +167,61 @@ ROWS = [
      'launch raised (%s)", rid, hostlog.facts(e))\n    try:\n        pass'),
     ('N8', 'C3-2c-b-2 P0-6 the run owner is ended and its last steps taken before the final read',
      '            self.run_owner.finish(node_runs.OWNER_JOIN_SECONDS)\n', ''),
+    # C3-2c-b-2, Part 1: (a) which assignments run supervised (ruling 1)
+    ('N9', "C3-2c-b-2 an unmarked assignment is main's, seam or not",
+     '            if hub_attempt is not None:\n                # (C3-2c-a) THE seam',
+     '            if self.run_sup is not None:\n                # (C3-2c-a) THE seam'),
+    ('N9', 'C3-2c-b-2 a marked assignment without one valid attempt fails closed',
+     '        if r.get("supervised") is not None and (hub_attempt is None or self.run_sup is None):', '        if False:'),
+    ('N9', 'C3-2c-b-2 a marked assignment on a node without the seam fails closed',
+     '        if r.get("supervised") is not None and (hub_attempt is None or self.run_sup is None):',
+     '        if r.get("supervised") is not None and hub_attempt is None:'),
+    # (b) the attempt through GO, stops and reports
+    ('NR9', 'C3-2c-b-2 the GO read requires this very attempt',
+     '                and hub_attempt_of(mine[0]) == attempt)', '                )'),
+    ('NR9', 'C3-2c-b-2 a malformed mark at GO is no word',
+     '        if mine and mine[0].get("supervised") is not None and hub_attempt_of(mine[0]) is None:', '        if False:'),
+    ('NR9', "C3-2c-b-2 a stop in the running report's answer is asked at once",
+     '    elif isinstance(ack, dict) and ack.get("stop") in ("terminate", "kill") and ack.get("attempt") == sr.hub_attempt:',
+     '    elif False:'),
+    ('N9', 'C3-2c-b-2 a stop naming another attempt is ignored',
+     '                    if local.sup is None or node_runs.hub_attempt_of(r) == local.sup.hub_attempt:',
+     '                    if True:'),
+    ('N9', 'C3-2c-b-2 a stop before any start is a no-GO release naming the attempt',
+     '                                node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")',
+     '                                self._report(rid, "ended", error="stopped before start")'),
+    # (c) prepare, durable removal, sendable
+    ('NR9', 'C3-2c-b-2 a live or parked release goes through the outbox',
+     '                if sr.hub_attempt is None or sr.retry or outbox is None:', '                if True:'),
+    ('NR9', 'C3-2c-b-2 only a confirmed durable removal is the acknowledgment',
+     '                    return run_outbox.RECORD_REMOVED if got in DURABLY_REMOVED else got',
+     '                    return run_outbox.RECORD_REMOVED'),
+    ('SR9', 'C3-2c-b-2 a restored release goes through the outbox',
+     '        if self.outbox is not None and r.hub_attempt is not None and r.run is not None:', '        if False:'),
+    ('SR9', 'C3-2c-b-2 a restored disposition is sendable only on a confirmed removal',
+     '        if d is not None and kind == _REMOVED:', '        if d is not None:'),
+    # (d) restart reconciliation, resume, replay
+    ('N9', 'C3-2c-b-2 the outbox is reconciled at the start, before any worker',
+     '                entries, problems = self.outbox.reconcile(self.run_sup.journal)',
+     '                entries, problems = self.outbox.resume(self.run_sup.journal)'),
+    ('NR9', 'C3-2c-b-2 the loop resumes no attempt a live owner holds',
+     '        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}',
+     '        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED}'),
+    ('NR9', 'C3-2c-b-2 the loop sends no attempt a live owner holds',
+     '        if d.phase != run_outbox.SENDABLE or d.hub_attempt in live:', '        if d.phase != run_outbox.SENDABLE:'),
+    ('NR9', 'C3-2c-b-2 a release is taken only on its exact acknowledgment',
+     '    return (isinstance(ack, dict) and ack.get("attempt") == d.hub_attempt and isinstance(disp, dict)\n'
+     '            and disp.get("state") == RELEASED)',
+     '    return isinstance(ack, dict)'),
+    ('NR9', 'C3-2c-b-2 a release the hub refuses for good is kept, refused',
+     '            _outbox_step(lambda: outbox.refused(d.hub_attempt, status))',
+     '            _outbox_step(lambda: outbox.taken(d.hub_attempt))'),
+    # item 5 and B12: restore and the hello
+    ('NR9', 'C3-2c-b-2 a restored attempt is reported stopping or held once per change',
+     '        if node._held_said.get(rid) != f"{state}:{reason}":', '        if True:'),
+    ('N9', 'C3-2c-b-2 the hello names held runs apart',
+     '            if runs and not self._held_runs_refused:', '            if False:'),
+    ('N9', 'C3-2c-b-2 a hub that refused the held runs is not sent them again',
+     '                self._held_runs_refused = True\n            elif field == "supervisor":',
+     '                pass\n            elif field == "supervisor":'),
 ]
