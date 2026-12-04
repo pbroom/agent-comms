@@ -208,6 +208,20 @@ def test_c3_2c_b_a_restart_resumes_from_either_side_of_the_records_removal(tmp_p
                           "released_by": "proof"}
 
 
+def test_c3_2c_b_a_skipped_attempt_stays_prepared_through_reconcile_and_resume(tmp_path):
+    """(Sol's check of 72ec6de) An attempt the caller skips (another launch of it is restored and held) stays PREPARED
+    though its own record is absent, at the start's reconcile and at any resume; unskipped, it is resumed."""
+    j = Journal(tmp_path / "shim-journal")
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())        # (its own record absent)
+    (d,), _ = box.reconcile(j, skip={A1})
+    assert d.phase == PREPARED
+    (d,), _ = box.resume(j, skip={A1})
+    assert d.phase == PREPARED
+    (d,), _ = box.resume(j)
+    assert d.phase == SENDABLE
+
+
 def test_c3_2c_b_a_permanently_refused_disposition_stays_visible(tmp_path):
     """(B9) The hub refuses a disposition for good: it is kept, REFUSED with the status, visible in `load`, and never
     sendable again; never dropped silently."""

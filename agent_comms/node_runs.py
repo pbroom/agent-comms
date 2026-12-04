@@ -839,6 +839,13 @@ def fenced(node: Any, attempt: str | None) -> bool:
     return attempt in node.sup_done_attempts or attempt in node.sup_unreadable_attempts
 
 
+def knows_all(node: Any) -> bool:
+    """(The node's loop) Whether the node may decide from ABSENCE about a marked assignment (start it, or no-GO report
+    it): this pass's read of the outbox succeeded (the independent review of 6ba07fa, ruling 1a) AND the launch journal
+    was restored whole at this start (Sol's check of 72ec6de), so no released attempt and no started one is unseen."""
+    return node.outbox_read and node.journal_whole
+
+
 def read_outbox(node: Any) -> None:
     """(The node's loop, at the START of each pass, before any assignment is looked at: ruling 1c) this pass's view."""
     _read(node)

@@ -129,8 +129,9 @@ ROWS = [
      # (re-anchored for C3-2c-b-2, P0-8: the problems are kept)
      '        entries, problems = self.load()', '        self.sweep_temporaries()\n        entries, problems = self.load()'),
     ('RO8', 'Sol b4136c0 3 the retry path resumes only the attempts it is given',
-     '            if d.phase == PREPARED and (only is None or d.hub_attempt in only):',
-     '            if d.phase == PREPARED:'),
+     # (re-anchored: Sol's check of 72ec6de, `skip` after it)
+     '            if d.phase == PREPARED and (only is None or d.hub_attempt in only) and',
+     '            if d.phase == PREPARED and'),
     # C3-2c-b-2, Part 0 (the independent review of #150 and Sol's notes)
     ('RO8', 'C3-2c-b-2 P0-1 a missing journal directory holds no record',
      '                    gone = _absent(journal.directory) or journal.get(d.launch_id) is None',
@@ -202,8 +203,9 @@ ROWS = [
      '        if d is not None and kind == _REMOVED:', '        if d is not None:'),
     # (d) restart reconciliation, resume, replay
     ('N9', 'C3-2c-b-2 the outbox is reconciled at the start, before any worker',
-     '                entries, problems = self.outbox.reconcile(self.run_sup.journal)',
-     '                entries, problems = self.outbox.resume(self.run_sup.journal)'),
+     # (re-anchored: Sol's check of 72ec6de, the restored attempts skipped)
+     '                entries, problems = self.outbox.reconcile(\n                    self.run_sup.journal, skip=',
+     '                entries, problems = self.outbox.resume(\n                    self.run_sup.journal, skip='),
     ('NR9', 'C3-2c-b-2 the loop resumes no attempt a live owner holds',
      '        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}',
      '        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED}'),
@@ -298,8 +300,8 @@ ROWS = [
     ('NR9', 'Review 6ba07fa 2 a voided entry is said',
      '        if d.phase in (run_outbox.REFUSED, run_outbox.VOIDED) and', '        if d.phase in (run_outbox.REFUSED,) and'),
     ('N9', 'Review 6ba07fa 2 refused and voided entries are said at the node\'s start',
-     '                node_runs._view(self, entries, problems, [] if self.restored is None else [',
-     '                (lambda *a: None)(self, entries, problems, [] if self.restored is None else ['),
+     '                node_runs._view(self, entries, problems, start_restored)',     # (re-anchored: Sol 72ec6de)
+     '                (lambda *a: None)(self, entries, problems, start_restored)'),
     # Sol's check of 17814fa
     ('N9', 'Sol 17814fa 1 an attempt released here is never started again',     # (re-anchored: review of 6ba07fa)
      '        if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):',
@@ -335,11 +337,12 @@ ROWS = [
     # the independent review of 6ba07fa
     ('N9', 'Review 6ba07fa 1a the outbox is read at the start of each pass, before any assignment',
      '                node_runs.read_outbox(self)', '                pass'),
+    # (these two re-anchored for Sol's check of 72ec6de: the read and the whole journal, `knows_all`)
     ('N9', 'Review 6ba07fa 1a no marked start without this pass\'s read',
-     '        if hub_attempt is not None and self.run_sup is not None and not self.outbox_read:\n            return',
-     '        if False:\n            return'),
+     '        if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):',
+     '        if False:'),
     ('N9', 'Review 6ba07fa 1a no no-GO report without this pass\'s read',
-     '                                  and self.outbox_read\n', ''),
+     '                                  and node_runs.knows_all(self)\n', ''),
     ('NR9', 'Review 6ba07fa 1a a read that raises leaves no earlier view trusted',
      '    node.outbox_read = False\n    try:\n        live = _live_attempts(node)',
      '    try:\n        live = _live_attempts(node)'),
@@ -375,4 +378,21 @@ ROWS = [
      '        elif kind == "collision":', '        elif False:'),
     ('SR9', 'Review 6ba07fa 1d a restored collision is a person\'s, the other entry untouched',
      '        except run_outbox.Collision as e:', '        except ZeroDivisionError as e:'),
+    # Sol's check of 72ec6de
+    ('NR9', 'Sol 72ec6de 1 deciding from absence needs this pass\'s read',
+     '    return node.outbox_read and node.journal_whole', '    return node.journal_whole'),
+    ('NR9', 'Sol 72ec6de 1 deciding from absence needs the whole journal restored',
+     '    return node.outbox_read and node.journal_whole', '    return node.outbox_read'),
+    ('N9', 'Sol 72ec6de 1 an unreadable journal is not whole',
+     '        self.journal_whole = closed is None and self.state.refusal is None',
+     '        self.journal_whole = self.state.refusal is None'),
+    ('N9', 'Sol 72ec6de 1 records at another location are not a whole journal',
+     '        self.journal_whole = closed is None and self.state.refusal is None',
+     '        self.journal_whole = closed is None'),
+    ('N9', 'Sol 72ec6de 1 said once',
+     '            if not self.journal_whole and not self._journal_wait_said:', '            if not self.journal_whole:'),
+    ('N9', 'Sol 72ec6de 2 the start leaves the restored attempts prepared',
+     'skip={a for a, _ in start_restored if a is not None})', 'skip=set())'),
+    ('RO8', 'Sol 72ec6de 2 resume leaves a skipped attempt prepared',
+     ' and d.hub_attempt not in skip:', ':'),
 ]

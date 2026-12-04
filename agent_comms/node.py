@@ -154,6 +154,12 @@ class Node:
         if closed is not None:
             log.warning("the supervised-launch journal cannot be read (%s): this node admits no work (no session "
                         "and no run starts) until it is repaired and the node restarted", closed)
+        # (Sol's check of 72ec6de) Every launch record this node could hold was restored: the journal was read whole, at
+        # the one location the state names (no records left at another). Else an attempt started earlier may have a
+        # record this process never saw, so the ABSENCE of an owner proves nothing: no marked assignment is started or
+        # no-GO reported for the life of this process (`node_runs.knows_all`)
+        self.journal_whole = closed is None and self.state.refusal is None
+        self._journal_wait_said = False
         # (Ownership C3-3) the restored launches, PROVED gone (or handed to a person) after the start: a watch the node's
         # loop steps (`tick`), whose reads and removals run on its own workers. None with an empty journal: nothing
         # differs from before then (not even the boot identity is read)
@@ -217,12 +223,17 @@ class Node:
             from . import run_outbox
             self.outbox = run_outbox.outbox_for(os.path.dirname(self.run_sup.journal.directory))
             try:
-                entries, problems = self.outbox.reconcile(self.run_sup.journal)
+                start_restored = [] if self.restored is None else [
+                    (r.hub_attempt, r.run) for r in list(self.restored.pending.values())]
+                # (Sol's check of 72ec6de) the restored attempts are left PREPARED here as on every later pass (they are
+                # live: their own launch's removal is the restore watch's), so another launch's prepared entry for the
+                # same attempt is never promoted by its own record's absence
+                entries, problems = self.outbox.reconcile(
+                    self.run_sup.journal, skip={a for a, _ in start_restored if a is not None})
                 # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
                 # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer); a
                 # VOIDED one too (the independent review of 6ba07fa, ruling 2). The fence is filled here as at each read
-                node_runs._view(self, entries, problems, [] if self.restored is None else [
-                    (r.hub_attempt, r.run) for r in list(self.restored.pending.values())])
+                node_runs._view(self, entries, problems, start_restored)
             except Exception as e:
                 log.warning("the run outbox could not be reconciled at the start (%s); retried on every pass",
                             hostlog.facts(e))
@@ -522,7 +533,7 @@ class Node:
                             if not marked:
                                 self._report(rid, "ended", error="stopped before start")
                             elif (self.run_sup is not None and node_runs.hub_attempt_of(r) is not None
-                                  and self.outbox_read
+                                  and node_runs.knows_all(self)
                                   and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):
                                 node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")
                     else:
@@ -791,8 +802,15 @@ class Node:
         # attempt missing or malformed, or no seam) NEVER falls through to the ordinary spawn: refused, said once,
         # nothing started (no report: none could name a valid attempt, or no supervision here to stand behind it)
         hub_attempt = node_runs.hub_attempt_of(r)
-        if hub_attempt is not None and self.run_sup is not None and not self.outbox_read:
-            return      # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass; said there)
+        if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):
+            # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass, said there; Sol's check
+            # of 72ec6de: the journal not restored whole at this start, said once here)
+            if not self.journal_whole and not self._journal_wait_said:
+                self._journal_wait_said = True
+                log.warning("supervised assignments are neither started nor reported on this node: its supervised-"
+                            "launch journal was not restored whole at its start (see the start's warning); repair it "
+                            "and restart the node")
+            return
         if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):
             # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed;
             # or, the independent review of 6ba07fa, named by an unreadable entry's file name): never launched again,

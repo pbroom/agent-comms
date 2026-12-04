@@ -1023,6 +1023,58 @@ def test_c3_2c_b_2_a_live_release_meeting_another_launchs_entry_is_held_for_a_pe
     assert [b for _r, b in w.hub.tried if b["state"] == "ended"] == []
 
 
+@pytest.mark.parametrize("how", ["journal-unreadable", "records-at-another-location"])
+def test_c3_2c_b_2_without_the_whole_journal_restored_no_marked_assignment_starts_or_is_no_go_reported(worlds, caplog,
+                                                                                                    monkeypatch, how):
+    """(Sol's check of 72ec6de) The launch journal was NOT restored whole at the start (unreadable; or the state names
+    another location than the records'), while the outbox reads fine: an attempt started earlier may have a record this
+    process never saw, so absence proves nothing. A marked assignment listed stopped gets NO no-GO release, and an
+    unstopped one is not started; said once. An unmarked one is main's, as before (here: refused by the closed
+    admission, as main's is)."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    if how == "journal-unreadable":
+        os.makedirs(w.node.run_sup.journal.directory, mode=0o700, exist_ok=True)
+        with open(os.path.join(w.node.run_sup.journal.directory, "junk"), "w") as f:
+            f.write("not a record\n")
+    else:
+        from agent_comms import supervisor_state
+        monkeypatch.setenv(supervisor_state.ENV, "not/absolute")
+    w2 = _restart(worlds, w)
+    assert not w2.node.journal_whole and w2.node.outbox is not None
+    w2.hub.assign("r1", "out x", stop="terminate")
+    w2.hub.assign("r2", "out y")
+    for _ in range(3):
+        w2.node.tick()
+    assert w2.node.outbox_read, "the outbox reads fine"
+    assert w2.hub.tried == [] and w2.node.running == {} and w2.node.sup_snapshot == ()
+    said = [r.getMessage() for r in caplog.records if "neither started nor reported" in r.getMessage()]
+    assert len(said) == 1, said
+
+
+def test_c3_2c_b_2_a_conflicting_prepared_entry_stays_prepared_through_the_start(worlds, tmp_path):
+    """(Sol's check of 72ec6de) A PREPARED entry for hub attempt A from another launch (its own record absent) while
+    THIS launch of A is restored and held: the start's reconcile leaves it PREPARED (as every later pass does), so it is
+    neither made sendable nor sent nor voided, before and after the restored launch is proved (its own release then
+    collides: a person's)."""
+    w = worlds()
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    a = sr.hub_attempt
+    other = run_outbox.Disposition(run_id="r1", hub_attempt=a, launch_id="c" * 32)
+    outbox_of(w).prepare(other)
+    w.node.run_owner.end(5)
+    w2 = worlds(name="node")
+    w2.hub.runs, w2.hub.attempts = w.hub.runs, w.hub.attempts
+    assert outbox_of(w2).load()[0] == [other], "left prepared by the start's reconcile"
+    for _ in range(3):
+        w2.node.tick()
+    assert outbox_of(w2).load()[0] == [other]
+    sr.launch.handle.close_commands()       # (its supervisor proves its group gone: its release meets the other entry)
+    assert w2.tick_until(lambda: any(h["final"] for h in w2.node.restored.held()))
+    assert outbox_of(w2).load()[0] == [other] and w2.hub.ended("r1") == []
+    assert [b for _r, b in w2.hub.tried if b["state"] == "ended"] == []
+
+
 def test_c3_2c_b_2_a_restored_release_meeting_another_launchs_entry_is_held_for_a_person_not_retried(tmp_path):
     """(The independent review of 6ba07fa, ruling 1d) The restore worker's `prepare` meets ANOTHER launch's
     disposition for the same hub attempt: nothing removed, the other entry neither voided nor made sendable, and the

@@ -417,13 +417,16 @@ class Outbox:
                 except OSError:
                     pass
 
-    def reconcile(self, journal: "shimjournal.Journal") -> tuple[list[Disposition], list[str]]:
+    def reconcile(self, journal: "shimjournal.Journal", skip: Any = frozenset()) -> tuple[list[Disposition], list[str]]:
         """(A restart, before anything is sent) `sweep_temporaries`, then `resume`: START-UP ONLY, before any worker
-        can write. Returns every entry afterwards, and the reasons of the unreadable ones (as `load`)."""
+        can write. Returns every entry afterwards, and the reasons of the unreadable ones (as `load`). (Sol's check of
+        72ec6de) `skip`: the hub attempts of the launches restored at this start, left PREPARED as every later pass
+        leaves them (`resume`'s `skip`)."""
         self.sweep_temporaries()
-        return self.resume(journal)
+        return self.resume(journal, skip=skip)
 
-    def resume(self, journal: "shimjournal.Journal", only: Any = None) -> tuple[list[Disposition], list[str]]:
+    def resume(self, journal: "shimjournal.Journal", only: Any = None,
+               skip: Any = frozenset()) -> tuple[list[Disposition], list[str]]:
         """Every PREPARED entry (of `only`'s hub attempts, when given) resumed from its side of the record's removal:
         its launch record still in the journal: it stays prepared (the record's owner, the restore watch, removes it
         on its proof and then makes it sendable); the record gone: the journal's directory synced (completing an
@@ -434,11 +437,13 @@ class Outbox:
         owner of this process may still be making, the caller leaves it out (`only`). (C3-2c-b-2, P0-8) Returns the
         entries and the reasons of the unreadable ones (as `load`), never dropping them. (P0-1) A journal DIRECTORY that
         does not exist holds no record: the node's own restore reads it as an empty journal (`Journal.load`), so nothing
-        fences that launch's checkout again, and `Journal.remove` takes it as already gone (nothing to sync); here too."""
+        fences that launch's checkout again, and `Journal.remove` takes it as already gone (nothing to sync); here too.
+        (Sol's check of 72ec6de) `skip`: attempts left prepared whatever `only` says (another launch of the same hub
+        attempt is restored and held: an entry whose own record is absent is NOT that attempt's removal)."""
         entries, problems = self.load()
         out = []
         for d in entries:
-            if d.phase == PREPARED and (only is None or d.hub_attempt in only):
+            if d.phase == PREPARED and (only is None or d.hub_attempt in only) and d.hub_attempt not in skip:
                 try:
                     gone = _absent(journal.directory) or journal.get(d.launch_id) is None
                     if gone:
