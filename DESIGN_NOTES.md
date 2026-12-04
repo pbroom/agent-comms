@@ -26830,3 +26830,82 @@ foundations' inertness pin restated to say so).
 | malformed held runs are dropped | the malformed list kept |
 | no coercion of a malformed attempt by validation | `422 == 400` |
 | the route passes the attempt-scoped fields | `400 == 200` |
+
+### Part 1 (b), (c), (d): the dispatcher's guards, retention, and the publication seam (H; rows HN10, DS10)
+
+**(b) Guards.** The dispatcher reaches a node run only through `nodes.RemoteChild`, `nodes.probe` (inside
+`check_orphans`), `nodes.request_stop` and its status view, so the guards live there, bound to the attempt the dispatch
+record captured at publication.
+- `nodes.released_code(r, attempt)` is the ONE settlement evidence: that exact attempt released (`run_attempts.may_
+  settle`), giving its exit code (-1 when none was observed). A missing record, another attempt, an ended-but-
+  unreleased record, a stop, a hold or the node's silence are no release.
+- Users of that evidence:
+  - `RemoteChild.poll` (a supervised child ends only so);
+  - `nodes.probe` (an orphan is 'dead' only so, else 'unknown': counted, never settled);
+  - `end_lost` (never a supervised record: `run_attempts.lost_ends`);
+  - `Dispatcher._unreleased`, which re-checks at the durable settlement boundary (`_finish`) and before
+    reconciliation (`_reconcile_ended_requests`). Settlement, requeue, browser-output cleanup and any reuse of the
+    run's agent or directory therefore wait for the release. They happen once, because the record then leaves ACTIVE
+    and `_finish` pops the run.
+- Every stop names the captured attempt: the child's terminate and kill, the orphan timeout in `_reap_orphans`, and
+  `stop_children`'s stop of an earlier dispatcher's runs.
+- A dispatcher stopping before the release keeps the run ACTIVE, with its `stop_mode`. The next dispatcher counts it
+  orphaned and settles it once, "stopped" in that mode, after the release: the reservation and the stop mode survive the
+  restart.
+- `list_runs` adds `supervised_attempt` (attempt, stop, disposition, the node's silence, a missing record) for a marked,
+  unsettled run.
+- Pins H: `..._node_silence_never_ends_a_supervised_run_and_the_status_says_it`, `..._missing_or_mismatched_state_is_
+  no_release_evidence[missing|another-attempt|ended-unreleased]` (each guard asserted on its own: the child's poll, the
+  probe, the boundary), `..._an_ended_record_is_not_settled_by_reconciliation_before_its_release`, `..._a_dispatcher_
+  restart_keeps_the_reservation_and_the_stop_mode_until_the_release`, `..._every_stop_the_dispatcher_sends_is_bound_to_
+  its_captured_attempt`.
+
+**(c) The retention boundary.** Main's hello pruned every ended `node.run.*` record a day after its last update. For a
+supervised run that record is the release evidence the dispatcher settles from, and the acknowledgment its node
+replays after a lost answer. Ruled here:
+- An ordinary record is pruned as on main.
+- A supervised one is pruned only once its dispatch record is SETTLED (exists, status no longer active; dispatch
+  records are never deleted) AND at least RELEASED_RETAIN_SECONDS (30 days) after its last update.
+- Unsettled, it is kept whatever its age, so evidence never goes before the dispatcher has used it.
+- Settled, it is kept a month for replays. A node offline longer that replays after the prune gets 404, which it keeps
+  REFUSED and says; the hub has nothing left to settle by then.
+- A record whose dispatch record is missing is never pruned.
+- Pins H: `..._a_release_and_its_acknowledgment_outlive_the_prune_until_settled_and_replayed` (a replay across the
+  one-day boundary answered with the committed record; unsettled past 30 days kept; settled and past the window
+  pruned, then 404), `..._a_settled_release_is_kept_for_its_replay_window`, `..._an_ordinary_ended_record_is_pruned_
+  after_a_day_as_mains`.
+
+**(d) Publication, last.**
+- `Dispatcher(supervised_runs=...)` is the hub-side seam, TEST-ONLY: no construction point passes it, sets it or builds
+  a dispatcher from `**` keywords (H `..._no_production_construction_point_sets_the_hub_seam`).
+- With it, `_launch` mints the attempt and marks BOTH records (`supervised: true`, `attempt`). `nodes.assign(also=...)`
+  writes the dispatch record in the assignment's own transaction: published together, or neither (H `..._both_records_
+  commit_together_or_neither`). The failed launch is then main's spawn failure, its record unmarked, because nothing was
+  published.
+- A failure AFTER publication keeps the reservation: no refund, no spawn failure, no cleanup, no retry. It is tracked by
+  a child bound to the attempt and settled once on the release (H `..._a_failure_after_publication_keeps_the_
+  reservation`), and said with the exception's type only.
+- Unset: both records are main's (H `..._without_the_seam_neither_record_carries_an_attempt`).
+
+**Rows**, each applied by hand on H, tests/test_nodes.py and (DS10) tests/test_dispatch.py, each caught:
+
+| Row (`C3-2c-b-3 ...`) | Failing assertion |
+|---|---|
+| b silence never ends a supervised run | `'ended' == 'assigned'` |
+| b only the captured attempt's release is evidence | `'s1-grok' in {}` (settled) |
+| b a supervised child ends only on its release | first SURVIVED: `_finish`'s re-check covered it; the pin now asserts the child's own poll (`-1 is None`, `0 is None`) |
+| b the orphan probe waits for its release | `'dead' == 'unknown'` |
+| b a child's stop is bound to its attempt | `'terminate' is None` |
+| b the orphan check probes the captured attempt | `'orphaned' == 'stopped'` |
+| b the settlement boundary re-checks the release | `'s1-grok' in {}` |
+| b reconciliation settles nothing before the release | the failure recorded |
+| b the orphan timeout's stop is bound | `'terminate' is None` |
+| b a stopping dispatcher's stop is bound | `'terminate' is None` |
+| b the status shows the attempt | `KeyError: 'supervised_attempt'` |
+| c a supervised release outlives the one-day prune | NotFound on the replay |
+| c pruned only once settled | "unsettled: kept whatever its age" |
+| c kept for its replay window | the record pruned at two days |
+| d both records commit in one transaction | the assignment left without its record |
+| d the seam publishes marked | `'s1-grok' in {}` and three more |
+| d a failure after publication keeps the reservation | the refund made |
+| d a launch never published is recorded unmarked | the marker kept |

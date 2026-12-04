@@ -337,6 +337,7 @@ def test_c3_2c_b_3_missing_or_mismatched_state_is_no_release_evidence(nenv, evid
     for _ in range(2):
         nenv.d.tick()
     assert rid in nenv.d.running and drec(nenv, rid)["status"] == "running"
+    assert nenv.d.running[rid].child.poll() is None, "its child says it runs (each guard pinned on its own)"
     assert nodes.probe(nenv.board, rid, a) == "unknown"
     nenv.d._finish(nenv.d.running[rid], "exited", 0)        # (the settlement boundary re-checks it)
     assert rid in nenv.d.running and drec(nenv, rid)["status"] == "running"
