@@ -18,7 +18,7 @@ FILES |= {"N9": "agent_comms/node.py", "NR9": "agent_comms/node_runs.py", "SR9":
 ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
 
 # (C3-2c-b-3, Part 1) the hub side wired: each row against the PR's hub-side pins and main's node protocol pins
-_HUB = ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
+_HUB = ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py", "tests/test_c3_2c_b_3_forward_db.py"]
 FILES |= {"HN10": "agent_comms/nodes.py", "HA10": "agent_comms/api.py", "DS10": "agent_comms/dispatch.py"}
 ONLY |= {"HN10": _HUB, "HA10": _HUB, "DS10": _HUB + ["tests/test_dispatch.py"]}
 
