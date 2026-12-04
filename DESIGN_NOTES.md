@@ -27035,3 +27035,32 @@ expects the one difference from an ordinary run, the kept code (4 vs None).
 
 **Re-anchored rows**, each re-applied: "a marked run's stop is intent" (three pins), "kept for its replay window"
 (settled release pruned at two days), "a stopping dispatcher's stop is bound" (now in `stop_supervised`: four pins).
+
+### Sol's review of 1bfbb6d
+
+- **1 (blocker) A stale scan overwrote the current record. Held.**
+  - `stop_supervised` passed a whole dispatch snapshot read before the transaction. A run released and settled between
+    the scan (`board dispatch stop` with no loop, or a stopping dispatcher) and the stop's transaction had its settled
+    record, with its `released_attempt` and requeue decision, overwritten.
+  - Now only the stop fields (`stop_mode`, note) are passed. `nodes._stop_fields` reads the dispatch record INSIDE the
+    transaction and merges them only while that record is supervised, captures this very attempt, and is active. The
+    publication's own `also` (a record that does not exist yet) is unchanged.
+  - Pins H: `..._a_stop_from_a_stale_scan_never_overwrites_the_current_dispatch_record[released-and-settled|record-
+    names-another-attempt]`, `..._a_stop_merges_only_its_fields_into_the_active_record`.
+  - Rows (each caught):
+    - only active: [released-and-settled] fails;
+    - only this attempt: [record-names-another-attempt] fails;
+    - merged, not replaced: `KeyError: 'status'`;
+    - "Sol ee36dc1 2 the stop mode is carried", re-anchored: `KeyError: 'stop_mode'`.
+- **2 (should) Browser-output cleanup across the crash gap: left, with the reason.**
+  - A supervised run is always a NODE run. Its dispatch record's `headless_browser` holds `origins` only, never an
+    `output_dir` (`_launch`'s node branch), and `signed_in_browser` is written by the local branch alone. So
+    `remove_browser_output` has nothing on the hub to remove for one, and the node removes its own output.
+  - The same gap for LOCAL runs is main's, unchanged by this PR.
+- **3 (should) An unmarked row as release evidence. Held.** `released_code` now requires a well-formed supervised
+  identity (`run_attempts.identity_ok`) before anything else. An unmarked row carrying a stray `attempt` that ended as
+  an ordinary run is no evidence (and no KeyError).
+  - Pin H `..._an_unmarked_ended_row_with_a_stray_attempt_is_no_release_evidence` (`released_code` None, the probe
+    'unknown', the bound child still running).
+  - Row (`isinstance` in its place): `KeyError: 'disposition'`.
+  - "only the captured attempt's release is evidence", re-anchored: `'s1-grok' in {}`.
