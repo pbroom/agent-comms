@@ -652,6 +652,33 @@ def test_c3_2c_b_3_what_is_committed_between_the_orphan_scan_and_its_write_is_ke
         assert (rec["attempt"], rec["status"]) == (B, "running")
 
 
+@pytest.mark.parametrize("caller", ["check_orphans", "board-dispatch-stop"])
+def test_c3_2c_b_3_a_release_between_the_orphan_probe_and_its_write_is_not_returned_alive(nenv, monkeypatch, caller):
+    """(Sol's approval of f5512cf) The node releases right after the orphan scan's probe answered "unknown": the
+    write settles the run, and the caller is NOT handed it as a live orphan (its `alive` is decided in the same
+    transaction), so `board dispatch stop` with no loop does not list it as stopping, and records no stop for it."""
+    from agent_comms import dispatch
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    real = dispatch.nodes.probe
+
+    def probe(board, run_id, attempt=None):
+        got = real(board, run_id, attempt)
+        if run_id == rid and nodes.run(board, rid)["state"] != "ended":
+            release(nenv, rid, a, code=5)                   # (after its probe, before the write)
+        return got
+    monkeypatch.setattr(dispatch.nodes, "probe", probe)
+    if caller == "check_orphans":
+        alive = dispatch.check_orphans(nenv.board, nenv.procs.probe, respect_owner=False)
+        assert rid not in [d["run_id"] for d in alive]
+    else:
+        out = dispatch.request_stop(nenv.board, nenv.p["human"], nenv.config, probe=nenv.procs.probe)
+        assert "stop_requested_runs" not in out and rid not in [d["run_id"] for d in out["unverified_runs"]]
+    rec = drec(nenv, rid)
+    assert (rec["status"], rec["exit_code"], rec["released_attempt"]) == ("gone", 5, a) and "stop_mode" not in rec
+
+
 def test_c3_2c_b_3_an_unmarked_ended_row_with_a_stray_attempt_is_no_release_evidence(hub):
     """(Finding 3) An UNMARKED row that carries a stray `attempt` and ended as an ordinary run: never release evidence
     for that attempt (no KeyError on a missing disposition either): `released_code` None, the orphan probe 'unknown',

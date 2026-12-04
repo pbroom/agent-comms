@@ -539,6 +539,10 @@ ROWS = [
      'cur.get("attempt") != scanned.get("attempt")'),
     ('DS10', 'Sol 6df4900 a record of another attempt meanwhile is left as it is',
      ' or cur.get("attempt") != scanned.get("attempt"):', ':'),
+    ('DS10', 'Sol f5512cf a supervised orphan is returned alive only as its write decides',
+     '                    d, still = _supervised_orphan(c, board, d, note, ended_as, stop_mode)',
+     '                    scanned_, (d, still) = d, _supervised_orphan(c, board, d, note, ended_as, stop_mode)\n'
+     '                    still = scanned_ if scanned_["_state"] != "dead" else None'),
     ('DS10', 'Sol 6df4900 a released orphan settles in the stop mode committed with its stop',
      '("stopped" if cur.get("stop_mode") else "gone")', '"gone"'),
     ('HN10', 'Sol 1bfbb6d 3 an unmarked row is never release evidence',
