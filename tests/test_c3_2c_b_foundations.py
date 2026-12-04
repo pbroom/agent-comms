@@ -164,8 +164,11 @@ def test_c3_2c_b_prepare_is_idempotent_and_never_regresses(tmp_path):
     box.prepare(dispo())
     ready(box)
     assert box.prepare(dispo(exit_code=9)).phase == SENDABLE and box.get(A1).exit_code == 3
-    with pytest.raises(ValueError):
+    with pytest.raises(run_outbox.Collision) as got:
         box.prepare(dispo(launch_id="d" * 32))
+    # (The independent review of 6ba07fa, ruling 1d) a collision names both launches and the attempt, ids only
+    assert (got.value.hub_attempt, got.value.kept_launch, got.value.launch) == (A1, L1, "d" * 32)
+    assert box.get(A1).launch_id == L1 and box.get(A1).phase == SENDABLE
 
 
 @pytest.mark.parametrize("where", ["before-the-removal", "after-the-removal", "unlink-then-failed-sync",
@@ -225,6 +228,12 @@ def test_c3_2c_b_an_unreadable_entry_is_kept_and_said(tmp_path):
     entries, problems = box.load()
     assert [d.hub_attempt for d in entries] == [A1] and len(problems) == 1 and str(bad) in problems[0]
     assert "not json" not in problems[0] and bad.exists()
+    # (The independent review of 6ba07fa, ruling 1b) it still names its attempt, by its file name; a file whose name
+    # is not an entry's names none
+    assert problems[0].attempt == A2
+    other = Path(box.directory) / "notes.json"
+    other.write_text("x\n")
+    assert sorted((p.attempt or "") for p in box.load()[1]) == ["", A2]
 
 
 def test_c3_2c_b_a_scan_never_removes_a_temporary_file_and_only_the_start_up_sweep_does(tmp_path, monkeypatch):

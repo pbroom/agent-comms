@@ -50,6 +50,7 @@ LOST = "its supervisor ended without proving its process group gone"
 UNKNOWN_EXIT = "its supervisor's exit could not be observed"
 EXPIRED = "its supervisor did not prove its process group gone within {seconds:g} s of its stop"
 STOPPED_BEFORE_GO = "stopped before start (its supervised launch was withdrawn before GO)"
+COLLISION = "another launch's release is kept in the run outbox for its hub attempt: a person's (see the node's log)"
 # (Sol's review of 859f45b, finding 3) the proof bound's default: the restore watch's (its grace, repeated, + a margin)
 PROOF_ROUNDS, PROOF_MARGIN = 3, 30.0
 
@@ -332,6 +333,8 @@ class RunOwner:
                     return run_outbox.RECORD_REMOVED if got in DURABLY_REMOVED else got
                 outbox.release(disposition(sr, evidence), remove)
                 sr.result = ("answer", raw[0] if raw else shimlaunch.KEPT)
+            except run_outbox.Collision as e:
+                sr.result = ("collision", e.kept_launch)    # (nothing was written or removed: ruling 1d)
             except Exception as e:
                 sr.result = ("failed", type(e).__name__)
 
@@ -342,6 +345,16 @@ class RunOwner:
         sr.result, sr.job = None, None
         if kind == "lost":
             self._hold(sr, LOST, final=True)
+        elif kind == "collision":
+            # (The independent review of 6ba07fa, ruling 1d) another launch's disposition is kept for this very hub
+            # attempt: neither is sent as the other's. HELD for a person (final: no proof or removal is tried again in
+            # this process; its record and fence kept, so the next start restores it and holds it again), said once with
+            # both launches and the attempt. Its live attempt keeps the loop from sending the other entry meanwhile
+            sr.settle(state=HELD, reason=COLLISION, final=True)
+            log.warning("run %s: another launch's release (%s) is kept in the run outbox for its hub attempt %s, so "
+                        "this launch's (%s) cannot be recorded: neither is sent; held for a person, its checkout and "
+                        "record kept (a person deletes the entry that is wrong, then restarts the node)", sr.run_id,
+                        answer, sr.hub_attempt, sr.attempt)
         elif kind == "answer" and answer == shimlaunch.REMOVED:
             sr.lift_owed = True     # (the record durably gone, the fence kept: lifted by this thread, never waiting)
         elif kind == "answer" and answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
@@ -757,6 +770,80 @@ def _acknowledged(ack: Any, d: Any) -> bool:
             and disp.get("state") == RELEASED)
 
 
+def _read(node: Any) -> Any:
+    """(The node's loop) ONE read of the outbox, as every pass and every send sees it (the independent review of
+    6ba07fa, ruling 1): the restored attempts and the live ones taken FIRST, then every entry, each PREPARED one no live
+    owner holds resumed (`resume(only=...)`). Fills the view (`_view`) and returns (entries, live, owed);
+    None when the read raised: then `outbox_read` is False (no marked assignment is started or no-GO
+    reported until a read succeeds), said once until one does, and nothing derived from the outbox is changed (each
+    only ever fences more: see DESIGN_NOTES, "The independent review of 6ba07fa", the sweep). Never raises.
+
+    (Ruling 1c) Taken before the read, a restored run the restore watch releases between this read and a start (its
+    entry prepared before its record's removal, its record dropped from `pending` on the status owner's thread) is in
+    the view either way: owned through its entry, or as a run restored when the read began (`restored`)."""
+    node.outbox_read = False
+    try:
+        live = _live_attempts(node)
+        restored = [] if node.restored is None else [
+            (r.hub_attempt, r.run) for r in list(node.restored.pending.values())]
+        loaded, _ = node.outbox.load()
+        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}
+        entries, problems = node.outbox.resume(node.run_sup.journal, only=only)
+    except Exception as e:
+        if not node.outbox_unread_said:
+            node.outbox_unread_said = True
+            log.warning("the run outbox could not be read (%s): no supervised assignment is started or reported "
+                        "until it is; asked again on every pass", hostlog.facts(e))
+        return None
+    node.outbox_unread_said = False
+    owed = _view(node, entries, problems, restored)
+    node.outbox_read = True
+    return entries, live, owed
+
+
+def _view(node: Any, entries: list, problems: list, restored: list) -> dict:
+    """(`_read`, and the node's start) What a successful read fills, BEFORE anything consults it: the attempt fence
+    (every entry's attempt; never forgotten in this process), the attempts unreadable entries name by their file names
+    (for as long as the file is there: replaced at each read), and the runs the outbox owns (`sup_outbox_runs`: an
+    OWED entry's run, PREPARED or SENDABLE, and each run restored when the read began). Unreadable entries are said
+    once each; a REFUSED or VOIDED entry once per node start (its run, attempt and phase; a refusal's status). Returns
+    the owed attempts (attempt -> run)."""
+    for why in problems:
+        if why not in node.outbox_said:
+            node.outbox_said.add(why)
+            log.warning("%s: kept as it is, never sent; its attempt is never started or reported here while it is "
+                        "there", why)
+    for d in entries:
+        if d.phase in (run_outbox.REFUSED, run_outbox.VOIDED) and (d.hub_attempt, d.phase) not in node.evidence_said:
+            node.evidence_said.add((d.hub_attempt, d.phase))
+            if d.phase == run_outbox.REFUSED:
+                log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run outbox as "
+                            "evidence, never sent again; a person may delete it", d.run_id, d.hub_attempt,
+                            d.refused_status)
+            else:
+                log.warning("run %s: the release of its attempt %s was voided here (its record's removal was refused "
+                            "after its disposition was prepared): kept in the run outbox, never sent; the attempt is "
+                            "never started or reported here while it is there; a person may delete it", d.run_id,
+                            d.hub_attempt)
+    node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}
+    node.sup_done_attempts |= {d.hub_attempt for d in entries}
+    owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
+    node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}
+    return owed
+
+
+def fenced(node: Any, attempt: str | None) -> bool:
+    """(The node's loop, after this pass's read succeeded: `outbox_read`, checked by each caller) Whether this hub
+    attempt may NOT be started or no-GO reported here: already released here (any entry), or named by an unreadable
+    entry's file name."""
+    return attempt in node.sup_done_attempts or attempt in node.sup_unreadable_attempts
+
+
+def read_outbox(node: Any) -> None:
+    """(The node's loop, at the START of each pass, before any assignment is looked at: ruling 1c) this pass's view."""
+    _read(node)
+
+
 def send_dispositions(node: Any) -> None:
     """(The node's loop, each pass; C3-2c-b-2, items 4 and 5) The outbox's dispositions not held by a live owner: a
     PREPARED one resumed (`resume(only=...)`: its record gone and the journal's directory synced, it becomes
@@ -764,32 +851,24 @@ def send_dispositions(node: Any) -> None:
     (then `taken`); a permanent refusal (4xx) is kept, REFUSED and said; anything else is sent again on the next pass.
     Unreadable entries are said once each. Never raises."""
     from .node import checkout_state
-    outbox = node.outbox
-    try:
-        live = _live_attempts(node)
-        loaded, _ = outbox.load()
-        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}
-        entries, problems = outbox.resume(node.run_sup.journal, only=only)
-    except Exception as e:
-        log.warning("the run outbox could not be read (%s); asked again on the next pass", hostlog.facts(e))
+    got = _read(node)
+    if got is None:
         return
-    for why in problems:
-        if why not in node.outbox_said:
-            node.outbox_said.add(why)
-            log.warning("%s: kept as it is, never sent", why)
+    entries, live, owed = got
     # (The independent review of 06af4bf, findings 1 and 5) what keeps a run owned here is what is still OWED: a PREPARED
-    # or SENDABLE entry, or an attempt a live owner holds. A REFUSED entry is evidence only (its group proved gone, its
-    # record removed): it no longer owns its run. And a `sup_unreported` note whose attempt no entry will ever match
-    # (none was written, or it was refused or taken) is dropped, so no run stays owned for the life of the process
-    owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
+    # or SENDABLE entry (`owed`), or an attempt a live owner holds. A REFUSED entry is evidence only (its group proved
+    # gone, its record removed): it no longer owns its run. And a `sup_unreported` note whose attempt no entry will ever
+    # match (none was written, or it was refused or taken) is dropped, so no run stays owned for the life of the process.
+    # (The independent review of 6ba07fa, nit 4) A note's attempt is never live here: `reap` writes a note only for an
+    # attempt its owner RELEASED, and publishes the snapshot without it before this call; and no second owner of that
+    # attempt can start meanwhile (the note itself owns the run, `_sup_owns`), so `live` is not consulted
     try:
-        _send_owed(node, outbox, entries, live, owed, checkout_state)
+        _send_owed(node, node.outbox, entries, live, owed, checkout_state)
     finally:
-        # (computed AFTER this pass's sends: a release refused or taken just now owns its run no more, at once)
-        node.sup_outbox_runs = set(owed.values())
-        node.sup_done_attempts |= {d.hub_attempt for d in entries}     # (an attempt fence: never forgotten here)     # (an attempt fence: never forgotten here)
+        # (computed AFTER this pass's sends: a note whose release was refused or taken just now owns its run no more.
+        # `sup_outbox_runs` is not set here: only the loop consults it, and only after the next pass's own read)
         for rid, extra in list(node.sup_unreported.items()):
-            if extra.get("attempt") not in owed and extra.get("attempt") not in live:
+            if extra.get("attempt") not in owed:
                 node.sup_unreported.pop(rid, None)
 
 
@@ -826,6 +905,7 @@ def _send_owed(node: Any, outbox: Any, entries: list, live: set, owed: dict, che
                 continue
             log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run outbox as "
                         "evidence, never sent again; a person may delete it", d.run_id, d.hub_attempt, status)
+            node.evidence_said.add((d.hub_attempt, run_outbox.REFUSED))     # (said now: not again in this process)
             if _outbox_step(lambda: outbox.refused(d.hub_attempt, status)):
                 owed.pop(d.hub_attempt, None)
             continue

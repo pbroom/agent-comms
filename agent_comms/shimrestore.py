@@ -81,6 +81,9 @@ NO_OUTBOX = ("a supervised run's record whose release this node cannot record fo
              "kept, and its checkout held, until a node with supervised runs starts")
 REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
               "nothing was released")
+# (The independent review of 6ba07fa, ruling 1d) ids only: the launch whose release is kept, and the hub attempt
+COLLISION = ("another launch's release ({kept}) is kept in the run outbox for this launch's hub attempt {attempt}: "
+             "nothing was released and neither is sent; a person deletes the entry that is wrong, then restarts the node")
 # (Sol's review of 07fb81c, finding 1) the external state root could be read but not locked: its records are held
 NOT_OWNED = ("this node does not own its supervision state's location (it cannot use its lock), so no proof is applied "
              "and no person's release is taken until that is fixed and the node restarted")
@@ -419,8 +422,14 @@ class Restored:
         # unlink (a record gone by another hand, or replaced, gets no disposition at all)
         # (Sol's check of 164459f) with `rearm`: this read of the very record is a FRESH authorization, so a disposition
         # an earlier refused removal VOIDED (the record back since, restored again and proved) is prepared again
-        kind, why = self._remove_record(r, unlinked,
-                                        (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)
+        try:
+            kind, why = self._remove_record(r, unlinked,
+                                            (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)
+        except run_outbox.Collision as e:
+            # (The independent review of 6ba07fa, ruling 1d) another launch's disposition is kept for this very hub
+            # attempt: nothing written, nothing removed, and the other entry is NEVER voided or sent as this one's.
+            # A person's (final: no retry), its record and fence kept, said once (the node says a final hold once)
+            return _VOID, COLLISION.format(kept=e.kept_launch, attempt=e.hub_attempt)
         if d is not None and kind == _REMOVED:
             try:
                 self.outbox.release(d, lambda: run_outbox.RECORD_REMOVED)

@@ -204,7 +204,14 @@ class Node:
         # (Sol's check of 17814fa) the hub attempts already released here (any outbox entry, a refused or voided one
         # included): an ATTEMPT fence, apart from run-wide ownership. Never started again, never no-GO reported
         self.sup_done_attempts: set[str] = set()
+        # (The independent review of 6ba07fa, ruling 1) FAIL CLOSED: True only once THIS pass's read of the outbox
+        # succeeded (`node_runs._read`, at the start of each pass, before any assignment is looked at); until then no
+        # marked assignment is started or no-GO reported. And the attempts unreadable entries name by their file names
+        self.outbox_read = False
+        self.outbox_unread_said = False
+        self.sup_unreadable_attempts: set[str] = set()
         self.outbox_said: set[str] = set()          # unreadable entries already said
+        self.evidence_said: set[tuple] = set()      # (attempt, phase) of REFUSED and VOIDED entries already said
         self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt
         if self.run_sup is not None:
             from . import run_outbox
@@ -212,14 +219,10 @@ class Node:
             try:
                 entries, problems = self.outbox.reconcile(self.run_sup.journal)
                 # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
-                # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer)
-                self.sup_outbox_runs = {d.run_id for d in entries if d.phase != run_outbox.REFUSED}
-                self.sup_done_attempts = {d.hub_attempt for d in entries}
-                for d in entries:
-                    if d.phase == run_outbox.REFUSED:
-                        log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run "
-                                    "outbox as evidence, never sent again; a person may delete it", d.run_id,
-                                    d.hub_attempt, d.refused_status)
+                # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer); a
+                # VOIDED one too (the independent review of 6ba07fa, ruling 2). The fence is filled here as at each read
+                node_runs._view(self, entries, problems, [] if self.restored is None else [
+                    (r.hub_attempt, r.run) for r in list(self.restored.pending.values())])
             except Exception as e:
                 log.warning("the run outbox could not be reconciled at the start (%s); retried on every pass",
                             hostlog.facts(e))
@@ -501,6 +504,10 @@ class Node:
             self.waits_said &= {r.get("run_id") for r in runs if r.get("state") == "assigned"}
             assigned = {r.get("run_id") for r in runs if r.get("state") == "assigned"}
             self.waiting_runs = {rid: cwd for rid, cwd in self.waiting_runs.items() if rid in assigned}
+            if self.run_sup is not None:
+                # (The independent review of 6ba07fa, ruling 1c) this pass's view of the outbox, BEFORE anything below
+                # consults the fence or the owned runs
+                node_runs.read_outbox(self)
             for r in runs:
                 rid = r.get("run_id")
                 if not isinstance(rid, str):
@@ -515,7 +522,8 @@ class Node:
                             if not marked:
                                 self._report(rid, "ended", error="stopped before start")
                             elif (self.run_sup is not None and node_runs.hub_attempt_of(r) is not None
-                                  and node_runs.hub_attempt_of(r) not in self.sup_done_attempts):
+                                  and self.outbox_read
+                                  and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):
                                 node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")
                     else:
                         self._start(r)
@@ -783,9 +791,12 @@ class Node:
         # attempt missing or malformed, or no seam) NEVER falls through to the ordinary spawn: refused, said once,
         # nothing started (no report: none could name a valid attempt, or no supervision here to stand behind it)
         hub_attempt = node_runs.hub_attempt_of(r)
-        if hub_attempt is not None and hub_attempt in self.sup_done_attempts:
-            # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed):
-            # never launched again, whatever the hub still lists; said once
+        if hub_attempt is not None and self.run_sup is not None and not self.outbox_read:
+            return      # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass; said there)
+        if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):
+            # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed;
+            # or, the independent review of 6ba07fa, named by an unreadable entry's file name): never launched again,
+            # whatever the hub still lists; said once
             if rid not in self.waits_said:
                 self.waits_said.add(rid)
                 log.warning("run %s: its attempt %s was already released on this node: not started again", rid,

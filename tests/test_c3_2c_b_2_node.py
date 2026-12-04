@@ -812,3 +812,225 @@ def test_c3_2c_b_2_the_hello_names_a_held_run_apart_and_a_refusing_hub_is_not_se
     assert sent[0]["held_runs"] == [{"launch": sr.attempt, "run": "r1", "attempt": w.hub.attempts["r1"]}]
     assert "held_runs" not in sent[1] and "held_runs" not in sent[2] and sent[2]["held_launches"]
     sr.launch.handle.close_commands()
+
+
+# ---------------------------------------------------------------- (h) the independent review of 6ba07fa
+
+
+def _restart(worlds, w):
+    """A new node process on the same machine (the same data, log and journal), against the same hub."""
+    w.node.run_owner.end(5)
+    w2 = worlds(name="node")
+    w2.hub = w.hub
+    w2.node.client = w.hub
+    return w2
+
+
+def _tried_since(w, n: int, attempt: str) -> list:
+    return [b for _r, b in w.hub.tried[n:] if b.get("attempt") == attempt]
+
+
+def _fails(monkeypatch, name: str, times: list):
+    """`Outbox.<name>` raising OSError(5) while `times[0]` > 0 (each call takes one)."""
+    real = getattr(run_outbox.Outbox, name)
+
+    def failing(self, *a, **kw):
+        if times[0] > 0:
+            times[0] -= 1
+            raise OSError(5, "EIO")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(run_outbox.Outbox, name, failing)
+
+
+def test_c3_2c_b_2_a_sendable_release_is_never_launched_again_when_the_start_up_read_fails(worlds, monkeypatch):
+    """(The independent review of 6ba07fa, finding 1, its repro 1; ruling 1a, 1c) A SENDABLE release of attempt A is
+    left (the node died after the record's removal, before the hub took it); the hub still lists A assigned. The new
+    node's start-up reconcile RAISES: its first pass reads the outbox BEFORE anything consults the fence, so A is never
+    launched again (no `running`, no CLI, no record) and its kept release is delivered, once."""
+    w = worlds()
+    w.hub.down = True
+    sr = started(w, "r1", "out x exit 4")
+    assert wait_for(lambda: sr.state == node_runs.RELEASED)
+    a = w.hub.attempts["r1"]
+    assert [d.phase for d in outbox_of(w).load()[0]] == [run_outbox.SENDABLE] and w.journal_ids() == []
+    w.hub.runs["r1"]["state"] = "assigned"      # (the hub still lists A, assigned)
+    w.hub.down = False
+    _fails(monkeypatch, "reconcile", [1])
+    n = len(w.hub.tried)
+    w2 = _restart(worlds, w)
+    w2.node.tick()
+    assert [b["state"] for b in _tried_since(w, n, a)] == ["ended"], w.hub.tried[n:]
+    assert w2.journal_ids() == [] and w2.node.sup_snapshot == () and w2.node.running == {}
+    assert w2.tick_until(lambda: outbox_of(w2).load() == ([], []))
+    assert released_body(w2, "r1")["exit_code"] == 4
+
+
+@pytest.mark.parametrize("how", ["reconcile-raises", "every-read-raises-then-recovers", "entry-unreadable"])
+def test_c3_2c_b_2_the_attempt_fence_holds_after_a_restart_when_the_outbox_cannot_be_read(worlds, monkeypatch, how):
+    """(The independent review of 6ba07fa, finding 1, its repro 2; ruling 1a, 1b) A REFUSED release of attempt A is
+    kept; the hub lists that SAME attempt assigned again. After a restart whose outbox cannot be read (the start-up
+    reconcile raises; or every read raises for a while; or A's entry itself is unreadable), A is NEVER started and never
+    no-GO reported: while no read has succeeded no marked assignment starts or is no-GO reported, and an unreadable
+    entry fences the attempt its file name names."""
+    w = worlds()
+    started(w, "r1", "out x")
+    a = w.hub.attempts["r1"]
+    w.hub.attempts["r1"] = "b" * 32         # (refused: 409)
+    assert w.tick_until(lambda: [d.phase for d in outbox_of(w).load()[0]] == [run_outbox.REFUSED])
+    w.hub.attempts["r1"] = a
+    w.hub.runs["r1"] = {"run_id": "r1", "state": "assigned", "agent": "runner", "runtime": "runner",
+                        "project": T.PROJECT, "prompt": "out again", "thread_id": 1, "timeout_seconds": 60,
+                        "kill_grace_seconds": 1, "supervised": {"attempt": a}}
+    if how == "reconcile-raises":
+        _fails(monkeypatch, "reconcile", [1])
+    elif how == "every-read-raises-then-recovers":
+        _fails(monkeypatch, "load", [6])
+    else:
+        with open(os.path.join(outbox_of(w).directory, f"{a}.json"), "w") as f:
+            f.write("not an entry\n")
+    n = len(w.hub.tried)
+    w2 = _restart(worlds, w)
+    for _ in range(6):
+        w2.node.tick()
+    assert _tried_since(w, n, a) == [], w.hub.tried[n:]
+    assert w2.journal_ids() == [] and w2.node.sup_snapshot == () and w2.node.running == {}
+    if how == "entry-unreadable":
+        # (ruling 1b) fenced by its file name for as long as the file is there; it owns no run (its run is unknown)
+        assert w2.node.sup_unreadable_attempts == {a} and a not in w2.node.sup_done_attempts
+        assert "r1" not in w2.node.sup_outbox_runs
+        os.unlink(os.path.join(outbox_of(w).directory, f"{a}.json"))     # (a person deletes it)
+        node_runs.read_outbox(w2.node)
+        assert w2.node.sup_unreadable_attempts == set() and not node_runs.fenced(w2.node, a)
+
+
+def test_c3_2c_b_2_while_the_outbox_cannot_be_read_no_marked_assignment_starts_or_is_no_go_reported(worlds, monkeypatch,
+                                                                                                   caplog):
+    """(The independent review of 6ba07fa, ruling 1a, 1e: a read that raises MID-PROCESS) Every read of the outbox
+    raises: no marked assignment is started (r1) and none is no-GO reported (r2, stopped before its start), said once
+    over every pass; an unmarked one runs as main's (u1). Once a read succeeds, on that same pass, r1 starts and r2's
+    no-GO release is sent."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    failing = [10 ** 6]
+    _fails(monkeypatch, "load", failing)
+    w.hub.assign("u1", "out one exit 3", supervised=False)
+    w.hub.assign("r1", "out x")
+    w.hub.assign("r2", "out y", stop="terminate")
+    assert w.tick_until(lambda: w.hub.ended("u1"))
+    for _ in range(3):
+        w.node.tick()
+    assert [r for r, _b in w.hub.tried if r != "u1"] == [], w.hub.tried
+    assert w.node.running == {} and w.node.sup_snapshot == () and w.journal_ids() == []
+    said = [r.getMessage() for r in caplog.records if "could not be read" in r.getMessage()]
+    assert len(said) == 1 and "no supervised assignment is started or reported" in said[0], said
+    failing[0] = 0
+    w.node.tick()
+    assert "r1" in w.node.running and w.hub.ended("r2") and released_body(w, "r2")["go"] is False
+    failing[0] = 10 ** 6        # (the reads fail AGAIN, after one succeeded: the earlier view is not trusted)
+    w.hub.assign("r3", "out z")
+    for _ in range(3):
+        w.node.tick()
+    assert "r3" not in w.node.running and [b for r, b in w.hub.tried if r == "r3"] == []
+    said = [r.getMessage() for r in caplog.records if "could not be read" in r.getMessage()]
+    assert len(said) == 2, said
+
+
+@pytest.mark.parametrize("when", ["after-the-read", "during-the-read"])
+def test_c3_2c_b_2_a_restored_run_released_between_the_read_and_a_start_is_still_owned_on_that_pass(worlds, tmp_path,
+                                                                                                   monkeypatch, when):
+    """(The independent review of 6ba07fa, ruling 1c) The restore watch releases a restored attempt on the status
+    owner's thread while this pass reads the outbox, or right after (its entry written after the read began, its
+    record dropped from `pending` and its fence lifted before the loop looks at the run). The read took the restored
+    runs BEFORE it read the entries: the run is still owned on that pass, so nothing is started for it."""
+    w, w2, sr = _restored_world(worlds, tmp_path)
+    a = w.hub.attempts["r1"]
+    w2.hub.runs["r1"]["state"] = "assigned"
+
+    def release(node):
+        for rec in list(node.restored.pending.values()):
+            node.groups.try_lift(rec.token)
+        node.restored.pending.clear()
+    if when == "after-the-read":
+        real = node_runs.read_outbox
+
+        def raced(node):
+            real(node)
+            release(node)
+        monkeypatch.setattr(node_runs, "read_outbox", raced)
+    else:
+        real_load = run_outbox.Outbox.load
+
+        def load(self):
+            release(w2.node)
+            return real_load(self)
+        monkeypatch.setattr(run_outbox.Outbox, "load", load)
+    n = len(w2.hub.tried)
+    w2.node.tick()
+    assert [b for b in _tried_since(w2, n, a) if b.get("disposition") is None] == [], w2.hub.tried[n:]
+    assert w2.node.running == {} and w2.node.sup_snapshot == ()
+    sr.launch.handle.close_commands()
+
+
+def test_c3_2c_b_2_a_voided_entry_is_said_once_per_node_start_and_fences_its_attempt(worlds, caplog):
+    """(The independent review of 6ba07fa, ruling 2) A VOIDED entry left in the outbox is said once per node start (its
+    run, attempt and phase; nothing else), never sent, and fences its attempt."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    box = outbox_of(w)
+    box.prepare(run_outbox.Disposition(run_id="r9", hub_attempt=A, launch_id="c" * 32))
+    box.void(A)
+    w2 = _restart(worlds, w)
+    for _ in range(3):
+        w2.node.tick()
+    w3 = _restart(worlds, w2)
+    w3.node.tick()
+    said = [r.getMessage() for r in caplog.records if "was voided" in r.getMessage()]
+    assert len(said) == 2 and all("r9" in m and A in m for m in said), said
+    assert w.hub.tried == [] and node_runs.fenced(w3.node, A)
+    assert [d.phase for d in box.load()[0]] == [run_outbox.VOIDED]
+
+
+def test_c3_2c_b_2_a_live_release_meeting_another_launchs_entry_is_held_for_a_person_and_said_once(w, caplog,
+                                                                                                  monkeypatch):
+    """(The independent review of 6ba07fa, ruling 1d) Its proof taken, a live attempt's `prepare` meets ANOTHER
+    launch's disposition kept for the same hub attempt: nothing is written or removed, neither entry is sent as the
+    other's, and the attempt is HELD for a person (final: no retry), said once with both launches and the attempt; its
+    record stays for the next start."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    a = sr.hub_attempt
+    other = run_outbox.Disposition(run_id="r1", hub_attempt=a, launch_id="c" * 32)
+    outbox_of(w).prepare(other)
+    asked = []
+    real = run_outbox.Outbox.prepare
+
+    def prepare(self, d, rearm=False):
+        asked.append(d.launch_id)
+        return real(self, d, rearm)
+    monkeypatch.setattr(run_outbox.Outbox, "prepare", prepare)
+    sr.ask("terminate", "a test's stop")
+    assert w.tick_until(lambda: sr.final)
+    t = time.monotonic() + 2 * node_runs.RETRY_SECONDS
+    while time.monotonic() < t:
+        w.node.tick()
+        time.sleep(0.05)
+    assert sr.state == node_runs.HELD and sr.reason == node_runs.COLLISION and asked == [sr.attempt]
+    said = [r.getMessage() for r in caplog.records if "another launch's release" in r.getMessage()]
+    assert len(said) == 1 and all(x in said[0] for x in ("r1", "c" * 32, a, sr.attempt)), said
+    assert outbox_of(w).load()[0] == [other] and w.journal_ids() == [sr.attempt]
+    assert [b for _r, b in w.hub.tried if b["state"] == "ended"] == []
+
+
+def test_c3_2c_b_2_a_restored_release_meeting_another_launchs_entry_is_held_for_a_person_not_retried(tmp_path):
+    """(The independent review of 6ba07fa, ruling 1d) The restore worker's `prepare` meets ANOTHER launch's
+    disposition for the same hub attempt: nothing removed, the other entry neither voided nor made sendable, and the
+    launch is a person's (final: its removal is not asked again), with both launches and the attempt in its reason."""
+    j, rec, watch = _one_record(tmp_path)
+    other = run_outbox.Disposition(run_id="r1", hub_attempt=A, launch_id="d" * 32)
+    watch.outbox.prepare(other)
+    kind, why = watch._remove(rec, False)
+    assert kind == shimrestore._VOID and "d" * 32 in why and A in why
+    assert watch.outbox.load()[0] == [other] and j.get(rec.launch_id) == rec
+    watch.removing.add(rec.launch_id)
+    watch._apply(rec.launch_id, kind, why)
+    assert watch.final[rec.launch_id] == why and rec.launch_id not in watch.removing

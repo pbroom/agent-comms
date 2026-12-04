@@ -105,6 +105,28 @@ class OutboxUnreadable(Exception):
         self.reason = reason
 
 
+class Collision(ValueError):
+    """(The independent review of 6ba07fa, ruling 1d) `prepare` met ANOTHER launch's disposition kept for the same hub
+    attempt: nothing was written, and neither is ever sent as the other's. Its fields are ids only (no message text):
+    the attempt, the launch whose entry is kept, the launch that asked."""
+
+    def __init__(self, hub_attempt: str, kept_launch: str, launch: str):
+        super().__init__("another launch's disposition is kept for this hub attempt")
+        self.hub_attempt, self.kept_launch, self.launch = hub_attempt, kept_launch, launch
+
+
+class Unreadable(str):
+    """(The independent review of 6ba07fa, ruling 1b) One reason `load` gives for an entry it cannot read (a text, as
+    before), and the hub attempt its FILE NAME names (`attempt`; None when the name is not an entry's): the attempt an
+    unreadable entry still fences."""
+    attempt: str | None
+
+    def __new__(cls, text: str, attempt: str | None):
+        self = super().__new__(cls, text)
+        self.attempt = attempt
+        return self
+
+
 @dataclass(frozen=True)
 class Disposition:
     """One supervised attempt's terminal disposition, as the hub is to be told it."""
@@ -258,7 +280,7 @@ class Outbox:
         old = self.get(d.hub_attempt)
         if old is not None:
             if old.launch_id != d.launch_id or old.run_id != d.run_id:
-                raise ValueError("another launch's disposition is kept for this hub attempt")
+                raise Collision(d.hub_attempt, old.launch_id, d.launch_id)
             if old.phase == VOIDED and rearm:
                 new = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None, "sealed": False,
                                                   "checkout": None}))
@@ -374,7 +396,9 @@ class Outbox:
                 out.append(self._read(name))
             except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
                 what = f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__
-                problems.append(f"run outbox entry {os.path.join(self.directory, name)!r}: {what}")
+                named = _NAME.fullmatch(name)
+                problems.append(Unreadable(f"run outbox entry {os.path.join(self.directory, name)!r}: {what}",
+                                           named.group(1) if named is not None else None))
         return out, problems
 
     def sweep_temporaries(self) -> None:

@@ -271,8 +271,8 @@ ROWS = [
     ('NR9', 'Review 06af4bf 1 a launch with no record never got GO',
      '    if getattr(sr.launch, "record", None) is None:\n        go = False',
      '    if False:\n        go = False'),
-    ('NR9', 'Review 06af4bf 1 a note no entry will ever take owns no run',
-     '            if extra.get("attempt") not in owed and extra.get("attempt") not in live:\n'
+    ('NR9', 'Review 06af4bf 1 a note no entry will ever take owns no run',     # (re-anchored: review of 6ba07fa, nit 4)
+     '            if extra.get("attempt") not in owed:\n'
      '                node.sup_unreported.pop(rid, None)',
      '            if False:\n                node.sup_unreported.pop(rid, None)'),
     ('N9', 'Review 06af4bf 2 a marked run listed running with no local owner gets no unscoped report',
@@ -284,28 +284,37 @@ ROWS = [
      '    go = True if sr.attached else False if outcome == shimlaunch.WITHDRAWN else None'),
     ('NR9', 'Review 06af4bf 5 a refused or taken release owns its run no more, at once',
      '                owed.pop(d.hub_attempt, None)\n            continue', '                pass\n            continue'),
-    ('N9', 'Review 06af4bf 5 a refused entry owns no run from the start',
-     '                self.sup_outbox_runs = {d.run_id for d in entries if d.phase != run_outbox.REFUSED}',
-     '                self.sup_outbox_runs = {d.run_id for d in entries}'),
-    ('N9', 'Review 06af4bf 5 a refused entry is said once per node start',
-     '                    if d.phase == run_outbox.REFUSED:\n                        log.warning(',
-     '                    if False:\n                        log.warning('),
+    # (re-anchored for the review of 6ba07fa: the start's view and each pass's are ONE function, `node_runs._view`)
+    ('NR9', 'Review 06af4bf 5 a refused entry owns no run (each read, the start\'s included)',
+     '    owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}',
+     '    owed = {d.hub_attempt: d.run_id for d in entries}'),
+    ('NR9', 'Review 06af4bf 5 a refused entry is said',
+     '            if d.phase == run_outbox.REFUSED:\n                log.warning(',
+     '            if False:\n                log.warning('),
+    ('NR9', 'Review 06af4bf 5 a refused or voided entry is said once per node start',
+     '            node.evidence_said.add((d.hub_attempt, d.phase))', '            pass'),
+    ('NR9', 'Review 06af4bf 5 a refusal said when it is refused is not said again in this process',
+     '            node.evidence_said.add((d.hub_attempt, run_outbox.REFUSED))', '            pass'),
+    ('NR9', 'Review 6ba07fa 2 a voided entry is said',
+     '        if d.phase in (run_outbox.REFUSED, run_outbox.VOIDED) and', '        if d.phase in (run_outbox.REFUSED,) and'),
+    ('N9', 'Review 6ba07fa 2 refused and voided entries are said at the node\'s start',
+     '                node_runs._view(self, entries, problems, [] if self.restored is None else [',
+     '                (lambda *a: None)(self, entries, problems, [] if self.restored is None else ['),
     # Sol's check of 17814fa
-    ('N9', 'Sol 17814fa 1 an attempt released here is never started again',
-     '        if hub_attempt is not None and hub_attempt in self.sup_done_attempts:', '        if False:'),
-    ('N9', 'Sol 17814fa 1 an attempt released here is never no-GO reported',
-     '                                  and node_runs.hub_attempt_of(r) not in self.sup_done_attempts):',
+    ('N9', 'Sol 17814fa 1 an attempt released here is never started again',     # (re-anchored: review of 6ba07fa)
+     '        if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):',
+     '        if False:'),
+    ('N9', 'Sol 17814fa 1 an attempt released here is never no-GO reported',     # (re-anchored: review of 6ba07fa)
+     '                                  and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):',
      '                                  ):'),
-    ('NR9', 'Sol 17814fa 1 the attempt fence grows with every pass',
-     '        node.sup_done_attempts |= {d.hub_attempt for d in entries}', '        pass'),
-    ('N9', 'Sol 17814fa 1 the attempt fence from the start',
-     '                self.sup_done_attempts = {d.hub_attempt for d in entries}',
-     '                self.sup_done_attempts = set()'),
+    ('NR9', 'Sol 17814fa 1 the attempt fence grows with every read',     # (re-anchored: review of 6ba07fa)
+     '    node.sup_done_attempts |= {d.hub_attempt for d in entries}', '    pass'),
     ('SR9', 'Sol 17814fa 2 a restored disposition is prepared only right before the worker\'s own unlink',
-     # (re-anchored for Sol's check of 164459f: the re-armed prepare)
-     '        kind, why = self._remove_record(r, unlinked,\n'
-     '                                        (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)',
-     '        if d is not None:\n            self.outbox.prepare(d)\n        kind, why = self._remove_record(r, unlinked, None)'),
+     # (re-anchored for Sol's check of 164459f: the re-armed prepare; and for the review of 6ba07fa: inside its `try`)
+     '            kind, why = self._remove_record(r, unlinked,\n'
+     '                                            (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)',
+     '            if d is not None:\n                self.outbox.prepare(d)\n'
+     '            kind, why = self._remove_record(r, unlinked, None)'),
     # Sol's check of 164459f
     ('SR9', 'Sol 164459f 1 the worker\'s fresh read re-arms a voided disposition',
      '(lambda: self.outbox.prepare(d, rearm=True))', '(lambda: self.outbox.prepare(d))'),
@@ -323,4 +332,47 @@ ROWS = [
      '            if d.sealed:\n                pass'),
     ('RO8', 'Sol 7dc7ffd 5 a sealed entry is never changed',
      '        if old.phase != SENDABLE or old.sealed:', '        if old.phase != SENDABLE:'),
+    # the independent review of 6ba07fa
+    ('N9', 'Review 6ba07fa 1a the outbox is read at the start of each pass, before any assignment',
+     '                node_runs.read_outbox(self)', '                pass'),
+    ('N9', 'Review 6ba07fa 1a no marked start without this pass\'s read',
+     '        if hub_attempt is not None and self.run_sup is not None and not self.outbox_read:\n            return',
+     '        if False:\n            return'),
+    ('N9', 'Review 6ba07fa 1a no no-GO report without this pass\'s read',
+     '                                  and self.outbox_read\n', ''),
+    ('NR9', 'Review 6ba07fa 1a a read that raises leaves no earlier view trusted',
+     '    node.outbox_read = False\n    try:\n        live = _live_attempts(node)',
+     '    try:\n        live = _live_attempts(node)'),
+    ('NR9', 'Review 6ba07fa 1a a read that raises is said once',
+     '        if not node.outbox_unread_said:', '        if True:'),
+    ('NR9', 'Review 6ba07fa 1a ... and said again once reads fail again after one succeeded',
+     '    node.outbox_unread_said = False\n    owed = _view(', '    owed = _view('),
+    ('NR9', 'Review 6ba07fa 1b an unreadable entry fences the attempt its file name names',
+     '    node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}',
+     '    node.sup_unreadable_attempts = set()'),
+    ('NR9', 'Review 6ba07fa 1b the fence includes the unreadable entries\' attempts',
+     '    return attempt in node.sup_done_attempts or attempt in node.sup_unreadable_attempts',
+     '    return attempt in node.sup_done_attempts'),
+    ('RO8', 'Review 6ba07fa 1b an unreadable entry names its attempt by its file name',
+     'named.group(1) if named is not None else None))', 'None))'),
+    ('NR9', 'Review 6ba07fa 1c the runs restored when the read began are owned on that pass',
+     '    node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}\n    return owed',
+     '    node.sup_outbox_runs = set(owed.values())\n    return owed'),
+    ('NR9', 'Review 6ba07fa 1c the restored runs are taken before the entries are read',
+     '        restored = [] if node.restored is None else [\n'
+     '            (r.hub_attempt, r.run) for r in list(node.restored.pending.values())]\n'
+     '        loaded, _ = node.outbox.load()',
+     '        loaded, _ = node.outbox.load()\n'
+     '        restored = [] if node.restored is None else [\n'
+     '            (r.hub_attempt, r.run) for r in list(node.restored.pending.values())]'),
+    ('RO8', 'Review 6ba07fa 1d a collision is its own error, naming both launches',
+     '                raise Collision(d.hub_attempt, old.launch_id, d.launch_id)',
+     '                raise ValueError("another launch\'s disposition is kept for this hub attempt")'),
+    ('NR9', 'Review 6ba07fa 1d a live collision is taken as one',
+     '            except run_outbox.Collision as e:\n                sr.result = ("collision", e.kept_launch)',
+     '            except ZeroDivisionError as e:\n                sr.result = ("collision", e)'),
+    ('NR9', 'Review 6ba07fa 1d a live collision is held for a person, not retried',
+     '        elif kind == "collision":', '        elif False:'),
+    ('SR9', 'Review 6ba07fa 1d a restored collision is a person\'s, the other entry untouched',
+     '        except run_outbox.Collision as e:', '        except ZeroDivisionError as e:'),
 ]
