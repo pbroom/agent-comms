@@ -356,8 +356,8 @@ def test_c3_2c_a_every_stop_of_a_supervised_run_is_a_command_never_a_number(w, m
     elif how == "lost-hub":
         assert wait_for(lambda: sr.state == node_runs.RELEASED), "the owner alone (no tick)"
         w.hub.down = False
-        # (C3-2c-b, the flaky pin) RELEASED is visible a moment before the owner hands the attempt to the loop (its
-        # supervisor's pipes are closed in between): its report may take one more pass
+        # (C3-2c-b) the report is the loop's (`reap`, on a pass), not the owner's: awaited over passes, never assumed
+        # to take exactly one (the owner queues the attempt before it is RELEASED, then closes its pipes)
         assert w.tick_until(lambda: w.hub.ended("r1"))
     else:
         assert w.tick_until(lambda: w.hub.ended("r1"))
@@ -514,10 +514,21 @@ def test_c3_2c_a_backpressure_and_a_closed_channel(w, monkeypatch):
     monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: gate.wait(30) and real_read(snap))
     # (the owner kept from looking until the supervisor is over: a leader seen gone while its supervisor still runs is
     # cleaned up BY COMMAND, legitimately, which is not the order this half pins)
+    # (Sol's approval of f3cb883) a pass that captured the attempts before they were hidden may still step r3: the
+    # channel is closed only once the owner has STARTED a pass that saw none (its earlier pass is then over)
     hidden = [True]
+    skipped = threading.Event()
     real_attempts = w.node.sup_attempts
-    monkeypatch.setattr(w.node, "sup_attempts", lambda: [] if hidden else real_attempts())
+
+    def attempts():
+        if not hidden:
+            return real_attempts()
+        if threading.current_thread().name == "node-runs":
+            skipped.set()
+        return []
+    monkeypatch.setattr(w.node, "sup_attempts", attempts)
     try:
+        assert skipped.wait(5), "the owner took a pass without r3"
         h3.close_commands()     # (it takes the closed channel as the node letting go, and ends)
         assert wait_for(lambda: h3.shim_poll() is not None), "its supervisor is over"
         hidden.clear()
