@@ -26909,3 +26909,71 @@ replays after a lost answer. Ruled here:
 | d the seam publishes marked | `'s1-grok' in {}` and three more |
 | d a failure after publication keeps the reservation | the refund made |
 | d a launch never published is recorded unmarked | the marker kept |
+
+### End to end, both seams (tests/test_c3_2c_b_3_e2e.py)
+
+The real hub (API, database), the dispatcher with its seam, a node with its seam, a real supervisor and the stand-in CLI.
+The node's runner passes the stand-in's words as its last argument, after the hub's prompt (which it never reads).
+- **Settled once:** published marked, started through the exact-attempt GO read, `running` named, the CLI exits 3,
+  released through the outbox, settled once with exit 3.
+- **Node death before its first `running` report:**
+  - The hub keeps the run assigned past NODE_LOST (silence never ends it).
+  - The restarted node restores the attempt's record, never starts it again, and says it stopping.
+  - After the proof it releases it with no exit code, and it is settled once (-1).
+- **Stop before the final GO read:** no CLI, released with no GO.
+- **Stop right after the GO read:** GO goes; the stop reaches the node in its `running` answer; it stops its own attempt
+  and releases it.
+- **Dispatcher death before settlement:** the next dispatcher settles it once, and the request fares EXACTLY as an
+  ordinary run's in the same case (status, request state, number of launches): a retry only where the request policy
+  calls for one.
+- **A lost acknowledgment replayed across the prune:** answered with the committed record two days later.
+- **`held_runs`** absent while nothing is held, taken by this hub, or refused with 422 as an older hub would: ownership
+  unchanged either way.
+
+### The forward database and the mixed-version pairings (tests/test_c3_2c_b_3_forward_db.py)
+
+- **The fixture** (tests/fixtures/c3_2c_b_3_forward/: `main.sqlite3`, `golden.json`; `.db` is git-ignored here) was
+  made by main's code at 3d2d732da64226366cc771d0f1d7b15aa3892559, with:
+  `git worktree add -b codex/c3-2c-b-3-main-3d2d732 .tmp/main-3d2d732 3d2d732da64226366cc771d0f1d7b15aa3892559`, then
+  `uv run pytest scripts/c3_2c_b_3_forward_fixture.py -q -p no:randomly`.
+  - The generator imports main's agent_comms and main's test helpers from that worktree before anything else.
+  - It runs the shared scenario (tests/c3_2c_b_3_forward.py, which takes the code under test as an argument): a hub and
+    an ordinary node make one ordinary run, reported running, and the database is copied right then. The node then
+    reports it ended and says hello, every request recorded.
+  - A later hub process then opens a copy: a new dispatcher takes over the orphan, main's node's `ended` and hello are
+    replayed, it is settled, a second request is assigned and listed, then stopped before its start and settled.
+  - Every answer and the stored records after are recorded, normalized only for the temporary directories and the
+    dispatcher's random loop token.
+  - Remade with the committed generator, the golden recordings came out identical (the database's own bytes differ;
+    its rows do not).
+- **The suite needs no git at run time.**
+  - `..._this_hub_opens_mains_database_and_answers_mains_node_as_main_did` (forward, and THIS hub with MAIN's node):
+    this PR's hub on a copy of main's database, given main's node's requests, gives main's answers and stores main's
+    records, byte for byte.
+  - `..._this_node_speaks_to_a_hub_as_mains_node_did[node-seam-unset|node-seam-set]` (MAIN's hub with THIS node): this
+    PR's node sends exactly main's node's requests, so main's hub answers as it did, and the stored records are main's.
+  - The hub rows (HN10, HA10, DS10) also run this file. Hand-checked: listing a mark on every run fails three of its
+    four tests.
+
+### The backward experiment (one-off, recorded here; not a suite test)
+
+On disposable copies of a database written through this PR's seams (three supervised attempts on one node: assigned;
+running; assigned with a stop kept as intent), the hub code of main (3d2d732) and of the deployed build (6d51950), each
+imported from its own worktree under .tmp/, did the SAME:
+
+| Asked | main 3d2d732 and deployed 6d51950 |
+|---|---|
+| the node's listing | omits the mark: main's keys only, so a node sees an ordinary assignment |
+| an attempt-scoped report | 422 (the new fields are unknown to it) |
+| a stop of an assigned attempt | ends it on the hub, "stopped before start" |
+| its node silent past NODE_LOST | the child polls -1; the record ends `node_lost` |
+| a dispatcher restart | settles all three "gone", none released |
+| an unscoped end of a running attempt | 200, ended |
+
+So an older hub can end, settle and requeue an attempt its node has not released, and hands a node an ordinary
+assignment for it.
+
+**The rollback rule.** A database holding supervised attempts stays on an ownership-aware hub and dispatcher (this PR's
+or later) until every attempt in it is released and settled. A seam-written database is kept isolated (tests and
+experiments only; no seam is set in production). Rollout and its mechanics are 2c-c's. No SQL migration: the new
+fields are additive JSON, and the forward test shows main's database is used as it is.
