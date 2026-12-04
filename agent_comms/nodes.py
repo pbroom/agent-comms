@@ -252,13 +252,13 @@ def _held_runs(value: Any) -> list[dict]:
     """(C3-2c-b-3) A node's restored runs, each exactly {launch: 32 hex, run: a run id, attempt: a hub attempt}. A
     DIAGNOSTIC for the human's view: what is not one is dropped (never a refusal of the hello), and nothing here, kept,
     absent, malformed or refused, ever clears or changes a run's ownership (only its node's release does)."""
-    def good(h: Any) -> bool:
+    def fits(h: Any) -> bool:
         return (isinstance(h, dict) and set(h) == {"launch", "run", "attempt"}
                 and isinstance(h["launch"], str) and re.fullmatch(r"[0-9a-f]{32}", h["launch"]) is not None
                 and _text(h["run"], 200) and run_attempts.is_attempt(h["attempt"]))
     if not isinstance(value, list):
         return []
-    return [dict(h) for h in value[:MAX_ITEMS] if good(h)]
+    return [dict(h) for h in value[:MAX_ITEMS] if fits(h)]
 
 
 _CHECKOUT_KEYS = {"checkout", "reason", "session", "waiting_sessions", "waiting_runs"}
