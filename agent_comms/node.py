@@ -201,6 +201,9 @@ class Node:
         # seam. Reconciled HERE, once, before any worker can write (the run owner and the restore watch start later)
         self.outbox: Any = None
         self.sup_outbox_runs: set[str] = set()      # runs with a disposition in the outbox (not yet taken)
+        # (Sol's check of 17814fa) the hub attempts already released here (any outbox entry, a refused or voided one
+        # included): an ATTEMPT fence, apart from run-wide ownership. Never started again, never no-GO reported
+        self.sup_done_attempts: set[str] = set()
         self.outbox_said: set[str] = set()          # unreadable entries already said
         self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt
         if self.run_sup is not None:
@@ -211,6 +214,7 @@ class Node:
                 # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
                 # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer)
                 self.sup_outbox_runs = {d.run_id for d in entries if d.phase != run_outbox.REFUSED}
+                self.sup_done_attempts = {d.hub_attempt for d in entries}
                 for d in entries:
                     if d.phase == run_outbox.REFUSED:
                         log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run "
@@ -510,7 +514,8 @@ class Node:
                         if not self._sup_owns(rid):     # (C3-2c-a: an attempt still owned is reported at its release)
                             if not marked:
                                 self._report(rid, "ended", error="stopped before start")
-                            elif self.run_sup is not None and node_runs.hub_attempt_of(r) is not None:
+                            elif (self.run_sup is not None and node_runs.hub_attempt_of(r) is not None
+                                  and node_runs.hub_attempt_of(r) not in self.sup_done_attempts):
                                 node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")
                     else:
                         self._start(r)
@@ -778,6 +783,14 @@ class Node:
         # attempt missing or malformed, or no seam) NEVER falls through to the ordinary spawn: refused, said once,
         # nothing started (no report: none could name a valid attempt, or no supervision here to stand behind it)
         hub_attempt = node_runs.hub_attempt_of(r)
+        if hub_attempt is not None and hub_attempt in self.sup_done_attempts:
+            # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed):
+            # never launched again, whatever the hub still lists; said once
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: its attempt %s was already released on this node: not started again", rid,
+                            hub_attempt)
+            return
         if r.get("supervised") is not None and (hub_attempt is None or self.run_sup is None):
             if rid not in self.waits_said:
                 self.waits_said.add(rid)

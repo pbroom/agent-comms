@@ -498,10 +498,84 @@ def test_c3_2c_b_2_a_refused_release_does_not_own_its_run_before_or_after_a_rest
     assert [b for _r, b in w.hub.tried if b.get("attempt") == old and b["state"] == "ended"] == sent_old
 
 
+@pytest.mark.parametrize("stop", [None, "terminate"], ids=["listed-assigned", "listed-stopped"])
+def test_c3_2c_b_2_an_attempt_released_here_is_never_started_or_no_go_reported_again(worlds, stop):
+    """(Sol's check of 17814fa) Its release refused for good, the hub still lists that SAME attempt assigned (or
+    assigned and stopped): the refused entry fences that exact attempt: never launched again, never a no-GO release
+    for it, here or after a restart (while a NEW attempt of the run would start: the refused-release pin)."""
+    w = worlds()
+    started(w, "r1", "out x")
+    old = w.hub.attempts["r1"]
+    w.hub.attempts["r1"] = "b" * 32         # (refused: 409)
+    assert w.tick_until(lambda: [d.phase for d in outbox_of(w).load()[0]] == [run_outbox.REFUSED])
+    w.hub.attempts["r1"] = old              # (the hub lists the SAME attempt again)
+    w.hub.runs["r1"] = {"run_id": "r1", "state": "assigned", "agent": "runner", "runtime": "runner",
+                        "project": T.PROJECT, "prompt": "out again", "thread_id": 1, "timeout_seconds": 60,
+                        "kill_grace_seconds": 1, "supervised": {"attempt": old}} | ({"stop": stop} if stop else {})
+    before = list(w.hub.tried)
+    for _ in range(3):
+        w.node.tick()
+    w.node.run_owner.end(5)
+    w2 = worlds(name="node")
+    w2.hub = w.hub
+    w2.node.client = w.hub
+    for _ in range(3):
+        w2.node.tick()
+    assert w.hub.tried == before, "nothing started or reported for that attempt"
+    assert w.journal_ids() == [] and w2.node.sup_snapshot == () and w2.node.running == {}
+
+
+def _one_record(tmp_path):
+    from agent_comms.node_groups import Groups
+    j = shimjournal.Journal(tmp_path / "shim-journal")
+    rec = shimjournal.Record(launch_id="c" * 32, checkout_key=(1, 2), cwd=str(tmp_path),
+                             boot="b" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                             marker=str(tmp_path / "m"), shim_pid=None, shim_start=None, session=None, run="r1",
+                             hub_attempt=A, version=shimjournal.HUB_RECORD_VERSION)
+    j.commit(rec)
+    watch = shimrestore.Restored(Groups(), j, [rec], None, time.monotonic, 1.0)
+    watch.outbox = run_outbox.Outbox(tmp_path / "run-outbox")
+    return j, rec, watch
+
+
+def test_c3_2c_b_2_a_restored_record_gone_by_another_hand_is_never_turned_into_a_release(tmp_path, monkeypatch):
+    """(Sol's check of 17814fa) The restore worker's refusal is kept: a record gone BEFORE its read gets no disposition
+    at all; one gone BETWEEN its read and its unlink (another hand) has its prepared disposition VOIDED. Neither is
+    ever made sendable, a later `resume` included."""
+    j, rec, watch = _one_record(tmp_path)
+    os.unlink(os.path.join(j.directory, f"{rec.launch_id}.json"))      # (another hand, before the read)
+    assert watch._remove(rec, False) == (shimrestore._VOID, shimrestore.GONE)
+    assert watch.outbox.load() == ([], []) and watch.outbox.resume(j)[0] == []
+    j2, rec2, watch2 = _one_record(tmp_path / "two")
+    real = j2.remove
+
+    def raced(lid, unlink=True):
+        os.unlink(os.path.join(j2.directory, f"{lid}.json"))       # (another hand, between the read and the unlink)
+        return real(lid, unlink)
+    monkeypatch.setattr(j2, "remove", raced)
+    assert watch2._remove(rec2, False) == (shimrestore._VOID, shimrestore.GONE)
+    monkeypatch.setattr(j2, "remove", real)
+    (d,), _ = watch2.outbox.resume(j2)
+    assert d.phase == run_outbox.VOIDED
+
+
+def test_c3_2c_b_2_a_restored_records_own_unlink_whose_sync_failed_is_still_released(tmp_path, monkeypatch):
+    """(Sol's check of 17814fa, apart from the refusals) The worker's OWN unlink succeeded and the directory's sync
+    failed: its disposition stays prepared, and is made sendable once a sync works (here by `resume`), never voided."""
+    j, rec, watch = _one_record(tmp_path)
+    real = shimjournal._sync_dir
+    monkeypatch.setattr(shimjournal, "_sync_dir", lambda p: (_ for _ in ()).throw(OSError(5, "sync")))
+    assert watch._remove(rec, False) == (shimrestore._UNLINKED, None)
+    assert [d.phase for d in watch.outbox.load()[0]] == [run_outbox.PREPARED]
+    monkeypatch.setattr(shimjournal, "_sync_dir", real)
+    (d,), _ = watch.outbox.resume(j)
+    assert d.phase == run_outbox.SENDABLE
+
+
 def test_c3_2c_b_2_an_operator_release_of_a_restored_attempt_is_the_same_disposition_by_a_person(tmp_path):
     """(B12) `board node-release`'s path (an authorized person's removal of a restored record): the same disposition,
     prepared before the removal and sendable after, said released by a PERSON; a removal voided (the record replaced)
-    leaves it prepared, never sendable."""
+    writes no disposition at all (Sol's check of 17814fa: prepared only right before the worker's own unlink)."""
     from agent_comms.node_groups import Groups
     j = shimjournal.Journal(tmp_path / "shim-journal")
     rec = shimjournal.Record(launch_id="c" * 32, checkout_key=(1, 2), cwd=str(tmp_path), boot="b" * 8 + "-" + "1" * 4
@@ -526,7 +600,7 @@ def test_c3_2c_b_2_an_operator_release_of_a_restored_attempt_is_the_same_disposi
     j.commit(rec2)
     other = shimjournal.Record(**(rec2.__dict__ | {"shim_pid": 4242}))     # (what was restored differs: replaced)
     assert watch._remove(other, False)[0] == shimrestore._VOID
-    assert {x.hub_attempt: x.phase for x in watch.outbox.load()[0]}["e" * 32] == run_outbox.PREPARED
+    assert "e" * 32 not in {x.hub_attempt for x in watch.outbox.load()[0]}
 
 
 # ---------------------------------------------------------------- (d) restart reconciliation, resume, replay

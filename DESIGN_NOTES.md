@@ -26430,10 +26430,10 @@ report-owed pin fails), "Sol 3", "Sol 6", "Sol 6120165 5"; C3-2b-5 K4 (two cases
 - A restored record whose `_remove` succeeded and whose `release` failed stays prepared until its launch leaves the
   restore watch; the loop's `resume` then completes it.
 - Power loss: the outbox's durability is pinned by restarts within the process and injected sync failures only.
-- (The independent review of 06af4bf, finding 7) A restored record's disposition is prepared `by=proof` before its
-  removal; if a same-user writer removes or replaces the record in between (`_remove` answers GONE or REPLACED), a
-  later `resume` makes it sendable and the hub is told "released by proof" for a removal no proof made. The same-user
-  limit, as the restore's own.
+- (The independent review of 06af4bf, finding 7; narrowed by Sol's check of 17814fa) A restored record's disposition
+  is now prepared only after its worker has seen the very record it restored, right before its own unlink, and a
+  removal refused after that is VOIDED, durably. What remains: a crash between such a refusal and its VOIDED write
+  leaves a prepared entry whose record is absent, which a later `resume` would make sendable. The same-user limit.
 - (Same review, finding 5) A new attempt of the SAME run id on a node where an earlier attempt of it ran meets that
   attempt's run log (created exclusively at main's path) and is released with no GO, said. The hub's contract retries
   with a new run id (B1), so only a reassignment of the same run id reaches this.
@@ -26543,3 +26543,23 @@ NOT OK to merge on 06af4bf: one blocker (reproduced), four shoulds, two nits. Al
   start (which says it). The hub must answer 4xx only for a release it can never accept.
 - **6** The comment on `SupRun.hub_attempt` and the notes' (b) corrected. **7** "Not proved" gains the GONE/REPLACED
   line, and the same-run-id log collision this review's pins met.
+
+### Sol's check of 17814fa
+
+- **(blocker) An attempt fence apart from run-wide ownership.** A REFUSED entry owns no RUN (the ruling), but it is
+  still the node's word that THAT attempt was released here. The node keeps the hub attempts of every outbox entry it
+  has seen (`sup_done_attempts`: at the start, and from every pass's entries, never forgotten in the process) and never
+  starts, nor no-GO reports, an assignment naming one of them, whatever the hub still lists (said once). A NEW attempt
+  of the run still starts. Pin N `..._an_attempt_released_here_is_never_started_or_no_go_reported_again[listed-
+  assigned|listed-stopped]` (here and after a restart: nothing sent, nothing launched). Rows: never started again; never
+  no-GO reported; the fence from each pass; the fence from the start (each: the pin fails).
+- **(should) The restore worker's refusal is kept.** A restored record's disposition is prepared only once its worker
+  has read the very record it restored, right before its OWN unlink (a record gone before the read, or replaced, gets
+  none); a removal refused after that (gone between the read and the unlink by another hand, or reappeared) has its
+  prepared entry made VOIDED (a new phase: kept as evidence, never resumed, never sent), durably; a failure to void
+  raises, so the worker's job is retried and voids it then. A legitimate own unlink whose directory sync failed is
+  unchanged: prepared, then sendable once a sync works. Pins N `..._a_restored_record_gone_by_another_hand_is_never_
+  turned_into_a_release` (before the read: no entry; between the read and the unlink: VOIDED, and `resume` leaves it),
+  `..._a_restored_records_own_unlink_whose_sync_failed_is_still_released`; the operator pin restated (a replaced
+  record: no entry). Rows: prepared only before the worker's own unlink (the entry existed); a refused removal voids it
+  (`sendable` after resume).

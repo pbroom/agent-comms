@@ -787,6 +787,7 @@ def send_dispositions(node: Any) -> None:
     finally:
         # (computed AFTER this pass's sends: a release refused or taken just now owns its run no more, at once)
         node.sup_outbox_runs = set(owed.values())
+        node.sup_done_attempts |= {d.hub_attempt for d in entries}     # (an attempt fence: never forgotten here)     # (an attempt fence: never forgotten here)
         for rid, extra in list(node.sup_unreported.items()):
             if extra.get("attempt") not in owed and extra.get("attempt") not in live:
                 node.sup_unreported.pop(rid, None)

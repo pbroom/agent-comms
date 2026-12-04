@@ -415,16 +415,23 @@ class Restored:
             d = run_outbox.Disposition(run_id=r.run, hub_attempt=r.hub_attempt, launch_id=r.launch_id,
                                        by=run_outbox.BY_PERSON if r.launch_id in self._person_ok
                                        else run_outbox.BY_PROOF, cwd=run_outbox.storable_cwd(r.cwd))
-            self.outbox.prepare(d)
-        kind, why = self._remove_record(r, unlinked)
+        # (Sol's check of 17814fa) prepared only once THIS worker has seen the record it restored, right before its OWN
+        # unlink (a record gone by another hand, or replaced, gets no disposition at all)
+        kind, why = self._remove_record(r, unlinked, (lambda: self.outbox.prepare(d)) if d is not None else None)
         if d is not None and kind == _REMOVED:
             try:
                 self.outbox.release(d, lambda: run_outbox.RECORD_REMOVED)
             except Exception:
                 pass
+        elif d is not None and kind == _VOID:
+            # (Sol's check of 17814fa) its removal refused after the disposition was prepared (gone between the read and
+            # the unlink by another hand, or back after it): VOIDED, durably, so no later `resume` takes the record's
+            # absence for this node's own removal. A failure raises: the job is retried, and voids it then
+            self.outbox.void(d.hub_attempt)
         return kind, why
 
-    def _remove_record(self, r: Record, unlinked: bool) -> tuple[str, Any]:
+    def _remove_record(self, r: Record, unlinked: bool, before_unlink: Callable[[], Any] | None = None
+                       ) -> tuple[str, Any]:
         """(Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary: the
         journal's record for this launch must still be the one restored (every field), else nothing is removed and the
         authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only
@@ -445,6 +452,8 @@ class Restored:
             return _VOID, GONE
         if current != r:
             return _VOID, REPLACED
+        if before_unlink is not None:
+            before_unlink()     # (C3-2c-b-2: the disposition prepared, durable, before this worker's own unlink)
         try:
             did = self.journal.remove(r.launch_id)  # (unlink, then the directory's sync)
         except shimjournal.SyncFailed as e:

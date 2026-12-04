@@ -50,6 +50,9 @@ from .shimjournal import _check_private, _fullsync, _sync_dir, _write_all
 VERSION = 1
 OUTBOX_DIR = "run-outbox"       # under the node's data directory, beside shim-journal
 PREPARED, SENDABLE, REFUSED = "prepared", "sendable", "refused"
+# (Sol's check of 17814fa) a prepared disposition whose removal the restore worker REFUSED (the record gone by another
+# hand, replaced, or back): kept as evidence, never resumed, never sent
+VOIDED = "voided"
 RELEASED = "released"
 BY_PROOF, BY_PERSON = "proof", "person"
 # (Sol's approval of b4136c0, finding 1) `release`'s one acknowledgment that the launch record's removal is durable
@@ -153,7 +156,7 @@ def _from_json(rec: Any, name: str) -> Disposition:
         raise bad("its launch id is malformed")
     if type(rec["run_id"]) is not str or not shimjournal.RUN_ID.fullmatch(rec["run_id"]):
         raise bad("its run id is malformed")
-    if rec["phase"] not in (PREPARED, SENDABLE, REFUSED) or rec["disposition"] != RELEASED:
+    if rec["phase"] not in (PREPARED, SENDABLE, REFUSED, VOIDED) or rec["disposition"] != RELEASED:
         raise bad("its phase or disposition is unknown")
     code = rec["exit_code"]
     if not (code is None or (type(code) is int and -(2 ** 31) <= code < 2 ** 31)):
@@ -320,6 +323,17 @@ class Outbox:
                                             "checkout": checkout if _checkout_ok(checkout) else None}))
         if new.error is not None:
             new = Disposition(**(asdict(new) | {"error": new.error[:ERROR_LIMIT]}))
+        self._store(new)
+        return new
+
+    def void(self, hub_attempt: str) -> Disposition | None:
+        """(Sol's check of 17814fa) The removal this PREPARED entry stood for was refused by its worker: made VOIDED,
+        durably, so no later `resume` can take the record's absence for this node's own removal. Any other phase is
+        returned as it is."""
+        old = self.get(hub_attempt)
+        if old is None or old.phase != PREPARED:
+            return old
+        new = Disposition(**(asdict(old) | {"phase": VOIDED}))
         self._store(new)
         return new
 
