@@ -142,6 +142,10 @@ class Restored:
         self._refusal: dict[str, str] = {}
         # (R2, R5 S1) what the node's status adds to the person's view: its live held checkouts and a closed admission
         self.extra: dict = {"checkouts": [], "closed": None}
+        # (C3-2c-b-2, item 4) the node's run outbox, set by the node (with its seam) after this watch is made: a record
+        # that names a HUB attempt (version 4) gets its disposition PREPARED before its removal and made SENDABLE once
+        # the removal is durable, on this watch's own worker (one attempt's writes one at a time)
+        self.outbox: Any = None
         for lid, r in self.pending.items():
             if not owned:
                 self._finalize(lid, NOT_OWNED)
@@ -392,6 +396,27 @@ class Restored:
         return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
 
     def _remove(self, r: Record, unlinked: bool) -> tuple[str, Any]:
+        """(C3-2c-b-2, item 4; B8) A record naming a hub attempt: its disposition (released, by its proof or a person; no
+        exit code after a restart, said as unknown: B9) PREPARED and durable first (a failure raises: nothing removed,
+        retried); then the removal; then, ONLY on a confirmed durable removal (`_REMOVED`, after `_durable`), sendable.
+        A disposition that could not be made sendable stays prepared: the node's `resume` does it once this launch is
+        no longer held here."""
+        from . import run_outbox
+        d = None
+        if self.outbox is not None and r.hub_attempt is not None and r.run is not None:
+            d = run_outbox.Disposition(run_id=r.run, hub_attempt=r.hub_attempt, launch_id=r.launch_id,
+                                       by=run_outbox.BY_PERSON if r.launch_id in self._person_ok
+                                       else run_outbox.BY_PROOF, cwd=r.cwd)
+            self.outbox.prepare(d)
+        kind, why = self._remove_record(r, unlinked)
+        if d is not None and kind == _REMOVED:
+            try:
+                self.outbox.release(d, lambda: run_outbox.RECORD_REMOVED)
+            except Exception:
+                pass
+        return kind, why
+
+    def _remove_record(self, r: Record, unlinked: bool) -> tuple[str, Any]:
         """(Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary: the
         journal's record for this launch must still be the one restored (every field), else nothing is removed and the
         authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only

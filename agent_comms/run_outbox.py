@@ -59,7 +59,13 @@ FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
 _TMP = re.compile(r"([0-9a-f]{32})\.json\.[0-9a-f]{16}\.tmp")     # (one per write: finding 4)
 _KEYS = frozenset({"v", "run_id", "hub_attempt", "launch_id", "phase", "disposition", "exit_code", "go", "by",
-                   "refused_status"})
+                   "refused_status", "error", "cwd"})
+ERROR_LIMIT = 300
+
+
+def is_attempt(value: Any) -> bool:
+    """A hub attempt id's shape (32 lowercase hex), for the node's side that names none of the journal itself."""
+    return shimjournal.is_attempt_id(value)
 
 
 class OutboxUnreadable(Exception):
@@ -82,6 +88,10 @@ class Disposition:
     phase: str = PREPARED
     disposition: str = RELEASED
     refused_status: int | None = None   # (REFUSED) the hub's status
+    # (C3-2c-b-2) what the report says beside: a parked attempt's error (fixed texts, or a launch failure's type and
+    # text as main reports it), and the checkout an attached attempt ran in (inspected when the report is sent)
+    error: str | None = None
+    cwd: str | None = None
 
     def to_json(self) -> dict:
         return {"v": VERSION} | asdict(self)
@@ -121,6 +131,11 @@ def _from_json(rec: Any, name: str) -> Disposition:
     st = rec["refused_status"]
     if (rec["phase"] == REFUSED) != (type(st) is int and 400 <= st < 500):
         raise bad("its refusal status is malformed")
+    err, cwd = rec["error"], rec["cwd"]
+    if not (err is None or (type(err) is str and 0 < len(err) <= ERROR_LIMIT)):
+        raise bad("its error is malformed")
+    if not (cwd is None or (type(cwd) is str and os.path.isabs(cwd) and "\0" not in cwd and len(cwd) <= 4096)):
+        raise bad("its checkout is malformed")
     return Disposition(**{k: v for k, v in rec.items() if k != "v"})
 
 

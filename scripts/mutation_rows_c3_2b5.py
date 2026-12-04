@@ -102,8 +102,9 @@ ROWS = [
      '        if sup is not None and not self._supervisor_refused:', '        if False:'),
     ('N5', "C3-2b-5 K4 an older hub's 422 drops the capability first",
      # (re-anchored after the merge of main: the list spans two lines, the supervisor status still first)
-     'optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
-     'optional = [k for k in ("held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
+     # (re-anchored for C3-2c-b-2: `held_runs` is newer still, before it)
+     'optional = [k for k in ("held_runs", "supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
+     'optional = [k for k in ("held_runs", "held_checkouts_cut", "admission_closed", "held_checkouts", "supervisor",'),
     ('N5', 'C3-2b-5 K4 the node cuts and cleans its refusal as the hub keeps it',
      # (re-anchored: review R4; switch follow-ups F2, the one shared cleaner)
      '            said = None if sup.refusal is None else clean_refusal(sup.refusal)',

@@ -32,21 +32,26 @@ def record(lid: str = L1, version: int = shimjournal.HUB_RECORD_VERSION, hub: st
 # ---------------------------------------------------------------- inert
 
 
+NODE_SIDE = {"node.py", "node_runs.py", "shimrestore.py"}   # (C3-2c-b-2) the only modules wired to the outbox
+
+
 def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():
-    """Nothing under agent_comms/ imports run_outbox or run_attempts, and no call passes `hub_attempt=` (so no record
-    of version 4 is ever written, and no supervised assignment can be published or executed, even through the seams)."""
+    """(Restated for C3-2c-b-2, ruling 2) The node side is wired, the hub side is not: run_outbox is imported only by
+    the node-side modules (never by the hub's, the dispatcher's or the API's), run_attempts (the hub's decisions) by
+    nothing, and only node_runs.py passes a hub attempt to a launch (from an assignment the hub marked)."""
     found = []
     for path in (ROOT / "agent_comms").rglob("*.py"):
         tree = ast.parse(path.read_text())
         for n in ast.walk(tree):
-            if isinstance(n, ast.ImportFrom) and any(a.name in ("run_outbox", "run_attempts") for a in n.names):
-                found.append((path.name, n.lineno))
-            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith(("run_outbox", "run_attempts")):
-                found.append((path.name, n.lineno))
-            if isinstance(n, ast.Import) and any(a.name.endswith(("run_outbox", "run_attempts")) for a in n.names):
+            names = []
+            if isinstance(n, ast.ImportFrom):
+                names = [a.name for a in n.names] + [(n.module or "").split(".")[-1]]
+            elif isinstance(n, ast.Import):
+                names = [a.name.split(".")[-1] for a in n.names]
+            if "run_attempts" in names or ("run_outbox" in names and path.name not in NODE_SIDE):
                 found.append((path.name, n.lineno))
             if (isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "launch"
-                    and any(k.arg == "hub_attempt" for k in n.keywords)):
+                    and any(k.arg == "hub_attempt" for k in n.keywords) and path.name != "node_runs.py"):
                 found.append((path.name, n.lineno, "launch(hub_attempt=)"))
             # (C3-2c-b-2, P0-8) widened: a module named by text (importlib), a launch given `**` keywords (which may
             # carry a hub attempt), and version 4 named outside the two modules that define and write it

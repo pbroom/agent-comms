@@ -54,23 +54,43 @@ class Resp:
         return self.body
 
 
+SCOPED = ("attempt", "disposition", "go", "released_by")     # (C3-2c-b-2) the attempt-scoped report fields
+
+
 class Hub:
     """The node's client: assignments it is given (`assign`), every report it took (`reports`), a gate that BLOCKS the
-    assignments call (`block`), and a hub that is down for reports (`down`)."""
+    assignments call (`block`), and a hub that is down for reports (`down`).
 
-    def __init__(self):
+    (C3-2c-b-2) Attempt-aware, the CONTRACT the real hub must keep (the next PR): an assignment marked supervised
+    carries the attempt minted and KEPT (`attempts`) before it is listed; a report about it must name exactly that
+    attempt (else 409, nothing changed); a stop is an INTENT kept on the record (`stop`, listed, returned with a
+    `running` answer), never an end; only a release ends it, and the answer names the attempt and its committed
+    disposition (a duplicate release is answered the same, unchanged); `lose_ack` commits a report and then fails its
+    answer."""
+
+    def __init__(self, supervised: bool = True):
+        self.supervised = supervised
         self.runs: dict[str, dict] = {}
+        self.attempts: dict[str, str] = {}          # run id -> its minted attempt (kept before it is offered)
+        self.done: dict[str, dict] = {}             # run id -> its record once released (answers duplicates)
         self.reports: list[tuple[str, dict]] = []
         self.tried: list[tuple[str, dict]] = []     # every report sent, taken or not
         self.gate: threading.Event | None = None
         self.in_call = threading.Event()
         self.down = False
         self.fail_running = False   # a `running` report fails with a distinctive text
+        self.lose_ack = 0           # this many reports are committed, then their answer is lost
 
-    def assign(self, rid: str, prompt: str, **over) -> None:
-        self.runs[rid] = {"run_id": rid, "state": "assigned", "agent": "runner", "runtime": "runner",
-                          "project": PROJECT, "prompt": prompt, "thread_id": 1, "timeout_seconds": 60,
-                          "kill_grace_seconds": 1} | over
+    def assign(self, rid: str, prompt: str, supervised: bool | None = None, **over) -> str | None:
+        import secrets
+        sup = self.supervised if supervised is None else supervised
+        attempt = secrets.token_hex(16) if sup else None
+        if attempt is not None:
+            self.attempts[rid] = attempt        # (kept BEFORE it is offered)
+        self.runs[rid] = ({"run_id": rid, "state": "assigned", "agent": "runner", "runtime": "runner",
+                           "project": PROJECT, "prompt": prompt, "thread_id": 1, "timeout_seconds": 60,
+                           "kill_grace_seconds": 1} | ({"supervised": {"attempt": attempt}} if attempt else {}) | over)
+        return attempt
 
     def request(self, method, path, json=None, **kw):
         if path == "/api/nodes/assignments":
@@ -85,6 +105,8 @@ class Hub:
             if self.down or (self.fail_running and json.get("state") == "running"):
                 raise httpx.ConnectError("down: SECRET-RUNNING-TEXT")
             rid = path.rsplit("/", 1)[1]
+            if rid in self.attempts:
+                return self._supervised(rid, dict(json))
             self.reports.append((rid, dict(json)))
             r = self.runs.get(rid)
             if r is not None and r["state"] != "ended":
@@ -94,8 +116,39 @@ class Hub:
             return Resp({"state": json["state"]})
         raise AssertionError(path)
 
+    def _supervised(self, rid: str, body: dict) -> Resp:
+        if body.get("attempt") != self.attempts[rid]:
+            return Resp({"detail": "not this attempt"}, 409)        # (stale or missing: nothing changed)
+        self.reports.append((rid, body))
+        r = self.runs.get(rid)
+        if r is None:       # (released already: a duplicate is answered as committed, unchanged)
+            out = self.done.get(rid, {"state": "ended", "attempt": body["attempt"]})
+        elif body["state"] == "ended":
+            out = dict(r) | {"state": "ended", "attempt": body["attempt"],
+                             "disposition": {"state": "released", "exit_code": body.get("exit_code")}}
+            self.done[rid] = out
+            del self.runs[rid]
+        else:
+            if r["state"] == "assigned":
+                r["state"] = "running"
+            if body.get("disposition") in ("held", "stopping"):
+                r["disposition"] = {"state": body["disposition"], "reason": body.get("reason")}
+            out = dict(r) | {"attempt": body["attempt"]}
+        if self.lose_ack:
+            self.lose_ack -= 1
+            raise httpx.ConnectError("the answer was lost after the commit")
+        return Resp(out)
+
+    def ended_uncoded(self, rid: str) -> list[dict]:
+        """(C3-2c-b-2) `ended`, its exit code left out too: a parked attempt that got GO reports its leader's observed
+        code, which a test whose CLI may or may not have run before its stop cannot fix."""
+        return [{k: v for k, v in b.items() if k != "exit_code"} for b in self.ended(rid)]
+
     def ended(self, rid: str) -> list[dict]:
-        return [b for r, b in self.reports if r == rid and b["state"] == "ended"]
+        """The ended reports, as main's would read: the attempt-scoped fields left out (checked by their own pins), and
+        a released attempt's exit code left out when there is none."""
+        return [{k: v for k, v in b.items() if k not in SCOPED and not (k == "exit_code" and v is None)}
+                for r, b in self.reports if r == rid and b["state"] == "ended"]
 
 
 def run_config(tmp: Path, grace: float = 1) -> DispatchConfig:
@@ -110,7 +163,7 @@ class World:
     """One node, supervised (`sup`) or not, with its hub and the launches its seam saw."""
 
     def __init__(self, tmp: Path, sup: bool = True, name: str = "node", seam_kw: dict | None = None, **node_kw):
-        self.tmp, self.hub = tmp, Hub()
+        self.tmp, self.hub = tmp, Hub(supervised=sup)
         self.config = run_config(tmp)
         self.work = str(tmp / "checkout")
         self.log_dir = tmp / name / "node-logs"
@@ -292,15 +345,16 @@ def test_c3_2c_a_a_supervised_run_writes_the_same_log_and_reports_the_same_end(w
 
 
 def test_c3_2c_a_the_record_is_the_runs_attempt_and_durable_before_go(w):
-    """(Items 1 and 2) At GO's boundary the attempt's record is already durable: version 3, the run's id and this
-    launch's id as its attempt, no session; no CLI has run yet."""
+    """(Items 1 and 2) At GO's boundary the attempt's record is already durable: (C3-2c-b-2, ruling 1.3) version 4,
+    the run's id, this launch's id as its attempt and the HUB's attempt apart, no session; no CLI has run yet."""
     at_go = []
     w.at["go"] = lambda la: at_go.append((w.node.run_sup.journal.get(la.launch_id), w.log("r1")))
     started(w, "r1", "out hello")
     (rec, log_then), = at_go
     la = w.node.running["r1"].sup.launch
-    assert rec is not None and rec.version == shimjournal.RUN_RECORD_VERSION and rec.run == "r1"
-    assert rec.session is None and rec.to_json()["run"] == {"run_id": "r1", "attempt": la.launch_id}
+    assert rec is not None and rec.version == shimjournal.HUB_RECORD_VERSION and rec.run == "r1"
+    assert rec.session is None and rec.to_json()["run"] == {"run_id": "r1", "attempt": la.launch_id,
+                                                            "hub_attempt": w.hub.attempts["r1"]}
     assert log_then == b"", "nothing ran before GO"
     assert w.tick_until(lambda: w.hub.ended("r1"))
 
@@ -387,7 +441,7 @@ def test_c3_2c_a_a_supervised_runs_pid_never_enters_the_legacy_state_and_recover
     assert json.loads((w.log_dir / node_mod.STATE_FILE).read_text()) == {}
     w.node.run_owner.end(5)     # (the node "crashes": its owner gone, its supervisor left running)
     w2 = worlds(name="node")    # the same directories
-    w2.hub.runs = w.hub.runs
+    w2.hub.runs, w2.hub.attempts = w.hub.runs, w.hub.attempts      # (the same hub)
     calls = []
     w2.node.probe = lambda *a: calls.append(a) or "gone"
     assert w2.node.recover() == [] and calls == [] and w2.signals == []
@@ -403,7 +457,12 @@ def test_c3_2c_a_a_supervised_runs_pid_never_enters_the_legacy_state_and_recover
     sr.launch.handle.close_commands()       # its supervisor let go: it stops its group and proves it
     assert wait_for(lambda: (w2.node.status_step(), w2.node.restored.held_runs() == set())[1])
     assert w2.tick_until(lambda: w2.hub.ended("r1"))
-    assert w2.hub.ended("r1") == [{"state": "ended", "error": "node restarted while the run was going"}]
+    # (C3-2c-b-2, item 5) the restored attempt's release comes through the outbox: released, named, with its checkout
+    # (no exit code after a restart: B9), never "node restarted" (the node vouches only for what it proved)
+    assert w2.hub.ended("r1") == [{"state": "ended", "checkout": node_mod.checkout_state(w2.work)}]
+    (_r, body), = [x for x in w2.hub.reports if x[1]["state"] == "ended"]
+    assert body["attempt"] == w.hub.attempts["r1"] and body["disposition"] == "released"
+    assert body["exit_code"] is None and body["released_by"] == "proof"
 
 
 def test_c3_2c_a_a_released_run_whose_report_is_owed_is_never_said_restarted(w):
@@ -898,7 +957,8 @@ def test_sol6_the_running_report_says_go_was_confirmed_and_carries_no_pid(w):
         la.handle.cli_pid = 4242
     w.at["handed"] = known
     started(w, "r1", "out x")
-    assert w.hub.reports[0] == ("r1", {"state": "running", "pid": None})
+    # (C3-2c-b-2) and it names its hub attempt
+    assert w.hub.reports[0] == ("r1", {"state": "running", "pid": None, "attempt": w.hub.attempts["r1"]})
     assert w.tick_until(lambda: w.hub.ended("r1"))
 
 
@@ -1002,7 +1062,7 @@ def test_sol_6120165_3_one_snapshot_has_each_launch_once_across_a_refused_accept
     w.node.tick()
     assert seen == [["r1"]], seen
     assert w.tick_until(lambda: w.hub.ended("r1"))
-    assert w.hub.ended("r1") == [{"state": "ended", "error": "its supervised start was refused at acceptance"}]
+    assert w.hub.ended_uncoded("r1") == [{"state": "ended", "error": "its supervised start was refused at acceptance"}]
 
 
 @pytest.mark.parametrize("end", ["released", "held"])
@@ -1132,8 +1192,8 @@ def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unrep
     assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
     assert [s.run_id for s in w.node.sup_attempts()] == ["r1"]
     assert w.tick_until(lambda: w.hub.ended("r1"))
-    assert w.hub.ended("r1") == [{"state": "ended",
-                                  "error": "its supervised start failed after its launch (RuntimeError)"}]
+    assert w.hub.ended_uncoded("r1") == [{"state": "ended",
+                                          "error": "its supervised start failed after its launch (RuntimeError)"}]
     assert seen == [[]], "reported only once its record was removed"
     assert all("SECRET-LATE-TEXT" not in r.getMessage() for r in caplog.records)
 
@@ -1201,7 +1261,7 @@ def test_c3_2c_b_2_p0_5_a_refused_acceptance_whose_abandon_raises_is_parked_and_
     assert sr is not None and not sr.attached and "r1" not in w.node.running
     assert sr.launch.lifecycle == shimlaunch.Launch.ABANDONED
     assert w.tick_until(lambda: w.hub.ended("r1"))
-    assert w.hub.ended("r1") == [{"state": "ended",
+    assert w.hub.ended_uncoded("r1") == [{"state": "ended",
                                   "error": "its supervised start failed after its launch (RuntimeError)"}]
     assert w.journal_ids() == [] and sr.state == node_runs.RELEASED
 
