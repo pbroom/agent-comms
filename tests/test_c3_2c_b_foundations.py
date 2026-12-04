@@ -218,6 +218,9 @@ def test_c3_2c_b_a_skipped_attempt_stays_prepared_through_reconcile_and_resume(t
     assert d.phase == PREPARED
     (d,), _ = box.resume(j, skip={A1})
     assert d.phase == PREPARED
+    # (Sol's check of 0aa3bdf) an empty `only` at the start (the journal not restored whole) promotes nothing either
+    (d,), _ = box.reconcile(j, only=frozenset())
+    assert d.phase == PREPARED
     (d,), _ = box.resume(j)
     assert d.phase == SENDABLE
 

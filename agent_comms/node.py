@@ -228,8 +228,11 @@ class Node:
                 # (Sol's check of 72ec6de) the restored attempts are left PREPARED here as on every later pass (they are
                 # live: their own launch's removal is the restore watch's), so another launch's prepared entry for the
                 # same attempt is never promoted by its own record's absence
+                # (Sol's check of 0aa3bdf) and with the journal not restored whole, NO prepared entry is promoted: its
+                # record's absence from the journal this node selected proves nothing (it may be at the old location)
                 entries, problems = self.outbox.reconcile(
-                    self.run_sup.journal, skip={a for a, _ in start_restored if a is not None})
+                    self.run_sup.journal, skip={a for a, _ in start_restored if a is not None},
+                    only=None if self.journal_whole else frozenset())
                 # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
                 # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer); a
                 # VOIDED one too (the independent review of 6ba07fa, ruling 2). The fence is filled here as at each read

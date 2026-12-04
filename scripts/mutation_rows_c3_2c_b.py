@@ -392,7 +392,14 @@ ROWS = [
     ('N9', 'Sol 72ec6de 1 said once',
      '            if not self.journal_whole and not self._journal_wait_said:', '            if not self.journal_whole:'),
     ('N9', 'Sol 72ec6de 2 the start leaves the restored attempts prepared',
-     'skip={a for a, _ in start_restored if a is not None})', 'skip=set())'),
+     'skip={a for a, _ in start_restored if a is not None},', 'skip=set(),'),     # (re-anchored: Sol 0aa3bdf)
     ('RO8', 'Sol 72ec6de 2 resume leaves a skipped attempt prepared',
      ' and d.hub_attempt not in skip:', ':'),
+    # Sol's check of 0aa3bdf
+    ('N9', 'Sol 0aa3bdf the start promotes nothing without the whole journal',
+     'only=None if self.journal_whole else frozenset())', 'only=None)'),
+    ('NR9', 'Sol 0aa3bdf a pass promotes nothing without the whole journal',
+     '        if not node.journal_whole:\n            only = set()', '        if False:\n            only = set()'),
+    ('RO8', 'Sol 0aa3bdf reconcile passes its only to resume',
+     '        return self.resume(journal, only=only, skip=skip)', '        return self.resume(journal, skip=skip)'),
 ]

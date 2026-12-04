@@ -417,13 +417,15 @@ class Outbox:
                 except OSError:
                     pass
 
-    def reconcile(self, journal: "shimjournal.Journal", skip: Any = frozenset()) -> tuple[list[Disposition], list[str]]:
+    def reconcile(self, journal: "shimjournal.Journal", skip: Any = frozenset(),
+                  only: Any = None) -> tuple[list[Disposition], list[str]]:
         """(A restart, before anything is sent) `sweep_temporaries`, then `resume`: START-UP ONLY, before any worker
         can write. Returns every entry afterwards, and the reasons of the unreadable ones (as `load`). (Sol's check of
         72ec6de) `skip`: the hub attempts of the launches restored at this start, left PREPARED as every later pass
-        leaves them (`resume`'s `skip`)."""
+        leaves them (`resume`'s `skip`). (Sol's check of 0aa3bdf) `only`: as `resume`'s (an empty one promotes
+        nothing: the caller's journal was not restored whole, so a record's absence there proves nothing)."""
         self.sweep_temporaries()
-        return self.resume(journal, skip=skip)
+        return self.resume(journal, only=only, skip=skip)
 
     def resume(self, journal: "shimjournal.Journal", only: Any = None,
                skip: Any = frozenset()) -> tuple[list[Disposition], list[str]]:

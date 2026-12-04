@@ -1051,6 +1051,34 @@ def test_c3_2c_b_2_without_the_whole_journal_restored_no_marked_assignment_start
     assert len(said) == 1, said
 
 
+def test_c3_2c_b_2_a_prepared_release_is_never_promoted_by_absence_from_a_journal_not_restored_whole(worlds, tmp_path,
+                                                                                                    monkeypatch):
+    """(Sol's check of 0aa3bdf) A launch's record is journalled at the data directory (its supervisor still running);
+    the node restarts with the supervision state moved elsewhere (`ENV`), so the state reports records at the old
+    location and the journal it selects is EMPTY. A PREPARED release of that launch's attempt in the selected outbox
+    is NOT made sendable by its record's absence there (at the start, nor on any later pass), and no release is sent."""
+    from agent_comms import supervisor_state
+    w = worlds()
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    a = sr.hub_attempt
+    w.node.run_owner.end(5)
+    ext = tmp_path / "moved-state"
+    box = run_outbox.outbox_for(str(ext))
+    box.prepare(run_outbox.Disposition(run_id="r1", hub_attempt=a, launch_id=sr.attempt))
+    monkeypatch.setenv(supervisor_state.ENV, str(ext))
+    w2 = worlds(name="node")
+    w2.hub.runs, w2.hub.attempts = w.hub.runs, w.hub.attempts
+    assert w2.node.state.refusal and "journalled at" in w2.node.state.refusal, w2.node.state.refusal
+    assert w2.node.run_sup.journal.load() == [] and w2.journal_ids() == []     # (the selected journal: empty)
+    assert [d.phase for d in outbox_of(w2).load()[0]] == [run_outbox.PREPARED], "not promoted at the start"
+    for _ in range(3):
+        w2.node.tick()
+    assert [d.phase for d in outbox_of(w2).load()[0]] == [run_outbox.PREPARED], "nor on a later pass"
+    assert [b for _r, b in w.hub.tried if b.get("attempt") == a and b["state"] == "ended"] == []
+    assert shimjournal.journal_for(w.node.state.root).get(sr.attempt) is not None, "its record: still at the old place"
+    sr.launch.handle.close_commands()
+
+
 def test_c3_2c_b_2_a_conflicting_prepared_entry_stays_prepared_through_the_start(worlds, tmp_path):
     """(Sol's check of 72ec6de) A PREPARED entry for hub attempt A from another launch (its own record absent) while
     THIS launch of A is restored and held: the start's reconcile leaves it PREPARED (as every later pass does), so it is

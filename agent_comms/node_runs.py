@@ -788,6 +788,8 @@ def _read(node: Any) -> Any:
             (r.hub_attempt, r.run) for r in list(node.restored.pending.values())]
         loaded, _ = node.outbox.load()
         only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}
+        if not node.journal_whole:
+            only = set()    # (Sol's check of 0aa3bdf: a record's absence from a journal not restored whole proves nothing)
         entries, problems = node.outbox.resume(node.run_sup.journal, only=only)
     except Exception as e:
         if not node.outbox_unread_said:
