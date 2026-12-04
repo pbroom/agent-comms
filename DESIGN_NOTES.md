@@ -26424,9 +26424,34 @@ report-owed pin fails), "Sol 3", "Sol 6", "Sol 6120165 5"; C3-2b-5 K4 (two cases
 ### Not proved
 
 - Against the real hub: nothing of the hub side exists yet (next PR); the fake hub is the contract.
-- `released_by` is None for a release that committed nothing; "node shut down" is added only when the release is sent
-  by the shutting-down process (a replay after a restart says no error).
+- `released_by` is None for a release that committed nothing.
 - A restored record whose `_remove` succeeded and whose `release` failed stays prepared until its launch leaves the
   restore watch; the loop's `resume` then completes it.
 - Power loss: the outbox's durability is pinned by restarts within the process and injected sync failures only.
 
+### Sol's review of 7dc7ffd
+
+All five held against the code. Rows "Sol 7dc7ffd N ...", each applied by hand, each caught.
+- **1 (blocker) A supervised assignment failing before its launch** (in `Node._start` itself, e.g. no runner) went to
+  main's unscoped `ended`, which an attempt-aware hub refuses. Now it is a no-GO release naming its attempt
+  (`node_runs.no_go`, main's error text); an unmarked one is main's, unchanged. Pin N `..._a_supervised_assignment_
+  failing_before_its_launch_is_a_no_go_release` (every report names the attempt). Row (`if False`: an unscoped body).
+- **2 (blocker) A version-4 record on a node without the seam** (no outbox) could be removed on its proof or by a
+  person, deleting the only durable link to its hub attempt. Now `shimrestore._remove` refuses it (VOID, NO_OUTBOX):
+  record and fence kept, a person's, nothing reported, until a node with supervised runs starts. Pin N `..._a_version_4_
+  record_restored_by_a_node_without_the_seam_is_kept_and_held`. Row.
+- **3 (should) The exit code from the verified marker.** With the LEADER_EXIT event dropped, `take_proof` filled the
+  handle's code only during the removal, after the disposition was prepared (None). `disposition(sr, evidence)` now
+  takes it from the verified proof read first. Pin N `..._a_live_release_takes_its_exit_code_from_the_verified_marker_
+  when_the_event_was_dropped` (exit 7 carried; the row gives `None == 7`). Row.
+- **4 (should) Absence is only FileNotFoundError.** `os.path.lexists` was false on any lookup error; `_absent` uses
+  `lstat` and lets any other error raise (the disposition stays prepared). Pin `..._a_journal_directory_that_cannot_be_
+  looked_at_keeps_the_disposition_prepared`. Row (`except OSError`). The P0-1 and "restart keeps prepared" rows
+  re-anchored and re-applied.
+- **5 (should) The same body on every send.** Chosen: PERSIST, not "advisory". Before an entry's first send the loop
+  `seal`s it: its final error (the shutdown's "node shut down", which only that process knows) and its checkout as
+  inspected then, durable, once; a sealed entry never changes, and its report is built from the entry alone. A replay
+  after a lost acknowledgment and a restart sends the identical body. Pins N `..._a_replay_after_a_restart_sends_the_
+  same_body_the_shutdown_sealed`, foundations `..._a_sealed_entry_is_never_changed_and_its_report_is_its_own`. Rows
+  "the last fields are sealed before the first send", "a sealed entry is never changed".
+- **Nit:** the blank line at the end of this file removed.

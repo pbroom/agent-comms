@@ -345,6 +345,35 @@ def test_c3_2c_b_2_p0_1_a_missing_journal_directory_lets_a_prepared_disposition_
         assert d.phase == SENDABLE and problems == [], call
 
 
+def test_c3_2c_b_2_a_journal_directory_that_cannot_be_looked_at_keeps_the_disposition_prepared(tmp_path, monkeypatch):
+    """(Sol's review of 7dc7ffd, finding 4) Only a look that says "nothing there" (FileNotFoundError) is absence: a
+    lookup that fails otherwise (here: permission) keeps the disposition prepared, never sendable."""
+    j = Journal(tmp_path / "shim-journal")
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    real = run_outbox.os.lstat
+
+    def lstat(path, *a, **kw):
+        if os.fspath(path) == j.directory:
+            raise PermissionError(13, "denied", path)
+        return real(path, *a, **kw)
+    monkeypatch.setattr(run_outbox.os, "lstat", lstat)
+    (d,), _ = box.resume(j)
+    assert d.phase == PREPARED
+
+
+def test_c3_2c_b_2_a_sealed_entry_is_never_changed_and_its_report_is_its_own(tmp_path):
+    """(Sol's review of 7dc7ffd, finding 5) Sealing makes a sendable entry's last fields durable once; a second seal
+    changes nothing; the report is built from the entry alone (its error and checkout included)."""
+    box = Outbox(tmp_path / "run-outbox")
+    ready(box)
+    c = {"clean": True, "detail": "", "path": "/x"}
+    first = box.seal(A1, "node shut down", c)
+    again = box.seal(A1, "another", {"clean": False, "detail": "dirty", "path": "/y"})
+    assert first.sealed and again == first and Outbox(box.directory).get(A1) == first
+    assert first.report()["error"] == "node shut down" and first.report()["checkout"] == c
+
+
 def test_c3_2c_b_2_p0_2_sendable_is_private_and_the_retry_needs_the_record_gone(tmp_path):
     """(P0-2) No public way to make an entry sendable while its launch record is committed: `sendable` is private; the
     retry (`resume`) leaves it prepared while the record is in the journal, and only `release` with the acknowledgment

@@ -327,7 +327,7 @@ class RunOwner:
                     got = fn(self.node.groups, sup.journal, sup.owners, sr.launch, evidence=evidence)
                     raw.append(got)
                     return run_outbox.RECORD_REMOVED if got in DURABLY_REMOVED else got
-                outbox.release(disposition(sr), remove)
+                outbox.release(disposition(sr, evidence), remove)
                 sr.result = ("answer", raw[0] if raw else shimlaunch.KEPT)
             except Exception as e:
                 sr.result = ("failed", type(e).__name__)
@@ -615,11 +615,18 @@ def hub_attempt_of(r: Any) -> str | None:
     return None
 
 
-def disposition(sr: SupRun) -> Any:
+def disposition(sr: SupRun, evidence: Any = None) -> Any:
     """(The proof worker) The attempt's terminal disposition, as the outbox keeps it: its leader's observed exit code
-    (or none), whether GO went, and what its report adds (a parked attempt's error; an attached one's checkout)."""
+    (or none), whether GO went, and what its report adds (a parked attempt's error; an attached one's checkout).
+    (Sol's review of 7dc7ffd, finding 3) With no LEADER_EXIT observed (the event dropped), the code the VERIFIED
+    marker carries (`evidence`, the proof read the removal is about to take): the same code `take_proof` gives the
+    handle, known before the disposition is prepared."""
     h = sr.launch.handle
     code = sr.exit_code if sr.exit_code is not None or h is None else h.leader_code
+    record = getattr(evidence, "record", None)
+    if code is None and getattr(evidence, "kind", None) == "empty" and isinstance(record, dict) \
+            and type(record.get("leader_exit")) is int:
+        code = record["leader_exit"]
     outcome = getattr(sr.launch, "outcome", None)
     go = True if sr.attached or outcome == shimlaunch.STARTED else False if outcome == shimlaunch.WITHDRAWN else None
     return run_outbox.Disposition(run_id=sr.run_id, hub_attempt=sr.hub_attempt, launch_id=sr.attempt,
@@ -769,16 +776,19 @@ def send_dispositions(node: Any) -> None:
         if d.phase != run_outbox.SENDABLE or d.hub_attempt in live:
             continue
         extra = node.sup_unreported.get(d.run_id) or {}
+        if not d.sealed:
+            # (Sol's review of 7dc7ffd, finding 5) the body's last fields made durable BEFORE the first send (the
+            # shutdown's error, which only this process knows; the checkout as inspected now): every send of this
+            # attempt, a replay after a restart included, is the same body
+            error = extra.get("error") if extra.get("attempt") == d.hub_attempt else None
+            try:
+                d = outbox.seal(d.hub_attempt, error, checkout_state(d.cwd) if d.cwd is not None else None) or d
+            except Exception as e:
+                log.warning("the run outbox could not be written (%s); asked again on the next pass", hostlog.facts(e))
+                continue
+            if not d.sealed:
+                continue
         body = d.report()
-        error = extra.get("error") if extra.get("attempt") == d.hub_attempt else None
-        if error or d.error:
-            body["error"] = error or d.error
-        if d.cwd is not None:
-            if d.hub_attempt not in node.outbox_checkouts:
-                node.outbox_checkouts[d.hub_attempt] = checkout_state(d.cwd)
-            c = node.outbox_checkouts[d.hub_attempt]
-            if c is not None:
-                body["checkout"] = c
         try:
             ack = node._call("POST", f"/api/nodes/runs/{d.run_id}", json=body)
         except Exception as e:
@@ -790,7 +800,6 @@ def send_dispositions(node: Any) -> None:
             _outbox_step(lambda: outbox.refused(d.hub_attempt, status))
             continue
         if _acknowledged(ack, d) and _outbox_step(lambda: outbox.taken(d.hub_attempt)):
-            node.outbox_checkouts.pop(d.hub_attempt, None)
             if extra.get("attempt") == d.hub_attempt:
                 node.sup_unreported.pop(d.run_id, None)
 

@@ -93,6 +93,17 @@ def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_clos
     assert len(said) == 1 and "cannot run supervised" in said[0] and "no supervision here" in said[0], said
 
 
+def test_c3_2c_b_2_a_supervised_assignment_failing_before_its_launch_is_a_no_go_release(w):
+    """(Sol's review of 7dc7ffd, finding 1) `Node._start` itself fails before any launch (here: no runner on this
+    machine for the agent): released with no GO, naming the attempt, with main's error text; no unscoped report."""
+    a = w.hub.assign("r1", "out x", agent="nosuch", runtime="nosuch")
+    w.node.tick()
+    assert all(b.get("attempt") == a for _r, b in w.hub.tried), w.hub.tried
+    body = released_body(w, "r1")
+    assert body["go"] is False and body["exit_code"] is None and body["error"].startswith("LookupError: ")
+    assert w.journal_ids() == [] and w.node.sup_snapshot == ()
+
+
 def test_c3_2c_b_2_no_dispatched_launch_writes_a_version_3_record():
     """(Ruling 1.3) The one launch of a dispatched run (node_runs.start) always gives the hub's attempt: a version-4
     record. (Version 3 records still RESTORE: test_supervised_runs' same-text pin.)"""
@@ -352,6 +363,23 @@ def test_c3_2c_b_2_a_restored_attempt_says_stopping_then_is_released_through_the
     assert body["attempt"] == a and body["exit_code"] is None and body["released_by"] == "proof"
 
 
+def test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kept_and_held(worlds, tmp_path):
+    """(Sol's review of 7dc7ffd, finding 2) A node WITHOUT the seam (no outbox) restores a version-4 run record and its
+    supervisor then proves its group gone: the record is NOT removed (it is the only durable link to the hub's
+    attempt, whose release could not be recorded here): kept, its checkout fenced, a person's, nothing reported."""
+    w = worlds()
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    w.node.run_owner.end(5)
+    u = worlds(sup=False, name="node")
+    u.hub.runs, u.hub.attempts = w.hub.runs, w.hub.attempts
+    assert u.node.outbox is None and u.node.restored is not None
+    sr.launch.handle.close_commands()
+    assert u.tick_until(lambda: sr.attempt in u.node.restored.final)
+    assert u.node.restored.final[sr.attempt] == shimrestore.NO_OUTBOX
+    assert [r.launch_id for r in shimjournal.journal_for(u.node.state.root).load()] == [sr.attempt]
+    assert u.node.groups.blocked(u.work) and u.hub.tried == []
+
+
 def test_c3_2c_b_2_an_operator_release_of_a_restored_attempt_is_the_same_disposition_by_a_person(tmp_path):
     """(B12) `board node-release`'s path (an authorized person's removal of a restored record): the same disposition,
     prepared before the removal and sendable after, said released by a PERSON; a removal voided (the record replaced)
@@ -405,6 +433,46 @@ def test_c3_2c_b_2_a_node_dead_between_the_removal_and_its_report_delivers_the_r
     assert w2.tick_until(lambda: outbox_of(w2).load() == ([], []))
     body = released_body(w2, "r1")
     assert body["exit_code"] == 5 and body["attempt"] == w.hub.attempts["r1"]
+
+
+def test_c3_2c_b_2_a_live_release_takes_its_exit_code_from_the_verified_marker_when_the_event_was_dropped(w, monkeypatch):
+    """(Sol's review of 7dc7ffd, finding 3) The LEADER_EXIT event is dropped: the release still carries the leader's
+    exit code, from the verified marker, in the disposition made durable before the record's removal."""
+    real = shimchild.ShimChild._take
+
+    def take(self, final=False):
+        self._evt_buf = b"\n".join(x for x in self._evt_buf.split(b"\n") if not x.startswith(b"LEADER_EXIT"))
+        return real(self, final)
+    monkeypatch.setattr(shimchild.ShimChild, "_take", take)
+    sr = started(w, "r1", "out x exit 7")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert not any(e[0] == "LEADER_EXIT" for e in sr.launch.handle.events)
+    assert released_body(w, "r1")["exit_code"] == 7
+
+
+def test_c3_2c_b_2_a_replay_after_a_restart_sends_the_same_body_the_shutdown_sealed(worlds):
+    """(Sol's review of 7dc7ffd, finding 5) The node shuts down while the hub cannot take reports: the release's last
+    fields (its "node shut down" error, its checkout as inspected) are made durable before the first send; the hub
+    then commits a send whose answer is lost; a new node process replays the SAME body, and it is taken."""
+    w = worlds()
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    w.hub.down = True
+    from agent_comms.node import shut_down
+    shut_down(w.node)
+    (d,) = outbox_of(w).load()[0]
+    assert d.sealed and d.error == "node shut down" and d.checkout == node_mod.checkout_state(w.work)
+    w.hub.down, w.hub.lose_ack = False, 1
+    w2 = worlds(name="node")
+    w2.hub = w.hub
+    w2.node.client = w.hub
+    w2.node.tick()
+    w3 = worlds(name="node")
+    w3.hub = w.hub
+    w3.node.client = w.hub
+    assert w3.tick_until(lambda: outbox_of(w3).load() == ([], []))
+    bodies = [b for r, b in w.hub.reports if r == "r1" and b["state"] == "ended"]
+    assert len(bodies) == 2 and bodies[0] == bodies[1] and bodies[0]["error"] == "node shut down"
+    assert bodies[0]["attempt"] == w.hub.attempts["r1"] and sr.state == node_runs.RELEASED
 
 
 def test_c3_2c_b_2_an_acknowledgment_lost_after_the_commit_is_replayed_the_same_and_taken_once(w):

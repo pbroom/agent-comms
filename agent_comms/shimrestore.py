@@ -76,6 +76,9 @@ LIFTING = "its record is removed; its checkout is freed on the next pass"
 ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
 REPLACED = "the journal's record for this launch is not the one this node restored: nothing was released"
 GONE = "this launch's record is no longer in the journal: nothing was released"
+# (C3-2c-b-2) a dispatched run's record that names its hub attempt, on a node that cannot record its release for the hub
+NO_OUTBOX = ("a supervised run's record whose release this node cannot record for the hub (no run outbox here): "
+             "kept, and its checkout held, until a node with supervised runs starts")
 REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
               "nothing was released")
 # (Sol's review of 07fb81c, finding 1) the external state root could be read but not locked: its records are held
@@ -403,6 +406,11 @@ class Restored:
         no longer held here."""
         from . import run_outbox
         d = None
+        if r.hub_attempt is not None and self.outbox is None:
+            # (Sol's review of 7dc7ffd, finding 2) the record is the only durable link to its hub attempt: with no outbox
+            # here (no seam) its release could not be recorded for the hub, so it is NOT removed: record and fence kept,
+            # a person's, until a node that can record it starts
+            return _VOID, NO_OUTBOX
         if self.outbox is not None and r.hub_attempt is not None and r.run is not None:
             d = run_outbox.Disposition(run_id=r.run, hub_attempt=r.hub_attempt, launch_id=r.launch_id,
                                        by=run_outbox.BY_PERSON if r.launch_id in self._person_ok

@@ -202,7 +202,6 @@ class Node:
         self.outbox: Any = None
         self.sup_outbox_runs: set[str] = set()      # runs with a disposition in the outbox (not yet taken)
         self.outbox_said: set[str] = set()          # unreadable entries already said
-        self.outbox_checkouts: dict[str, Any] = {}  # hub attempt -> its checkout as inspected for its report
         self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt
         if self.run_sup is not None:
             from . import run_outbox
@@ -874,7 +873,12 @@ class Node:
             log.warning("could not start run %s: %s", rid, hostlog.facts(e))
             if made:
                 self._remove_browser_output(rid, out_dir)
-            self._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
+            if hub_attempt is not None:
+                # (C3-2c-b-2, Sol's review of 7dc7ffd, finding 1) a supervised assignment that failed before its launch
+                # committed nothing: released with no GO, naming its attempt, never main's unscoped report
+                node_runs.no_go(self, rid, hub_attempt, f"{type(e).__name__}: {e}"[:300])
+            else:
+                self._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
             return
         self.waits_said.discard(rid)
         local = _Local(rid, child, self.clock(), float(r.get("timeout_seconds") or 1800),

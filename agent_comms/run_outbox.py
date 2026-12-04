@@ -59,7 +59,8 @@ FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
 _TMP = re.compile(r"([0-9a-f]{32})\.json\.[0-9a-f]{16}\.tmp")     # (one per write: finding 4)
 _KEYS = frozenset({"v", "run_id", "hub_attempt", "launch_id", "phase", "disposition", "exit_code", "go", "by",
-                   "refused_status", "error", "cwd"})
+                   "refused_status", "error", "cwd", "checkout", "sealed"})
+_CHECKOUT_KEYS = frozenset({"clean", "detail", "path"})
 ERROR_LIMIT = 300
 
 
@@ -92,15 +93,22 @@ class Disposition:
     # text as main reports it), and the checkout an attached attempt ran in (inspected when the report is sent)
     error: str | None = None
     cwd: str | None = None
+    # (Sol's review of 7dc7ffd, finding 5) the report's last fields, made durable ONCE before its first send (`seal`):
+    # the checkout as inspected then, and the final error; every send of it, a replay after a restart included, is the
+    # same body
+    checkout: dict | None = None
+    sealed: bool = False
 
     def to_json(self) -> dict:
         return {"v": VERSION} | asdict(self)
 
     def report(self) -> dict:
         """The report body the hub is sent for it (C3-2c-b's wire): ended, naming the attempt, with its exit code
-        (or none: unknown), whether it ever got GO, and who released it."""
-        return {"state": "ended", "attempt": self.hub_attempt, "disposition": self.disposition,
-                "exit_code": self.exit_code, "go": self.go, "released_by": self.by}
+        (or none: unknown), whether it ever got GO, who released it, and (as main's) its error or its checkout."""
+        return ({"state": "ended", "attempt": self.hub_attempt, "disposition": self.disposition,
+                 "exit_code": self.exit_code, "go": self.go, "released_by": self.by}
+                | ({"error": self.error} if self.error else {})
+                | ({"checkout": dict(self.checkout)} if self.checkout is not None else {}))
 
     def check(self) -> None:
         _from_json(self.to_json(), f"{self.hub_attempt}.json")
@@ -136,6 +144,13 @@ def _from_json(rec: Any, name: str) -> Disposition:
         raise bad("its error is malformed")
     if not (cwd is None or (type(cwd) is str and os.path.isabs(cwd) and "\0" not in cwd and len(cwd) <= 4096)):
         raise bad("its checkout is malformed")
+    c = rec["checkout"]
+    if not (c is None or (type(c) is dict and set(c) <= _CHECKOUT_KEYS and type(c.get("clean")) is bool
+                          and type(c.get("detail", "")) is str and len(c.get("detail", "")) <= 300
+                          and type(c.get("path", "")) is str and len(c.get("path", "")) <= 4096)):
+        raise bad("its checkout state is malformed")
+    if type(rec["sealed"]) is not bool:
+        raise bad("its seal is malformed")
     return Disposition(**{k: v for k, v in rec.items() if k != "v"})
 
 
@@ -264,6 +279,21 @@ class Outbox:
         except FileNotFoundError:
             pass
 
+    def seal(self, hub_attempt: str, error: str | None, checkout: dict | None) -> Disposition | None:
+        """(Sol's review of 7dc7ffd, finding 5; the node's loop, before the FIRST send) a SENDABLE entry's last report
+        fields made durable: its final error (or the one it has) and its checkout as inspected now. Once sealed it is
+        never changed again (returned as it is, once durable): every send is the same body."""
+        old = self.get(hub_attempt)
+        if old is None:
+            return None
+        if old.phase != SENDABLE or old.sealed:
+            self._durable()
+            return old
+        new = Disposition(**(asdict(old) | {"sealed": True, "error": (error or old.error or None),
+                                            "checkout": checkout}))
+        self._store(new)
+        return new
+
     def refused(self, hub_attempt: str, status: int) -> Disposition | None:
         """(The hub refused it for good: a 4xx) kept, REFUSED, with the status: visible, never sent again."""
         old = self.get(hub_attempt)
@@ -336,7 +366,7 @@ class Outbox:
         for d in entries:
             if d.phase == PREPARED and (only is None or d.hub_attempt in only):
                 try:
-                    gone = not os.path.lexists(journal.directory) or journal.get(d.launch_id) is None
+                    gone = _absent(journal.directory) or journal.get(d.launch_id) is None
                     if gone:
                         journal.remove(d.launch_id, unlink=False)
                         d = self._sendable(d.hub_attempt) or d
@@ -363,6 +393,16 @@ class Outbox:
         if len(data) > ENTRY_MAX or not data.endswith(b"\n") or data.count(b"\n") != 1:
             raise ValueError("not one complete entry line")
         return _from_json(json.loads(data.decode("ascii")), name)
+
+
+def _absent(path: str) -> bool:
+    """(Sol's review of 7dc7ffd, finding 4) True only when a look says nothing is there (FileNotFoundError); any other
+    failure to look raises (the caller keeps the disposition prepared), never taken as absence."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def outbox_for(data_dir: Any) -> Outbox:
