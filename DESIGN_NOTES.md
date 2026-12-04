@@ -26788,3 +26788,45 @@ All three held against the code. Rows (scripts/mutation_rows_c3_2c_b.py), each a
   begins only once the owner is inside the release's held close, which the test waits for. Nothing it pins changed. Row
   NR8 "a released attempt is queued for the loop before it is seen RELEASED" applied by hand: still caught, with the
   same assertion.
+
+### Part 1 (a): the wire contract (pins in tests/test_c3_2c_b_3_hub.py, "H" below; rows HN10, HA10)
+
+The fake hub's contract, now the real hub's (`nodes.py`, `api.py`; `run_attempts` imported by the hub side only, the
+foundations' inertness pin restated to say so).
+- **Listing.** `assignments` adds `supervised: {"attempt": ...}` only for a record carrying the marker, its attempt as
+  kept: a malformed one too, so the node fails closed and never runs it as ordinary. An ordinary entry has main's keys
+  exactly (H `..._only_a_marked_run_is_listed_supervised_...`).
+- **Reports.**
+  - `NodeReportIn` takes `attempt`, `disposition`, `reason`, `go` and `released_by` as `Any`, so no validation coerces
+    or repairs one: a malformed attempt reaches `nodes.report` as sent and is refused there (400; H `..._a_malformed_
+    attempt_is_refused_never_coerced[int|uppercase|short|list|object|bool]`).
+  - `nodes.report` refuses malformed attempt-scoped fields before anything is read. Then, INSIDE its write transaction:
+    the node (404), then `run_attempts.apply`, identity first. Another attempt, none for a marked run (an unscoped
+    `running` or terminal report), one for an unmarked run, or an unusable record are each 409, nothing changed, also
+    after a release (never swallowed as a duplicate). A duplicate release is answered with the committed record,
+    unchanged.
+  - The answer is the record as `apply` leaves it: flat `attempt`, `disposition`, `stop`. Every 4xx here is definitive
+    (the node keeps such a release REFUSED); none is answered for anything a retry could fix.
+  - A report with none of these fields about an unmarked run takes main's path, byte for byte (H `..._an_ordinary_
+    report_and_record_are_mains`).
+- **Stops.** `request_stop` keeps a marked run's stop as intent (`run_attempts.stop`), even while it is `assigned`: the
+  node sees it in the listing and in its `running` answer, and the run ends on its release alone. A stop bound to
+  another attempt (the dispatcher's captured one, (b)) changes nothing. An ordinary assigned run is still "stopped before
+  start", as on main.
+- **`held_runs` in a hello** is kept when well-formed ({launch, run, attempt}), dropped when not (never a refusal), and
+  absent from the node's record when there is none. Kept, absent or malformed, it never changes a run's record (H
+  `..._held_runs_in_a_hello_is_a_diagnostic_that_never_touches_ownership[absent|valid|malformed]`).
+- Rows, each applied by hand on H and tests/test_nodes.py, each caught:
+
+| Row (`C3-2c-b-3 a ...`) | Failing assertion |
+|---|---|
+| only a marked run is listed supervised | `KeyError: 'supervised'` |
+| a malformed attempt-scoped report is refused before anything is read | `409 == 400` |
+| a marked run takes no unscoped report | `200 == 409` |
+| an unmarked run takes no attempt-scoped report | `200 == 409` |
+| a report that does not fit the attempt is refused | `200 == 409` |
+| a marked run's stop is intent | `('ended', … 'stopped before start') == ('assigned', …)` |
+| a stop is bound to the captured attempt | `'kill' == 'terminate'` |
+| malformed held runs are dropped | the malformed list kept |
+| no coercion of a malformed attempt by validation | `422 == 400` |
+| the route passes the attempt-scoped fields | `400 == 200` |
