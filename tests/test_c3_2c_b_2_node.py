@@ -380,6 +380,24 @@ def test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kep
     assert u.node.groups.blocked(u.work) and u.hub.tried == []
 
 
+def test_c3_2c_b_2_a_restored_record_whose_cwd_no_entry_can_hold_is_still_released(tmp_path):
+    """(The PR bot's finding on 06af4bf) A restored version-4 record whose checkout path is past the outbox's bound:
+    its disposition names no checkout and is prepared, the record removed, then sendable; never held for good because
+    its outcome could not be written."""
+    from agent_comms.node_groups import Groups
+    j = shimjournal.Journal(tmp_path / "shim-journal")
+    rec = shimjournal.Record(launch_id="c" * 32, checkout_key=(1, 2), cwd="/" + "a" * (run_outbox.PATH_LIMIT + 10),
+                             boot="b" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                             marker=str(tmp_path / "m"), shim_pid=None, shim_start=None, session=None, run="r1",
+                             hub_attempt=A, version=shimjournal.HUB_RECORD_VERSION)
+    j.commit(rec)
+    watch = shimrestore.Restored(Groups(), j, [rec], None, time.monotonic, 1.0)
+    watch.outbox = run_outbox.Outbox(tmp_path / "run-outbox")
+    assert watch._remove(rec, False)[0] == shimrestore._REMOVED
+    (d,) = watch.outbox.load()[0]
+    assert d.phase == run_outbox.SENDABLE and d.cwd is None and j.load() == []
+
+
 def test_c3_2c_b_2_an_operator_release_of_a_restored_attempt_is_the_same_disposition_by_a_person(tmp_path):
     """(B12) `board node-release`'s path (an authorized person's removal of a restored record): the same disposition,
     prepared before the removal and sendable after, said released by a PERSON; a removal voided (the record replaced)

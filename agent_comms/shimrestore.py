@@ -414,7 +414,7 @@ class Restored:
         if self.outbox is not None and r.hub_attempt is not None and r.run is not None:
             d = run_outbox.Disposition(run_id=r.run, hub_attempt=r.hub_attempt, launch_id=r.launch_id,
                                        by=run_outbox.BY_PERSON if r.launch_id in self._person_ok
-                                       else run_outbox.BY_PROOF, cwd=r.cwd)
+                                       else run_outbox.BY_PROOF, cwd=run_outbox.storable_cwd(r.cwd))
             self.outbox.prepare(d)
         kind, why = self._remove_record(r, unlinked)
         if d is not None and kind == _REMOVED:

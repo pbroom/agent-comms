@@ -631,8 +631,8 @@ def disposition(sr: SupRun, evidence: Any = None) -> Any:
     go = True if sr.attached or outcome == shimlaunch.STARTED else False if outcome == shimlaunch.WITHDRAWN else None
     return run_outbox.Disposition(run_id=sr.run_id, hub_attempt=sr.hub_attempt, launch_id=sr.attempt,
                                   exit_code=code if isinstance(code, int) else None, go=go,
-                                  error=None if sr.attached else (sr.error or STOPPED_BEFORE_GO)[:300],
-                                  cwd=sr.cwd if sr.attached else None)
+                                  error=None if sr.attached else (sr.error or STOPPED_BEFORE_GO)[:run_outbox.ERROR_LIMIT],
+                                  cwd=run_outbox.storable_cwd(sr.cwd) if sr.attached else None)
 
 
 def no_go(node: Any, rid: str, attempt: str, error: str) -> Any:

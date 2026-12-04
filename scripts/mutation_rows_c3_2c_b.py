@@ -13,7 +13,7 @@ FILES = {"N8": "agent_comms/node.py", "NR8": "agent_comms/node_runs.py",
 ONLY = {"N8": _RUNS, "NR8": _RUNS, "SJ8": _FOUND, "SL8": _FOUND + _RUNS, "RO8": _FOUND, "RA8": _FOUND}
 
 # (C3-2c-b-2, Part 1) the node side wired: each row against the PR's node-side pins and 2c-a's
-_NODE = ["tests/test_c3_2c_b_2_node.py", "tests/test_supervised_runs.py"]
+_NODE = ["tests/test_c3_2c_b_2_node.py", "tests/test_supervised_runs.py", "tests/test_c3_2c_b_foundations.py"]
 FILES |= {"N9": "agent_comms/node.py", "NR9": "agent_comms/node_runs.py", "SR9": "agent_comms/shimrestore.py"}
 ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
 
@@ -249,6 +249,18 @@ ROWS = [
      '            log.warning("the run outbox could not be written (%s); asked again on the next pass", '
      'hostlog.facts(e))\n'
      '            continue'),
+    # the PR bot's finding on 06af4bf
+    ('RO8', 'PR bot 06af4bf the entry limit is sized from the accepted fields\' bounds',
+     'ENTRY_MAX = ESCAPED * (ERROR_LIMIT + DETAIL_LIMIT + 2 * PATH_LIMIT) + RUN_ID_LIMIT + FIXED_MAX',
+     'ENTRY_MAX = 4096'),
+    ('RO8', 'PR bot 06af4bf seal cuts the error before it is sealed',
+     '            new = Disposition(**(asdict(new) | {"error": new.error[:ERROR_LIMIT]}))', '            pass'),
+    ('RO8', 'PR bot 06af4bf seal never keeps a checkout it cannot store',
+     '"checkout": checkout if _checkout_ok(checkout) else None}))', '"checkout": checkout}))'),
+    ('NR9', 'PR bot 06af4bf a live cwd no entry can hold is left out, the outcome still written',
+     'cwd=run_outbox.storable_cwd(sr.cwd) if sr.attached else None)', 'cwd=sr.cwd if sr.attached else None)'),
+    ('SR9', 'PR bot 06af4bf a restored cwd no entry can hold is left out, the outcome still written',
+     'cwd=run_outbox.storable_cwd(r.cwd))', 'cwd=r.cwd)'),
     ('NR9', 'Sol 5c52fcf a sealed entry is made durable again before every send',
      '            if d.sealed:\n                d = outbox.seal(d.hub_attempt, None, None) or d',
      '            if d.sealed:\n                pass'),

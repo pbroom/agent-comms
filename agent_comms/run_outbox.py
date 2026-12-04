@@ -54,14 +54,39 @@ RELEASED = "released"
 BY_PROOF, BY_PERSON = "proof", "person"
 # (Sol's approval of b4136c0, finding 1) `release`'s one acknowledgment that the launch record's removal is durable
 RECORD_REMOVED = "run_outbox: the launch record's removal is durable"
-ENTRY_MAX = 4096                # bytes an entry may have (they are about 300)
+# (The PR bot's finding on 06af4bf) The bounds of every field an entry accepts, in characters, and ENTRY_MAX sized from
+# them: an entry `check` accepts is storable in EVERY state (prepared, sendable, sealed, refused) and read back by
+# `load`. An entry is written as ASCII JSON, where one character costs at most ESCAPED bytes (a character outside the
+# BMP: a surrogate pair, `😀`). Unbounded text: the error, the cwd and the checkout's detail and path, each
+# bounded here; the rest is fixed-size (ids of 32 hex, a run id of at most RUN_ID_LIMIT ASCII characters, an exit code
+# of 32 bits, words, booleans) and within FIXED_MAX with the keys and punctuation.
+ERROR_LIMIT = 300               # the error's characters (a longer one is cut to this BEFORE it is sealed)
+DETAIL_LIMIT = 300              # the checkout detail's characters (main's `checkout_state` cut)
+PATH_LIMIT = 4096               # a cwd's or the checkout path's characters (main's `checkout_state` cut)
+RUN_ID_LIMIT = 200              # shimjournal.RUN_ID
+ESCAPED = 12                    # bytes one character can take, escaped
+FIXED_MAX = 2048                # everything else, keys and punctuation included (about 400 at most)
+ENTRY_MAX = ESCAPED * (ERROR_LIMIT + DETAIL_LIMIT + 2 * PATH_LIMIT) + RUN_ID_LIMIT + FIXED_MAX   # 107,752 bytes
 FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
 _TMP = re.compile(r"([0-9a-f]{32})\.json\.[0-9a-f]{16}\.tmp")     # (one per write: finding 4)
 _KEYS = frozenset({"v", "run_id", "hub_attempt", "launch_id", "phase", "disposition", "exit_code", "go", "by",
                    "refused_status", "error", "cwd", "checkout", "sealed"})
 _CHECKOUT_KEYS = frozenset({"clean", "detail", "path"})
-ERROR_LIMIT = 300
+
+
+def storable_cwd(cwd: Any) -> str | None:
+    """A checkout directory as an entry can keep it (an absolute path of at most PATH_LIMIT characters, no NUL), else
+    None: the report then names NO checkout (as main's does when it cannot inspect one), never a cut one, and the
+    attempt's outcome is still written (a path no entry could hold never keeps it from being released)."""
+    ok = type(cwd) is str and os.path.isabs(cwd) and "\0" not in cwd and len(cwd) <= PATH_LIMIT
+    return cwd if ok else None
+
+
+def _checkout_ok(c: Any) -> bool:
+    return c is None or (type(c) is dict and set(c) <= _CHECKOUT_KEYS and type(c.get("clean")) is bool
+                         and type(c.get("detail", "")) is str and len(c.get("detail", "")) <= DETAIL_LIMIT
+                         and type(c.get("path", "")) is str and len(c.get("path", "")) <= PATH_LIMIT)
 
 
 def is_attempt(value: Any) -> bool:
@@ -142,12 +167,9 @@ def _from_json(rec: Any, name: str) -> Disposition:
     err, cwd = rec["error"], rec["cwd"]
     if not (err is None or (type(err) is str and 0 < len(err) <= ERROR_LIMIT)):
         raise bad("its error is malformed")
-    if not (cwd is None or (type(cwd) is str and os.path.isabs(cwd) and "\0" not in cwd and len(cwd) <= 4096)):
+    if not (cwd is None or storable_cwd(cwd) == cwd):
         raise bad("its checkout is malformed")
-    c = rec["checkout"]
-    if not (c is None or (type(c) is dict and set(c) <= _CHECKOUT_KEYS and type(c.get("clean")) is bool
-                          and type(c.get("detail", "")) is str and len(c.get("detail", "")) <= 300
-                          and type(c.get("path", "")) is str and len(c.get("path", "")) <= 4096)):
+    if not _checkout_ok(rec["checkout"]):
         raise bad("its checkout state is malformed")
     if type(rec["sealed"]) is not bool:
         raise bad("its seal is malformed")
@@ -289,8 +311,13 @@ class Outbox:
         if old.phase != SENDABLE or old.sealed:
             self._durable()
             return old
+        # (The PR bot's finding on 06af4bf) nothing given here can make the sealed entry unstorable: the error is cut to
+        # ERROR_LIMIT BEFORE it is sealed (so every send carries the same cut), and a checkout outside the schema is
+        # sealed as none (the report then names no checkout, never a cut one)
         new = Disposition(**(asdict(old) | {"sealed": True, "error": (error or old.error or None),
-                                            "checkout": checkout}))
+                                            "checkout": checkout if _checkout_ok(checkout) else None}))
+        if new.error is not None:
+            new = Disposition(**(asdict(new) | {"error": new.error[:ERROR_LIMIT]}))
         self._store(new)
         return new
 

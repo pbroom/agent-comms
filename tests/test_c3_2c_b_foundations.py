@@ -374,6 +374,70 @@ def test_c3_2c_b_2_a_sealed_entry_is_never_changed_and_its_report_is_its_own(tmp
     assert first.report()["error"] == "node shut down" and first.report()["checkout"] == c
 
 
+BOT_PATH = "/" + "/".join(["é" * 55] * 6)       # (the PR bot's: 666 bytes of UTF-8, 6 bytes each escaped)
+BIG = "\U0001F600"      # (a character outside the BMP: 12 bytes once escaped, `😀`)
+
+
+def test_c3_2c_b_2_the_bots_non_ascii_path_is_sealed_sent_and_read_back(tmp_path):
+    """(The PR bot's finding on 06af4bf) A 666-byte non-ASCII checkout path: released, then sealed with the checkout
+    that repeats it and the final error, read back whole, its report naming that very checkout."""
+    box = Outbox(tmp_path / "run-outbox")
+    assert box.release(dispo(cwd=BOT_PATH), lambda: run_outbox.RECORD_REMOVED).phase == SENDABLE
+    c = {"clean": True, "detail": "", "path": BOT_PATH}
+    sealed = box.seal(A1, "node shut down", c)
+    assert sealed.sealed and Outbox(box.directory).get(A1) == sealed
+    assert sealed.report()["checkout"] == c and sealed.report()["error"] == "node shut down"
+
+
+def test_c3_2c_b_2_the_largest_accepted_entry_is_stored_and_read_back_in_every_state(tmp_path):
+    """(The PR bot's finding) Every field at its accepted bound, each character the most expensive one once escaped:
+    prepared, sendable, sealed (the largest error and checkout), refused; each written whole and read back equal,
+    within ENTRY_MAX."""
+    import json as _json
+    box = Outbox(tmp_path / "run-outbox")
+    cwd = "/" + BIG * (run_outbox.PATH_LIMIT - 1)
+    error = BIG * run_outbox.ERROR_LIMIT
+    d = dispo(run_id="r" * 200, exit_code=-(2 ** 31), cwd=cwd, error=error)
+    assert box.prepare(d).phase == PREPARED and Outbox(box.directory).get(A1).cwd == cwd
+    assert box.release(d, lambda: run_outbox.RECORD_REMOVED).phase == SENDABLE
+    c = {"clean": False, "detail": BIG * run_outbox.DETAIL_LIMIT, "path": cwd}
+    sealed = box.seal(A1, error, c)
+    assert Outbox(box.directory).get(A1) == sealed and sealed.checkout == c and sealed.error == error
+    refused = box.refused(A1, 409)
+    (got,), problems = Outbox(box.directory).load()
+    assert got == refused and problems == []
+    size = len((_json.dumps(refused.to_json(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                + "\n").encode())
+    assert size <= run_outbox.ENTRY_MAX, (size, run_outbox.ENTRY_MAX)
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["at-the-bound", "past-the-bound"])
+def test_c3_2c_b_2_a_disposition_is_preparable_whatever_its_checkout_path(tmp_path, extra):
+    """(The PR bot's finding) The proof worker's disposition for a checkout path at the bound (its most expensive
+    characters) keeps it and is prepared; one past the bound (no entry could hold it) names NO checkout, and is
+    prepared all the same: an outcome is never kept from being written by its path."""
+    import types
+    from agent_comms import node_runs
+    cwd = "/" + BIG * (run_outbox.PATH_LIMIT - 1 + extra)
+    launch = types.SimpleNamespace(handle=None, outcome=shimlaunch.STARTED)
+    sr = types.SimpleNamespace(launch=launch, exit_code=0, attached=True, error=None, cwd=cwd, run_id="r1",
+                               hub_attempt=A1, attempt=L1)
+    d = node_runs.disposition(sr)
+    assert d.cwd == (cwd if not extra else None)
+    box = Outbox(tmp_path / "run-outbox")
+    assert box.prepare(d).phase == PREPARED and Outbox(box.directory).get(A1) == box.get(A1)
+
+
+def test_c3_2c_b_2_a_seal_cuts_the_error_and_never_keeps_a_checkout_it_cannot_store(tmp_path):
+    """(The PR bot's finding) Whatever the loop hands `seal`: an error past its bound is CUT before it is sealed (every
+    send carries the same cut), and a checkout outside the schema is sealed as none; it never fails to seal."""
+    box = Outbox(tmp_path / "run-outbox")
+    ready(box)
+    sealed = box.seal(A1, "x" * 400, {"clean": True, "detail": "d" * 301, "path": "/p"})
+    assert sealed.error == "x" * run_outbox.ERROR_LIMIT and sealed.checkout is None
+    assert Outbox(box.directory).get(A1) == sealed
+
+
 def test_c3_2c_b_2_p0_2_sendable_is_private_and_the_retry_needs_the_record_gone(tmp_path):
     """(P0-2) No public way to make an entry sendable while its launch record is committed: `sendable` is private; the
     retry (`resume`) leaves it prepared while the record is in the journal, and only `release` with the acknowledgment

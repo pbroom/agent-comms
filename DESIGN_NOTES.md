@@ -26466,3 +26466,28 @@ All five held against the code. Rows "Sol 7dc7ffd N ...", each applied by hand, 
   then it is sent once). Row "Sol 5c52fcf a sealed entry is made durable again before every send" (the release was
   POSTed). "Sol 7dc7ffd 5 the last fields are sealed before the first send" re-anchored (the unsealed body sent: two pins
   fail).
+
+### The PR bot's finding on 06af4bf
+
+Held, and wider than its example. ENTRY_MAX was 4096 bytes while `check` accepted far larger entries: written as ASCII
+JSON, a character costs up to 12 bytes (outside the BMP: a surrogate pair). The bot's 666-byte non-ASCII path passed
+`release` and failed `seal` ("the entry is too large", reproduced first), so the release was never sent; and a `cwd`
+of accepted length could already fail at `prepare`, before the record's removal, holding the attempt for good.
+- **The limit from the bounds.** Every field is bounded (characters): the error 300, the checkout detail 300, a cwd and
+  the checkout path 4096 each, the run id 200 (ASCII); the rest is fixed-size (ids, words, a 32-bit exit code,
+  booleans, keys and punctuation: well under FIXED_MAX, 2048). ENTRY_MAX = 12 x (300 + 300 + 2 x 4096) + 200 + 2048 =
+  107,752 bytes: any entry `check` accepts is storable in every state and read back by `load`, whose bounded read
+  (ENTRY_MAX + 1) and refusal of oversized or malformed files stay. The validator uses the same constants. The path is
+  still stored twice (the cwd, and the checkout's realpath, which can differ): the bound counts both.
+- **Nothing fails open.** `seal` cuts the error to its bound BEFORE it is sealed (every send carries that cut), and a
+  checkout outside the schema is sealed as none (the report names no checkout, never a cut one). A cwd no entry could
+  hold (`run_outbox.storable_cwd`: absolute, no NUL, at most 4096 characters) is left out of the disposition, live
+  (`node_runs.disposition`) and restored (`shimrestore._remove`): the outcome is still prepared, removed and sent, the
+  report naming no checkout; macOS paths are at most 1024 bytes, so this is only a guard.
+- Pins (foundations unless N): `..._the_bots_non_ascii_path_is_sealed_sent_and_read_back`, `..._the_largest_accepted_
+  entry_is_stored_and_read_back_in_every_state` (prepared, sendable, sealed with the largest error and checkout,
+  refused; within ENTRY_MAX), `..._a_disposition_is_preparable_whatever_its_checkout_path[at-the-bound|past-the-bound]`,
+  `..._a_seal_cuts_the_error_and_never_keeps_a_checkout_it_cannot_store`, N `..._a_restored_record_whose_cwd_no_entry_
+  can_hold_is_still_released`. Rows "PR bot 06af4bf ..." (five), each applied by hand: the limit back to 4096 (three
+  pins fail); no cut (`its error is malformed`); the checkout kept (`its checkout state is malformed`); the live cwd kept
+  ([past-the-bound]); the restored cwd kept (`its checkout is malformed`).
