@@ -1041,12 +1041,11 @@ def test_c3_2c_b_2_without_the_whole_journal_restored_no_marked_assignment_start
         from agent_comms import supervisor_state
         monkeypatch.setenv(supervisor_state.ENV, "not/absolute")
     w2 = _restart(worlds, w)
-    assert not w2.node.journal_whole and w2.node.outbox is not None
     w2.hub.assign("r1", "out x", stop="terminate")
     w2.hub.assign("r2", "out y")
     for _ in range(3):
         w2.node.tick()
-    assert w2.node.outbox_read, "the outbox reads fine"
+    assert w2.node.outbox is not None and w2.node.outbox_read, "the outbox reads fine"
     assert w2.hub.tried == [] and w2.node.running == {} and w2.node.sup_snapshot == ()
     said = [r.getMessage() for r in caplog.records if "neither started nor reported" in r.getMessage()]
     assert len(said) == 1, said

@@ -26673,3 +26673,33 @@ written as pins first and each failed on 6ba07fa (a second terminal report for t
   (inside its `try`). The unchanged "a refused or taken release owns its run no more" was re-applied: still caught.
 - **Not proved:** the live collision is reachable only from a state the fence now excludes (its pin writes the other
   entry by hand); the race pins stand in for the status owner's thread with hooks, not a real interleaving.
+
+### Sol's check of 72ec6de
+
+Both held. Rows "Sol 72ec6de ...", each applied by hand, each caught.
+- **(blocker) No decision from absence without the whole journal.** A readable outbox does not show that every launch
+  record was restored. With the journal unreadable (admission closed, nothing restored), or its records left at another
+  location than the one the state names (`state.refusal`), an attempt started before may have a record this process
+  never saw. So a stopped marked assignment's no-GO release ("never started") could be false.
+  - `Node.journal_whole` is True only when the start's restore read the journal whole, at its one location.
+  - `node_runs.knows_all` requires it AND this pass's outbox read before a marked assignment is started or no-GO
+    reported: neither happens for the life of that process. It is said once; repair the journal and restart the node.
+  - Unmarked assignments: as before (the closed admission already refuses them, as main's does).
+  - Pin N `..._without_the_whole_journal_restored_no_marked_assignment_starts_or_is_no_go_reported[journal-
+    unreadable|records-at-another-location]`: the outbox reads fine; nothing is sent for a stopped and an unstopped
+    marked run; said once.
+  - Rows: `knows_all` without the read (the earlier read pins fail), and without the journal (`tried == []` fails); the
+    unreadable journal, and the other location, each dropped from `journal_whole` (its variant fails on the no-GO it
+    sends); said once (`3 == 1`).
+- **(should) The start leaves restored attempts prepared.** The start-up `reconcile` resumed EVERY prepared entry. An
+  entry of another launch for a hub attempt whose launch is restored and held here, its own record absent, was made
+  SENDABLE by that absence. Every later pass already leaves a live (restored) attempt alone. Now `reconcile` and
+  `resume` take `skip` (the restored attempts at this start), so such an entry stays PREPARED.
+  - Once the restored launch is proved, its own release collides (a person's), and the other entry is neither sent nor
+    voided.
+  - Pins: N `..._a_conflicting_prepared_entry_stays_prepared_through_the_start` (prepared after the start, after passes,
+    and after the collision; nothing ended); F `..._a_skipped_attempt_stays_prepared_through_reconcile_and_resume`.
+  - Rows: the start skips nothing (the entry was sendable); `resume` ignores `skip` (`'sendable' == 'prepared'`).
+- Re-anchored and re-applied: "reconciled at the start" (temporaries not swept), "said at the node's start" (`1 == 2`),
+  "no marked start / no no-GO report without this pass's read", "Sol b4136c0 3 the retry path resumes only the
+  attempts it is given".
