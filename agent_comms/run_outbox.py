@@ -2,8 +2,8 @@
 run R was released (its leader's exit code N, or unknown)", kept until the hub has taken it, across node restarts.
 DESIGN_NOTES "Ownership C3-2c-b: the hub owns a supervised run's attempt (dark)" has the rules.
 
-INERT in this commit: no production code imports it (tests/test_run_outbox.py pins that), and nothing in the node
-writes one yet.
+INERT until wired: no production code imports it (tests/test_c3_2c_b_foundations.py pins that), and nothing in the
+node writes one yet.
 
 Why it exists (2c-a's crash gap, A7). A supervised attempt is released only after its proof AND the durable removal of
 its launch record (the record is what fences its checkout after a restart). A node that dies between that removal and
@@ -12,7 +12,8 @@ disposition is made durable HERE, keyed by the hub's attempt, in TWO steps aroun
 - `prepare` (before the removal): the disposition, PREPARED. A prepared disposition is never sent: the removal may
   still fail (and then nothing is released).
 - the launch record's durable removal (the caller's: shimlaunch / shimrestore);
-- `sendable` (after it): the same disposition, SENDABLE. Only a sendable one is ever sent.
+- `_sendable` (after it; private, reached only through `release` and `resume`): the same disposition, SENDABLE. Only
+  a sendable one is ever sent.
 - `taken` (after the hub's acknowledgement of that exact attempt): removed. A hub that committed and whose answer was
   lost gets the same report again: the hub's side is idempotent.
 - `refused` (the hub refused it for good, a 4xx): kept, REFUSED, visible, never sent again and never dropped silently.
@@ -49,16 +50,51 @@ from .shimjournal import _check_private, _fullsync, _sync_dir, _write_all
 VERSION = 1
 OUTBOX_DIR = "run-outbox"       # under the node's data directory, beside shim-journal
 PREPARED, SENDABLE, REFUSED = "prepared", "sendable", "refused"
+# (Sol's check of 17814fa) a prepared disposition whose removal the restore worker REFUSED (the record gone by another
+# hand, replaced, or back): kept as evidence, never resumed, never sent
+VOIDED = "voided"
 RELEASED = "released"
 BY_PROOF, BY_PERSON = "proof", "person"
 # (Sol's approval of b4136c0, finding 1) `release`'s one acknowledgment that the launch record's removal is durable
 RECORD_REMOVED = "run_outbox: the launch record's removal is durable"
-ENTRY_MAX = 4096                # bytes an entry may have (they are about 300)
+# (The PR bot's finding on 06af4bf) The bounds of every field an entry accepts, in characters, and ENTRY_MAX sized from
+# them: an entry `check` accepts is storable in EVERY state (prepared, sendable, sealed, refused) and read back by
+# `load`. An entry is written as ASCII JSON, where one character costs at most ESCAPED bytes (a character outside the
+# BMP: a surrogate pair, `😀`). Unbounded text: the error, the cwd and the checkout's detail and path, each
+# bounded here; the rest is fixed-size (ids of 32 hex, a run id of at most RUN_ID_LIMIT ASCII characters, an exit code
+# of 32 bits, words, booleans) and within FIXED_MAX with the keys and punctuation.
+ERROR_LIMIT = 300               # the error's characters (a longer one is cut to this BEFORE it is sealed)
+DETAIL_LIMIT = 300              # the checkout detail's characters (main's `checkout_state` cut)
+PATH_LIMIT = 4096               # a cwd's or the checkout path's characters (main's `checkout_state` cut)
+RUN_ID_LIMIT = 200              # shimjournal.RUN_ID
+ESCAPED = 12                    # bytes one character can take, escaped
+FIXED_MAX = 2048                # everything else, keys and punctuation included (about 400 at most)
+ENTRY_MAX = ESCAPED * (ERROR_LIMIT + DETAIL_LIMIT + 2 * PATH_LIMIT) + RUN_ID_LIMIT + FIXED_MAX   # 107,752 bytes
 FINDER_FILE = shimjournal.FINDER_FILE
 _NAME = re.compile(r"([0-9a-f]{32})\.json")
 _TMP = re.compile(r"([0-9a-f]{32})\.json\.[0-9a-f]{16}\.tmp")     # (one per write: finding 4)
 _KEYS = frozenset({"v", "run_id", "hub_attempt", "launch_id", "phase", "disposition", "exit_code", "go", "by",
-                   "refused_status"})
+                   "refused_status", "error", "cwd", "checkout", "sealed"})
+_CHECKOUT_KEYS = frozenset({"clean", "detail", "path"})
+
+
+def storable_cwd(cwd: Any) -> str | None:
+    """A checkout directory as an entry can keep it (an absolute path of at most PATH_LIMIT characters, no NUL), else
+    None: the report then names NO checkout (as main's does when it cannot inspect one), never a cut one, and the
+    attempt's outcome is still written (a path no entry could hold never keeps it from being released)."""
+    ok = type(cwd) is str and os.path.isabs(cwd) and "\0" not in cwd and len(cwd) <= PATH_LIMIT
+    return cwd if ok else None
+
+
+def _checkout_ok(c: Any) -> bool:
+    return c is None or (type(c) is dict and set(c) <= _CHECKOUT_KEYS and type(c.get("clean")) is bool
+                         and type(c.get("detail", "")) is str and len(c.get("detail", "")) <= DETAIL_LIMIT
+                         and type(c.get("path", "")) is str and len(c.get("path", "")) <= PATH_LIMIT)
+
+
+def is_attempt(value: Any) -> bool:
+    """A hub attempt id's shape (32 lowercase hex), for the node's side that names none of the journal itself."""
+    return shimjournal.is_attempt_id(value)
 
 
 class OutboxUnreadable(Exception):
@@ -67,6 +103,28 @@ class OutboxUnreadable(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class Collision(ValueError):
+    """(The independent review of 6ba07fa, ruling 1d) `prepare` met ANOTHER launch's disposition kept for the same hub
+    attempt: nothing was written, and neither is ever sent as the other's. Its fields are ids only (no message text):
+    the attempt, the launch whose entry is kept, the launch that asked."""
+
+    def __init__(self, hub_attempt: str, kept_launch: str, launch: str):
+        super().__init__("another launch's disposition is kept for this hub attempt")
+        self.hub_attempt, self.kept_launch, self.launch = hub_attempt, kept_launch, launch
+
+
+class Unreadable(str):
+    """(The independent review of 6ba07fa, ruling 1b) One reason `load` gives for an entry it cannot read (a text, as
+    before), and the hub attempt its FILE NAME names (`attempt`; None when the name is not an entry's): the attempt an
+    unreadable entry still fences."""
+    attempt: str | None
+
+    def __new__(cls, text: str, attempt: str | None):
+        self = super().__new__(cls, text)
+        self.attempt = attempt
+        return self
 
 
 @dataclass(frozen=True)
@@ -81,15 +139,26 @@ class Disposition:
     phase: str = PREPARED
     disposition: str = RELEASED
     refused_status: int | None = None   # (REFUSED) the hub's status
+    # (C3-2c-b-2) what the report says beside: a parked attempt's error (fixed texts, or a launch failure's type and
+    # text as main reports it), and the checkout an attached attempt ran in (inspected when the report is sent)
+    error: str | None = None
+    cwd: str | None = None
+    # (Sol's review of 7dc7ffd, finding 5) the report's last fields, made durable ONCE before its first send (`seal`):
+    # the checkout as inspected then, and the final error; every send of it, a replay after a restart included, is the
+    # same body
+    checkout: dict | None = None
+    sealed: bool = False
 
     def to_json(self) -> dict:
         return {"v": VERSION} | asdict(self)
 
     def report(self) -> dict:
         """The report body the hub is sent for it (C3-2c-b's wire): ended, naming the attempt, with its exit code
-        (or none: unknown), whether it ever got GO, and who released it."""
-        return {"state": "ended", "attempt": self.hub_attempt, "disposition": self.disposition,
-                "exit_code": self.exit_code, "go": self.go, "released_by": self.by}
+        (or none: unknown), whether it ever got GO, who released it, and (as main's) its error or its checkout."""
+        return ({"state": "ended", "attempt": self.hub_attempt, "disposition": self.disposition,
+                 "exit_code": self.exit_code, "go": self.go, "released_by": self.by}
+                | ({"error": self.error} if self.error else {})
+                | ({"checkout": dict(self.checkout)} if self.checkout is not None else {}))
 
     def check(self) -> None:
         _from_json(self.to_json(), f"{self.hub_attempt}.json")
@@ -109,16 +178,28 @@ def _from_json(rec: Any, name: str) -> Disposition:
         raise bad("its launch id is malformed")
     if type(rec["run_id"]) is not str or not shimjournal.RUN_ID.fullmatch(rec["run_id"]):
         raise bad("its run id is malformed")
-    if rec["phase"] not in (PREPARED, SENDABLE, REFUSED) or rec["disposition"] != RELEASED:
+    if rec["phase"] not in (PREPARED, SENDABLE, REFUSED, VOIDED) or rec["disposition"] != RELEASED:
         raise bad("its phase or disposition is unknown")
     code = rec["exit_code"]
     if not (code is None or (type(code) is int and -(2 ** 31) <= code < 2 ** 31)):
         raise bad("its exit code is malformed")
-    if rec["go"] not in (None, True, False) or rec["by"] not in (BY_PROOF, BY_PERSON):
+    go = rec["go"]      # (C3-2c-b-2, P0-8: by identity: JSON 0, 1 and 1.0 are no booleans)
+    if not (go is None or go is True or go is False) or rec["by"] not in (BY_PROOF, BY_PERSON):
         raise bad("its go or its releaser is malformed")
     st = rec["refused_status"]
-    if (rec["phase"] == REFUSED) != (type(st) is int and 400 <= st < 500):
+    # (Sol's check of dd7d687) exactly: an int (never a bool) of 400..499 when REFUSED, else None; anything else, of
+    # any size, is a malformed entry (never one taken through `prepare` and then unstorable in its next state)
+    if not ((type(st) is int and 400 <= st < 500) if rec["phase"] == REFUSED else st is None):
         raise bad("its refusal status is malformed")
+    err, cwd = rec["error"], rec["cwd"]
+    if not (err is None or (type(err) is str and 0 < len(err) <= ERROR_LIMIT)):
+        raise bad("its error is malformed")
+    if not (cwd is None or storable_cwd(cwd) == cwd):
+        raise bad("its checkout is malformed")
+    if not _checkout_ok(rec["checkout"]):
+        raise bad("its checkout state is malformed")
+    if type(rec["sealed"]) is not bool:
+        raise bad("its seal is malformed")
     return Disposition(**{k: v for k, v in rec.items() if k != "v"})
 
 
@@ -190,23 +271,32 @@ class Outbox:
         self._make()
         _sync_dir(self.directory)
 
-    def prepare(self, d: Disposition) -> Disposition:
+    def prepare(self, d: Disposition, rearm: bool = False) -> Disposition:
         """(BEFORE the launch record's removal) `d`, PREPARED, durable. Idempotent: an entry already there for this
         attempt is kept as it is (a sendable or refused one never goes back to prepared) and returned, once its
-        durability is re-established (`_durable`)."""
+        durability is re-established (`_durable`). (Sol's check of 164459f) A VOIDED one is made PREPARED again only
+        with `rearm`: the FRESH authorization of a worker that has just read the very record again, right before its
+        own unlink; any other prepare (`release`'s own) leaves it VOIDED."""
         old = self.get(d.hub_attempt)
         if old is not None:
             if old.launch_id != d.launch_id or old.run_id != d.run_id:
-                raise ValueError("another launch's disposition is kept for this hub attempt")
+                raise Collision(d.hub_attempt, old.launch_id, d.launch_id)
+            if old.phase == VOIDED and rearm:
+                new = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None, "sealed": False,
+                                                  "checkout": None}))
+                self._store(new)
+                return new
             self._durable()
             return old
         d = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None}))
         self._store(d)
         return d
 
-    def sendable(self, hub_attempt: str) -> Disposition | None:
-        """(AFTER the launch record's durable removal) the prepared entry made SENDABLE, durable; one already sendable
-        or refused is returned as it is, once durable (`_durable`); None when there is none."""
+    def _sendable(self, hub_attempt: str) -> Disposition | None:
+        """(AFTER the launch record's durable removal; PRIVATE: C3-2c-b-2, P0-2) the prepared entry made SENDABLE,
+        durable; one already sendable or refused is returned as it is, once durable (`_durable`); None when there is
+        none. Reached only through `release` (after the caller's acknowledged removal) and `resume` (after it found
+        the record gone and synced the journal's directory): the order lives there, in one place."""
         old = self.get(hub_attempt)
         if old is None:
             return None
@@ -228,7 +318,7 @@ class Outbox:
         ack = remove()
         if not (type(ack) is str and ack == RECORD_REMOVED):
             return None
-        return self.sendable(d.hub_attempt)
+        return self._sendable(d.hub_attempt)
 
     def taken(self, hub_attempt: str) -> None:
         """(The hub acknowledged this exact attempt) removed: unlinked, then the directory synced. One already gone is
@@ -244,6 +334,37 @@ class Outbox:
             _sync_dir(self.directory)
         except FileNotFoundError:
             pass
+
+    def seal(self, hub_attempt: str, error: str | None, checkout: dict | None) -> Disposition | None:
+        """(Sol's review of 7dc7ffd, finding 5; the node's loop, before the FIRST send) a SENDABLE entry's last report
+        fields made durable: its final error (or the one it has) and its checkout as inspected now. Once sealed it is
+        never changed again (returned as it is, once durable): every send is the same body."""
+        old = self.get(hub_attempt)
+        if old is None:
+            return None
+        if old.phase != SENDABLE or old.sealed:
+            self._durable()
+            return old
+        # (The PR bot's finding on 06af4bf) nothing given here can make the sealed entry unstorable: the error is cut to
+        # ERROR_LIMIT BEFORE it is sealed (so every send carries the same cut), and a checkout outside the schema is
+        # sealed as none (the report then names no checkout, never a cut one)
+        new = Disposition(**(asdict(old) | {"sealed": True, "error": (error or old.error or None),
+                                            "checkout": checkout if _checkout_ok(checkout) else None}))
+        if new.error is not None:
+            new = Disposition(**(asdict(new) | {"error": new.error[:ERROR_LIMIT]}))
+        self._store(new)
+        return new
+
+    def void(self, hub_attempt: str) -> Disposition | None:
+        """(Sol's check of 17814fa) The removal this PREPARED entry stood for was refused by its worker: made VOIDED,
+        durably, so no later `resume` can take the record's absence for this node's own removal. Any other phase is
+        returned as it is."""
+        old = self.get(hub_attempt)
+        if old is None or old.phase != PREPARED:
+            return old
+        new = Disposition(**(asdict(old) | {"phase": VOIDED}))
+        self._store(new)
+        return new
 
     def refused(self, hub_attempt: str, status: int) -> Disposition | None:
         """(The hub refused it for good: a 4xx) kept, REFUSED, with the status: visible, never sent again."""
@@ -275,7 +396,9 @@ class Outbox:
                 out.append(self._read(name))
             except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
                 what = f"errno {e.errno}" if isinstance(e, OSError) else type(e).__name__
-                problems.append(f"run outbox entry {os.path.join(self.directory, name)!r}: {what}")
+                named = _NAME.fullmatch(name)
+                problems.append(Unreadable(f"run outbox entry {os.path.join(self.directory, name)!r}: {what}",
+                                           named.group(1) if named is not None else None))
         return out, problems
 
     def sweep_temporaries(self) -> None:
@@ -294,13 +417,18 @@ class Outbox:
                 except OSError:
                     pass
 
-    def reconcile(self, journal: "shimjournal.Journal") -> list[Disposition]:
+    def reconcile(self, journal: "shimjournal.Journal", skip: Any = frozenset(),
+                  only: Any = None) -> tuple[list[Disposition], list[str]]:
         """(A restart, before anything is sent) `sweep_temporaries`, then `resume`: START-UP ONLY, before any worker
-        can write. Returns every entry afterwards."""
+        can write. Returns every entry afterwards, and the reasons of the unreadable ones (as `load`). (Sol's check of
+        72ec6de) `skip`: the hub attempts of the launches restored at this start, left PREPARED as every later pass
+        leaves them (`resume`'s `skip`). (Sol's check of 0aa3bdf) `only`: as `resume`'s (an empty one promotes
+        nothing: the caller's journal was not restored whole, so a record's absence there proves nothing)."""
         self.sweep_temporaries()
-        return self.resume(journal)
+        return self.resume(journal, only=only, skip=skip)
 
-    def resume(self, journal: "shimjournal.Journal", only: Any = None) -> list[Disposition]:
+    def resume(self, journal: "shimjournal.Journal", only: Any = None,
+               skip: Any = frozenset()) -> tuple[list[Disposition], list[str]]:
         """Every PREPARED entry (of `only`'s hub attempts, when given) resumed from its side of the record's removal:
         its launch record still in the journal: it stays prepared (the record's owner, the restore watch, removes it
         on its proof and then makes it sendable); the record gone: the journal's directory synced (completing an
@@ -308,20 +436,25 @@ class Outbox:
         prepared. Returns every entry afterwards. (Sol's approval of b4136c0, finding 3) The RETRY path: it sweeps
         nothing and needs no restored launch, so it can be called again at any time after the start (a directory sync
         that failed at the start is retried here without restarting the node); for an attempt whose removal a live
-        owner of this process may still be making, the caller leaves it out (`only`)."""
-        entries, _problems = self.load()
+        owner of this process may still be making, the caller leaves it out (`only`). (C3-2c-b-2, P0-8) Returns the
+        entries and the reasons of the unreadable ones (as `load`), never dropping them. (P0-1) A journal DIRECTORY that
+        does not exist holds no record: the node's own restore reads it as an empty journal (`Journal.load`), so nothing
+        fences that launch's checkout again, and `Journal.remove` takes it as already gone (nothing to sync); here too.
+        (Sol's check of 72ec6de) `skip`: attempts left prepared whatever `only` says (another launch of the same hub
+        attempt is restored and held: an entry whose own record is absent is NOT that attempt's removal)."""
+        entries, problems = self.load()
         out = []
         for d in entries:
-            if d.phase == PREPARED and (only is None or d.hub_attempt in only):
+            if d.phase == PREPARED and (only is None or d.hub_attempt in only) and d.hub_attempt not in skip:
                 try:
-                    gone = journal.get(d.launch_id) is None
+                    gone = _absent(journal.directory) or journal.get(d.launch_id) is None
                     if gone:
                         journal.remove(d.launch_id, unlink=False)
-                        d = self.sendable(d.hub_attempt) or d
+                        d = self._sendable(d.hub_attempt) or d
                 except (OSError, ValueError):
                     pass
             out.append(d)
-        return out
+        return out, problems
 
     def _read(self, name: str) -> Disposition:
         if _NAME.fullmatch(name) is None:
@@ -341,6 +474,16 @@ class Outbox:
         if len(data) > ENTRY_MAX or not data.endswith(b"\n") or data.count(b"\n") != 1:
             raise ValueError("not one complete entry line")
         return _from_json(json.loads(data.decode("ascii")), name)
+
+
+def _absent(path: str) -> bool:
+    """(Sol's review of 7dc7ffd, finding 4) True only when a look says nothing is there (FileNotFoundError); any other
+    failure to look raises (the caller keeps the disposition prepared), never taken as absence."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def outbox_for(data_dir: Any) -> Outbox:

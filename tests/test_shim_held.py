@@ -44,6 +44,12 @@ def held_node(tmp_path, with_session=True):
     return env, node, sid, r, log_dir
 
 
+def published_final(log_dir, r) -> bool:
+    """(C3-2c-b-2) The PUBLISHED view (what `board node-release` reads, written by a worker after the watch's own hold
+    turns final) lists exactly this launch, for a person: what a person waits for before asking (as S5's pin waits)."""
+    return [(h["launch"], h.get("final")) for h in node_release.held(log_dir) or []] == [(r.launch_id, True)]
+
+
 def cmd(log_dir, name, **kw):
     return cli._node_held(SimpleNamespace(cmd=name, **kw), None, data_dir=log_dir)
 
@@ -69,7 +75,8 @@ def test_r7_the_sessions_message_waits_the_hub_shows_why_and_only_the_persons_re
                                               "final": True}, "the hub shows the session held, and why"
     tick(env, times=3)
     assert node.session_spawner.calls == [] and msg(env, sid, 1)["delivered_at"] is None, "the message waits"
-    assert step(env, node, lambda: node_release.held(log_dir))
+    # (C3-2c-b-2) the PUBLISHED view lists it for a person (not merely a view, which can still say "being proved")
+    assert step(env, node, lambda: published_final(log_dir, r)), node_release.held(log_dir)
     cmd(log_dir, "node-held")
     out = capsys.readouterr().out
     assert r.launch_id in out and str(env.work) in out and shimlaunch.RESTART_LEGACY in out and "for a person" in out
@@ -242,7 +249,8 @@ def test_review_s4_a_persons_release_is_logged_as_a_persons_with_its_identity(tm
     import logging
     monkeypatch.setattr(node_release, "processes_in", lambda checkout: [])
     env, node, sid, r, log_dir = held_node(tmp_path)
-    assert step(env, node, lambda: node_release.held(log_dir))
+    # (C3-2c-b-2) the PUBLISHED view lists it for a person (not merely a view, which can still say "being proved")
+    assert step(env, node, lambda: published_final(log_dir, r)), node_release.held(log_dir)
     caplog.set_level(logging.INFO, logger="agent_comms.node")
     cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
     assert step(env, node, lambda: r.launch_id in node.restored.released)
@@ -296,7 +304,8 @@ def test_review_s1_when_the_liveness_hint_cannot_be_told_the_cli_says_so_and_ask
     pin in tests/test_shim_restart.py)."""
     monkeypatch.setattr(node_release, "processes_in", lambda checkout: None)
     env, node, sid, r, log_dir = held_node(tmp_path)
-    assert step(env, node, lambda: node_release.held(log_dir))
+    # (C3-2c-b-2) the PUBLISHED view lists it for a person (not merely a view, which can still say "being proved")
+    assert step(env, node, lambda: published_final(log_dir, r)), node_release.held(log_dir)
     cmd(log_dir, "node-release", launch=r.launch_id, checkout=str(env.work), confirm_gone=True)
     out = capsys.readouterr().out
     assert "could not check for processes" in out and "asked:" in out

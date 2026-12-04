@@ -35,8 +35,9 @@ ROWS = [
     ('SSND', 'P4 the count is sent apart from the entry',
      '"waiting_cut": h.pop("waiting_cut")} for h in checkouts', '"waiting_cut": h.get("waiting_cut")} for h in checkouts'),
     ('SSND', 'P4 the count is the newest optional field',     # (re-anchored: C3-2b-5's supervisor status is newer)
-     '("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
-     '("supervisor", "admission_closed", "held_checkouts", "held_checkouts_cut",'),
+     # (re-anchored again for C3-2c-b-2: `held_runs` is newest of all)
+     '("held_runs", "supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",',
+     '("held_runs", "supervisor", "admission_closed", "held_checkouts", "held_checkouts_cut",'),
     ('SSND', 'P4 a count the hub refused is not sent again',
      '            if cut and not self._cut_refused:', '            if cut:'),
     ('SSAP', 'P4 the hub route takes the count',

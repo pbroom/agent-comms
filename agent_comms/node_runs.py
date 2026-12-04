@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from . import hostlog, node_groups, shimchild, shimlaunch
+from . import hostlog, node_groups, run_outbox, shimchild, shimlaunch
 
 log = hostlog.get("agent_comms.node_runs")
 
@@ -50,6 +50,7 @@ LOST = "its supervisor ended without proving its process group gone"
 UNKNOWN_EXIT = "its supervisor's exit could not be observed"
 EXPIRED = "its supervisor did not prove its process group gone within {seconds:g} s of its stop"
 STOPPED_BEFORE_GO = "stopped before start (its supervised launch was withdrawn before GO)"
+COLLISION = "another launch's release is kept in the run outbox for its hub attempt: a person's (see the node's log)"
 # (Sol's review of 859f45b, finding 3) the proof bound's default: the restore watch's (its grace, repeated, + a margin)
 PROOF_ROUNDS, PROOF_MARGIN = 3, 30.0
 
@@ -96,9 +97,15 @@ class SupRun:
 
     def __init__(self, run_id: str, launch: Any, grace: float, timeout: float, started: float, *, attached: bool,
                  error: str | None = None, browser_out: str | None = None, cwd: str | None = None,
-                 accepting: bool = False, retry: bool = False, proof_seconds: float | None = None):
+                 accepting: bool = False, retry: bool = False, proof_seconds: float | None = None,
+                 hub_attempt: str | None = None):
         self._lock = threading.Lock()
         self.run_id, self.launch, self.attempt = run_id, launch, launch.launch_id
+        # (C3-2c-b-2) the HUB's attempt, apart from `attempt` (the local launch). (The independent review of 06af4bf,
+        # finding 1) Given by `start`, which knows it from the assignment BEFORE the launch, so it is set whether or not
+        # a record was ever written (a launch that raised before its record has none); the record's only as a fallback
+        self.hub_attempt = hub_attempt if hub_attempt is not None else getattr(
+            getattr(launch, "record", None), "hub_attempt", None)
         self.grace, self.timeout, self.started = grace, timeout, started
         self.attached = attached        # accepted by its receiver (else parked: a launch that never reached it)
         self.accepting = accepting      # (finding 1) handed to the run owner only once this is False
@@ -188,6 +195,26 @@ class RunOwner:
         t = self.thread
         if t is not None and t is not threading.current_thread():
             t.join(max(0.0, timeout))
+
+    def finish(self, timeout: float = OWNER_JOIN_SECONDS) -> None:
+        """(Shutdown; C3-2c-b-2, P0-6) The owner ended and joined, then, on the CALLING thread (the only stepper once
+        the owner's thread is gone), its last steps, until no attempt has a proof in flight, a result untaken or a lift
+        owed, or ONE deadline `timeout` from now passes: whatever is proved by then is released and QUEUED before the
+        shutdown's one final read of the queue (`report_stopped`), and nothing can be queued after it. An owner thread
+        that did not end within the deadline still steps: then nothing is stepped here (never two steppers)."""
+        until = time.monotonic() + max(0.0, timeout)
+        self.end(timeout)
+        t = self.thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            return
+        while True:
+            self.step()
+            owed = [sr for sr in self.node.sup_attempts()
+                    if sr.state != RELEASED and not sr.final and (sr.job is not None or sr.result is not None
+                                                                  or sr.lift_owed)]
+            if not owed or time.monotonic() >= until:
+                return
+            time.sleep(STEP_SECONDS)
 
     def _owner_loop(self) -> None:
         """(The `node-runs` thread) A lifecycle thread: it never waits for the log writer, makes no hub call and no
@@ -291,7 +318,23 @@ class RunOwner:
                     evidence = read
                 sup = self.node.run_sup
                 fn = shimlaunch.remove_record if sr.attached else shimlaunch.release_if_abandoned
-                sr.result = ("answer", fn(self.node.groups, sup.journal, sup.owners, sr.launch, evidence=evidence))
+                outbox = getattr(self.node, "outbox", None)
+                if sr.hub_attempt is None or sr.retry or outbox is None:
+                    # (a retried attempt is never reported: no disposition; a launch with no hub attempt has none)
+                    sr.result = ("answer", fn(self.node.groups, sup.journal, sup.owners, sr.launch, evidence=evidence))
+                    return
+                # (C3-2c-b-2, item 4; B8) the disposition PREPARED and durable, THEN the record's durable removal, THEN
+                # sendable (`Outbox.release`): only a confirmed durable removal is the acknowledgment
+                raw: list = []
+
+                def remove() -> Any:
+                    got = fn(self.node.groups, sup.journal, sup.owners, sr.launch, evidence=evidence)
+                    raw.append(got)
+                    return run_outbox.RECORD_REMOVED if got in DURABLY_REMOVED else got
+                outbox.release(disposition(sr, evidence), remove)
+                sr.result = ("answer", raw[0] if raw else shimlaunch.KEPT)
+            except run_outbox.Collision as e:
+                sr.result = ("collision", e.kept_launch)    # (nothing was written or removed: ruling 1d)
             except Exception as e:
                 sr.result = ("failed", type(e).__name__)
 
@@ -302,6 +345,16 @@ class RunOwner:
         sr.result, sr.job = None, None
         if kind == "lost":
             self._hold(sr, LOST, final=True)
+        elif kind == "collision":
+            # (The independent review of 6ba07fa, ruling 1d) another launch's disposition is kept for this very hub
+            # attempt: neither is sent as the other's. HELD for a person (final: no proof or removal is tried again in
+            # this process; its record and fence kept, so the next start restores it and holds it again), said once with
+            # both launches and the attempt. Its live attempt keeps the loop from sending the other entry meanwhile
+            sr.settle(state=HELD, reason=COLLISION, final=True)
+            log.warning("run %s: another launch's release (%s) is kept in the run outbox for its hub attempt %s, so "
+                        "this launch's (%s) cannot be recorded: neither is sent; held for a person, its checkout and "
+                        "record kept (a person deletes the entry that is wrong, then restarts the node)", sr.run_id,
+                        answer, sr.hub_attempt, sr.attempt)
         elif kind == "answer" and answer == shimlaunch.REMOVED:
             sr.lift_owed = True     # (the record durably gone, the fence kept: lifted by this thread, never waiting)
         elif kind == "answer" and answer in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED):
@@ -349,11 +402,12 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     browser output made; it reports, waits or keeps exactly as main's start would, except that what a launch left
     (anything committed and not started) stays owned and is reported only once released."""
     rid = r["run_id"]
+    attempt = hub_attempt_of(r)     # (C3-2c-b-2: valid, or `Node._start` would not have come here)
     grace, timeout = float(r.get("kill_grace_seconds") or 10), float(r.get("timeout_seconds") or 1800)
     sup = node.run_sup
     if sup.refusal is not None:
         node._remove_browser_output(rid, browser_out)
-        _post(node, rid, {"state": "ended", "error": f"supervised runs are refused on this node: {sup.refusal}"[:300]})
+        no_go(node, rid, attempt, f"supervised runs are refused on this node: {sup.refusal}"[:300])
         return
     before = {la.launch_id for la in sup.owners.parked()}
     bound = sup.proof_seconds
@@ -369,7 +423,11 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         proof unreported, and the assignment is started again on a later pass. (Sol's review of b61c43c) The same for a
         run owner that cannot be started (no CLI runs without the owner of its deadlines) and for a listing that is not
         a well-formed one (no `runs` list, or this run listed more than once, or not as an object with a text state):
-        only a well-formed listing is the hub's word."""
+        only a well-formed listing is the hub's word. (C3-2c-b-2, B5) The hub's word must name THIS attempt: the entry
+        marked supervised with exactly the hub attempt this launch was given; a marker that is not one well-formed
+        attempt is no word (uncertain); another attempt, or none, is a withdrawal. The read and the GO byte written next
+        cannot be one atomic step across the wire: a stop committed between them is seen at the `running` report's
+        answer (it carries the stop) or on the next pass, and is then asked of the owner."""
         node.run_owner.start()
         if not node.run_owner.alive():      # (C3-2c-b, P0-1: a thread that died is no owner)
             uncertain.append("the run owner could not be started")
@@ -394,31 +452,36 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         if len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):
             uncertain.append("the hub's listing was not well-formed (this run's entry)")
             return False
-        return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
+        if mine and mine[0].get("supervised") is not None and hub_attempt_of(mine[0]) is None:
+            uncertain.append("the hub's listing was not well-formed (this run's attempt)")
+            return False
+        return (len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")
+                and hub_attempt_of(mine[0]) == attempt)
     try:
         la = shimlaunch.launch(
             groups=node.groups, journal=sup.journal, owners=sup.owners, marker_dir=sup.marker_dir, cwd=cwd, argv=argv,
             env=env, kill_grace=grace, log=str(node.log_dir / f"{rid}.shim.log"),
             stderr_log=str(node.log_dir / f"{rid}.log"), piped=False, python=sup.python, go_timeout=sup.go_timeout,
-            test_gate=sup.test_gate, pause=sup.pause, run=rid, proceed=proceed)
+            test_gate=sup.test_gate, pause=sup.pause, run=rid, proceed=proceed, hub_attempt=attempt)
     except BaseException as e:
         left = [la for la in sup.owners.parked() if la.launch_id not in before]
         if left:        # (b): committed and fenced, the writer closed: owned until its proof, reported after
             _contained(node, rid, left[0], lambda: _park(node, SupRun(
                 rid, left[0], grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound)), grace, timeout, bound, browser_out, cwd)
+                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound, hub_attempt=attempt)),
+                grace, timeout, bound, browser_out, cwd, hub_attempt=attempt)
         if not isinstance(e, Exception):
             raise
         log.warning("could not start run %s: %s", rid, hostlog.facts(e))
-        if not left:    # (a): nothing exists, as main's failed spawn
+        if not left:    # (a): nothing exists, as main's failed spawn (a no-GO of this attempt)
             node._remove_browser_output(rid, browser_out)
-            _post(node, rid, {"state": "ended", "error": f"{type(e).__name__}: {e}"[:300]})
+            no_go(node, rid, attempt, f"{type(e).__name__}: {e}"[:300])
         return
     # (C3-2c-b, P0-2; B3) from here the launch has returned: what it committed is OWNED, so nothing after this point may
     # reach `Node._start`'s failure handler (main's: it removes the browser output and reports the run ended, before any
     # proof). A step that raises leaves the attempt owned (one owner, handed to the run owner) and unreported
     _contained(node, rid, la, lambda: _after_launch(node, r, la, uncertain, grace, timeout, bound, browser_out, cwd),
-               grace, timeout, bound, browser_out, cwd)
+               grace, timeout, bound, browser_out, cwd, hub_attempt=attempt)
 
 
 def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, timeout: float, bound: Any,
@@ -426,7 +489,7 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
     """(The node's loop) What `start` does once the launch has returned: park, wait, or hand the started attempt to
     its owner through its acceptance; then the `running` report."""
     from .node import _Local
-    rid = r["run_id"]
+    rid, attempt = r["run_id"], hub_attempt_of(r)
     if la.outcome == shimlaunch.NOT_ADMITTED:
         node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
         node._remove_browser_output(rid, browser_out)
@@ -437,7 +500,7 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
         # refused spawn, the run WAITS: owned until its proof, never reported; once released, the empty run log this
         # attempt made is removed so the next attempt can make its own
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                           retry=True, proof_seconds=bound))
+                           retry=True, proof_seconds=bound, hub_attempt=attempt))
         node._say_wait(rid, "run %s waits: its supervised launch was not started (a fence, or no word from the hub); "
                             "it starts again after its proof (checkout %s)", cwd)
         return
@@ -445,14 +508,14 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
         # withdrawn at GO, or GO failed or ambiguous: owned (parked) until its proof, then reported ended
         error = (f"{type(la.error).__name__}: {la.error}"[:300] if la.error is not None else STOPPED_BEFORE_GO)
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                           error=error, proof_seconds=bound))
+                           error=error, proof_seconds=bound, hub_attempt=attempt))
         log.warning("run %s: its supervised launch did not start (%s): it is released on its proof", rid, la.outcome)
         return
     node.waits_said.discard(rid)
     # (Sol's review of 859f45b, finding 1) ONE owner: this SupRun, held by this loop (`accepting`) until `accept()` has
     # answered; then handed to the run owner, attached, or parked as the SAME object
     sr = SupRun(rid, la, grace, timeout, node.clock(), attached=True, browser_out=browser_out, cwd=cwd, accepting=True,
-                proof_seconds=bound)
+                proof_seconds=bound, hub_attempt=attempt)
     local = _Local(rid, None, sr.started, timeout, grace, cwd=cwd, browser_out=browser_out, key=la.key, sup=sr)
     node.running[rid] = local       # (A1: stored where the stops and the shutdown find it, BEFORE `accept`)
     publish(node)
@@ -478,9 +541,12 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
     # (Sol's review of 859f45b, finding 6) `running` means GO was confirmed whole; it is NOT evidence that the CLI
     # exec'd (its STARTED event is read asynchronously), so it carries no pid; an exec outcome on the wire is 2c-b's.
     # (Sol's review of 6120165, finding 5) sent here, not through `Node._report`, so a failure says its type only
-    ack = _post(node, rid, {"state": "running", "pid": None})
+    # (C3-2c-b-2) it names its hub attempt; the hub's answer carries a stop committed after the GO boundary's read
+    ack = _post(node, rid, {"state": "running", "pid": None, "attempt": sr.hub_attempt})
     if isinstance(ack, dict) and ack.get("state") == "ended":
         sr.ask("terminate", "the hub stopped it while it started")
+    elif isinstance(ack, dict) and ack.get("stop") in ("terminate", "kill") and ack.get("attempt") == sr.hub_attempt:
+        sr.ask(ack["stop"], "the hub stopped it while it started")
     log.info("started %s for thread %s (run %s)", r.get("agent"), r.get("thread_id"), rid)
 
 
@@ -493,7 +559,7 @@ def _owner_of(node: Any, la: Any) -> Any:
 
 
 def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: float, timeout: float, bound: Any,
-               browser_out: str | None, cwd: str) -> None:
+               browser_out: str | None, cwd: str, hub_attempt: str | None = None) -> None:
     """(C3-2c-b, P0-2; B3) Run `step` (what follows a launch's return) so that nothing it raises reaches
     `Node._start`'s failure handler. On a failure the launch keeps exactly ONE owner, handed to the run owner: the one
     already made, if it was handed over; else the one made but still `accepting` (never accepted: as a refused
@@ -511,30 +577,37 @@ def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: fl
                     rid, hostlog.facts(e))
         why = f"its supervised start failed after its launch ({type(e).__name__})"
     try:
-        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)
+        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)
     except Exception as e:
         log.warning("run %s: keeping its supervised launch owned raised (%s): it is published on the next pass",
                     rid, hostlog.facts(e))
 
 
 def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: float, bound: Any,
-             browser_out: str | None, cwd: str) -> None:
+             browser_out: str | None, cwd: str, hub_attempt: str | None = None) -> None:
     """(`_contained`'s recovery) One owner for the launch, parked and handed to the run owner (see `_contained`)."""
     if getattr(la, "outcome", None) == shimlaunch.NOT_ADMITTED:
         return
     sr = _owner_of(node, la)
-    if sr is not None and not sr.accepting:
+    # (C3-2c-b-2, P0-5) handed over means: parked, or attached to a launch its receiver ACCEPTED. An owner still marked
+    # attached whose launch was abandoned (a refused acceptance whose `abandon` raised after its own `finally` made the
+    # launch ABANDONED) is no hand-over: `remove_record` would answer KEPT for it for ever. Decided on `attached` and the
+    # launch's lifecycle, never on `accepting` alone
+    if sr is not None and not sr.accepting and (not sr.attached or la.lifecycle != shimlaunch.Launch.ABANDONED):
         node.run_owner.start()
         return      # (owned and handed over: the failure was after the hand-off)
     try:
         if la.outcome == shimlaunch.STARTED:
             shimlaunch.abandon(node.groups, la)     # (never accepted: its CLI is let go of, as a refused acceptance)
-        shimlaunch.let_go(la)
+    except Exception as e:
+        log.warning("run %s: abandoning its supervised launch raised (%s)", rid, hostlog.facts(e))
+    try:
+        shimlaunch.let_go(la)       # (P0-5: apart, so an `abandon` that raised never skips it)
     except Exception as e:
         log.warning("run %s: letting go of its supervised launch raised (%s)", rid, hostlog.facts(e))
     if sr is None:
         sr = SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                    error=why, proof_seconds=bound)
+                    error=why, proof_seconds=bound, hub_attempt=hub_attempt)
     else:
         sr.settle(attached=False, state=STOPPING, since=node.clock(), error=why)
     local = node.running.get(rid)
@@ -544,6 +617,70 @@ def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: floa
     sr.accepting = False
     publish(node)
     node.run_owner.start()
+
+
+DURABLY_REMOVED = (shimlaunch.REMOVED, shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED)
+
+
+def hub_attempt_of(r: Any) -> str | None:
+    """(C3-2c-b-2) The hub attempt an assignment (or a listing entry) is marked supervised with: `supervised` exactly
+    {"attempt": 32 lowercase hex}. None: not marked, or marked with anything else (the caller tells the two apart by
+    `r.get("supervised") is not None`)."""
+    v = r.get("supervised") if isinstance(r, dict) else None
+    if isinstance(v, dict) and set(v) == {"attempt"} and run_outbox.is_attempt(v["attempt"]):
+        return v["attempt"]
+    return None
+
+
+def disposition(sr: SupRun, evidence: Any = None) -> Any:
+    """(The proof worker) The attempt's terminal disposition, as the outbox keeps it: its leader's observed exit code
+    (or none), whether GO went, and what its report adds (a parked attempt's error; an attached one's checkout).
+    (Sol's review of 7dc7ffd, finding 3) With no LEADER_EXIT observed (the event dropped), the code the VERIFIED
+    marker carries (`evidence`, the proof read the removal is about to take): the same code `take_proof` gives the
+    handle, known before the disposition is prepared."""
+    h = sr.launch.handle
+    code = sr.exit_code if sr.exit_code is not None or h is None else h.leader_code
+    record = getattr(evidence, "record", None)
+    if code is None and getattr(evidence, "kind", None) == "empty" and isinstance(record, dict) \
+            and type(record.get("leader_exit")) is int:
+        code = record["leader_exit"]
+    outcome = getattr(sr.launch, "outcome", None)
+    go = True if sr.attached or outcome == shimlaunch.STARTED else False if outcome == shimlaunch.WITHDRAWN else None
+    if getattr(sr.launch, "record", None) is None:
+        go = False      # (the independent review of 06af4bf, finding 1: no record, so never GO, which follows its commit)
+    return run_outbox.Disposition(run_id=sr.run_id, hub_attempt=sr.hub_attempt, launch_id=sr.attempt,
+                                  exit_code=code if isinstance(code, int) else None, go=go,
+                                  error=None if sr.attached else (sr.error or STOPPED_BEFORE_GO)[:run_outbox.ERROR_LIMIT],
+                                  cwd=run_outbox.storable_cwd(sr.cwd) if sr.attached else None)
+
+
+def no_go(node: Any, rid: str, attempt: str, error: str) -> Any:
+    """(C3-2c-b-2) A supervised assignment that committed NOTHING (refused before its launch, or its launch failed with
+    nothing left): this attempt released with no GO. Nothing local is owed, so it is not durable: the hub still lists
+    the run until it takes this, and the next pass says it again."""
+    return _post(node, rid, {"state": "ended", "attempt": attempt, "disposition": RELEASED, "exit_code": None,
+                             "go": False, "released_by": None, "error": error[:300]})
+
+
+def report_held(node: Any, rid: str, attempt: str | None) -> None:
+    """(The node's loop; C3-2c-b-2, item 5) A run whose attempt was restored at this node's start (its record version 4,
+    naming this very attempt) and is not released: the hub is told STOPPING (still watched for its proof) or HELD (a
+    person's), with the reason, once per change. From the status owner's memory-only snapshot. Its release comes
+    through the outbox (`send_dispositions`). A version-3 record names no hub attempt: never reported."""
+    if attempt is None:
+        return
+    held = {h["launch"]: h for h in node.status_snapshot.get("held_launches") or ()}
+    for rec in list(node.restored.pending.values()):
+        if rec.run != rid or rec.hub_attempt != attempt or rec.launch_id not in held:
+            continue
+        h = held[rec.launch_id]
+        state = HELD if h["final"] else STOPPING
+        reason = "".join(c for c in str(h["reason"]) if c.isprintable())[:300] or state
+        if node._held_said.get(rid) != f"{state}:{reason}":
+            ack = _post(node, rid, {"state": "running", "attempt": attempt, "disposition": state, "reason": reason})
+            if ack is not None:
+                node._held_said[rid] = f"{state}:{reason}"
+        return
 
 
 def _post(node: Any, rid: str, body: dict) -> Any:
@@ -592,7 +729,6 @@ def reap(node: Any, final: bool = False) -> None:
     browser output removed and its end reported (the leader's observed exit code, the checkout as inspected); a report
     the hub did not take is sent again on the next pass (the run is not said ended by tick's "no local child" branch
     meanwhile). Then the reports still owed."""
-    from .node import checkout_state
     while True:
         try:
             sr = node.run_owner.done.get_nowait()
@@ -600,7 +736,6 @@ def reap(node: Any, final: bool = False) -> None:
             break
         if sr.attached:
             node.running.pop(sr.run_id, None)
-            fields: dict = {"exit_code": sr.exit_code} | ({"error": "node shut down"} if final else {})
         else:
             node.sup_parked.pop(sr.run_id, None)
             if sr.retry:
@@ -608,23 +743,194 @@ def reap(node: Any, final: bool = False) -> None:
                 node._remove_browser_output(sr.run_id, sr.browser_out)
                 _remove_empty_log(node.log_dir / f"{sr.run_id}.log")
                 continue
-            fields = {"error": sr.error or STOPPED_BEFORE_GO}
         node._remove_browser_output(sr.run_id, sr.browser_out)
-        c = checkout_state(sr.cwd) if sr.attached else None
-        node.sup_unreported[sr.run_id] = fields | ({"checkout": c} if c is not None else {})
+        # (C3-2c-b-2) the report is the outbox's (its disposition durable before the record's removal); this process
+        # only adds what it alone knows: that the node is shutting down
+        node.sup_unreported[sr.run_id] = {"attempt": sr.hub_attempt} | (
+            {"error": "node shut down"} if final and sr.attached else {})
     publish(node)       # (finding 3: the released ones out of the one snapshot)
     if node.sup_snapshot:
         node.run_owner.start()      # (finding 2: an owner that could not be started is tried again on every pass)
-    for rid, fields in list(node.sup_unreported.items()):
+    send_dispositions(node)
+
+
+def _live_attempts(node: Any) -> set:
+    """The hub attempts a live owner of this process still holds (the run owner's, the restore watch's): their outbox
+    entries are written by that owner alone, so the loop writes none of them (one attempt's writes one at a time)."""
+    live = {sr.hub_attempt for sr in node.sup_attempts() if sr.hub_attempt is not None}
+    if node.restored is not None:
+        live |= {r.hub_attempt for r in list(node.restored.pending.values()) if r.hub_attempt is not None}
+    return live
+
+
+def _acknowledged(ack: Any, d: Any) -> bool:
+    """The hub's answer acknowledges THIS exact disposition: its record names the attempt and says it released."""
+    disp = ack.get("disposition") if isinstance(ack, dict) else None
+    return (isinstance(ack, dict) and ack.get("attempt") == d.hub_attempt and isinstance(disp, dict)
+            and disp.get("state") == RELEASED)
+
+
+def _read(node: Any) -> Any:
+    """(The node's loop) ONE read of the outbox, as every pass and every send sees it (the independent review of
+    6ba07fa, ruling 1): the restored attempts and the live ones taken FIRST, then every entry, each PREPARED one no live
+    owner holds resumed (`resume(only=...)`). Fills the view (`_view`) and returns (entries, live, owed);
+    None when the read raised: then `outbox_read` is False (no marked assignment is started or no-GO
+    reported until a read succeeds), said once until one does, and nothing derived from the outbox is changed (each
+    only ever fences more: see DESIGN_NOTES, "The independent review of 6ba07fa", the sweep). Never raises.
+
+    (Ruling 1c) Taken before the read, a restored run the restore watch releases between this read and a start (its
+    entry prepared before its record's removal, its record dropped from `pending` on the status owner's thread) is in
+    the view either way: owned through its entry, or as a run restored when the read began (`restored`)."""
+    node.outbox_read = False
+    try:
+        live = _live_attempts(node)
+        restored = [] if node.restored is None else [
+            (r.hub_attempt, r.run) for r in list(node.restored.pending.values())]
+        loaded, _ = node.outbox.load()
+        only = {d.hub_attempt for d in loaded if d.phase == run_outbox.PREPARED and d.hub_attempt not in live}
+        if not node.journal_whole:
+            only = set()    # (Sol's check of 0aa3bdf: a record's absence from a journal not restored whole proves nothing)
+        entries, problems = node.outbox.resume(node.run_sup.journal, only=only)
+    except Exception as e:
+        if not node.outbox_unread_said:
+            node.outbox_unread_said = True
+            log.warning("the run outbox could not be read (%s): no supervised assignment is started or reported "
+                        "until it is; asked again on every pass", hostlog.facts(e))
+        return None
+    node.outbox_unread_said = False
+    owed = _view(node, entries, problems, restored)
+    node.outbox_read = True
+    return entries, live, owed
+
+
+def _view(node: Any, entries: list, problems: list, restored: list) -> dict:
+    """(`_read`, and the node's start) What a successful read fills, BEFORE anything consults it: the attempt fence
+    (every entry's attempt; never forgotten in this process), the attempts unreadable entries name by their file names
+    (for as long as the file is there: replaced at each read), and the runs the outbox owns (`sup_outbox_runs`: an
+    OWED entry's run, PREPARED or SENDABLE, and each run restored when the read began). Unreadable entries are said
+    once each; a REFUSED or VOIDED entry once per node start (its run, attempt and phase; a refusal's status). Returns
+    the owed attempts (attempt -> run)."""
+    for why in problems:
+        if why not in node.outbox_said:
+            node.outbox_said.add(why)
+            log.warning("%s: kept as it is, never sent; its attempt is never started or reported here while it is "
+                        "there", why)
+    for d in entries:
+        if d.phase in (run_outbox.REFUSED, run_outbox.VOIDED) and (d.hub_attempt, d.phase) not in node.evidence_said:
+            node.evidence_said.add((d.hub_attempt, d.phase))
+            if d.phase == run_outbox.REFUSED:
+                log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run outbox as "
+                            "evidence, never sent again; a person may delete it", d.run_id, d.hub_attempt,
+                            d.refused_status)
+            else:
+                log.warning("run %s: the release of its attempt %s was voided here (its record's removal was refused "
+                            "after its disposition was prepared): kept in the run outbox, never sent; the attempt is "
+                            "never started or reported here while it is there; a person may delete it", d.run_id,
+                            d.hub_attempt)
+    node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}
+    node.sup_done_attempts |= {d.hub_attempt for d in entries}
+    owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
+    node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}
+    return owed
+
+
+def fenced(node: Any, attempt: str | None) -> bool:
+    """(The node's loop, after this pass's read succeeded: `outbox_read`, checked by each caller) Whether this hub
+    attempt may NOT be started or no-GO reported here: already released here (any entry), or named by an unreadable
+    entry's file name."""
+    return attempt in node.sup_done_attempts or attempt in node.sup_unreadable_attempts
+
+
+def knows_all(node: Any) -> bool:
+    """(The node's loop) Whether the node may decide from ABSENCE about a marked assignment (start it, or no-GO report
+    it): this pass's read of the outbox succeeded (the independent review of 6ba07fa, ruling 1a) AND the launch journal
+    was restored whole at this start (Sol's check of 72ec6de), so no released attempt and no started one is unseen."""
+    return node.outbox_read and node.journal_whole
+
+
+def read_outbox(node: Any) -> None:
+    """(The node's loop, at the START of each pass, before any assignment is looked at: ruling 1c) this pass's view."""
+    _read(node)
+
+
+def send_dispositions(node: Any) -> None:
+    """(The node's loop, each pass; C3-2c-b-2, items 4 and 5) The outbox's dispositions not held by a live owner: a
+    PREPARED one resumed (`resume(only=...)`: its record gone and the journal's directory synced, it becomes
+    sendable), then every SENDABLE one sent, the same body each time, until the hub acknowledges that exact attempt
+    (then `taken`); a permanent refusal (4xx) is kept, REFUSED and said; anything else is sent again on the next pass.
+    Unreadable entries are said once each. Never raises."""
+    from .node import checkout_state
+    got = _read(node)
+    if got is None:
+        return
+    entries, live, owed = got
+    # (The independent review of 06af4bf, findings 1 and 5) what keeps a run owned here is what is still OWED: a PREPARED
+    # or SENDABLE entry (`owed`), or an attempt a live owner holds. A REFUSED entry is evidence only (its group proved
+    # gone, its record removed): it no longer owns its run. And a `sup_unreported` note whose attempt no entry will ever
+    # match (none was written, or it was refused or taken) is dropped, so no run stays owned for the life of the process.
+    # (The independent review of 6ba07fa, nit 4) A note's attempt is never live here: `reap` writes a note only for an
+    # attempt its owner RELEASED, and publishes the snapshot without it before this call; and no second owner of that
+    # attempt can start meanwhile (the note itself owns the run, `_sup_owns`), so `live` is not consulted
+    try:
+        _send_owed(node, node.outbox, entries, live, owed, checkout_state)
+    finally:
+        # (computed AFTER this pass's sends: a note whose release was refused or taken just now owns its run no more.
+        # `sup_outbox_runs` is not set here: only the loop consults it, and only after the next pass's own read)
+        for rid, extra in list(node.sup_unreported.items()):
+            if extra.get("attempt") not in owed:
+                node.sup_unreported.pop(rid, None)
+
+
+def _send_owed(node: Any, outbox: Any, entries: list, live: set, owed: dict, checkout_state: Any) -> None:
+    """(`send_dispositions`) Every SENDABLE entry no live owner holds, sealed then sent; one refused for good or taken
+    leaves `owed`."""
+    for d in entries:
+        if d.phase != run_outbox.SENDABLE or d.hub_attempt in live:
+            continue
+        extra = node.sup_unreported.get(d.run_id) or {}
+        # (Sol's review of 7dc7ffd, finding 5) the body's last fields made durable BEFORE the first send (the shutdown's
+        # error, which only this process knows; the checkout as inspected now): every send of this attempt, a replay
+        # after a restart included, is the same body. (Sol's review of 5c52fcf) And before EVERY send: an entry found
+        # sealed may be one whose rename returned and whose directory sync failed, so `seal` re-establishes its
+        # durability (its sealed path syncs, or raises) and nothing is sent until that succeeds
         try:
-            node._call("POST", f"/api/nodes/runs/{rid}", json={"state": "ended", **fields})
+            if d.sealed:
+                d = outbox.seal(d.hub_attempt, None, None) or d
+            else:
+                error = extra.get("error") if extra.get("attempt") == d.hub_attempt else None
+                d = outbox.seal(d.hub_attempt, error, checkout_state(d.cwd) if d.cwd is not None else None) or d
+        except Exception as e:
+            log.warning("the run outbox could not be written (%s); asked again on the next pass", hostlog.facts(e))
+            continue
+        if not d.sealed:
+            continue
+        body = d.report()
+        try:
+            ack = node._call("POST", f"/api/nodes/runs/{d.run_id}", json=body)
         except Exception as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
             if not (isinstance(status, int) and 400 <= status < 500):
-                log.warning("could not report run %s as ended (%s): it is sent again", rid, type(e).__name__)
+                log.warning("could not report run %s as released (%s): it is sent again", d.run_id, type(e).__name__)
                 continue
-            log.warning("hub refused the report for run %s (%s); dropping it", rid, status)
-        node.sup_unreported.pop(rid, None)
+            log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run outbox as "
+                        "evidence, never sent again; a person may delete it", d.run_id, d.hub_attempt, status)
+            node.evidence_said.add((d.hub_attempt, run_outbox.REFUSED))     # (said now: not again in this process)
+            if _outbox_step(lambda: outbox.refused(d.hub_attempt, status)):
+                owed.pop(d.hub_attempt, None)
+            continue
+        if _acknowledged(ack, d) and _outbox_step(lambda: outbox.taken(d.hub_attempt)):
+            owed.pop(d.hub_attempt, None)
+            if extra.get("attempt") == d.hub_attempt:
+                node.sup_unreported.pop(d.run_id, None)
+
+
+def _outbox_step(step: Callable[[], Any]) -> bool:
+    try:
+        step()
+        return True
+    except Exception as e:
+        log.warning("the run outbox could not be written (%s); asked again on the next pass", hostlog.facts(e))
+        return False
 
 
 def fence_reason(sr: SupRun) -> str:

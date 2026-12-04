@@ -172,7 +172,10 @@ class Record:
         return rec
 
     def check(self) -> None:
-        """Raise ValueError unless every field is what `load` accepts (so a commit never writes what load refuses)."""
+        """Raise ValueError unless every field is what `load` accepts (so a commit never writes what load refuses).
+        (C3-2c-b-2, P0-8) Nor a hub attempt that `to_json` would drop (a record of a version before 4 carrying one)."""
+        if self.hub_attempt is not None and self.version != HUB_RECORD_VERSION:
+            raise ValueError(f"{self.launch_id}.json: a hub attempt on a record of version {self.version}")
         _from_json(self.to_json(), f"{self.launch_id}.json")
 
 

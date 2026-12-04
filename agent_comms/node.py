@@ -154,6 +154,12 @@ class Node:
         if closed is not None:
             log.warning("the supervised-launch journal cannot be read (%s): this node admits no work (no session "
                         "and no run starts) until it is repaired and the node restarted", closed)
+        # (Sol's check of 72ec6de) Every launch record this node could hold was restored: the journal was read whole, at
+        # the one location the state names (no records left at another). Else an attempt started earlier may have a
+        # record this process never saw, so the ABSENCE of an owner proves nothing: no marked assignment is started or
+        # no-GO reported for the life of this process (`node_runs.knows_all`)
+        self.journal_whole = closed is None and self.state.refusal is None
+        self._journal_wait_said = False
         # (Ownership C3-3) the restored launches, PROVED gone (or handed to a person) after the start: a watch the node's
         # loop steps (`tick`), whose reads and removals run on its own workers. None with an empty journal: nothing
         # differs from before then (not even the boot identity is read)
@@ -162,6 +168,7 @@ class Node:
                                                      journal_dir=self.state.root, owned=self.state.root_owned)
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
+        self._held_runs_refused = False     # (C3-2c-b-2) ... and the held runs
         # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
         # hello: not sent again
         self._checkouts_refused = self._closed_refused = False
@@ -196,6 +203,45 @@ class Node:
         self.sup_parked: dict[str, Any] = {}        # run id -> a supervised attempt that never reached its receiver
         self.sup_unreported: dict[str, dict] = {}   # run id -> a released attempt's ended report, not yet taken
         self.sup_snapshot: tuple = ()               # (node_runs.publish) the supervised attempts, one entry each
+        # (C3-2c-b-2) the released attempts' durable dispositions (run_outbox.py), beside the journal: only with the
+        # seam. Reconciled HERE, once, before any worker can write (the run owner and the restore watch start later)
+        self.outbox: Any = None
+        self.sup_outbox_runs: set[str] = set()      # runs with a disposition in the outbox (not yet taken)
+        # (Sol's check of 17814fa) the hub attempts already released here (any outbox entry, a refused or voided one
+        # included): an ATTEMPT fence, apart from run-wide ownership. Never started again, never no-GO reported
+        self.sup_done_attempts: set[str] = set()
+        # (The independent review of 6ba07fa, ruling 1) FAIL CLOSED: True only once THIS pass's read of the outbox
+        # succeeded (`node_runs._read`, at the start of each pass, before any assignment is looked at); until then no
+        # marked assignment is started or no-GO reported. And the attempts unreadable entries name by their file names
+        self.outbox_read = False
+        self.outbox_unread_said = False
+        self.sup_unreadable_attempts: set[str] = set()
+        self.outbox_said: set[str] = set()          # unreadable entries already said
+        self.evidence_said: set[tuple] = set()      # (attempt, phase) of REFUSED and VOIDED entries already said
+        self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt
+        if self.run_sup is not None:
+            from . import run_outbox
+            self.outbox = run_outbox.outbox_for(os.path.dirname(self.run_sup.journal.directory))
+            try:
+                start_restored = [] if self.restored is None else [
+                    (r.hub_attempt, r.run) for r in list(self.restored.pending.values())]
+                # (Sol's check of 72ec6de) the restored attempts are left PREPARED here as on every later pass (they are
+                # live: their own launch's removal is the restore watch's), so another launch's prepared entry for the
+                # same attempt is never promoted by its own record's absence
+                # (Sol's check of 0aa3bdf) and with the journal not restored whole, NO prepared entry is promoted: its
+                # record's absence from the journal this node selected proves nothing (it may be at the old location)
+                entries, problems = self.outbox.reconcile(
+                    self.run_sup.journal, skip={a for a, _ in start_restored if a is not None},
+                    only=None if self.journal_whole else frozenset())
+                # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
+                # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer); a
+                # VOIDED one too (the independent review of 6ba07fa, ruling 2). The fence is filled here as at each read
+                node_runs._view(self, entries, problems, start_restored)
+            except Exception as e:
+                log.warning("the run outbox could not be reconciled at the start (%s); retried on every pass",
+                            hostlog.facts(e))
+            if self.restored is not None:
+                self.restored.outbox = self.outbox
 
     # ------------------------------------------------------------ local state (survives a node restart)
 
@@ -348,6 +394,11 @@ class Node:
         held = snap["held_launches"] if not self._held_refused else []
         if held:
             body["held_launches"] = [dict(h) for h in held]
+            # (C3-2c-b-2, B12) the runs among them, apart (the held entries' keys stay exact for every hub); only when
+            # there is one, so a node with no run's record sends exactly what it sent before
+            runs = snap.get("held_runs") or []
+            if runs and not self._held_runs_refused:
+                body["held_runs"] = [dict(h) for h in runs]
         # (Supervisor review fixes, R2) the checkouts held or being stopped in this LIVE node, with why, the session
         # that held each and the work waiting on it; (R5 S1) a closed admission, with its reason. Only while there is
         # something to say: a node with nothing held sends exactly what it sent before
@@ -375,7 +426,7 @@ class Node:
             # cleaner, the one the start-up log line uses too
             said = None if sup.refusal is None else clean_refusal(sup.refusal)
             body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
-        optional = [k for k in ("supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
+        optional = [k for k in ("held_runs", "supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
                                 "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
@@ -390,7 +441,12 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "supervisor":
+            if field == "held_runs":
+                # (C3-2c-b-2) a hub that does not take it: the held launches are still sent; diagnostic only
+                log.warning("the hub refused this node's held runs: it runs an older version of agent-comms. board "
+                            "node-held on this machine shows them")
+                self._held_runs_refused = True
+            elif field == "supervisor":
                 # A hub from before C3-2b-5: this node still supervises every session it starts; only the hub's view
                 # lacks the label. Not sent to this process's hub again
                 log.warning("the hub refused this node's supervisor status: it runs an older version of agent-comms. "
@@ -462,25 +518,41 @@ class Node:
             self.waits_said &= {r.get("run_id") for r in runs if r.get("state") == "assigned"}
             assigned = {r.get("run_id") for r in runs if r.get("state") == "assigned"}
             self.waiting_runs = {rid: cwd for rid, cwd in self.waiting_runs.items() if rid in assigned}
+            if self.run_sup is not None:
+                # (The independent review of 6ba07fa, ruling 1c) this pass's view of the outbox, BEFORE anything below
+                # consults the fence or the owned runs
+                node_runs.read_outbox(self)
             for r in runs:
                 rid = r.get("run_id")
                 if not isinstance(rid, str):
                     continue
                 listed.add(rid)
                 local = self.running.get(rid)
+                # (C3-2c-b-2) a supervised assignment names its hub attempt; every word about it names that attempt
+                marked = r.get("supervised") is not None
                 if r.get("state") == "assigned" and local is None:
                     if r.get("stop"):
                         if not self._sup_owns(rid):     # (C3-2c-a: an attempt still owned is reported at its release)
-                            self._report(rid, "ended", error="stopped before start")
+                            if not marked:
+                                self._report(rid, "ended", error="stopped before start")
+                            elif (self.run_sup is not None and node_runs.hub_attempt_of(r) is not None
+                                  and node_runs.knows_all(self)
+                                  and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):
+                                node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):
-                    self._stop(local, r["stop"])
-                elif r.get("state") == "running" and local is None and not self._sup_owns(rid):
+                    # (C3-2c-b-2, B6) a supervised attempt takes a stop only for ITS attempt
+                    if local.sup is None or node_runs.hub_attempt_of(r) == local.sup.hub_attempt:
+                        self._stop(local, r["stop"])
+                elif r.get("state") == "running" and local is None and not self._sup_owns(rid) and not marked:
                     # Started by an earlier node process here and not in our state file: nothing left to stop.
                     # (C3-2c-a, A4) Not a supervised attempt still owned here: restored and not yet released, never
-                    # accepted and not yet released, or released with its own ended report still owed
+                    # accepted and not yet released, or released with its own ended report still owed. (C3-2c-b-2) Nor a
+                    # supervised one: the node never vouches for a release it cannot prove
                     self._report(rid, "ended", error="node restarted while the run was going")
+                if marked and self.run_sup is not None and self.restored is not None:
+                    node_runs.report_held(self, rid, node_runs.hub_attempt_of(r))
             for rid, local in list(self.running.items()):
                 if rid not in listed:
                     # The hub has ended this run (stopped it, or counted this node lost): it must not go on.
@@ -510,7 +582,7 @@ class Node:
         """(C3-2c-a, A4) Whether a supervised attempt of this run is still owned here without a `_Local`: never
         accepted (parked), released with its ended report owed, or restored at this node's start and not released.
         On a node without supervised runs and without a run's record in its journal: False, as main."""
-        return (rid in self.sup_parked or rid in self.sup_unreported
+        return (rid in self.sup_parked or rid in self.sup_unreported or rid in self.sup_outbox_runs
                 or (self.restored is not None and rid in self.restored.held_runs()))
 
     def run_ownership(self) -> list[dict]:
@@ -581,7 +653,12 @@ class Node:
                     {k: h[k] for k in ("launch", "checkout", "session", "reason", "final")}
                     for h in self.restored.held()],
                 "held_checkouts": self._held_checkouts(),
-                "admission_closed": self.groups.closed}
+                "admission_closed": self.groups.closed,
+                # (C3-2c-b-2, item 5; B12) which held launch is which run's attempt: diagnostic only, never ownership
+                "held_runs": [] if self.restored is None else [
+                    {"launch": r.launch_id, "run": r.run, "attempt": r.hub_attempt}
+                    for r in sorted(list(self.restored.pending.values()), key=lambda r: r.launch_id)
+                    if r.run is not None]}
 
     def _held_checkouts(self) -> list[dict]:
         """(R2) The checkouts a LIVE node's registry fences now (beside the launches restored at its start, which
@@ -723,6 +800,36 @@ class Node:
         rid, agent, project = r["run_id"], r.get("agent"), r.get("project")
         if self.run_sup is not None and self._sup_owns(rid):
             return      # (C3-2c-a) an attempt of this run is still owned here: none other starts until it is released
+        # (C3-2c-b-2, ruling 1) ONLY an assignment the hub marked supervised, with one valid attempt, runs supervised
+        # (and only with the seam); an unmarked one is main's, seam or not. A marked one this node cannot run so (its
+        # attempt missing or malformed, or no seam) NEVER falls through to the ordinary spawn: refused, said once,
+        # nothing started (no report: none could name a valid attempt, or no supervision here to stand behind it)
+        hub_attempt = node_runs.hub_attempt_of(r)
+        if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):
+            # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass, said there; Sol's check
+            # of 72ec6de: the journal not restored whole at this start, said once here)
+            if not self.journal_whole and not self._journal_wait_said:
+                self._journal_wait_said = True
+                log.warning("supervised assignments are neither started nor reported on this node: its supervised-"
+                            "launch journal was not restored whole at its start (see the start's warning); repair it "
+                            "and restart the node")
+            return
+        if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):
+            # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed;
+            # or, the independent review of 6ba07fa, named by an unreadable entry's file name): never launched again,
+            # whatever the hub still lists; said once
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: its attempt %s was already released on this node: not started again", rid,
+                            hub_attempt)
+            return
+        if r.get("supervised") is not None and (hub_attempt is None or self.run_sup is None):
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: a supervised assignment this node cannot run supervised (%s): refused, nothing "
+                            "started", rid, "no supervision here" if hub_attempt is not None
+                            else "its attempt is missing or malformed")
+            return
         made = False        # this start made the run's browser output directory: only then may it remove it
         try:
             template = self.config.runner_for(agent, r.get("runtime"))
@@ -796,8 +903,9 @@ class Node:
             if fresh:
                 make_browser_output(self.config, out_dir)   # validated, then made exclusively
                 made = True
-            if self.run_sup is not None:
+            if hub_attempt is not None:
                 # (C3-2c-a) THE seam, unset on every production node: main's spawn below runs there unchanged.
+                # (C3-2c-b-2) and only for an assignment marked supervised with a valid attempt (with the seam set)
                 # (C3-2c-b, P0-2) Only a failure BEFORE the supervised launch is made reaches the handler below (no
                 # ownership yet: main's handling is right for it); the launch's own failures and every step after its
                 # return are `node_runs.start`'s, which leaves what was committed owned and unreported until its proof
@@ -817,7 +925,12 @@ class Node:
             log.warning("could not start run %s: %s", rid, hostlog.facts(e))
             if made:
                 self._remove_browser_output(rid, out_dir)
-            self._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
+            if hub_attempt is not None:
+                # (C3-2c-b-2, Sol's review of 7dc7ffd, finding 1) a supervised assignment that failed before its launch
+                # committed nothing: released with no GO, naming its attempt, never main's unscoped report
+                node_runs.no_go(self, rid, hub_attempt, f"{type(e).__name__}: {e}"[:300])
+            else:
+                self._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
             return
         self.waits_said.discard(rid)
         local = _Local(rid, child, self.clock(), float(r.get("timeout_seconds") or 1800),
@@ -1001,7 +1114,9 @@ class Node:
     def report_stopped(self) -> None:
         if self.run_owner is not None:
             # (C3-2c-a) every attempt released on its proof is reported ended; one not proved is NOT reported and stays
-            # held: its record is the next start's (C3-3), never the legacy state's
+            # held: its record is the next start's (C3-3), never the legacy state's. (C3-2c-b-2, P0-6) The owner is
+            # ended FIRST and its last steps taken (bounded), so no attempt can be queued after this one final read
+            self.run_owner.finish(node_runs.OWNER_JOIN_SECONDS)
             node_runs.reap(self, final=True)
         for rid, local in list(self.running.items()):
             if local.sup is not None:

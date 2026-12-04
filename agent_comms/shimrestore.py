@@ -76,8 +76,14 @@ LIFTING = "its record is removed; its checkout is freed on the next pass"
 ANOTHER_CHECKOUT = "a release was asked for another checkout than this launch's: nothing was released"
 REPLACED = "the journal's record for this launch is not the one this node restored: nothing was released"
 GONE = "this launch's record is no longer in the journal: nothing was released"
+# (C3-2c-b-2) a dispatched run's record that names its hub attempt, on a node that cannot record its release for the hub
+NO_OUTBOX = ("a supervised run's record whose release this node cannot record for the hub (no run outbox here): "
+             "kept, and its checkout held, until a node with supervised runs starts")
 REAPPEARED = ("this launch's record reappeared in the journal after this node removed it (an offline repair?): "
               "nothing was released")
+# (The independent review of 6ba07fa, ruling 1d) ids only: the launch whose release is kept, and the hub attempt
+COLLISION = ("another launch's release ({kept}) is kept in the run outbox for this launch's hub attempt {attempt}: "
+             "nothing was released and neither is sent; a person deletes the entry that is wrong, then restarts the node")
 # (Sol's review of 07fb81c, finding 1) the external state root could be read but not locked: its records are held
 NOT_OWNED = ("this node does not own its supervision state's location (it cannot use its lock), so no proof is applied "
              "and no person's release is taken until that is fixed and the node restarted")
@@ -142,6 +148,10 @@ class Restored:
         self._refusal: dict[str, str] = {}
         # (R2, R5 S1) what the node's status adds to the person's view: its live held checkouts and a closed admission
         self.extra: dict = {"checkouts": [], "closed": None}
+        # (C3-2c-b-2, item 4) the node's run outbox, set by the node (with its seam) after this watch is made: a record
+        # that names a HUB attempt (version 4) gets its disposition PREPARED before its removal and made SENDABLE once
+        # the removal is durable, on this watch's own worker (one attempt's writes one at a time)
+        self.outbox: Any = None
         for lid, r in self.pending.items():
             if not owned:
                 self._finalize(lid, NOT_OWNED)
@@ -392,6 +402,48 @@ class Restored:
         return (_NO_PROOF, why) if why == shimlaunch.RESTART_NO_PROOF else (_BAD, why)
 
     def _remove(self, r: Record, unlinked: bool) -> tuple[str, Any]:
+        """(C3-2c-b-2, item 4; B8) A record naming a hub attempt: its disposition (released, by its proof or a person; no
+        exit code after a restart, said as unknown: B9) PREPARED and durable first (a failure raises: nothing removed,
+        retried); then the removal; then, ONLY on a confirmed durable removal (`_REMOVED`, after `_durable`), sendable.
+        A disposition that could not be made sendable stays prepared: the node's `resume` does it once this launch is
+        no longer held here."""
+        from . import run_outbox
+        d = None
+        if r.hub_attempt is not None and self.outbox is None:
+            # (Sol's review of 7dc7ffd, finding 2) the record is the only durable link to its hub attempt: with no outbox
+            # here (no seam) its release could not be recorded for the hub, so it is NOT removed: record and fence kept,
+            # a person's, until a node that can record it starts
+            return _VOID, NO_OUTBOX
+        if self.outbox is not None and r.hub_attempt is not None and r.run is not None:
+            d = run_outbox.Disposition(run_id=r.run, hub_attempt=r.hub_attempt, launch_id=r.launch_id,
+                                       by=run_outbox.BY_PERSON if r.launch_id in self._person_ok
+                                       else run_outbox.BY_PROOF, cwd=run_outbox.storable_cwd(r.cwd))
+        # (Sol's check of 17814fa) prepared only once THIS worker has seen the record it restored, right before its OWN
+        # unlink (a record gone by another hand, or replaced, gets no disposition at all)
+        # (Sol's check of 164459f) with `rearm`: this read of the very record is a FRESH authorization, so a disposition
+        # an earlier refused removal VOIDED (the record back since, restored again and proved) is prepared again
+        try:
+            kind, why = self._remove_record(r, unlinked,
+                                            (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)
+        except run_outbox.Collision as e:
+            # (The independent review of 6ba07fa, ruling 1d) another launch's disposition is kept for this very hub
+            # attempt: nothing written, nothing removed, and the other entry is NEVER voided or sent as this one's.
+            # A person's (final: no retry), its record and fence kept, said once (the node says a final hold once)
+            return _VOID, COLLISION.format(kept=e.kept_launch, attempt=e.hub_attempt)
+        if d is not None and kind == _REMOVED:
+            try:
+                self.outbox.release(d, lambda: run_outbox.RECORD_REMOVED)
+            except Exception:
+                pass
+        elif d is not None and kind == _VOID:
+            # (Sol's check of 17814fa) its removal refused after the disposition was prepared (gone between the read and
+            # the unlink by another hand, or back after it): VOIDED, durably, so no later `resume` takes the record's
+            # absence for this node's own removal. A failure raises: the job is retried, and voids it then
+            self.outbox.void(d.hub_attempt)
+        return kind, why
+
+    def _remove_record(self, r: Record, unlinked: bool, before_unlink: Callable[[], Any] | None = None
+                       ) -> tuple[str, Any]:
         """(Sol's second review, finding 1) The removal checks the EXACT restored record at its own boundary: the
         journal's record for this launch must still be the one restored (every field), else nothing is removed and the
         authorization is void (a replaced record: REPLACED). A record that is no longer there is a sync-only retry only
@@ -412,6 +464,15 @@ class Restored:
             return _VOID, GONE
         if current != r:
             return _VOID, REPLACED
+        if before_unlink is not None:
+            before_unlink()     # (C3-2c-b-2: the disposition prepared, durable, before this worker's own unlink)
+            # (Sol's check of 164459f) that write synced; the record is read AGAIN, so the last identity check stays
+            # adjacent to the unlink (a replacement during the write is refused, never unlinked)
+            current = self.journal.get(r.launch_id)
+            if current is None:
+                return _VOID, GONE
+            if current != r:
+                return _VOID, REPLACED
         try:
             did = self.journal.remove(r.launch_id)  # (unlink, then the directory's sync)
         except shimjournal.SyncFailed as e:

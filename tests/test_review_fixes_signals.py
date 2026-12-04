@@ -65,10 +65,28 @@ def test_r4_a_repeated_signal_during_the_grace_never_interrupts_the_escalation(k
 @pytest.mark.parametrize("sig", STOPS, ids=["TERM", "HUP"])
 def test_r4_a_stop_signal_before_go_launches_nothing_and_says_so(kit, sig):
     started = kit.path("started")
-    c = kit.start(gate_files=("announce-ready",))
-    assert _ready(c), "its handlers are installed"
-    os.kill(c.pid, sig)
-    assert shim_exit(c) == groupshim.EXIT_NOGO, c.events
+    # (C3-2c-b-2, P0-9 b) `ready.at` is written BEFORE the shim reads its secret, and nothing it says shows when it has
+    # (no event; its log is written later): a signal in between ends it with NOSECRET (exit 7, no marker, nothing
+    # launched), the other legitimate order. This pin is about the wait for GO: the signal is sent once the NONCE frame
+    # has left the command pipe (on macOS a pipe's fstat size is the bytes in it), and a run that still lands before the
+    # frame is parsed (microseconds) is checked for launching nothing and tried again, at most three times
+    r_, w_ = os.pipe()      # (the platform fact the wait relies on: a pipe's writer reports the bytes unread)
+    try:
+        os.write(w_, b"x")
+        assert os.fstat(w_).st_size == 1
+    finally:
+        os.close(r_)
+        os.close(w_)
+    for _ in range(3):
+        c = kit.start(gate_files=("announce-ready",))
+        assert _ready(c), "its handlers are installed"
+        assert wait_for(lambda: os.fstat(c._cmd).st_size == 0), "the NONCE frame was taken from the pipe"
+        os.kill(c.pid, sig)
+        code = shim_exit(c)
+        if code != groupshim.EXIT_NOSECRET:
+            break
+        assert c.events == [("NOSECRET", "signal")] and not os.path.exists(c.marker), c.events
+    assert code == groupshim.EXIT_NOGO, c.events
     assert c.events == [("NOGO", "signal"), ("EMPTY",)] and c.empty() and not c.lost()
     assert read_json(c.marker)["outcome"] == "never_started"
     try:

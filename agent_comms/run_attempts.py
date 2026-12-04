@@ -2,7 +2,7 @@
 record (nodes.py RUN_PREFIX, `board_state`). DESIGN_NOTES "Ownership C3-2c-b: the hub owns a supervised run's attempt
 (dark)" has the rules.
 
-INERT in this commit: no production code imports it (tests/test_run_attempts.py pins that); nothing marks an
+INERT until wired: no production code imports it (tests/test_c3_2c_b_foundations.py pins that); nothing marks an
 assignment supervised. The functions take and return plain dicts and do no I/O, so the hub's transaction that reads a
 run's record applies them and writes the result (the second half of this PR).
 
@@ -34,6 +34,7 @@ STALE = "stale"                 # a report or stop that names another attempt: r
 NOT_SUPERVISED = "not_supervised"   # a report naming an attempt for a run that has none
 MISSING = "missing_attempt"     # a supervised run's report that names no attempt
 INVALID = "invalid_record"      # a supervised run's record whose own identity is malformed: owned, nothing applied
+MALFORMED = "malformed_report"  # (C3-2c-b-2, P0-4) a report whose own fields do not fit: refused, nothing applied
 
 
 def new_attempt() -> str:
@@ -83,9 +84,16 @@ def lost_ends(r: Any) -> bool:
     return isinstance(r, dict) and not supervised(r)
 
 
+def _boolean_or_none(v: Any) -> bool:
+    """(C3-2c-b-2, P0-8) By identity: JSON 0, 1 and 1.0 are no booleans."""
+    return v is None or v is True or v is False
+
+
 def check_report(state: Any, attempt: Any = None, disposition: Any = None, reason: Any = None, go: Any = None,
-                 released_by: Any = None) -> str | None:
+                 released_by: Any = None, exit_code: Any = None) -> str | None:
     """Why the attempt-scoped fields of a report are malformed, else None (the hub answers 422 for one)."""
+    if exit_code is not None and (type(exit_code) is not int or not -(2 ** 31) <= exit_code < 2 ** 31):
+        return "exit_code must be an integer"       # (P0-8)
     if attempt is None:
         return None if disposition is None and reason is None and go is None and released_by is None \
             else "attempt-scoped fields need an attempt"
@@ -102,7 +110,7 @@ def check_report(state: Any, attempt: Any = None, disposition: Any = None, reaso
     if reason is not None and (not isinstance(reason, str) or not 0 < len(reason) <= REASON_LIMIT
                                or any(ord(c) < 32 or ord(c) == 127 for c in reason)):
         return f"reason must be text of at most {REASON_LIMIT} characters"
-    if go not in (None, True, False) or released_by not in (None, "proof", "person"):
+    if not _boolean_or_none(go) or released_by not in (None, "proof", "person"):
         return "go is a boolean, released_by proof or person"
     return None
 
@@ -121,8 +129,17 @@ def apply(r: dict, state: str, now: float, *, attempt: Any = None, disposition: 
         return r, MISSING
     if attempt != r["attempt"]:
         return r, STALE
-    if released(r) or r.get("state") == "ended":
+    # (C3-2c-b-2, P0-4) `apply` checks its own report: a state other than running or ended, a disposition that does
+    # not fit the state, a non-boolean `go` or a malformed exit code is refused here, whoever called it
+    if check_report(state, attempt, disposition, reason, go, released_by, exit_code) is not None:
+        return r, MALFORMED
+    if released(r):
         return r, None          # (a duplicate terminal report, or a delayed stopping/held: never regresses)
+    if r.get("state") == "ended":
+        # (P0-3) ended WITHOUT its release: no writer of this PR makes one (a supervised run ends only by `apply`'s
+        # release; `stop`, `lost_ends` and the hub's other enders leave it unended), so it is a damaged record: owned,
+        # never taken as already released, and its node's real release is refused rather than swallowed
+        return r, INVALID
     out = dict(r) | {"updated_at": now, "node_reported_at": now}
     if state == "running":
         if r.get("state") == "assigned":

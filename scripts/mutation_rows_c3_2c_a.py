@@ -30,8 +30,8 @@ ROWS = [
     ('N7', 'C3-2c-a no production construction point sets the seam',
      '        node = Node(client, config, log_dir, state=state)\n',
      '        node = Node(client, config, log_dir, state=state, supervised_runs=node_runs.RunSupervision())\n'),
-    ('N7', "C3-2c-a with the seam unset a run is main's spawn",
-     '            if self.run_sup is not None:\n                # (C3-2c-a) THE seam',
+    ('N7', "C3-2c-a with the seam unset a run is main's spawn",     # (re-anchored for C3-2c-b-2: marked runs only)
+     '            if hub_attempt is not None:\n                # (C3-2c-a) THE seam',
      '            if True:\n                # (C3-2c-a) THE seam'),
     # identity
     ('SL7', "C3-2c-a the record names the run's attempt",
@@ -52,7 +52,8 @@ ROWS = [
     ('N7', "C3-2c-a a supervised run's pid never enters the legacy state",
      '                for rid, l in self.running.items() if l.sup is None}', '                for rid, l in self.running.items()}'),
     ('N7', 'C3-2c-a a held or owed attempt is never said ended for want of a local child',
-     'and local is None and not self._sup_owns(rid):', 'and local is None:'),
+     # (re-anchored for C3-2c-b-2: a supervised run is also never said so for being marked; both guards dropped)
+     'and local is None and not self._sup_owns(rid) and not marked:', 'and local is None:'),
     # clocks
     # (re-anchored for Sol's review of 859f45b: the deadlines' block and `_command`'s `want`; the same mutants)
     ('NR7', "C3-2c-a the timeout is the owner's, whatever the hub call does",
@@ -94,8 +95,9 @@ ROWS = [
      '        if sr.accepting or sr.state == RELEASED or sr.final:', '        if sr.state == RELEASED or sr.final:'),
     ('NR7', "Sol 2 a stop request is checked and written under the attempt's lock",
      '        with self._lock:\n            if how == "kill":', '        if True:\n            if how == "kill":'),
-    ('NR7', 'Sol 3 the GO boundary reads the assignment again',
-     '        return len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")',
+    ('NR7', 'Sol 3 the GO boundary reads the assignment again',     # (re-anchored for C3-2c-b-2: the exact attempt)
+     '        return (len(mine) == 1 and mine[0].get("state") == "assigned" and not mine[0].get("stop")\n'
+     '                and hub_attempt_of(mine[0]) == attempt)',
      '        return True'),
     ('N7', "Sol 3 an owned attempt's stopped assignment is reported at its release, not before",
      '                        if not self._sup_owns(rid):     # (C3-2c-a', '                        if True:     # (C3-2c-a'),
@@ -109,9 +111,9 @@ ROWS = [
      '                _remove_empty_log(node.log_dir / f"{sr.run_id}.log")\n', ''),
     ('NR7', 'Sol 5 a genuine failure after the commit is parked and reported after its release',
      '        if left:        # (b): committed and fenced', '        if False:        # (b): committed and fenced'),
-    ('NR7', 'Sol 6 the running report carries no pid',     # (re-anchored for Sol's review of 6120165, finding 5)
-     '    ack = _post(node, rid, {"state": "running", "pid": None})',
-     '    ack = _post(node, rid, {"state": "running", "pid": la.handle.cli_pid})'),
+    ('NR7', 'Sol 6 the running report carries no pid',     # (re-anchored for Sol's review of 6120165, finding 5; C3-2c-b-2)
+     '    ack = _post(node, rid, {"state": "running", "pid": None, "attempt": sr.hub_attempt})',
+     '    ack = _post(node, rid, {"state": "running", "pid": la.handle.cli_pid, "attempt": sr.hub_attempt})'),
     ('NR7', "Sol 7 the step's log line carries the exception's facts only",
      '                            sr.run_id, hostlog.facts(e))', '                            sr.run_id, e)'),
     # Sol's review of 6120165
@@ -131,7 +133,8 @@ ROWS = [
      '            if sr.state == RELEASED or sr.final:\n                return      # (Sol\'s review of 6120165, finding 4',
      '            if False:\n                return      # (Sol\'s review of 6120165, finding 4'),
     ('NR7', 'Sol 6120165 5 the running report is said by type only',
-     '    ack = _post(node, rid, {"state": "running", "pid": None})', '    ack = node._report(rid, "running", pid=None)'),
+     '    ack = _post(node, rid, {"state": "running", "pid": None, "attempt": sr.hub_attempt})',
+     '    ack = node._report(rid, "running", pid=None, attempt=sr.hub_attempt)'),
     # Sol's review of b61c43c
     ('NR7', 'Sol b61c43c 1 no GO without a running run owner',    # (re-anchored for C3-2c-b P0-1: liveness)
      '        if not node.run_owner.alive():      # (C3-2c-b, P0-1: a thread that died is no owner)\n'
