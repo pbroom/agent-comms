@@ -1697,6 +1697,17 @@ claude_steer = false
         s_text = f"{self.Z_STEER} z10 {i}" if real else f"sleep 2 steer into a resumed process z10 {i}"
         self.board("session", "send", sid, n_text)
         m = self.message(sid, 2, lambda m: m["state"] == "delivered", 90)
+        # `delivered` means the node wrote the message to the new process's stdin pipe. The process logs its own
+        # arguments when it starts running, which can be after that write: wait for the log (bounded, well inside
+        # the turn) before counting, and still require exactly one new process.
+        deadline = time.monotonic() + (8 if real else 2)
+        while m is not None and time.monotonic() < deadline:
+            try:
+                if self.resumes(sid) > resumes:
+                    break
+            except ValueError:          # a line of the log is still being written
+                pass
+            time.sleep(0.05)
         self.check(m is not None and self.resumes(sid) == resumes + 1,
                    "message 2's turn is in flight in ONE new process, started with --resume")
         time.sleep(1.5 if real else 0.3)
