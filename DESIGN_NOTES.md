@@ -26703,3 +26703,23 @@ Both held. Rows "Sol 72ec6de ...", each applied by hand, each caught.
 - Re-anchored and re-applied: "reconciled at the start" (temporaries not swept), "said at the node's start" (`1 == 2`),
   "no marked start / no no-GO report without this pass's read", "Sol b4136c0 3 the retry path resumes only the
   attempts it is given".
+
+### Sol's check of 0aa3bdf
+
+- **(blocker) No promotion from absence without the whole journal.** Held, and reproduced first. With the state moved
+  (`ENV`) and the records left at the old location, the selected journal is empty. The start's `reconcile` then made a
+  PREPARED release SENDABLE because its record was absent from that empty journal, and a later pass would have sent it
+  while the record (its supervisor running) was still at the old location.
+  - Now, while `journal_whole` is False, no prepared entry is promoted: at the start (`reconcile(..., only=frozenset())`)
+    and on every pass (`_read`'s `only` is empty).
+  - Entries already SENDABLE were made so from a confirmed removal (or a resume while the journal was whole), so they
+    are still sent. The restore watch's own `release`, after its own confirmed unlink, is unchanged.
+  - Pin N `..._a_prepared_release_is_never_promoted_by_absence_from_a_journal_not_restored_whole`: a real record at the
+    data directory with its supervisor running; the restart moves the state; the selected journal is empty; the entry
+    stays PREPARED at the start and after three passes; no release is sent; the record is still at the old place.
+  - F: `reconcile(j, only=frozenset())` keeps PREPARED.
+  - Rows:
+    - "the start promotes nothing" (`['sendable'] == ['prepared']`, not promoted at the start);
+    - "a pass promotes nothing" (`[] == ['prepared']`: promoted, sent and taken);
+    - "reconcile passes its only to resume" (F, `'sendable' == 'prepared'`);
+    - "Sol 72ec6de 2 the start leaves the restored attempts prepared", re-anchored and re-applied (caught).
