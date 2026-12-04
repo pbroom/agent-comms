@@ -438,6 +438,24 @@ def test_c3_2c_b_2_a_seal_cuts_the_error_and_never_keeps_a_checkout_it_cannot_st
     assert Outbox(box.directory).get(A1) == sealed
 
 
+@pytest.mark.parametrize("status", ["x" * 1000, 404, True, 0], ids=["text", "a-status", "bool", "zero"])
+def test_c3_2c_b_2_a_malformed_existing_prepared_entry_is_refused_before_the_removal(tmp_path, status):
+    """(Sol's check of dd7d687) An existing PREPARED entry whose refusal status is anything but None (a long text
+    above all, which could make its next state unstorable): unreadable, so `release` raises at its `prepare` and the
+    launch record's removal is never asked."""
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    path = Path(box.directory) / f"{A1}.json"
+    rec = json.loads(path.read_text()) | {"refused_status": status}
+    path.write_text(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
+    removals = []
+    with pytest.raises(ValueError):
+        box.release(dispo(), lambda: removals.append(1) or run_outbox.RECORD_REMOVED)
+    assert removals == []
+    with pytest.raises(ValueError):
+        run_outbox._from_json(dispo().to_json() | {"phase": REFUSED, "refused_status": True}, f"{A1}.json")
+
+
 def test_c3_2c_b_2_p0_2_sendable_is_private_and_the_retry_needs_the_record_gone(tmp_path):
     """(P0-2) No public way to make an entry sendable while its launch record is committed: `sendable` is private; the
     retry (`resume`) leaves it prepared while the record is in the journal, and only `release` with the acknowledgment

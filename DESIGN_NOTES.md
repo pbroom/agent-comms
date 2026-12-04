@@ -26491,3 +26491,10 @@ of accepted length could already fail at `prepare`, before the record's removal,
   can_hold_is_still_released`. Rows "PR bot 06af4bf ..." (five), each applied by hand: the limit back to 4096 (three
   pins fail); no cut (`its error is malformed`); the checkout kept (`its checkout state is malformed`); the live cwd kept
   ([past-the-bound]); the restored cwd kept (`its checkout is malformed`).
+- **(Sol's check of dd7d687) The last unbounded field.** `refused_status` was checked only as "a 4xx int when REFUSED,
+  and not one otherwise", so a PREPARED or SENDABLE entry could carry any string, which `release` took through
+  `prepare` before the record's removal and whose next state could then be unstorable. Now it is exactly None outside
+  REFUSED and an int (never a bool) of 400..499 in it, so every field is bounded. Pin `..._a_malformed_existing_
+  prepared_entry_is_refused_before_the_removal[text|a-status|bool|zero]` (`release` raises; the removal is never
+  asked). Row "Sol dd7d687 ..." (the old check): [text], [bool], [zero] fail (DID NOT RAISE; [a-status] was already
+  refused).

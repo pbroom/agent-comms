@@ -162,7 +162,9 @@ def _from_json(rec: Any, name: str) -> Disposition:
     if not (go is None or go is True or go is False) or rec["by"] not in (BY_PROOF, BY_PERSON):
         raise bad("its go or its releaser is malformed")
     st = rec["refused_status"]
-    if (rec["phase"] == REFUSED) != (type(st) is int and 400 <= st < 500):
+    # (Sol's check of dd7d687) exactly: an int (never a bool) of 400..499 when REFUSED, else None; anything else, of
+    # any size, is a malformed entry (never one taken through `prepare` and then unstorable in its next state)
+    if not ((type(st) is int and 400 <= st < 500) if rec["phase"] == REFUSED else st is None):
         raise bad("its refusal status is malformed")
     err, cwd = rec["error"], rec["cwd"]
     if not (err is None or (type(err) is str and 0 < len(err) <= ERROR_LIMIT)):
