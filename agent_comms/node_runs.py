@@ -776,18 +776,22 @@ def send_dispositions(node: Any) -> None:
         if d.phase != run_outbox.SENDABLE or d.hub_attempt in live:
             continue
         extra = node.sup_unreported.get(d.run_id) or {}
-        if not d.sealed:
-            # (Sol's review of 7dc7ffd, finding 5) the body's last fields made durable BEFORE the first send (the
-            # shutdown's error, which only this process knows; the checkout as inspected now): every send of this
-            # attempt, a replay after a restart included, is the same body
-            error = extra.get("error") if extra.get("attempt") == d.hub_attempt else None
-            try:
+        # (Sol's review of 7dc7ffd, finding 5) the body's last fields made durable BEFORE the first send (the shutdown's
+        # error, which only this process knows; the checkout as inspected now): every send of this attempt, a replay
+        # after a restart included, is the same body. (Sol's review of 5c52fcf) And before EVERY send: an entry found
+        # sealed may be one whose rename returned and whose directory sync failed, so `seal` re-establishes its
+        # durability (its sealed path syncs, or raises) and nothing is sent until that succeeds
+        try:
+            if d.sealed:
+                d = outbox.seal(d.hub_attempt, None, None) or d
+            else:
+                error = extra.get("error") if extra.get("attempt") == d.hub_attempt else None
                 d = outbox.seal(d.hub_attempt, error, checkout_state(d.cwd) if d.cwd is not None else None) or d
-            except Exception as e:
-                log.warning("the run outbox could not be written (%s); asked again on the next pass", hostlog.facts(e))
-                continue
-            if not d.sealed:
-                continue
+        except Exception as e:
+            log.warning("the run outbox could not be written (%s); asked again on the next pass", hostlog.facts(e))
+            continue
+        if not d.sealed:
+            continue
         body = d.report()
         try:
             ack = node._call("POST", f"/api/nodes/runs/{d.run_id}", json=body)

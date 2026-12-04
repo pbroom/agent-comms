@@ -236,9 +236,22 @@ ROWS = [
     ('RO8', 'Sol 7dc7ffd 4 only FileNotFoundError is absence',
      '    except FileNotFoundError:\n        return True\n    return False\n\n\ndef outbox_for',
      '    except OSError:\n        return True\n    return False\n\n\ndef outbox_for'),
-    ('NR9', 'Sol 7dc7ffd 5 the last fields are sealed before the first send',
-     '        if not d.sealed:\n            # (Sol\'s review of 7dc7ffd, finding 5)',
-     '        if False:\n            # (Sol\'s review of 7dc7ffd, finding 5)'),
+    ('NR9', 'Sol 7dc7ffd 5 the last fields are sealed before the first send',     # (re-anchored: Sol 5c52fcf)
+     '                d = outbox.seal(d.hub_attempt, error, checkout_state(d.cwd) if d.cwd is not None else None) or d\n'
+     '        except Exception as e:\n'
+     '            log.warning("the run outbox could not be written (%s); asked again on the next pass", '
+     'hostlog.facts(e))\n'
+     '            continue\n'
+     '        if not d.sealed:\n'
+     '            continue',
+     '                pass\n'
+     '        except Exception as e:\n'
+     '            log.warning("the run outbox could not be written (%s); asked again on the next pass", '
+     'hostlog.facts(e))\n'
+     '            continue'),
+    ('NR9', 'Sol 5c52fcf a sealed entry is made durable again before every send',
+     '            if d.sealed:\n                d = outbox.seal(d.hub_attempt, None, None) or d',
+     '            if d.sealed:\n                pass'),
     ('RO8', 'Sol 7dc7ffd 5 a sealed entry is never changed',
      '        if old.phase != SENDABLE or old.sealed:', '        if old.phase != SENDABLE:'),
 ]

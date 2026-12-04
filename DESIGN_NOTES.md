@@ -26455,3 +26455,14 @@ All five held against the code. Rows "Sol 7dc7ffd N ...", each applied by hand, 
   same_body_the_shutdown_sealed`, foundations `..._a_sealed_entry_is_never_changed_and_its_report_is_its_own`. Rows
   "the last fields are sealed before the first send", "a sealed entry is never changed".
 - **Nit:** the blank line at the end of this file removed.
+
+### Sol's review of 5c52fcf
+
+- **(blocker) A seal whose sync failed.** `seal` could rename the sealed entry and then fail its directory sync; the next
+  pass read it sealed and sent it without any durability check, so a crash could roll back what was sent to its
+  unsealed form. Now EVERY send first passes through `seal`: an entry found sealed is answered only once its directory
+  is synced again (its sealed path's `_durable`), else nothing is sent this pass. Pin N `..._nothing_is_sent_until_the_
+  seal_is_durable` (the outbox directory's sync fails across four passes: the entry reads sealed, no release is POSTed;
+  then it is sent once). Row "Sol 5c52fcf a sealed entry is made durable again before every send" (the release was
+  POSTed). "Sol 7dc7ffd 5 the last fields are sealed before the first send" re-anchored (the unsealed body sent: two pins
+  fail).

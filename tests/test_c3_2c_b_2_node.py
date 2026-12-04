@@ -475,6 +475,34 @@ def test_c3_2c_b_2_a_replay_after_a_restart_sends_the_same_body_the_shutdown_sea
     assert bodies[0]["attempt"] == w.hub.attempts["r1"] and sr.state == node_runs.RELEASED
 
 
+def test_c3_2c_b_2_nothing_is_sent_until_the_seal_is_durable(w, monkeypatch):
+    """(Sol's review of 5c52fcf) The seal's rename returns and the outbox directory's sync fails, on this pass and the
+    next ones: the entry reads sealed, but no release is POSTed until a sync succeeds (a crash could roll it back to
+    its unsealed form); then it is sent once."""
+    go = w.tmp / "go"
+    sr = started(w, "r1", f"hold {go}")
+    go.write_text("")
+    box = outbox_of(w)
+    assert wait_for(lambda: sr.state == node_runs.RELEASED)     # (its owner done: the loop's to send)
+    assert [d.phase for d in box.load()[0]] == [run_outbox.SENDABLE]
+    failing = [True]
+    real = run_outbox._sync_dir
+
+    def sync(path):
+        if failing and os.path.abspath(path) == box.directory:
+            raise OSError(5, "sync")
+        return real(path)
+    monkeypatch.setattr(run_outbox, "_sync_dir", sync)
+    for _ in range(4):
+        w.node.tick()
+    assert [b for _r, b in w.hub.tried if b["state"] == "ended"] == [], "nothing sent before the seal is durable"
+    (d,) = box.load()[0]
+    assert d.sealed, "renamed: it reads sealed"
+    failing.clear()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert len(w.hub.ended("r1")) == 1
+
+
 def test_c3_2c_b_2_an_acknowledgment_lost_after_the_commit_is_replayed_the_same_and_taken_once(w):
     """(B9) The hub commits the release and its answer is lost: the disposition stays SENDABLE and is sent again, the
     same body; the hub answers the committed record unchanged; then it is taken. One release at the hub."""
