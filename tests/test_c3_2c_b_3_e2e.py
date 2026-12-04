@@ -258,9 +258,12 @@ def test_c3_2c_b_3_e2e_dispatcher_death_before_settlement_settles_once_as_an_ord
     dispatcher settles it ONCE from the release, and its request then fares exactly as an ORDINARY run's in the same
     case: the same status, the same request state, the same number of launches (a retry only where the request
     policy calls for one, never one more)."""
-    sup = _dispatcher_dies_before_settlement(e2e("out hi exit 0"))
-    ordinary = _dispatcher_dies_before_settlement(e2e("out hi exit 0", supervised=False, name="two"))
-    assert sup[0] == "gone" and sup == ordinary, (sup, ordinary)
+    sup = _dispatcher_dies_before_settlement(e2e("out hi exit 4"))
+    ordinary = _dispatcher_dies_before_settlement(e2e("out hi exit 4", supervised=False, name="two"))
+    # (Sol's review of ee36dc1, finding 5) the one difference: the release's exit code, durably reported, is kept
+    # (main's ordinary orphan settles with its code unknown)
+    assert (sup[1], ordinary[1]) == (4, None)
+    assert sup[0] == "gone" and (sup[0],) + sup[2:] == (ordinary[0],) + ordinary[2:], (sup, ordinary)
 
 
 def test_c3_2c_b_3_e2e_a_lost_acknowledgment_is_replayed_across_the_prune_boundary(e2e):

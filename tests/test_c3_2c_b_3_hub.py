@@ -68,7 +68,7 @@ def test_c3_2c_b_3_a_running_report_names_its_attempt_and_its_answer_is_the_reco
     """`running` with the exact attempt moves the run to running; the answer is the record (`apply`'s), its flat
     `attempt` and the stop intent kept on it, so a stop committed after the node's GO read reaches the node here."""
     assign(hub, "r1")
-    nodes.request_stop(hub.board, "r1", "terminate")
+    nodes.request_stop(hub.board, "r1", "terminate", attempt=A)
     got = post(hub, "r1", {"state": "running", "pid": None, "attempt": A})
     assert got.status_code == 200, got.text
     body = got.json()
@@ -80,7 +80,7 @@ def test_c3_2c_b_3_a_stop_of_a_marked_assigned_run_is_intent_never_stopped_befor
     "stopped before start" on the hub; an ordinary assigned run still ends there, as main."""
     assign(hub, "r1")
     assign(hub, "r0", attempt=None)
-    nodes.request_stop(hub.board, "r1", "terminate")
+    nodes.request_stop(hub.board, "r1", "terminate", attempt=A)
     nodes.request_stop(hub.board, "r0", "terminate")
     r1, r0 = nodes.run(hub.board, "r1"), nodes.run(hub.board, "r0")
     assert (r1["state"], r1["stop"], r1["error"]) == ("assigned", "terminate", None)
@@ -89,6 +89,19 @@ def test_c3_2c_b_3_a_stop_of_a_marked_assigned_run_is_intent_never_stopped_befor
     nodes.request_stop(hub.board, "r1", "terminate", attempt=B)     # (bound to another attempt: nothing)
     nodes.request_stop(hub.board, "r1", "kill", attempt=B)
     assert nodes.run(hub.board, "r1")["stop"] == "terminate"
+
+
+@pytest.mark.parametrize("case", ["attempt-on-ordinary", "none-on-marked", "another-on-marked"])
+def test_c3_2c_b_3_a_stop_whose_identity_does_not_match_changes_nothing(hub, case):
+    """(Sol's review of ee36dc1, finding 4) Checked both ways inside the transaction: a stop naming an attempt
+    changes no ordinary run (an assigned one is NOT "stopped before start"); a marked run takes no stop that names no
+    attempt or another; and the record carried with it (`also`) is not written either."""
+    assign(hub, "r1", attempt=None if case == "attempt-on-ordinary" else A)
+    before = nodes.run(hub.board, "r1")
+    attempt = {"attempt-on-ordinary": A, "none-on-marked": None, "another-on-marked": B}[case]
+    nodes.request_stop(hub.board, "r1", "terminate", attempt=attempt, also=("dispatch.run.r1", {"x": 1}))
+    assert nodes.run(hub.board, "r1") == before
+    assert nodes._get(hub.board.conn, "dispatch.run.r1") is None
 
 
 def test_c3_2c_b_3_a_release_is_answered_with_the_committed_disposition_and_a_duplicate_unchanged(hub):
@@ -444,5 +457,110 @@ def test_c3_2c_b_3_an_ordinary_ended_record_is_pruned_after_a_day_as_mains(nenv)
     rid, a, post_ = published(nenv, supervised=False)
     nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=0)
     nenv.clock.advance(86400 + 1)
+    nenv.node.hello()
+    assert nodes.run(nenv.board, rid) is None
+
+
+# ---------------------------------------------------------------- Sol's review of ee36dc1
+
+
+class Death(BaseException):
+    """A dispatcher process dying at that very point."""
+
+
+def test_c3_2c_b_3_a_crash_between_the_settled_status_and_its_requests_still_settles_after_the_prune(nenv,
+                                                                                                    monkeypatch):
+    """(Finding 1) The release is already past its retention window when the dispatcher settles it: it writes the
+    settled status (and, with it, the release it took) and dies before settling the requests. The hub's record of the
+    release is then pruned; the next dispatcher still settles the requests, from the dispatch record's own durable
+    `released_attempt`."""
+    rid, a, post_ = published(nenv)
+    release(nenv, rid, a)
+    nenv.clock.advance(nodes.RELEASED_RETAIN_SECONDS + 60)
+
+    def die(*a_, **k):
+        raise Death()
+    monkeypatch.setattr(nenv.d, "_request_failure", die)
+    with pytest.raises(Death):
+        nenv.d.tick()
+    assert drec(nenv, rid)["status"] == "exited" and drec(nenv, rid)["released_attempt"] == a
+    nenv.node.hello()                                       # (the prune)
+    assert nodes.run(nenv.board, rid) is None
+    nenv.d.release_loop()
+    d2 = new_dispatcher(nenv)
+    settled = []
+    real = d2._request_failure
+    monkeypatch.setattr(d2, "_request_failure", lambda *a_, **k: settled.append(a_) or real(*a_, **k))
+    d2._reconcile_ended_requests()
+    assert [s[3] for s in settled] == [rid], "its request settled, once"
+
+
+@pytest.mark.parametrize("where", ["tracked", "orphan"])
+@pytest.mark.parametrize("requeue_", [False, True], ids=["halt", "requeue"])
+def test_c3_2c_b_3_a_dispatcher_dying_right_after_its_stop_commit_keeps_the_stop_mode(nenv, monkeypatch, where,
+                                                                                     requeue_):
+    """(Finding 2) The dispatcher stops (halt or requeue) and dies the moment the node's stop is committed: the stop
+    mode was committed WITH it, so the next dispatcher settles the run "stopped" in that mode after its release, for a
+    child it tracked and for a run an earlier dispatcher left."""
+    from agent_comms import requeue
+    rid, a, post_ = published(nenv)
+    d = nenv.d
+    if where == "orphan":
+        d.running.pop(rid)
+        d.release_loop()
+        d = new_dispatcher(nenv)
+    real = nodes.request_stop
+
+    def dying(*a_, **k):
+        real(*a_, **k)
+        raise Death()
+    monkeypatch.setattr(nodes, "request_stop", dying)
+    with pytest.raises(Death):
+        d.stop_children(sleep=lambda s: nenv.clock.advance(s), requeue_requests=requeue_)
+    monkeypatch.setattr(nodes, "request_stop", real)
+    mode = requeue.REQUEUE if requeue_ else requeue.HALT
+    assert nodes.run(nenv.board, rid)["stop"] == "terminate" and drec(nenv, rid)["stop_mode"] == mode
+    release(nenv, rid, a)
+    nenv.clock.advance(120)
+    d2 = new_dispatcher(nenv)
+    d2.tick()
+    assert (drec(nenv, rid)["status"], drec(nenv, rid)["stop_mode"]) == ("stopped", mode)
+
+
+@pytest.mark.parametrize("requeue_", [False, True], ids=["halt", "requeue"])
+def test_c3_2c_b_3_board_dispatch_stop_with_no_loop_stops_a_supervised_run_and_keeps_it_until_release(nenv,
+                                                                                                     requeue_):
+    """(Finding 3) `board dispatch stop` with no dispatcher running: a supervised node run needs no local process to
+    be stopped: its bound stop and its stop mode are committed together, it is reported as stopping (not
+    unverified), it stays reserved (active) until its release, and is then settled "stopped" in that mode."""
+    from agent_comms import dispatch, requeue
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    out = dispatch.request_stop(nenv.board, nenv.p["human"], nenv.config, probe=nenv.procs.probe,
+                                requeue_requests=requeue_)
+    mode = requeue.REQUEUE if requeue_ else requeue.HALT
+    assert out["stop_requested_runs"] == [rid] and rid not in [d["run_id"] for d in out["unverified_runs"]]
+    r = nodes.run(nenv.board, rid)
+    assert (r["state"], r["stop"]) == ("assigned", "terminate")
+    assert drec(nenv, rid)["status"] == "orphaned" and drec(nenv, rid)["stop_mode"] == mode
+    release(nenv, rid, a)
+    d2 = new_dispatcher(nenv)
+    d2.tick()
+    assert (drec(nenv, rid)["status"], drec(nenv, rid)["stop_mode"]) == ("stopped", mode)
+
+
+def test_c3_2c_b_3_a_takeover_keeps_the_released_exit_code_and_takes_the_release_durably(nenv):
+    """(Finding 5, and 1) A release made while no dispatcher watched: the next one settles it with the exit code its
+    node reported (not "unknown") and takes the release durably (`released_attempt`), after which the hub's record of
+    it may be pruned once past its window."""
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    release(nenv, rid, a, code=4)
+    new_dispatcher(nenv)
+    rec = drec(nenv, rid)
+    assert (rec["status"], rec["exit_code"], rec["released_attempt"]) == ("gone", 4, a)
+    nenv.clock.advance(nodes.RELEASED_RETAIN_SECONDS + 60)
     nenv.node.hello()
     assert nodes.run(nenv.board, rid) is None

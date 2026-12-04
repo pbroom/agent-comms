@@ -218,18 +218,21 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         hosted_tree.end_orphans(c, p.name, "hub", now, results=hosted_tree.hosted._results_on(board))
         # Ended runs are kept a day for the record, then dropped so polls never scan the whole history. (C3-2c-b-3) A
         # supervised run's released record is its release evidence and the acknowledgment its node may replay after a
-        # lost answer: kept until its dispatch record is SETTLED (no longer active) and for RELEASED_RETAIN_SECONDS
-        # (DESIGN_NOTES, the retention boundary); an ordinary run's (no marker) is main's, as before
-        from .dispatch import ACTIVE, Dispatcher
-        c.execute(f"""DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?
+        # lost answer: kept until its dispatch record has DURABLY taken this exact attempt's release (its
+        # `released_attempt`, written with its settled status, from which the settlement of its requests completes
+        # even if this record is gone) and for RELEASED_RETAIN_SECONDS (DESIGN_NOTES, the retention boundary); an
+        # ordinary run's (no marker) is main's, as before
+        from .dispatch import Dispatcher
+        c.execute("""DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?
                      AND json_valid(value) AND json_extract(value, '$.state') = 'ended'
                      AND (COALESCE(json_type(value, '$.supervised'), 'null') IN ('null', 'false')
                           OR (updated_at < ? AND EXISTS (
                               SELECT 1 FROM board_state d WHERE d.key = ? || json_extract(board_state.value, '$.run_id')
                               AND json_valid(d.value)
-                              AND json_extract(d.value, '$.status') NOT IN ({",".join("?" * len(ACTIVE))}))))""",
+                              AND json_extract(d.value, '$.released_attempt')
+                                  = json_extract(board_state.value, '$.attempt'))))""",
                   (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400,
-                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX, *ACTIVE))
+                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX))
     # Only a hub with account pools asks for usage (`report_usage`): without them the answer is what it always was.
     return {"node": p.name, "hub_time": now, **info} | ({"report_usage": True} if pooled else {})
 
@@ -493,8 +496,7 @@ def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = No
         if _get(c, RUN_PREFIX + run["run_id"]) is not None:
             raise Conflict(f"run {run['run_id']} is already assigned")
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
-        if also is not None:
-            _put(c, also[0], also[1], "dispatcher", now)
+        _put_also(c, also, now)
 
 
 def run(board: Board, run_id: str) -> dict | None:
@@ -600,22 +602,37 @@ _REFUSED = {     # (C3-2c-b-3) why an attempt-scoped report is refused (409), fi
     run_attempts.INVALID: "this run's attempt record is unusable"}
 
 
-def request_stop(board: Board, run_id: str, how: str, attempt: Any = None) -> None:
+def _put_also(c, also: tuple[str, Any] | None, now: float) -> None:
+    """(C3-2c-b-3) The dispatcher's own record, written in the caller's transaction (both ownership records
+    together)."""
+    if also is not None:
+        _put(c, also[0], also[1], "dispatcher", now)
+
+
+def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
+                 also: tuple[str, Any] | None = None) -> None:
     """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it.
 
     (C3-2c-b-3) A supervised run's stop is an INTENT kept on its record (`run_attempts.stop`), never an end, even
     while it is `assigned` (it may have passed GO with its `running` report lost): the node sees it in the listing
-    and in the answer to its `running` report, and the run ends on its release alone. `attempt`, when given (the
-    dispatcher's captured one), binds the stop: a stop for another attempt changes nothing."""
+    and in the answer to its `running` report, and the run ends on its release alone. The stop is BOUND to the
+    attempt the dispatcher captured (`attempt`), checked both ways in this transaction: a stop naming an attempt
+    changes no unmarked run, and a marked run takes no stop that names none or another. `also`: the dispatcher's
+    record (its stop mode), written in the SAME transaction, so the node never sees a stop whose mode is not durable."""
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
-        if not isinstance(r, dict) or r.get("state") == "ended":
+        if not isinstance(r, dict):
             return
-        if run_attempts.supervised(r):
+        if run_attempts.supervised(r) or attempt is not None:
+            if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):
+                return      # (a mismatch either way: nothing changes)
             new, _ = run_attempts.stop(r, how, now, attempt)
             if new is not None:
                 _put(c, RUN_PREFIX + run_id, new, "dispatcher", now)
+            _put_also(c, also, now)
+            return
+        if r.get("state") == "ended":
             return
         if r.get("state") == "assigned":
             r |= {"state": "ended", "stop": how, "error": "stopped before start", "updated_at": now}

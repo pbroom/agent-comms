@@ -1831,6 +1831,12 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
             status = (ended_as or {}).get(d["run_id"]) or ("stopped" if d.get("stop_mode") else "gone")
             ended = d | {"status": status, "ended_at": d.get("ended_at") or board.now(),
                          "note": "ended while no dispatcher was watching it (exit code unknown)"}
+            if d.get("node") and run_attempts.supervised(d):
+                # (Sol's review of ee36dc1, findings 1 and 5) a supervised run's release: its node's exit code kept,
+                # and the release taken durably with this status
+                ended |= {"exit_code": nodes.released_code(nodes.run(board, d["run_id"]), d.get("attempt")),
+                          "released_attempt": d.get("attempt"),
+                          "note": "released by its node while no dispatcher was watching it"}
             if stop_mode is not None and d["run_id"] in (ended_as or {}):
                 ended["stop_mode"] = stop_mode
             updates.append(ended)
@@ -3399,8 +3405,12 @@ class Dispatcher:
     def _unreleased(self, rec: Any) -> bool:
         """(C3-2c-b-3) A supervised run's dispatch record whose captured attempt its node has NOT released: it is not
         settled, requeued or cleaned up (its reservation, agent and directory kept), whatever else says it ended.
-        Re-checked at each such boundary, from the hub's record of that exact attempt."""
+        Re-checked at each such boundary, from the hub's record of that exact attempt, or (Sol's review of ee36dc1,
+        finding 1) from this record's own `released_attempt`: the release, durably taken with its settled status, so
+        the settlement of its requests completes even once the hub's record of it is pruned."""
         if not run_attempts.supervised(rec):
+            return False
+        if run_attempts.is_attempt(rec.get("attempt")) and rec.get("released_attempt") == rec.get("attempt"):
             return False
         return nodes.released_code(nodes.run(self.board, rec.get("run_id")), rec.get("attempt")) is None
 
@@ -3413,6 +3423,8 @@ class Dispatcher:
         rec |= {"status": status, "exit_code": code, "ended_at": self.board.now()}
         if stop_mode is not None:
             rec["stop_mode"] = stop_mode
+        if run_attempts.supervised(rec):
+            rec["released_attempt"] = rec.get("attempt")    # (finding 1: the release taken, with the status)
         self._record(rec)
         remove_browser_output(rec)
         for post_id in rec.get("request_ids", []):
@@ -3502,9 +3514,18 @@ class Dispatcher:
         for d in orphans:
             _signal_group(d["pid"], signal.SIGTERM)
         for d in self._remote_orphans():
+            if run_attempts.supervised(d):
+                # (Sol's review of ee36dc1, finding 2) the stop and its mode in ONE transaction: the node never sees a
+                # stop whose mode a dispatcher's death could lose
+                stop_supervised(self.board, d, mode)
+                continue
             nodes.request_stop(self.board, d["run_id"], "terminate", attempt=d.get("attempt"))
             self._record(d | {"stop_mode": mode, "note": "stop requested; waiting for its node to confirm"})
         for run in self.running.values():
+            rec = self._get(self.RUN_PREFIX + run.run_id) if isinstance(run.child, nodes.RemoteChild) else None
+            if run_attempts.supervised(rec):
+                stop_supervised(self.board, rec, mode)      # (finding 2, a tracked child: the same)
+                continue
             run.child.terminate()
         deadline = time.monotonic() + self.config.kill_grace_seconds
         while self.running and time.monotonic() < deadline:
@@ -3669,6 +3690,17 @@ def set_stop_flag(board: Board, p: Principal, requeue_requests: bool = False) ->
                      updated_at = excluded.updated_at""", (Dispatcher.STOP_KEY, json.dumps(value), p.name, board.now()))
 
 
+def stop_supervised(board: Board, d: dict, mode: str) -> None:
+    """(C3-2c-b-3; Sol's review of ee36dc1, findings 2 and 3) A supervised node run's stop, bound to the attempt its
+    record captured, and its dispatch record's stop mode, committed TOGETHER (`nodes.request_stop(also=...)`): the
+    reservation stays (the record stays active), and whichever dispatcher settles it after its release settles it
+    "stopped" in this mode."""
+    rec = {k: v for k, v in d.items() if not k.startswith("_")} | {
+        "stop_mode": mode, "note": "stop requested; waiting for its node to confirm"}
+    nodes.request_stop(board, d["run_id"], "terminate", attempt=d.get("attempt"),
+                       also=(Dispatcher.RUN_PREFIX + d["run_id"], rec))
+
+
 def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_seconds: float | None = None,
                  sleep: Callable[[float], None] = time.sleep, probe: Probe = probe_process,
                  requeue_requests: bool = False) -> dict:
@@ -3686,6 +3718,12 @@ def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_second
     status = loop_status(board, config)
     if not status["running"]:
         alive = check_orphans(board, probe, note="dispatcher not running at stop", respect_owner=False)
+        # (Sol's review of ee36dc1, finding 3) a supervised node run needs no local process to be stopped: its stop,
+        # bound to its captured attempt, and its stop mode are committed together; it stays reserved until its release
+        supervised = [d for d in alive if d.get("node") and run_attempts.supervised(d)]
+        for d in supervised:
+            stop_supervised(board, d, mode)
+        alive = [d for d in alive if d not in supervised]
         ours = [d for d in alive if d["_state"] == "ours"]
         for d in ours:
             _signal_group(d["pid"], signal.SIGTERM)
@@ -3697,7 +3735,10 @@ def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_second
             check_orphans(board, probe, ended_as={d["run_id"]: "stopped" for d in ours}, respect_owner=False,
                           stop_mode=mode)
         if mode == requeue.REQUEUE:
-            extra["requeue_pending"] = sorted({i for d in ours for i in d.get("request_ids", []) if type(i) is int})
+            extra["requeue_pending"] = sorted({i for d in ours + supervised for i in d.get("request_ids", [])
+                                               if type(i) is int})
+        if supervised:
+            extra["stop_requested_runs"] = [d["run_id"] for d in supervised]
         return {"stopped": False, "was_running": False, "terminated_runs": [d["run_id"] for d in ours],
                 "unverified_runs": [d for d in alive if d["_state"] != "ours"], **extra}
     asked_at = board.now()
