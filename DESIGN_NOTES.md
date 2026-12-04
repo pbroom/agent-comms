@@ -26723,3 +26723,44 @@ Both held. Rows "Sol 72ec6de ...", each applied by hand, each caught.
     - "a pass promotes nothing" (`[] == ['prepared']`: promoted, sent and taken);
     - "reconcile passes its only to resume" (F, `'sendable' == 'prepared'`);
     - "Sol 72ec6de 2 the start leaves the restored attempts prepared", re-anchored and re-applied (caught).
+
+### The mutation rows on 77df2cc
+
+1,145 of 1,147 rows were caught. Two were MISSED (5 of 5 each) and are caught on main. Both are test gaps opened by
+product changes of this PR. Neither line became unnecessary, so the pins are restored deterministically; neither the
+rows nor the product changed.
+- **NR8 "C3-2c-b a released attempt is queued for the loop before it is seen RELEASED"** (the `put` moved after the
+  pipes are closed). Pin `test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed`.
+  - Why it survived: 1568f4b (Part 0, P0-6) made `report_stopped` end and JOIN the run owner (`finish`, bounded by
+    OWNER_JOIN_SECONDS, 2 s) before its one read of the queue. The pin's close slept 0.5 s, inside that bound, so the
+    join waited out the whole `_released`, the moved `put` included. The test itself was unchanged.
+  - Why the line still matters: the join is bounded. An owner still inside a close when the bound passes (a pipe close
+    that blocks) is past RELEASED, so the shutdown's grace wait and post-KILL window have let go of it. With the `put`
+    after the close it is not queued at the final read, and the attempt stays live, so neither the queue nor the outbox
+    reports it.
+  - The pin now holds that close on an event until `shut_down` has returned (past the join's bound by construction,
+    not by a sleep), then lets it finish and joins the owner. Applied by hand: `assert [] == [{'state': 'ended', …
+    'error': 'node shut down', …}]`.
+- **NR7 "Sol 1 the run owner leaves an attempt alone until it is handed over"** (`sr.accepting or` dropped). Pin
+  `test_sol1_a_fast_exit_racing_its_acceptance_has_one_owner_one_release_one_report`.
+  - Why it survived: af67bf6 (Part 1, the node side wired) made the ended report the attempt's disposition, made
+    durable by its proof. Under the mutation the owner proves and releases the attempt while `accept` runs. `accept`
+    then fails, and the start is treated as refused at acceptance: no `running` is sent. On main the report was built
+    from the `SupRun` at `reap`, after that refusal, so its body differed and the pin's equality caught it. Now the body
+    is the one fixed at proof time (attached: exit code and checkout), identical to a correct run's. The pin never
+    checked that the start was accepted.
+  - Why the line still matters: without it an accepted start is lost. The owner takes an attempt it does not own yet,
+    and the hub never hears `running`.
+  - The pin now requires the START: `running`, then exactly one `ended` (`['ended'] == ['running', 'ended']` under the
+    mutation). Its 0.3 s sleep inside `accept` is replaced by counted owner steps: `accept` returns once the owner has
+    taken 5 full steps since its supervisor was over with nothing of this attempt in flight (no proof job, result or
+    lift).
+- **The same causes elsewhere.**
+  - A window hidden by `finish()`: the one other test changed for it, the parked-past-grace pin, was already made to
+    record, where `report_stopped` begins, that the WINDOW released the attempt (P0-7).
+  - A body fixed at proof time: the two pins moved to `ended_uncoded` (Sol 6120165 3; P0-2) still compare the error,
+    which their refusal or failure puts in the disposition before the proof. Only the exit code is left out, for the
+    reason `ended_uncoded` gives.
+  - The pins changed in test_shim_held.py and test_review_fixes_signals.py were changed for races, not these causes.
+  - Not proved: tests this PR did not touch whose only signal was a body built at `reap`. The full row run is the
+    check for those, and it found only these two.
