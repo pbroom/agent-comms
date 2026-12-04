@@ -17,6 +17,11 @@ _NODE = ["tests/test_c3_2c_b_2_node.py", "tests/test_supervised_runs.py", "tests
 FILES |= {"N9": "agent_comms/node.py", "NR9": "agent_comms/node_runs.py", "SR9": "agent_comms/shimrestore.py"}
 ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
 
+# (C3-2c-b-3, Part 1) the hub side wired: each row against the PR's hub-side pins and main's node protocol pins
+_HUB = ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
+FILES |= {"HN10": "agent_comms/nodes.py", "HA10": "agent_comms/api.py"}
+ONLY |= {"HN10": _HUB, "HA10": _HUB}
+
 ROWS = [
     # Part 0, from the independent review of #149
     ('NR8', 'C3-2c-b P0-1 a run owner thread that died is replaced (liveness, not existence)',
@@ -408,4 +413,28 @@ ROWS = [
      '    node.sup_done_attempts = {d.hub_attempt for d in entries}'),
     ('N9', 'C3-2c-b-3 P0-2 a stopped marked assignment without the whole journal is said',
      '                                self._say_journal_wait()', '                                pass'),
+    # C3-2c-b-3, Part 1 (a): the wire contract
+    ('HN10', 'C3-2c-b-3 a only a marked run is listed supervised',
+     '            if run_attempts.supervised(r):\n                # (C3-2c-b-3) only a marked run',
+     '            if False:\n                # (C3-2c-b-3) only a marked run'),
+    ('HN10', 'C3-2c-b-3 a a malformed attempt-scoped report is refused before anything is read',
+     '        if why is not None:\n            raise Invalid(why)', '        pass'),
+    ('HN10', 'C3-2c-b-3 a a marked run takes no unscoped report',
+     '        if scoped or run_attempts.supervised(r):', '        if scoped:'),
+    ('HN10', 'C3-2c-b-3 a an unmarked run takes no attempt-scoped report',
+     '        if scoped or run_attempts.supervised(r):', '        if run_attempts.supervised(r):'),
+    ('HN10', 'C3-2c-b-3 a a report that does not fit the attempt is refused',
+     '            if refused is not None:\n                raise Conflict(', '            if False:\n                raise Conflict('),
+    ('HN10', 'C3-2c-b-3 a a marked run\'s stop is intent, never an end',
+     '        if run_attempts.supervised(r):\n            new, _ = run_attempts.stop(',
+     '        if False:\n            new, _ = run_attempts.stop('),
+    ('HN10', 'C3-2c-b-3 a a stop is bound to the captured attempt',
+     'run_attempts.stop(r, how, now, attempt)', 'run_attempts.stop(r, how, now)'),
+    ('HN10', 'C3-2c-b-3 a malformed held runs are dropped',
+     '    held_runs = _held_runs(held_runs)', '    held_runs = held_runs if isinstance(held_runs, list) else []'),
+    ('HA10', 'C3-2c-b-3 a no coercion of a malformed attempt by validation',
+     '    attempt: Any = None\n    disposition: Any = None', '    attempt: str | None = None\n    disposition: Any = None'),
+    ('HA10', 'C3-2c-b-3 a the route passes the attempt-scoped fields',
+     '                            attempt=body.attempt, disposition=body.disposition,',
+     '                            disposition=body.disposition,'),
 ]

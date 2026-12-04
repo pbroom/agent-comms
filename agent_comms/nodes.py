@@ -44,7 +44,7 @@ import re
 import unicodedata
 from typing import Any
 
-from . import access as _access, db
+from . import access as _access, db, run_attempts
 from .core import Board, Conflict, Forbidden, Invalid, NotFound, Principal
 
 NODE_RUNTIME = "node"
@@ -97,7 +97,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
           held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None,
-          held_checkouts_cut: Any = None, supervisor: Any = None) -> dict:
+          held_checkouts_cut: Any = None, supervisor: Any = None, held_runs: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -123,6 +123,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     both ways: an older node never sends it, an older hub refuses it once (422) and the node sends it no more."""
     _require_node(board, p)
     held_launches = _held_launches(held_launches)
+    held_runs = _held_runs(held_runs)
     held_checkouts = _with_cut(_held_checkouts(held_checkouts), held_checkouts_cut)
     admission_closed = admission_closed if _text(admission_closed, 600) else None
     supervisor = _supervisor(supervisor)
@@ -194,6 +195,8 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         info["homes"] = dict(homes)
     if held_launches:
         info["held_launches"] = held_launches
+    if held_runs:
+        info["held_runs"] = held_runs   # (C3-2c-b-3) only while there is one: an older node's record is main's
     if held_checkouts:
         info["held_checkouts"] = held_checkouts
     if admission_closed is not None:
@@ -243,6 +246,19 @@ def _held_launches(value: Any) -> list[dict]:
 
 def _text(v: Any, n: int) -> bool:
     return isinstance(v, str) and 0 < len(v) <= n and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+
+
+def _held_runs(value: Any) -> list[dict]:
+    """(C3-2c-b-3) A node's restored runs, each exactly {launch: 32 hex, run: a run id, attempt: a hub attempt}. A
+    DIAGNOSTIC for the human's view: what is not one is dropped (never a refusal of the hello), and nothing here, kept,
+    absent, malformed or refused, ever clears or changes a run's ownership (only its node's release does)."""
+    def good(h: Any) -> bool:
+        return (isinstance(h, dict) and set(h) == {"launch", "run", "attempt"}
+                and isinstance(h["launch"], str) and re.fullmatch(r"[0-9a-f]{32}", h["launch"]) is not None
+                and _text(h["run"], 200) and run_attempts.is_attempt(h["attempt"]))
+    if not isinstance(value, list):
+        return []
+    return [dict(h) for h in value[:MAX_ITEMS] if good(h)]
 
 
 _CHECKOUT_KEYS = {"checkout", "reason", "session", "waiting_sessions", "waiting_runs"}
@@ -487,16 +503,35 @@ def assignments(board: Board, p: Principal) -> dict:
                                           "stop")}
             if r.get("browser_access"):   # only then, so a node older than this field sees nothing new
                 item["browser_access"] = r["browser_access"]
+            if run_attempts.supervised(r):
+                # (C3-2c-b-3) only a marked run, its attempt as kept (a malformed one too: the node then fails closed,
+                # never runs it as an ordinary run); an ordinary run's entry is main's, byte for byte
+                item["supervised"] = {"attempt": r.get("attempt")}
             out.append(item)
     return {"node": p.name, "runs": out}
 
 
 def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None, exit_code: Any = None,
-           error: Any = None, checkout: Any = None) -> dict:
+           error: Any = None, checkout: Any = None, *, attempt: Any = None, disposition: Any = None,
+           reason: Any = None, go: Any = None, released_by: Any = None) -> dict:
     """The node reports a run `running` (with its pid) or `ended` (with its exit code, or an error, and what it found
     in the run's checkout: {"clean": bool, "detail": str, "path": the checkout it inspected},
-    workstreams.checkout_blocker)."""
+    workstreams.checkout_blocker).
+
+    (C3-2c-b-3) A supervised run's reports are ATTEMPT-scoped (`attempt`, and `disposition`, `reason`, `go`,
+    `released_by`): malformed ones are refused (400) before anything is read; then, INSIDE the write transaction, the
+    node (404) and the exact attempt (409: another attempt, none for a marked run, one for an unmarked run, or a record
+    whose own identity is unusable) BEFORE terminal idempotency, so a duplicate release is answered with the committed
+    record, unchanged, and a stale one is never swallowed as a duplicate (`run_attempts.apply`). Every 409 is
+    definitive: the node keeps such a release, refused, and never sends it again. The answer is the record as `apply`
+    leaves it (its flat `attempt`, its `disposition`, its `stop`). A report with none of these fields about an
+    unmarked run is main's, byte for byte."""
     _require_node(board, p)
+    scoped = (attempt, disposition, reason, go, released_by) != (None,) * 5
+    if scoped:
+        why = run_attempts.check_report(state, attempt, disposition, reason, go, released_by, exit_code)
+        if why is not None:
+            raise Invalid(why)
     if state not in ("running", "ended"):
         raise Invalid("state must be running or ended")
     for name, v in (("pid", pid), ("exit_code", exit_code)):
@@ -517,6 +552,17 @@ def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None,
         r = _get(c, RUN_PREFIX + run_id)
         if not isinstance(r, dict) or r.get("node") != p.name:
             raise NotFound(f"run {run_id} is not assigned to this node")
+        if scoped or run_attempts.supervised(r):
+            new, refused = run_attempts.apply(r, state, now, attempt=attempt, disposition=disposition, reason=reason,
+                                              exit_code=exit_code, error=error, checkout=checkout, go=go,
+                                              released_by=released_by)
+            if refused == run_attempts.MALFORMED:
+                raise Invalid("the report's attempt-scoped fields are malformed")
+            if refused is not None:
+                raise Conflict(_REFUSED.get(refused, "the report does not fit this run's attempt"))
+            if new is not r:
+                _put(c, RUN_PREFIX + run_id, new, p.name, now)
+            return new
         if r["state"] == "ended":
             return r                      # idempotent: a retried report changes nothing
         if state == "running" and r["state"] != "assigned":
@@ -532,12 +578,29 @@ def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None,
     return r
 
 
-def request_stop(board: Board, run_id: str, how: str) -> None:
-    """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it."""
+_REFUSED = {     # (C3-2c-b-3) why an attempt-scoped report is refused (409), fixed texts
+    run_attempts.STALE: "the report names another attempt of this run",
+    run_attempts.MISSING: "a supervised run's report must name its attempt",
+    run_attempts.NOT_SUPERVISED: "this run has no attempt",
+    run_attempts.INVALID: "this run's attempt record is unusable"}
+
+
+def request_stop(board: Board, run_id: str, how: str, attempt: Any = None) -> None:
+    """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it.
+
+    (C3-2c-b-3) A supervised run's stop is an INTENT kept on its record (`run_attempts.stop`), never an end, even
+    while it is `assigned` (it may have passed GO with its `running` report lost): the node sees it in the listing
+    and in the answer to its `running` report, and the run ends on its release alone. `attempt`, when given (the
+    dispatcher's captured one), binds the stop: a stop for another attempt changes nothing."""
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
         if not isinstance(r, dict) or r.get("state") == "ended":
+            return
+        if run_attempts.supervised(r):
+            new, _ = run_attempts.stop(r, how, now, attempt)
+            if new is not None:
+                _put(c, RUN_PREFIX + run_id, new, "dispatcher", now)
             return
         if r.get("state") == "assigned":
             r |= {"state": "ended", "stop": how, "error": "stopped before start", "updated_at": now}

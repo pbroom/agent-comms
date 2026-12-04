@@ -33,12 +33,14 @@ def record(lid: str = L1, version: int = shimjournal.HUB_RECORD_VERSION, hub: st
 
 
 NODE_SIDE = {"node.py", "node_runs.py", "shimrestore.py"}   # (C3-2c-b-2) the only modules wired to the outbox
+HUB_SIDE = {"nodes.py", "dispatch.py"}      # (C3-2c-b-3) the only modules wired to the hub's attempt decisions
 
 
 def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():
-    """(Restated for C3-2c-b-2, ruling 2) The node side is wired, the hub side is not: run_outbox is imported only by
-    the node-side modules (never by the hub's, the dispatcher's or the API's), run_attempts (the hub's decisions) by
-    nothing, and only node_runs.py passes a hub attempt to a launch (from an assignment the hub marked)."""
+    """(Restated for C3-2c-b-2, ruling 2; and for C3-2c-b-3) run_outbox is imported only by the node-side modules
+    (never by the hub's, the dispatcher's or the API's), run_attempts (the hub's decisions) only by the hub-side ones
+    (never by the node's), and only node_runs.py passes a hub attempt to a launch (from an assignment the hub
+    marked)."""
     found = []
     for path in (ROOT / "agent_comms").rglob("*.py"):
         tree = ast.parse(path.read_text())
@@ -48,7 +50,8 @@ def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():
                 names = [a.name for a in n.names] + [(n.module or "").split(".")[-1]]
             elif isinstance(n, ast.Import):
                 names = [a.name.split(".")[-1] for a in n.names]
-            if "run_attempts" in names or ("run_outbox" in names and path.name not in NODE_SIDE):
+            if (("run_attempts" in names and path.name not in HUB_SIDE)
+                    or ("run_outbox" in names and path.name not in NODE_SIDE)):
                 found.append((path.name, n.lineno))
             if (isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "launch"
                     and any(k.arg == "hub_attempt" for k in n.keywords) and path.name != "node_runs.py"):

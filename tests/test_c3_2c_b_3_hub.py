@@ -1,0 +1,197 @@
+"""Ownership C3-2c-b-3: the HUB side of the hub owning a supervised run's attempt (dark). DESIGN_NOTES "Ownership
+C3-2c-b-3". The fake hub's contract (tests/test_supervised_runs.py `Hub`) replayed against the real `nodes.report`,
+`nodes.assignments`, `nodes.request_stop` and `nodes.hello`, through the real API where validation matters. A
+supervised record is written here as the dispatcher's seam writes it (`supervised: true` and the minted attempt)."""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_comms import nodes, run_attempts
+from agent_comms.api import create_app
+from agent_comms.config import create_agent
+from agent_comms.core import Conflict, Invalid, NotFound
+
+from conftest import PROJECT, make_env
+
+A = "a" * 32
+B = "b" * 32
+
+
+@pytest.fixture
+def hub(tmp_path):
+    env = make_env(tmp_path)
+    for name in ("laptop", "other"):
+        token = create_agent(env.settings.agents_path, name, "node")
+        env.p[name] = env.board.authenticate(token)
+        env.tokens[name] = token
+    env.http = TestClient(create_app(env.board), base_url="http://127.0.0.1:8787",
+                          headers={"Authorization": "Bearer " + env.tokens["laptop"]})
+    return env
+
+
+def assign(env, rid: str, attempt: str | None = A, **over) -> None:
+    run = {"run_id": rid, "agent": "grok", "runtime": None, "thread_id": 1, "project": PROJECT, "prompt": "p",
+           "timeout_seconds": 60, "kill_grace_seconds": 1, "headless_browser": None} | over
+    if attempt is not None:
+        run |= {"supervised": True, "attempt": attempt}
+    nodes.assign(env.board, "laptop", run)
+
+
+def listed(env, node: str = "laptop") -> list[dict]:
+    return nodes.assignments(env.board, env.p[node])["runs"]
+
+
+def post(env, rid: str, body: dict):
+    return env.http.post(f"/api/nodes/runs/{rid}", json=body)
+
+
+# ---------------------------------------------------------------- (a) the wire contract
+
+
+def test_c3_2c_b_3_only_a_marked_run_is_listed_supervised_and_an_ordinary_entry_is_mains(hub):
+    """The listing carries `supervised: {"attempt": ...}` only for a marked run (its attempt as kept, a malformed one
+    too: the node fails closed on it); an ordinary run's entry has main's keys exactly."""
+    assign(hub, "r0", attempt=None)
+    assign(hub, "r1")
+    assign(hub, "r2", attempt="NOT-AN-ATTEMPT")
+    by = {r["run_id"]: r for r in listed(hub)}
+    assert set(by["r0"]) == {"run_id", "agent", "runtime", "thread_id", "project", "prompt", "timeout_seconds",
+                             "kill_grace_seconds", "headless_browser", "state", "stop"}
+    assert by["r1"]["supervised"] == {"attempt": A} and by["r2"]["supervised"] == {"attempt": "NOT-AN-ATTEMPT"}
+    assert set(by["r1"]) - set(by["r0"]) == {"supervised"}
+
+
+def test_c3_2c_b_3_a_running_report_names_its_attempt_and_its_answer_is_the_record_with_its_stop(hub):
+    """`running` with the exact attempt moves the run to running; the answer is the record (`apply`'s), its flat
+    `attempt` and the stop intent kept on it, so a stop committed after the node's GO read reaches the node here."""
+    assign(hub, "r1")
+    nodes.request_stop(hub.board, "r1", "terminate")
+    got = post(hub, "r1", {"state": "running", "pid": None, "attempt": A})
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["state"] == "running" and body["attempt"] == A and body["stop"] == "terminate"
+
+
+def test_c3_2c_b_3_a_stop_of_a_marked_assigned_run_is_intent_never_stopped_before_start(hub):
+    """(B2) A stop of a marked run still `assigned` keeps it assigned with the stop as intent (listed with it): never
+    "stopped before start" on the hub; an ordinary assigned run still ends there, as main."""
+    assign(hub, "r1")
+    assign(hub, "r0", attempt=None)
+    nodes.request_stop(hub.board, "r1", "terminate")
+    nodes.request_stop(hub.board, "r0", "terminate")
+    r1, r0 = nodes.run(hub.board, "r1"), nodes.run(hub.board, "r0")
+    assert (r1["state"], r1["stop"], r1["error"]) == ("assigned", "terminate", None)
+    assert (r0["state"], r0["error"]) == ("ended", "stopped before start")
+    assert [(r["run_id"], r["stop"]) for r in listed(hub)] == [("r1", "terminate")]
+    nodes.request_stop(hub.board, "r1", "terminate", attempt=B)     # (bound to another attempt: nothing)
+    nodes.request_stop(hub.board, "r1", "kill", attempt=B)
+    assert nodes.run(hub.board, "r1")["stop"] == "terminate"
+
+
+def test_c3_2c_b_3_a_release_is_answered_with_the_committed_disposition_and_a_duplicate_unchanged(hub):
+    """A release ends the run with its disposition; the answer names the attempt and the release; a duplicate (an
+    answer lost after the commit, sent again) is answered with that SAME committed record, unchanged."""
+    assign(hub, "r1")
+    post(hub, "r1", {"state": "running", "pid": None, "attempt": A})
+    release = {"state": "ended", "attempt": A, "disposition": "released", "exit_code": 3, "go": True,
+               "released_by": "proof", "checkout": {"clean": True, "detail": "", "path": "/x"}}
+    first = post(hub, "r1", release)
+    assert first.status_code == 200, first.text
+    rec = nodes.run(hub.board, "r1")
+    assert first.json() == rec and rec["state"] == "ended" and rec["attempt"] == A
+    assert rec["disposition"] == {"state": "released", "reason": None, "exit_code": 3, "go": True, "by": "proof"}
+    hub.clock.advance(60)
+    again = post(hub, "r1", release | {"exit_code": 9})
+    assert again.status_code == 200 and again.json() == rec and nodes.run(hub.board, "r1") == rec
+
+
+def test_c3_2c_b_3_a_confirmed_no_go_release_carries_released_by_null(hub):
+    assign(hub, "r1")
+    got = post(hub, "r1", {"state": "ended", "attempt": A, "disposition": "released", "exit_code": None, "go": False,
+                           "released_by": None, "error": "stopped before start"})
+    assert got.status_code == 200, got.text
+    d = nodes.run(hub.board, "r1")["disposition"]
+    assert (d["go"], d["by"], nodes.run(hub.board, "r1")["error"]) == (False, None, "stopped before start")
+
+
+@pytest.mark.parametrize("case", ["wrong-attempt", "unscoped-terminal", "unscoped-running", "attempt-on-ordinary",
+                                  "stale-after-release"])
+def test_c3_2c_b_3_a_report_that_does_not_fit_the_attempt_is_refused_409_and_changes_nothing(hub, case):
+    """(B2: identity FIRST, inside the transaction, before terminal idempotency) Another attempt; no attempt for a
+    marked run (an unscoped terminal or running report); an attempt for an unmarked run; another attempt AFTER the
+    release (never swallowed as a duplicate): each 409, the record unchanged."""
+    assign(hub, "r1", attempt=None if case == "attempt-on-ordinary" else A)
+    if case == "stale-after-release":
+        post(hub, "r1", {"state": "ended", "attempt": A, "disposition": "released", "go": True,
+                         "released_by": "proof"})
+    before = nodes.run(hub.board, "r1")
+    body = {"wrong-attempt": {"state": "ended", "attempt": B, "disposition": "released", "go": True},
+            "unscoped-terminal": {"state": "ended", "exit_code": 0},
+            "unscoped-running": {"state": "running", "pid": 7},
+            "attempt-on-ordinary": {"state": "running", "attempt": A},
+            "stale-after-release": {"state": "ended", "attempt": B, "disposition": "released", "go": True}}[case]
+    got = post(hub, "r1", body)
+    assert got.status_code == 409, got.text
+    assert nodes.run(hub.board, "r1") == before
+
+
+def test_c3_2c_b_3_a_wrong_node_is_refused_404(hub):
+    assign(hub, "r1")
+    with pytest.raises(NotFound):
+        nodes.report(hub.board, hub.p["other"], "r1", "running", attempt=A)
+    assert nodes.run(hub.board, "r1")["state"] == "assigned"
+
+
+@pytest.mark.parametrize("attempt", [123, "A" * 32, "a" * 31, ["a" * 32], {"x": 1}, True],
+                         ids=["int", "uppercase", "short", "list", "object", "bool"])
+def test_c3_2c_b_3_a_malformed_attempt_is_refused_never_coerced(hub, attempt):
+    """No coercion by API validation: a malformed attempt reaches `nodes.report` as sent and is refused (400), the
+    record unchanged."""
+    assign(hub, "r1")
+    got = post(hub, "r1", {"state": "running", "attempt": attempt})
+    assert got.status_code == 400, got.text
+    assert nodes.run(hub.board, "r1")["state"] == "assigned"
+    with pytest.raises(Invalid):
+        nodes.report(hub.board, hub.p["laptop"], "r1", "ended", disposition="released")   # (scoped, no attempt)
+
+
+def test_c3_2c_b_3_held_and_stopping_are_kept_and_never_regress_a_release(hub):
+    assign(hub, "r1")
+    post(hub, "r1", {"state": "running", "attempt": A, "disposition": "stopping", "reason": "being proved"})
+    assert nodes.run(hub.board, "r1")["disposition"]["state"] == "stopping"
+    post(hub, "r1", {"state": "ended", "attempt": A, "disposition": "released", "go": True, "released_by": "proof"})
+    rec = nodes.run(hub.board, "r1")
+    late = post(hub, "r1", {"state": "running", "attempt": A, "disposition": "held", "reason": "late"})
+    assert late.status_code == 200 and nodes.run(hub.board, "r1") == rec
+
+
+@pytest.mark.parametrize("held", ["absent", "valid", "malformed"])
+def test_c3_2c_b_3_held_runs_in_a_hello_is_a_diagnostic_that_never_touches_ownership(hub, held):
+    """`held_runs`: kept when well-formed, dropped when not (never a refusal of the hello), absent from the node's
+    record when none; whatever it says, no run's record changes."""
+    assign(hub, "r1")
+    before = nodes.run(hub.board, "r1")
+    value = {"absent": None, "valid": [{"launch": "c" * 32, "run": "r1", "attempt": A}],
+             "malformed": [{"launch": "c" * 32, "run": "r1", "attempt": "x"}, "junk", {"launch": 1}]}[held]
+    body = {"projects": [PROJECT], "runners": ["grok"], "max_concurrent": 1}
+    got = hub.http.post("/api/nodes/hello", json=body | ({} if value is None else {"held_runs": value}))
+    assert got.status_code == 200, got.text
+    info = nodes._get(hub.board.conn, nodes.NODE_PREFIX + "laptop")
+    assert info.get("held_runs") == (value if held == "valid" else None)
+    assert nodes.run(hub.board, "r1") == before
+
+
+def test_c3_2c_b_3_an_ordinary_report_and_record_are_mains(hub):
+    """With nothing marked, a report without attempt fields takes main's path: the record main writes, exactly."""
+    assign(hub, "r0", attempt=None)
+    hub.clock.advance(1)
+    post(hub, "r0", {"state": "running", "pid": 42})
+    hub.clock.advance(1)
+    got = post(hub, "r0", {"state": "ended", "exit_code": 0, "checkout": {"clean": True, "detail": "", "path": "/x"}})
+    rec = nodes.run(hub.board, "r0")
+    assert got.json() == rec
+    assert {k: rec[k] for k in ("state", "pid", "exit_code", "error", "stop", "checkout")} == {
+        "state": "ended", "pid": 42, "exit_code": 0, "error": None, "stop": None,
+        "checkout": {"clean": True, "detail": "", "path": "/x"}}
+    assert not {"attempt", "supervised", "disposition"} & set(rec) and not run_attempts.supervised(rec)
