@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from . import access, agent_accounts, db, nodes, requests, requeue, workstreams, pickup
+from . import access, agent_accounts, db, nodes, requests, requeue, run_attempts, workstreams, pickup
 from .config import NAME_RE, RUNTIME_RE, Settings, home, human_token_file
 from .core import Board, Conflict, Principal, iso
 from .notify import clean
@@ -1823,7 +1823,9 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     for d in _active_records(board):
         if d["run_id"] in exclude or (owner_token is not None and d.get("loop") == owner_token):
             continue
-        state = nodes.probe(board, d["run_id"]) if d.get("node") else probe(d.get("pid"), d.get("proc_start"))
+        # (C3-2c-b-3) a supervised node run is 'dead' only once the attempt its record captured is released
+        state = (nodes.probe(board, d["run_id"], d.get("attempt")) if d.get("node")
+                 else probe(d.get("pid"), d.get("proc_start")))
         if state == "dead":
             # A node run the previous dispatcher stopped (stop_children) ends as stopped, in the mode it chose.
             status = (ended_as or {}).get(d["run_id"]) or ("stopped" if d.get("stop_mode") else "gone")
@@ -1860,9 +1862,12 @@ class Dispatcher:
 
     def __init__(self, board: Board, human: Principal, config: DispatchConfig, spawner: Spawner = spawn_process,
                  log_dir: Path | None = None, probe: Probe = probe_process,
-                 process_start: Callable[[int], str | None] = process_start):
+                 process_start: Callable[[int], str | None] = process_start, supervised_runs: bool = False):
         board._require_human(human, "run the dispatcher")
         self.board, self.human, self.config, self.spawner = board, human, config, spawner
+        # (C3-2c-b-3) THE hub-side seam, TEST-ONLY: no production construction point passes it (pinned, as the node's
+        # seam is), so every production dispatcher publishes ordinary assignments only, as main
+        self.supervised_runs = supervised_runs
         self.probe, self.process_start = probe, process_start
         self.log_dir = log_dir or board.s.db_path.parent / "dispatch"
         self.token = secrets.token_hex(16)
@@ -3203,6 +3208,7 @@ class Dispatcher:
                 raise
         else:
             self._record(record)  # registration may happen immediately after the child is spawned
+        attempt, published = None, False    # (C3-2c-b-3) set only by the supervised seam, at its publication
         try:
             if item.get('post_id') and not inbox:
                 browser_blocker = self._browser_blocker(item['post_id'], agent)
@@ -3249,13 +3255,23 @@ class Dispatcher:
                 prompt = build_prompt(thread_id, rule['id'], rule['purpose'], record['request_ids'], run_id,
                                       headless_browser=browser is not None, signed_in_browser=bool(signed_in))
                 record |= {"node": node, "cwd": project}
-                self._record(record)
-                nodes.assign(self.board, node, {
+                assignment = {
                     "run_id": run_id, "agent": agent, "runtime": self._runtime(agent), "thread_id": thread_id,
                     "project": project, "prompt": prompt, "timeout_seconds": self.config.timeout_minutes * 60,
                     "kill_grace_seconds": self.config.kill_grace_seconds, "headless_browser": browser,
-                    **({"browser_access": signed_in} if signed_in else {})})
-                child = nodes.RemoteChild(self.board, run_id)
+                    **({"browser_access": signed_in} if signed_in else {})}
+                if self.supervised_runs:
+                    # (C3-2c-b-3, the TEST-ONLY seam) the attempt minted here, both ownership records marked with it
+                    # and committed in ONE transaction: published together, or neither
+                    attempt = run_attempts.new_attempt()
+                    record |= {"supervised": True, "attempt": attempt}
+                    nodes.assign(self.board, node, assignment | {"supervised": True, "attempt": attempt},
+                                 also=(self.RUN_PREFIX + run_id, record))
+                    published = True
+                else:
+                    self._record(record)
+                    nodes.assign(self.board, node, assignment)
+                child = nodes.RemoteChild(self.board, run_id, attempt)
                 cwd = project
             if node is None:
                 planned = (cwd if inbox else route["run_dir"] if "run_dir" in route
@@ -3348,6 +3364,18 @@ class Dispatcher:
                 child = self.spawner(argv, cwd=cwd, env=child_env(agent, self.config, runtime=self._runtime(agent)),
                                      log_path=log_path)
         except Exception as e:
+            if published:
+                # (C3-2c-b-3) failed AFTER its publication: the node may already run it, so its reservation is KEPT
+                # (no refund, no spawn failure, no cleanup, no retry): tracked by a child bound to its attempt and
+                # settled once, on that attempt's release. Said with the exception's type only
+                log.warning("run %s was published to node %s, then its launch step failed (%s): kept, and settled "
+                            "on its node's release", run_id, node, type(e).__name__)
+                self.running[run_id] = _Run(run_id, agent, thread_id, rule["id"], item["seq"],
+                                            nodes.RemoteChild(self.board, run_id, attempt), now, str(log_path),
+                                            cwd=project)
+                return
+            for k in ("supervised", "attempt"):
+                record.pop(k, None)     # (C3-2c-b-3: never published, so settled as main's, with no attempt to own)
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
             self._record(record)
@@ -3368,7 +3396,17 @@ class Dispatcher:
         self.board._notify("dispatch.launched", {"run_id": run_id, "agent": agent, "thread_id": thread_id,
                                                  "rule_id": rule["id"], "launches_left": left})
 
+    def _unreleased(self, rec: Any) -> bool:
+        """(C3-2c-b-3) A supervised run's dispatch record whose captured attempt its node has NOT released: it is not
+        settled, requeued or cleaned up (its reservation, agent and directory kept), whatever else says it ended.
+        Re-checked at each such boundary, from the hub's record of that exact attempt."""
+        if not run_attempts.supervised(rec):
+            return False
+        return nodes.released_code(nodes.run(self.board, rec.get("run_id")), rec.get("attempt")) is None
+
     def _finish(self, run: _Run, status: str, code: int | None, stop_mode: str | None = None) -> None:
+        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):
+            return      # (C3-2c-b-3: owned until its release; still tracked, settled once released)
         self.running.pop(run.run_id, None)
         self.ended[run.agent] = self.ended_on[(run.agent, run.thread_id)] = self.board.now()
         rec = self._get(self.RUN_PREFIX + run.run_id) or {}
@@ -3405,7 +3443,7 @@ class Dispatcher:
         # A prior loop may have died between recording a process exit and updating its request.
         for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
             record = json.loads(value)
-            if record.get("status") in ACTIVE:
+            if record.get("status") in ACTIVE or self._unreleased(record):
                 continue
             stopped = requeue.requeue_stop(record)
             for post_id in record.get("request_ids", []):
@@ -3428,7 +3466,8 @@ class Dispatcher:
         for d in alive:
             rid, started = d["run_id"], d.get("started_at")
             if d.get("node") and isinstance(started, (int, float)) and now - started >= timeout:
-                nodes.request_stop(self.board, rid, "terminate")   # its node enforces the stop and the kill grace
+                # its node enforces the stop and the kill grace; (C3-2c-b-3) bound to the attempt the record captured
+                nodes.request_stop(self.board, rid, "terminate", attempt=d.get("attempt"))
                 continue
             if d["_state"] != "ours" or not isinstance(started, (int, float)):
                 continue  # unverified: counted, never signalled
@@ -3463,7 +3502,7 @@ class Dispatcher:
         for d in orphans:
             _signal_group(d["pid"], signal.SIGTERM)
         for d in self._remote_orphans():
-            nodes.request_stop(self.board, d["run_id"], "terminate")
+            nodes.request_stop(self.board, d["run_id"], "terminate", attempt=d.get("attempt"))
             self._record(d | {"stop_mode": mode, "note": "stop requested; waiting for its node to confirm"})
         for run in self.running.values():
             run.child.terminate()
@@ -3599,6 +3638,12 @@ def list_runs(board: Board, p: Principal, limit: int = 20) -> list[dict]:
                                             run_id=d["run_id"], waiting=remote.get("state") == "assigned")
             if waiting is not None:
                 d["waiting_on_node"] = waiting
+            if run_attempts.supervised(d):
+                # (C3-2c-b-3) a supervised run's attempt, as its hub record says it now: its stop, its hold (the
+                # node's word), its node's silence (which never ends it), or a record that is missing (never a release)
+                d["supervised_attempt"] = {
+                    "attempt": d.get("attempt"), "stop": remote.get("stop"), "disposition": remote.get("disposition"),
+                    "node_silent": bool(remote) and nodes.lost(board, remote), "record_missing": not remote}
         out.append(d)
     return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
 

@@ -52,6 +52,7 @@ NODE_PREFIX = "node.info."     # <node name>: {projects, runners, headless_brows
 RUN_PREFIX = "node.run."       # <run id>: the assignment and its state
 NODE_STALE_SECONDS = 60        # a node unseen this long is offered no new work
 NODE_LOST_SECONDS = 180        # ... and its unfinished runs count as ended
+RELEASED_RETAIN_SECONDS = 30 * 86400    # (C3-2c-b-3) a settled supervised run's release kept this long, for replays
 MAX_ITEMS = 200
 STATES = ("assigned", "running", "ended")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -215,10 +216,20 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         # had there, in this transaction (hosted_tree.end_orphans, which ends nothing for a node that is as it was).
         from . import hosted_tree
         hosted_tree.end_orphans(c, p.name, "hub", now, results=hosted_tree.hosted._results_on(board))
-        # Ended runs are kept a day for the record, then dropped so polls never scan the whole history.
-        c.execute("""DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?
-                     AND json_valid(value) AND json_extract(value, '$.state') = 'ended'""",
-                  (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400))
+        # Ended runs are kept a day for the record, then dropped so polls never scan the whole history. (C3-2c-b-3) A
+        # supervised run's released record is its release evidence and the acknowledgment its node may replay after a
+        # lost answer: kept until its dispatch record is SETTLED (no longer active) and for RELEASED_RETAIN_SECONDS
+        # (DESIGN_NOTES, the retention boundary); an ordinary run's (no marker) is main's, as before
+        from .dispatch import ACTIVE, Dispatcher
+        c.execute(f"""DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?
+                     AND json_valid(value) AND json_extract(value, '$.state') = 'ended'
+                     AND (COALESCE(json_type(value, '$.supervised'), 'null') IN ('null', 'false')
+                          OR (updated_at < ? AND EXISTS (
+                              SELECT 1 FROM board_state d WHERE d.key = ? || json_extract(board_state.value, '$.run_id')
+                              AND json_valid(d.value)
+                              AND json_extract(d.value, '$.status') NOT IN ({",".join("?" * len(ACTIVE))}))))""",
+                  (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400,
+                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX, *ACTIVE))
     # Only a hub with account pools asks for usage (`report_usage`): without them the answer is what it always was.
     return {"node": p.name, "hub_time": now, **info} | ({"report_usage": True} if pooled else {})
 
@@ -471,8 +482,10 @@ def node_for(board: Board, project: str, agent: str, runtime: str | None,
     return None
 
 
-def assign(board: Board, node: str, run: dict) -> None:
-    """Record an assignment for `node` (called by the hub's dispatcher, in its own process)."""
+def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = None) -> None:
+    """Record an assignment for `node` (called by the hub's dispatcher, in its own process). (C3-2c-b-3) `also`: one
+    more (key, value) written in the SAME transaction (the dispatcher's own record of a supervised run, so both
+    ownership records commit together, or neither does)."""
     now = board.now()
     record = {"node": node, "state": "assigned", "pid": None, "exit_code": None, "stop": None, "error": None,
               "created_at": now, "updated_at": now, **run}
@@ -480,6 +493,8 @@ def assign(board: Board, node: str, run: dict) -> None:
         if _get(c, RUN_PREFIX + run["run_id"]) is not None:
             raise Conflict(f"run {run['run_id']} is already assigned")
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
+        if also is not None:
+            _put(c, also[0], also[1], "dispatcher", now)
 
 
 def run(board: Board, run_id: str) -> dict | None:
@@ -625,20 +640,36 @@ def end_lost(board: Board, run_id: str) -> None:
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
-        if isinstance(r, dict) and r.get("state") != "ended":
+        # (C3-2c-b-3) never a supervised run's: silence proves neither its exit nor its release
+        if isinstance(r, dict) and r.get("state") != "ended" and run_attempts.lost_ends(r):
             _put(c, RUN_PREFIX + run_id, r | {"state": "ended", "error": "node_lost", "updated_at": now},
                  "dispatcher", now)
 
 
+def released_code(r: Any, attempt: Any) -> int | None:
+    """(C3-2c-b-3) A supervised run's settlement evidence, for the dispatcher that captured `attempt`: its exit code
+    (-1 when its node observed none) once THAT attempt is released, else None. A missing record, another attempt, an
+    unusable record, a stop, a hold or the node's silence are no release, and none is evidence."""
+    if not isinstance(r, dict) or r.get("attempt") != attempt or not run_attempts.may_settle(r):
+        return None
+    code = r["disposition"].get("exit_code")
+    return code if type(code) is int else -1
+
+
 class RemoteChild:
     """A run on a node, with the shape of dispatch.Child: poll() is None while it runs, else its exit code (-1 when
-    the node reported none, or went silent); terminate() and kill() ask the node to stop it."""
+    the node reported none, or went silent); terminate() and kill() ask the node to stop it.
 
-    def __init__(self, board: Board, run_id: str):
-        self.board, self.run_id, self.pid = board, run_id, None
+    (C3-2c-b-3) A supervised run's child is bound to the attempt the dispatcher captured at publication (`attempt`):
+    it ends only on that attempt's release (`released_code`), and its stops name that attempt."""
+
+    def __init__(self, board: Board, run_id: str, attempt: str | None = None):
+        self.board, self.run_id, self.pid, self.attempt = board, run_id, None, attempt
 
     def poll(self) -> int | None:
         r = run(self.board, self.run_id)
+        if self.attempt is not None or run_attempts.supervised(r):
+            return released_code(r, self.attempt)
         if r is None:
             return -1
         if r.get("state") != "ended" and lost(self.board, r):
@@ -650,16 +681,19 @@ class RemoteChild:
         return code if isinstance(code, int) and not isinstance(code, bool) else -1
 
     def terminate(self) -> None:
-        request_stop(self.board, self.run_id, "terminate")
+        request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)
 
     def kill(self) -> None:
-        request_stop(self.board, self.run_id, "kill")
+        request_stop(self.board, self.run_id, "kill", attempt=self.attempt)
 
 
-def probe(board: Board, run_id: str) -> str:
+def probe(board: Board, run_id: str, attempt: Any = None) -> str:
     """check_orphans' probe for a node run: 'dead' once ended (or its node is lost), else 'unknown' (counted, never
-    signalled by a later dispatcher; the node enforces its own timeout)."""
+    signalled by a later dispatcher; the node enforces its own timeout). (C3-2c-b-3) For a supervised run (its
+    dispatch record's captured `attempt`): 'dead' only once that attempt is released."""
     r = run(board, run_id)
+    if attempt is not None or run_attempts.supervised(r):
+        return "dead" if released_code(r, attempt) is not None else "unknown"
     if r is None or r.get("state") == "ended":
         return "dead"
     if lost(board, r):

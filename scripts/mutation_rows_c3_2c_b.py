@@ -19,8 +19,8 @@ ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
 
 # (C3-2c-b-3, Part 1) the hub side wired: each row against the PR's hub-side pins and main's node protocol pins
 _HUB = ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
-FILES |= {"HN10": "agent_comms/nodes.py", "HA10": "agent_comms/api.py"}
-ONLY |= {"HN10": _HUB, "HA10": _HUB}
+FILES |= {"HN10": "agent_comms/nodes.py", "HA10": "agent_comms/api.py", "DS10": "agent_comms/dispatch.py"}
+ONLY |= {"HN10": _HUB, "HA10": _HUB, "DS10": _HUB + ["tests/test_dispatch.py"]}
 
 ROWS = [
     # Part 0, from the independent review of #149
@@ -437,4 +437,56 @@ ROWS = [
     ('HA10', 'C3-2c-b-3 a the route passes the attempt-scoped fields',
      '                            attempt=body.attempt, disposition=body.disposition,',
      '                            disposition=body.disposition,'),
+    # C3-2c-b-3, Part 1 (b): the dispatcher's guards
+    ('HN10', 'C3-2c-b-3 b silence never ends a supervised run',
+     ' and run_attempts.lost_ends(r):', ':'),
+    ('HN10', 'C3-2c-b-3 b only the captured attempt\'s release is evidence',
+     '    if not isinstance(r, dict) or r.get("attempt") != attempt or not run_attempts.may_settle(r):',
+     '    if not isinstance(r, dict) or not run_attempts.may_settle(r):'),
+    ('HN10', 'C3-2c-b-3 b a supervised child ends only on its release',
+     '        if self.attempt is not None or run_attempts.supervised(r):\n            return released_code(',
+     '        if False:\n            return released_code('),
+    ('HN10', 'C3-2c-b-3 b the orphan probe of a supervised run waits for its release',
+     '    if attempt is not None or run_attempts.supervised(r):\n        return "dead" if',
+     '    if False:\n        return "dead" if'),
+    ('HN10', 'C3-2c-b-3 b a child\'s stop is bound to its attempt',
+     'request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)',
+     'request_stop(self.board, self.run_id, "terminate")'),
+    ('DS10', 'C3-2c-b-3 b the orphan check probes the captured attempt',
+     'nodes.probe(board, d["run_id"], d.get("attempt"))', 'nodes.probe(board, d["run_id"])'),
+    ('DS10', 'C3-2c-b-3 b the settlement boundary re-checks the release',
+     '        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):\n            return',
+     '        if False:\n            return'),
+    ('DS10', 'C3-2c-b-3 b reconciliation settles nothing before the release',
+     '            if record.get("status") in ACTIVE or self._unreleased(record):',
+     '            if record.get("status") in ACTIVE:'),
+    ('DS10', 'C3-2c-b-3 b the orphan timeout\'s stop is bound to the captured attempt',
+     'nodes.request_stop(self.board, rid, "terminate", attempt=d.get("attempt"))',
+     'nodes.request_stop(self.board, rid, "terminate")'),
+    ('DS10', 'C3-2c-b-3 b a stopping dispatcher\'s stop is bound to the captured attempt',
+     'nodes.request_stop(self.board, d["run_id"], "terminate", attempt=d.get("attempt"))',
+     'nodes.request_stop(self.board, d["run_id"], "terminate")'),
+    ('DS10', 'C3-2c-b-3 b the status shows the attempt',
+     '            if run_attempts.supervised(d):\n                # (C3-2c-b-3) a supervised run\'s attempt',
+     '            if False:\n                # (C3-2c-b-3) a supervised run\'s attempt'),
+    # (c) retention
+    ('HN10', 'C3-2c-b-3 c a supervised release outlives the one-day prune',
+     "AND (COALESCE(json_type(value, '$.supervised'), 'null') IN ('null', 'false')",
+     "AND (1"),
+    ('HN10', 'C3-2c-b-3 c pruned only once settled',
+     'OR (updated_at < ? AND EXISTS (', 'OR (updated_at < ? OR EXISTS ('),
+    ('HN10', 'C3-2c-b-3 c kept for its replay window',
+     '                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX, *ACTIVE))',
+     '                   now - 86400, Dispatcher.RUN_PREFIX, *ACTIVE))'),
+    # (d) publication
+    ('HN10', 'C3-2c-b-3 d both ownership records commit in one transaction',
+     '        if also is not None:\n            _put(c, also[0], also[1], "dispatcher", now)',
+     '        if False:\n            _put(c, also[0], also[1], "dispatcher", now)'),
+    ('DS10', 'C3-2c-b-3 d the seam publishes marked',
+     '                if self.supervised_runs:', '                if False:'),
+    ('DS10', 'C3-2c-b-3 d a failure after publication keeps the reservation',
+     '            if published:\n                # (C3-2c-b-3) failed AFTER',
+     '            if False:\n                # (C3-2c-b-3) failed AFTER'),
+    ('DS10', 'C3-2c-b-3 d a launch never published is recorded unmarked',
+     '                record.pop(k, None)', '                pass'),
 ]

@@ -13,6 +13,8 @@ from agent_comms.config import create_agent
 from agent_comms.core import Conflict, Invalid, NotFound
 
 from conftest import PROJECT, make_env
+from test_dispatch import allow, human_post, new_dispatcher, runs
+from test_nodes import nenv  # noqa: F401
 
 A = "a" * 32
 B = "b" * 32
@@ -195,3 +197,251 @@ def test_c3_2c_b_3_an_ordinary_report_and_record_are_mains(hub):
         "state": "ended", "pid": 42, "exit_code": 0, "error": None, "stop": None,
         "checkout": {"clean": True, "detail": "", "path": "/x"}}
     assert not {"attempt", "supervised", "disposition"} & set(rec) and not run_attempts.supervised(rec)
+
+
+# ---------------------------------------------------------------- (b), (c), (d): the dispatcher, retention, publication
+
+
+def published(nenv, supervised: bool = True) -> tuple[str, str | None, dict]:
+    """One run published to the node `laptop` by the hub's real dispatcher (its seam set, or not): (run id, its
+    attempt, the post). The node is not ticked: its reports are made here, as its node would make them."""
+    nenv.node.hello()
+    allow(nenv, agents=["grok"])
+    post_ = human_post(nenv, ["grok"])
+    nenv.d.supervised_runs = supervised
+    nenv.d.tick()
+    rid = f"s{post_['seq']}-grok"
+    return rid, (nodes.run(nenv.board, rid) or {}).get("attempt"), post_
+
+
+def drec(nenv, rid: str) -> dict:
+    return nenv.d._get(nenv.d.RUN_PREFIX + rid)
+
+
+def release(nenv, rid: str, attempt: str, code: int = 0) -> dict:
+    return nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=code, attempt=attempt,
+                        disposition="released", go=True, released_by="proof")
+
+
+def request_state(nenv, post_) -> str:
+    [req] = nenv.board.get_post(nenv.p["human"], post_["id"])["requests"]
+    return req["state"]
+
+
+def test_c3_2c_b_3_no_production_construction_point_sets_the_hub_seam():
+    """(d) The ONE way in is `Dispatcher(supervised_runs=True)` (or setting it on one): no code under agent_comms/
+    passes it, sets it, or builds a dispatcher from `**` keywords."""
+    import ast
+    from pathlib import Path
+    found = []
+    for path in (Path(__file__).resolve().parent.parent / "agent_comms").rglob("*.py"):
+        for n in ast.walk(ast.parse(path.read_text())):
+            if isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "Dispatcher" and any(
+                    k.arg in ("supervised_runs", None) for k in n.keywords):
+                found.append((path.name, n.lineno))
+            if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "supervised_runs"
+                                                  for t in n.targets) and path.name != "dispatch.py"):
+                found.append((path.name, n.lineno, "set"))
+    assert found == [], found
+
+
+def test_c3_2c_b_3_the_seam_publishes_both_records_marked_with_one_attempt_and_unset_is_mains(nenv):
+    """(d) With the seam, the attempt is minted and BOTH ownership records carry `supervised: true` and it; unset,
+    neither carries anything new (main's records)."""
+    rid, a, _ = published(nenv)
+    assert run_attempts.is_attempt(a) and drec(nenv, rid)["attempt"] == a and drec(nenv, rid)["supervised"] is True
+    assert nodes.run(nenv.board, rid)["supervised"] is True
+    assert [r["supervised"] for r in listed(nenv)] == [{"attempt": a}]
+
+
+def test_c3_2c_b_3_without_the_seam_neither_record_carries_an_attempt(nenv):
+    rid, a, _ = published(nenv, supervised=False)
+    assert a is None and not {"supervised", "attempt"} & set(drec(nenv, rid))
+    assert not {"supervised", "attempt"} & set(nodes.run(nenv.board, rid))
+
+
+def test_c3_2c_b_3_both_records_commit_together_or_neither(nenv, monkeypatch):
+    """(d) The dispatch record and the assignment are ONE transaction: a failure writing the second leaves neither
+    (never a published assignment the dispatcher has no record of, nor a marked record never published), and the
+    launch is then an ordinary spawn failure, refunded and settled as main's, its record unmarked."""
+    real = nodes._put
+
+    def put(c, key, value, by, now):
+        if key.startswith("dispatch.run."):
+            raise RuntimeError("the second write failed")
+        return real(c, key, value, by, now)
+    monkeypatch.setattr(nodes, "_put", put)
+    rid, a, post_ = published(nenv)
+    monkeypatch.setattr(nodes, "_put", real)
+    assert nodes.run(nenv.board, rid) is None and a is None
+    rec = drec(nenv, rid)
+    assert rec["status"] == "spawn_failed" and not {"supervised", "attempt"} & set(rec)
+
+
+def test_c3_2c_b_3_a_failure_after_publication_keeps_the_reservation(nenv, monkeypatch):
+    """(d) A step after the publication fails: no refund, no spawn failure, no cleanup and no retry; the run is
+    tracked by a child bound to its attempt and settled ONCE, on its release."""
+    real = nodes.RemoteChild
+    calls = []
+
+    def flaky(board, run_id, attempt=None):
+        calls.append(attempt)
+        if len(calls) == 1:
+            raise RuntimeError("after the publication")
+        return real(board, run_id, attempt)
+    monkeypatch.setattr(nodes, "RemoteChild", flaky)
+    refunds = []
+    monkeypatch.setattr(nenv.board, "refund_dispatch_launch", lambda *a, **k: refunds.append(a))
+    rid, a, post_ = published(nenv)
+    assert refunds == [] and drec(nenv, rid)["status"] == "starting" and rid in nenv.d.running
+    assert nenv.d.running[rid].child.attempt == a
+    nenv.d.tick()
+    assert rid in nenv.d.running, "not settled before its release"
+    release(nenv, rid, a, code=4)
+    nenv.d.tick()
+    assert rid not in nenv.d.running and drec(nenv, rid)["status"] == "exited" and drec(nenv, rid)["exit_code"] == 4
+
+
+def test_c3_2c_b_3_node_silence_never_ends_a_supervised_run_and_the_status_says_it(nenv):
+    """(b) Its node silent past NODE_LOST_SECONDS: the run is NOT ended (no `node_lost`), the reservation is kept,
+    and the dispatch status shows the attempt and the silence; its release then settles it once."""
+    rid, a, post_ = published(nenv)
+    nenv.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+    for _ in range(3):
+        nenv.d.tick()
+    assert nodes.run(nenv.board, rid)["state"] == "assigned" and rid in nenv.d.running
+    nodes.end_lost(nenv.board, rid)                         # (asked directly: silence never ends it)
+    assert nodes.run(nenv.board, rid)["state"] == "assigned"
+    [view] = [r for r in runs(nenv) if r["run_id"] == rid]
+    assert view["supervised_attempt"] == {"attempt": a, "stop": None, "disposition": None, "node_silent": True,
+                                          "record_missing": False}
+    release(nenv, rid, a)
+    nenv.d.tick()
+    assert drec(nenv, rid)["status"] == "exited" and request_state(nenv, post_) in ("blocked", "queued")
+
+
+@pytest.mark.parametrize("evidence", ["missing", "another-attempt", "ended-unreleased"])
+def test_c3_2c_b_3_missing_or_mismatched_state_is_no_release_evidence(nenv, evidence):
+    """(b) The hub's record of the run missing, naming another attempt, or ended without a release: none is
+    release evidence; the run stays owned (not settled, not requeued), its child and the orphan probe say so."""
+    rid, a, post_ = published(nenv)
+    with nenv.board.conn:
+        if evidence == "missing":
+            nenv.board.conn.execute("DELETE FROM board_state WHERE key = ?", (nodes.RUN_PREFIX + rid,))
+        else:
+            r = nodes.run(nenv.board, rid) | {"state": "ended", "exit_code": 0}
+            if evidence == "another-attempt":
+                r |= {"attempt": B, "disposition": {"state": "released", "exit_code": 0}}
+            nenv.board.conn.execute("UPDATE board_state SET value = ? WHERE key = ?",
+                                    (__import__("json").dumps(r), nodes.RUN_PREFIX + rid))
+    for _ in range(2):
+        nenv.d.tick()
+    assert rid in nenv.d.running and drec(nenv, rid)["status"] == "running"
+    assert nodes.probe(nenv.board, rid, a) == "unknown"
+    nenv.d._finish(nenv.d.running[rid], "exited", 0)        # (the settlement boundary re-checks it)
+    assert rid in nenv.d.running and drec(nenv, rid)["status"] == "running"
+
+
+def test_c3_2c_b_3_an_ended_record_is_not_settled_by_reconciliation_before_its_release(nenv, monkeypatch):
+    """(b) A supervised dispatch record not active (as a dispatcher dying mid-settlement could leave it) whose
+    attempt is not released: `_reconcile_ended_requests` settles nothing for it; once released, it does."""
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d._record(drec(nenv, rid) | {"status": "exited"})
+    failures = []
+    monkeypatch.setattr(nenv.d, "_request_failure", lambda *a_, **k: failures.append(a_))
+    nenv.d._reconcile_ended_requests()
+    assert failures == []
+    release(nenv, rid, a)
+    nenv.d._reconcile_ended_requests()
+    assert len(failures) == 1
+
+
+def test_c3_2c_b_3_a_dispatcher_restart_keeps_the_reservation_and_the_stop_mode_until_the_release(nenv):
+    """(b) The dispatcher stops (requeue mode) while its node has not released the run: the reservation and the stop
+    mode survive on the record; the stop reaches the node as intent bound to its attempt (assigned, not "stopped
+    before start"). A NEW dispatcher counts it orphaned, never settles it on silence, and settles it once, "stopped"
+    in that mode, only after the release."""
+    rid, a, post_ = published(nenv)
+    nenv.d.stop_children(sleep=lambda s: nenv.clock.advance(s), requeue_requests=True)
+    r = nodes.run(nenv.board, rid)
+    assert (r["state"], r["stop"]) == ("assigned", "kill"), "intent, escalated by its kill after the grace"
+    assert drec(nenv, rid)["stop_mode"] == "requeue" and drec(nenv, rid)["status"] in ("running", "starting")
+    nenv.d.release_loop()
+    d2 = new_dispatcher(nenv)
+    nenv.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+    d2.tick()
+    assert drec(nenv, rid)["status"] == "orphaned" and nodes.run(nenv.board, rid)["state"] == "assigned"
+    release(nenv, rid, a)
+    d2.tick()
+    d2.tick()
+    rec = drec(nenv, rid)
+    assert rec["status"] == "stopped" and rec["stop_mode"] == "requeue"
+
+
+# ---------------------------------------------------------------- (c) retention
+
+
+def test_c3_2c_b_3_a_release_and_its_acknowledgment_outlive_the_prune_until_settled_and_replayed(nenv):
+    """(c) The hello's one-day prune keeps a released supervised record while its dispatch record is unsettled, and
+    for RELEASED_RETAIN_SECONDS after: a replayed release (its answer lost) is answered with the committed record
+    ACROSS the one-day boundary; once settled and past the window it is pruned (a later replay is 404, which the node
+    keeps REFUSED). An ordinary ended record is pruned after a day, as main."""
+    rid, a, post_ = published(nenv)
+    committed = release(nenv, rid, a, code=2)
+    nenv.clock.advance(2 * 86400)
+    nenv.node.hello()                                       # (the prune runs in every hello)
+    assert nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=2, attempt=a, disposition="released",
+                        go=True, released_by="proof") == committed
+    nenv.clock.advance(nodes.RELEASED_RETAIN_SECONDS)
+    nenv.node.hello()
+    assert nodes.run(nenv.board, rid) == committed, "unsettled: kept whatever its age"
+    nenv.d.tick()
+    assert drec(nenv, rid)["status"] == "exited"
+    nenv.clock.advance(1)
+    nenv.node.hello()
+    assert nodes.run(nenv.board, rid) is None, "settled and past the window: pruned"
+    with pytest.raises(NotFound):
+        release(nenv, rid, a, code=2)
+
+
+def test_c3_2c_b_3_a_settled_release_is_kept_for_its_replay_window(nenv):
+    """(c) Settled the moment it is released, the record is still kept for RELEASED_RETAIN_SECONDS: a replay two days
+    later is answered with the committed record."""
+    rid, a, post_ = published(nenv)
+    committed = release(nenv, rid, a)
+    nenv.d.tick()
+    assert drec(nenv, rid)["status"] == "exited"
+    nenv.clock.advance(2 * 86400)
+    nenv.node.hello()
+    assert nodes.run(nenv.board, rid) == committed and release(nenv, rid, a) == committed
+
+
+def test_c3_2c_b_3_every_stop_the_dispatcher_sends_is_bound_to_its_captured_attempt(nenv):
+    """(b) The hub's record of the run names ANOTHER attempt than the one the dispatcher captured (still assigned):
+    its child's terminate and kill, the orphan timeout's stop and a stopping dispatcher's stop of a run left by an
+    earlier one each name the captured attempt, so none of them changes that record."""
+    rid, a, post_ = published(nenv)
+    with nenv.board.conn:
+        nenv.board.conn.execute("UPDATE board_state SET value = ? WHERE key = ?", (__import__("json").dumps(
+            nodes.run(nenv.board, rid) | {"attempt": B}), nodes.RUN_PREFIX + rid))
+    child = nenv.d.running[rid].child
+    child.terminate()
+    child.kill()
+    assert nodes.run(nenv.board, rid)["stop"] is None
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    d2 = new_dispatcher(nenv)
+    nenv.clock.advance(nenv.config.timeout_minutes * 60 + 1)
+    d2.tick()                                               # (the orphan timeout)
+    assert nodes.run(nenv.board, rid)["stop"] is None
+    d2.stop_children(sleep=lambda s: nenv.clock.advance(s))
+    assert nodes.run(nenv.board, rid)["stop"] is None
+
+
+def test_c3_2c_b_3_an_ordinary_ended_record_is_pruned_after_a_day_as_mains(nenv):
+    rid, a, post_ = published(nenv, supervised=False)
+    nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=0)
+    nenv.clock.advance(86400 + 1)
+    nenv.node.hello()
+    assert nodes.run(nenv.board, rid) is None
