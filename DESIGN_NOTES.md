@@ -27064,3 +27064,28 @@ expects the one difference from an ordinary run, the kept code (4 vs None).
     'unknown', the bound child still running).
   - Row (`isinstance` in its place): `KeyError: 'disposition'`.
   - "only the captured attempt's release is evidence", re-anchored: `'s1-grok' in {}`.
+
+### Sol's review of 6df4900
+
+**(blocker) `check_orphans` wrote its scan's snapshot. Held.**
+- It scanned the active records, then replaced each in a later transaction. A stop mode committed between them (a
+  halt from `stop_supervised`) was erased, and a run released meanwhile could be settled "gone" (requeued) instead of
+  "stopped" in that halt.
+- Now a SUPERVISED node orphan's update is derived inside the write transaction (`_supervised_orphan`). It reads the
+  dispatch record and the hub's record of that exact attempt as they are then:
+  - released: settled "stopped" in the stop mode the record carries now (else as asked, else "gone"), with the node's
+    exit code and `released_attempt`;
+  - not released: marked orphaned, every field of the current record kept;
+  - a record no longer active, or now capturing another attempt: left exactly as it is.
+- Ordinary orphans keep main's path, byte for byte.
+- Pin H `..._what_is_committed_between_the_orphan_scan_and_its_write_is_kept[halt-after-a-release|halt-not-released|
+  settled|another-attempt]`.
+- Rows, each caught:
+
+| Row | Failing assertion |
+|---|---|
+| the write reads the record in its own transaction (the scan's snapshot in its place) | `KeyError: 'stop_mode'` (halt cases), and the settled and another-attempt records rewritten |
+| a record settled meanwhile is left | `('gone', …) == ('exited', …)` [settled] |
+| a record of another attempt is left | `(…, 'orphaned') == (…, 'running')` [another-attempt] |
+| a released orphan settles in the committed stop mode | `('gone', 'halt') == ('stopped', 'halt')` and three more |
+| "an orphan's release is taken with its exit code", re-anchored into the helper | `KeyError: 'released_attempt'` |
