@@ -27089,3 +27089,15 @@ expects the one difference from an ordinary run, the kept code (4 vs None).
 | a record of another attempt is left | `(…, 'orphaned') == (…, 'running')` [another-attempt] |
 | a released orphan settles in the committed stop mode | `('gone', 'halt') == ('stopped', 'halt')` and three more |
 | "an orphan's release is taken with its exit code", re-anchored into the helper | `KeyError: 'released_attempt'` |
+
+### Sol's approval of f5512cf (one should)
+
+**`check_orphans` returned a supervised orphan alive from its scan. Held.**
+- A release between the probe and the write was settled by the write, but the caller still got the run as a live
+  orphan, so `board dispatch stop` with no loop listed it in `stop_requested_runs`.
+- Now `_supervised_orphan` decides both the write AND the run's place in `alive`, from the same reads in the same
+  transaction: only a record still active, of the scanned attempt and not released, is returned alive.
+- Pin H `..._a_release_between_the_orphan_probe_and_its_write_is_not_returned_alive[check_orphans|board-dispatch-
+  stop]`: not alive, not listed as stopping, no stop mode recorded, settled "gone" with exit 5 and `released_attempt`.
+- Row "Sol f5512cf a supervised orphan is returned alive only as its write decides" (the scan's answer in its place):
+  `'s1-grok' not in ['s1-grok']`, and `'stop_requested_runs' not in {...}`.
