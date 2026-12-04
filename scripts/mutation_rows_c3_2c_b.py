@@ -501,10 +501,10 @@ ROWS = [
      '        if run_attempts.is_attempt(rec.get("attempt")) and rec.get("released_attempt") == rec.get("attempt"):\n'
      '            return False',
      '        if False:\n            return False'),
-    ('DS10', 'Sol ee36dc1 1 and 5 an orphan\'s release is taken with its exit code',
-     '                ended |= {"exit_code": nodes.released_code(nodes.run(board, d["run_id"]), d.get("attempt")),\n'
-     '                          "released_attempt": d.get("attempt"),',
-     '                ended |= {'),
+    ('DS10', 'Sol ee36dc1 1 and 5 an orphan\'s release is taken with its exit code',     # (re-anchored: Sol 6df4900)
+     '    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(), "exit_code": code,\n'
+     '                   "released_attempt": cur.get("attempt"),',
+     '    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(),'),
     ('DS10', 'Sol ee36dc1 2 a tracked child\'s stop and its mode commit together',
      '            if run_attempts.supervised(rec):\n                stop_supervised(self.board, rec, mode)',
      '            if False:\n                stop_supervised(self.board, rec, mode)'),
@@ -530,6 +530,17 @@ ROWS = [
      'run_attempts.supervised(cur) and cur.get("attempt") == attempt', 'run_attempts.supervised(cur)'),
     ('HN10', 'Sol 1bfbb6d 1 the stop fields are merged into the record as it is then',
      '_put(c, also[0], cur | also[1], "dispatcher", now)', '_put(c, also[0], also[1], "dispatcher", now)'),
+    # Sol's review of 6df4900
+    ('DS10', 'Sol 6df4900 the orphan write reads the record in its own transaction',
+     '        cur = json.loads(row[0]) if row is not None else None',
+     '        cur = {k: v for k, v in scanned.items() if k != "_supervised"}'),
+    ('DS10', 'Sol 6df4900 a record settled meanwhile is left as it is',
+     'cur.get("status") not in ACTIVE or cur.get("attempt") != scanned.get("attempt")',
+     'cur.get("attempt") != scanned.get("attempt")'),
+    ('DS10', 'Sol 6df4900 a record of another attempt meanwhile is left as it is',
+     ' or cur.get("attempt") != scanned.get("attempt"):', ':'),
+    ('DS10', 'Sol 6df4900 a released orphan settles in the stop mode committed with its stop',
+     '("stopped" if cur.get("stop_mode") else "gone")', '"gone"'),
     ('HN10', 'Sol 1bfbb6d 3 an unmarked row is never release evidence',
      '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
      '    if (not isinstance(r, dict) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3'),

@@ -609,6 +609,49 @@ def test_c3_2c_b_3_a_stop_merges_only_its_fields_into_the_active_record(nenv):
     assert rec["later"] is True and rec["stop_mode"] == requeue.HALT and rec["status"] == stale["status"]
 
 
+@pytest.mark.parametrize("meanwhile", ["halt-after-a-release", "halt-not-released", "settled", "another-attempt"])
+def test_c3_2c_b_3_what_is_committed_between_the_orphan_scan_and_its_write_is_kept(nenv, monkeypatch, meanwhile):
+    """(Sol's review of 6df4900) `check_orphans` scans, and right after its scan of the run (its probe answered)
+    something is committed. Its write is derived in its own transaction from the record and the release as they are
+    then:
+    - a halt committed with the run's stop (`stop_supervised`): kept; a run released before the scan is settled
+      "stopped" in that halt (never "gone", which would requeue work the operator halted); one not released stays
+      orphaned, its stop mode kept;
+    - the record settled meanwhile, or come to capture another attempt: left exactly as it is."""
+    from agent_comms import dispatch, requeue
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    if meanwhile in ("halt-after-a-release", "settled", "another-attempt"):
+        release(nenv, rid, a, code=3)
+    real = dispatch.nodes.probe
+
+    def probe(board, run_id, attempt=None):
+        got = real(board, run_id, attempt)
+        if run_id == rid:                                   # (committed after the scan)
+            if meanwhile.startswith("halt"):
+                dispatch.stop_supervised(board, drec(nenv, rid), requeue.HALT)
+            elif meanwhile == "settled":
+                nenv.d._record(drec(nenv, rid) | {"status": "exited", "exit_code": 3, "released_attempt": a})
+            else:
+                nenv.d._record(drec(nenv, rid) | {"attempt": B})
+        return got
+    monkeypatch.setattr(dispatch.nodes, "probe", probe)
+    dispatch.check_orphans(nenv.board, nenv.procs.probe, respect_owner=False)
+    monkeypatch.setattr(dispatch.nodes, "probe", real)
+    rec = drec(nenv, rid)
+    if meanwhile == "halt-after-a-release":
+        assert (rec["status"], rec["exit_code"], rec["released_attempt"], rec["stop_mode"]) == (
+            "stopped", 3, a, requeue.HALT)
+    elif meanwhile == "halt-not-released":
+        assert (rec["status"], rec["stop_mode"]) == ("orphaned", requeue.HALT)
+        assert nodes.run(nenv.board, rid)["stop"] == "terminate"
+    elif meanwhile == "settled":
+        assert (rec["status"], rec["released_attempt"]) == ("exited", a) and "note" not in rec
+    else:
+        assert (rec["attempt"], rec["status"]) == (B, "running")
+
+
 def test_c3_2c_b_3_an_unmarked_ended_row_with_a_stray_attempt_is_no_release_evidence(hub):
     """(Finding 3) An UNMARKED row that carries a stray `attempt` and ended as an ordinary run: never release evidence
     for that attempt (no KeyError on a missing disposition either): `released_code` None, the orphan probe 'unknown',

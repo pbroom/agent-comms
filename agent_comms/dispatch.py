@@ -1826,17 +1826,18 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
         # (C3-2c-b-3) a supervised node run is 'dead' only once the attempt its record captured is released
         state = (nodes.probe(board, d["run_id"], d.get("attempt")) if d.get("node")
                  else probe(d.get("pid"), d.get("proc_start")))
+        if d.get("node") and run_attempts.supervised(d):
+            # (Sol's review of 6df4900) its update is DERIVED in the write transaction below, from its record and its
+            # attempt's release as they are then: never written from this scan's snapshot
+            updates.append(d | {"_supervised": True})
+            if state != "dead":
+                alive.append(d | {"status": "orphaned", "_state": state})
+            continue
         if state == "dead":
             # A node run the previous dispatcher stopped (stop_children) ends as stopped, in the mode it chose.
             status = (ended_as or {}).get(d["run_id"]) or ("stopped" if d.get("stop_mode") else "gone")
             ended = d | {"status": status, "ended_at": d.get("ended_at") or board.now(),
                          "note": "ended while no dispatcher was watching it (exit code unknown)"}
-            if d.get("node") and run_attempts.supervised(d):
-                # (Sol's review of ee36dc1, findings 1 and 5) a supervised run's release: its node's exit code kept,
-                # and the release taken durably with this status
-                ended |= {"exit_code": nodes.released_code(nodes.run(board, d["run_id"]), d.get("attempt")),
-                          "released_attempt": d.get("attempt"),
-                          "note": "released by its node while no dispatcher was watching it"}
             if stop_mode is not None and d["run_id"] in (ended_as or {}):
                 ended["stop_mode"] = stop_mode
             updates.append(ended)
@@ -1849,10 +1850,45 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     if updates:
         with db.write_tx(board.conn) as c:
             for d in updates:
+                if d.get("_supervised"):
+                    d = _supervised_orphan(c, board, d, note, ended_as, stop_mode)
+                    if d is None:
+                        continue
                 c.execute("""INSERT INTO board_state(key, value, updated_by, updated_at) VALUES (?, ?, 'dispatcher', ?)
                              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
                           (Dispatcher.RUN_PREFIX + d["run_id"], json.dumps(d), board.now()))
     return alive
+
+
+def _supervised_orphan(c, board: Board, scanned: dict, note: str, ended_as: dict[str, str] | None,
+                       stop_mode: str | None) -> dict | None:
+    """(C3-2c-b-3; Sol's review of 6df4900) A supervised orphan's update, derived INSIDE check_orphans' write
+    transaction from its dispatch record and its exact attempt's release as they are now. Nothing (None) for a record
+    no longer active or no longer of the scanned attempt (settled, or replaced, meanwhile). Released: settled ("stopped"
+    in the mode a stop committed with it, else as asked, else "gone"), with its node's exit code and the release taken
+    durably (`released_attempt`: Sol's review of ee36dc1, findings 1 and 5). Not released: 'orphaned', every field of
+    the record as it is now kept (a stop mode committed after the scan included). `scanned` (the scan's snapshot)
+    gives only the run and its attempt."""
+    rid = scanned["run_id"]
+    row = c.execute("SELECT value FROM board_state WHERE key = ?", (Dispatcher.RUN_PREFIX + rid,)).fetchone()
+    try:
+        cur = json.loads(row[0]) if row is not None else None
+    except ValueError:
+        cur = None
+    if not isinstance(cur, dict) or cur.get("status") not in ACTIVE or cur.get("attempt") != scanned.get("attempt"):
+        return None
+    code = nodes.released_code(nodes._get(c, nodes.RUN_PREFIX + rid), cur.get("attempt"))
+    if code is None:
+        if cur.get("status") == "orphaned":
+            return None
+        return cur | {"status": "orphaned", "note": note or "left running by an earlier dispatcher"}
+    status = (ended_as or {}).get(rid) or ("stopped" if cur.get("stop_mode") else "gone")
+    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(), "exit_code": code,
+                   "released_attempt": cur.get("attempt"),
+                   "note": "released by its node while no dispatcher was watching it"}
+    if stop_mode is not None and rid in (ended_as or {}):
+        ended["stop_mode"] = stop_mode
+    return ended
 
 
 # ---------------------------------------------------------------- the dispatcher
