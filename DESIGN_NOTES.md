@@ -26354,7 +26354,9 @@ of 2c-a now asserts version 4).
   released`, the leader's observed exit code or none, `go`, `released_by` and, as main, `error` or `checkout` (N
   `..._every_report_names_the_attempt_and_the_release_says_it_all`). Releases that committed nothing (refused at the
   start, a launch that left nothing, stopped before start) go directly (`node_runs.no_go`): nothing local is owed, and
-  the next pass says it again while the hub lists the run. The node never says "node restarted" of a marked run: it
+  the next pass says it again while the hub lists the run. (Corrected by the independent review of 06af4bf: a launch
+  that raised and left something PARKED, a shim with or without a record, is owned and goes through the outbox, released
+  with no GO when it had no record.) The node never says "node restarted" of a marked run: it
   vouches only for what it proved.
 
 **(c) Prepare, durable removal, sendable.** The proof worker builds the disposition (`node_runs.disposition`) and calls
@@ -26428,6 +26430,13 @@ report-owed pin fails), "Sol 3", "Sol 6", "Sol 6120165 5"; C3-2b-5 K4 (two cases
 - A restored record whose `_remove` succeeded and whose `release` failed stays prepared until its launch leaves the
   restore watch; the loop's `resume` then completes it.
 - Power loss: the outbox's durability is pinned by restarts within the process and injected sync failures only.
+- (The independent review of 06af4bf, finding 7) A restored record's disposition is prepared `by=proof` before its
+  removal; if a same-user writer removes or replaces the record in between (`_remove` answers GONE or REPLACED), a
+  later `resume` makes it sendable and the hub is told "released by proof" for a removal no proof made. The same-user
+  limit, as the restore's own.
+- (Same review, finding 5) A new attempt of the SAME run id on a node where an earlier attempt of it ran meets that
+  attempt's run log (created exclusively at main's path) and is released with no GO, said. The hub's contract retries
+  with a new run id (B1), so only a reassignment of the same run id reaches this.
 
 ### Sol's review of 7dc7ffd
 
@@ -26498,3 +26507,39 @@ of accepted length could already fail at `prepare`, before the record's removal,
   prepared_entry_is_refused_before_the_removal[text|a-status|bool|zero]` (`release` raises; the removal is never
   asked). Row "Sol dd7d687 ..." (the old check): [text], [bool], [zero] fail (DID NOT RAISE; [a-status] was already
   refused).
+
+### The independent review of 06af4bf
+
+NOT OK to merge on 06af4bf: one blocker (reproduced), four shoulds, two nits. All held against the code. Rows "Review
+06af4bf N ...", each applied by hand, each caught (N: tests/test_c3_2c_b_2_node.py).
+- **1 (blocker) An owner with no hub attempt.** `SupRun.hub_attempt` came only from the launch's record; a launch that
+  raised after its park and before its record (its shim not reapable then: `abandon_before_go` answering None) was
+  parked with none, released with no disposition, its `sup_unreported` note never taken: owned, and the hub never told,
+  for the life of the process. Fixed at the root: `start` knows the attempt from the assignment before the launch and
+  gives it to EVERY owner it makes (the parked one of a launch that raised, `_after_launch`'s three, `_recover`'s);
+  a launch with no record never got GO (`go: false`, GO follows the commit). The family: what keeps a run owned is
+  now only what is still OWED (a PREPARED or SENDABLE entry, or an attempt a live owner holds), computed after each
+  pass's sends, and a note no entry will ever take is dropped. Pin N `..._a_launch_that_raises_before_its_record_is_
+  released_once_and_owns_nothing_after` (the reviewer's case: released once, no GO, not owned after). Rows: the attempt
+  given (`hub_attempt` None); no record, no GO (`None is False`); a note nothing takes is dropped (both refused pins).
+- **2** Pin N `..._a_marked_run_listed_running_with_no_local_owner_gets_no_unscoped_report` (nothing sent). Row: `and not
+  marked` removed (the unscoped report sent).
+- **3** Pin N `..._a_restored_attempt_handed_to_a_person_is_reported_held_once_after_stopping_once` (["stopping",
+  "held"], each once). Row: `state = STOPPING`.
+- **4** Pin N `..._a_parked_attempt_that_got_go_is_released_saying_so` (an acceptance refused after GO: `go: true`). Row
+  (`None is True`).
+- **5 RULED: a REFUSED entry owns no run.** By then its group is proved gone and its launch record removed, so a new
+  attempt of that run may start here; a release the hub refused as stale must not block the run for good. REFUSED
+  entries are left out of what `_sup_owns` counts (at the start and after each pass's sends, at once), kept as evidence
+  and said when refused and once per node start (run, attempt, status; nothing of the hub's answer). Pin N `..._a_
+  refused_release_does_not_own_its_run_before_or_after_a_restart` (a new attempt taken up on the next pass, and on the
+  FIRST pass after a restart; the entry kept, never sent again; said twice). The earlier refused pin restated (not
+  owned). Rows: refused owns no run at once; from the start; said once per start. "a release the hub refuses for good
+  is kept, refused" and "Sol 2079517 2" re-anchored and re-applied.
+- **Hub contract (the next PR), on a refused release.** A 4xx to a release means the hub will never take that exact
+  attempt's release (409: not its attempt; 404: the run is unknown to it). The node keeps the entry, REFUSED, as
+  evidence (`<data dir>/run-outbox/<hub attempt>.json`), never sends it again, and no longer counts it as owning the
+  run. A person clears it by deleting that file once the hub's side is settled; nothing reads it but the node's own
+  start (which says it). The hub must answer 4xx only for a release it can never accept.
+- **6** The comment on `SupRun.hub_attempt` and the notes' (b) corrected. **7** "Not proved" gains the GONE/REPLACED
+  line, and the same-run-id log collision this review's pins met.

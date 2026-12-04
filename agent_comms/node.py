@@ -208,7 +208,14 @@ class Node:
             self.outbox = run_outbox.outbox_for(os.path.dirname(self.run_sup.journal.directory))
             try:
                 entries, problems = self.outbox.reconcile(self.run_sup.journal)
-                self.sup_outbox_runs = {d.run_id for d in entries}
+                # (The independent review of 06af4bf, finding 5) a REFUSED entry owns no run; it is kept as evidence and
+                # said once per node start (its run, attempt and the hub's status; nothing of the hub's answer)
+                self.sup_outbox_runs = {d.run_id for d in entries if d.phase != run_outbox.REFUSED}
+                for d in entries:
+                    if d.phase == run_outbox.REFUSED:
+                        log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run "
+                                    "outbox as evidence, never sent again; a person may delete it", d.run_id,
+                                    d.hub_attempt, d.refused_status)
             except Exception as e:
                 log.warning("the run outbox could not be reconciled at the start (%s); retried on every pass",
                             hostlog.facts(e))

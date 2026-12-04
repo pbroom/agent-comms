@@ -104,6 +104,43 @@ def test_c3_2c_b_2_a_supervised_assignment_failing_before_its_launch_is_a_no_go_
     assert w.journal_ids() == [] and w.node.sup_snapshot == ()
 
 
+def test_c3_2c_b_2_a_launch_that_raises_before_its_record_is_released_once_and_owns_nothing_after(w, monkeypatch):
+    """(The independent review of 06af4bf, finding 1) The launch raises after its park and before its record, and its
+    shim cannot be reaped then (`abandon_before_go` answers None): it is left parked. Its owner carries the
+    assignment's attempt from `start` (no record ever named it), so it goes out ONCE as a durable release with no GO,
+    and afterwards the run is owned no more (no note that nothing would ever take)."""
+    def boom(la):
+        raise RuntimeError("the launch raises after its park")
+    w.at["started"] = boom
+    real = shimchild.ShimChild.abandon_before_go
+
+    def unreaped(self, *a, **kw):
+        real(self, *a, **kw)
+        return None
+    monkeypatch.setattr(shimchild.ShimChild, "abandon_before_go", unreaped)
+    a = w.hub.assign("r1", "out x")
+    w.node.tick()
+    w.at.clear()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.hub_attempt == a and sr.launch.record is None
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    body = released_body(w, "r1")
+    assert body["attempt"] == a and body["go"] is False and body["disposition"] == "released"
+    assert w.tick_until(lambda: not w.node._sup_owns("r1"))
+    assert w.node.sup_unreported == {} and len(w.hub.ended("r1")) == 1
+
+
+def test_c3_2c_b_2_a_marked_run_listed_running_with_no_local_owner_gets_no_unscoped_report(w):
+    """(The independent review of 06af4bf, finding 2) A marked run the hub lists `running` while this node holds
+    nothing of it (no attempt, no record, no outbox entry: its outbox unreadable, or its record removed by someone
+    else): the node sends NOTHING; never main's unscoped "node restarted" for a supervised attempt."""
+    w.hub.assign("r1", "out x")
+    w.hub.runs["r1"]["state"] = "running"
+    for _ in range(3):
+        w.node.tick()
+    assert w.hub.tried == [] and not w.node._sup_owns("r1")
+
+
 def test_c3_2c_b_2_no_dispatched_launch_writes_a_version_3_record():
     """(Ruling 1.3) The one launch of a dispatched run (node_runs.start) always gives the hub's attempt: a version-4
     record. (Version 3 records still RESTORE: test_supervised_runs' same-text pin.)"""
@@ -274,14 +311,15 @@ def test_c3_2c_b_2_a_stop_naming_another_attempt_is_ignored(w):
 
 def test_c3_2c_b_2_a_release_the_hub_refuses_for_good_stays_visible_and_is_never_sent_again(w):
     """(B9) The hub refuses the release (another attempt is its own now: 409): kept, REFUSED, visible in the outbox,
-    sent once, never again; the run stays owned here (no other attempt starts)."""
+    sent once, never again. (Restated by the ruling on the independent review of 06af4bf, finding 5: a refused entry
+    no longer owns its run.)"""
     started(w, "r1", "out x")
     w.hub.attempts["r1"] = "b" * 32
     assert w.tick_until(lambda: any(d.phase == run_outbox.REFUSED for d in outbox_of(w).load()[0]))
     sent = len(w.hub.tried)
     for _ in range(5):
         w.node.tick()
-    assert len(w.hub.tried) == sent and w.node._sup_owns("r1")
+    assert len(w.hub.tried) == sent and not w.node._sup_owns("r1")
 
 
 # ---------------------------------------------------------------- (c) prepare, durable removal, sendable
@@ -396,6 +434,68 @@ def test_c3_2c_b_2_a_restored_record_whose_cwd_no_entry_can_hold_is_still_releas
     assert watch._remove(rec, False)[0] == shimrestore._REMOVED
     (d,) = watch.outbox.load()[0]
     assert d.phase == run_outbox.SENDABLE and d.cwd is None and j.load() == []
+
+
+def test_c3_2c_b_2_a_restored_attempt_handed_to_a_person_is_reported_held_once_after_stopping_once(worlds, tmp_path):
+    """(The independent review of 06af4bf, finding 3) Watched for its proof: STOPPING, once; its watch then ends
+    without a proof (handed to a person): HELD, once; nothing more while nothing changes."""
+    w, w2, sr = _restored_world(worlds, tmp_path)
+    for _ in range(3):
+        w2.node.tick()
+    w2.node.restored.deadline = w2.node.clock() - 1     # (its watch is over: a person's)
+
+    def said():
+        return [b["disposition"] for r, b in w2.hub.reports if r == "r1" and b.get("disposition")]
+    assert w2.tick_until(lambda: said() == ["stopping", "held"])
+    for _ in range(3):
+        w2.node.tick()
+    assert said() == ["stopping", "held"]
+    held = [b for r, b in w2.hub.reports if r == "r1" and b.get("disposition") == "held"][0]
+    assert held["attempt"] == w.hub.attempts["r1"] and held["reason"]
+    sr.launch.handle.close_commands()
+
+
+def test_c3_2c_b_2_a_parked_attempt_that_got_go_is_released_saying_so(w, monkeypatch):
+    """(The independent review of 06af4bf, finding 4) GO went and the acceptance was refused: parked, released on its
+    proof, and its release says it DID get GO (its CLI ran); never "no GO"."""
+    monkeypatch.setattr(shimlaunch.Launch, "accept", lambda self, groups, pause=None: False)
+    w.hub.assign("r1", f"hold {w.tmp / 'never'}")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.launch.outcome == shimlaunch.STARTED and not sr.attached
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert released_body(w, "r1")["go"] is True
+
+
+def test_c3_2c_b_2_a_refused_release_does_not_own_its_run_before_or_after_a_restart(worlds, caplog):
+    """(The independent review of 06af4bf, finding 5; RULED) The hub refuses a release for good: the entry is kept as
+    evidence and never sent again, but it does NOT own its run: a new attempt of the same run is taken up here (its
+    own launch made, its own release reported), and again on the FIRST pass after a restart, where the refused entry
+    is said once (run, attempt, status). (That launch meets the earlier attempt's run log, created exclusively at
+    main's path, and is released with no GO: a reassignment of the SAME run id, which the hub's contract avoids, is a
+    stated limit; what is pinned is that ownership no longer refuses it.)"""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    started(w, "r1", "out x")
+    old = w.hub.attempts["r1"]
+    w.hub.attempts["r1"] = "b" * 32         # (the hub answers 409: not this attempt)
+    assert w.tick_until(lambda: [d.phase for d in outbox_of(w).load()[0]] == [run_outbox.REFUSED])
+    sent_old = [b for _r, b in w.hub.tried if b.get("attempt") == old and b["state"] == "ended"]
+    assert len(sent_old) == 1
+    second = w.hub.assign("r1", "out again")    # (a new attempt of the same run)
+    w.node.tick()
+    assert [b for _r, b in w.hub.reports if b.get("attempt") == second], "taken up on the next pass"
+    w.node.run_owner.end(5)
+    w2 = worlds(name="node")
+    said = [r.getMessage() for r in caplog.records if "refused the release" in r.getMessage()]
+    assert len(said) == 2 and all(old in m and "409" in m for m in said), said
+    w2.hub = w.hub
+    w2.node.client = w.hub
+    third = w2.hub.assign("r1", "out third")
+    w2.node.tick()      # (the FIRST pass after the start: not owned from the start's own reconciliation)
+    assert [b for _r, b in w.hub.reports if b.get("attempt") == third], "taken up on the first pass"
+    assert [d.phase for d in outbox_of(w2).load()[0] if d.hub_attempt == old] == [run_outbox.REFUSED]
+    assert [b for _r, b in w.hub.tried if b.get("attempt") == old and b["state"] == "ended"] == sent_old
 
 
 def test_c3_2c_b_2_an_operator_release_of_a_restored_attempt_is_the_same_disposition_by_a_person(tmp_path):

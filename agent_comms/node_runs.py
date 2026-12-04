@@ -96,12 +96,15 @@ class SupRun:
 
     def __init__(self, run_id: str, launch: Any, grace: float, timeout: float, started: float, *, attached: bool,
                  error: str | None = None, browser_out: str | None = None, cwd: str | None = None,
-                 accepting: bool = False, retry: bool = False, proof_seconds: float | None = None):
+                 accepting: bool = False, retry: bool = False, proof_seconds: float | None = None,
+                 hub_attempt: str | None = None):
         self._lock = threading.Lock()
         self.run_id, self.launch, self.attempt = run_id, launch, launch.launch_id
-        # (C3-2c-b-2) the HUB's attempt, as its committed record carries it (version 4); apart from `attempt` (the
-        # local launch). None only for a launch that committed no record
-        self.hub_attempt = getattr(getattr(launch, "record", None), "hub_attempt", None)
+        # (C3-2c-b-2) the HUB's attempt, apart from `attempt` (the local launch). (The independent review of 06af4bf,
+        # finding 1) Given by `start`, which knows it from the assignment BEFORE the launch, so it is set whether or not
+        # a record was ever written (a launch that raised before its record has none); the record's only as a fallback
+        self.hub_attempt = hub_attempt if hub_attempt is not None else getattr(
+            getattr(launch, "record", None), "hub_attempt", None)
         self.grace, self.timeout, self.started = grace, timeout, started
         self.attached = attached        # accepted by its receiver (else parked: a launch that never reached it)
         self.accepting = accepting      # (finding 1) handed to the run owner only once this is False
@@ -452,7 +455,8 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         if left:        # (b): committed and fenced, the writer closed: owned until its proof, reported after
             _contained(node, rid, left[0], lambda: _park(node, SupRun(
                 rid, left[0], grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound)), grace, timeout, bound, browser_out, cwd)
+                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound, hub_attempt=attempt)),
+                grace, timeout, bound, browser_out, cwd, hub_attempt=attempt)
         if not isinstance(e, Exception):
             raise
         log.warning("could not start run %s: %s", rid, hostlog.facts(e))
@@ -464,7 +468,7 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     # reach `Node._start`'s failure handler (main's: it removes the browser output and reports the run ended, before any
     # proof). A step that raises leaves the attempt owned (one owner, handed to the run owner) and unreported
     _contained(node, rid, la, lambda: _after_launch(node, r, la, uncertain, grace, timeout, bound, browser_out, cwd),
-               grace, timeout, bound, browser_out, cwd)
+               grace, timeout, bound, browser_out, cwd, hub_attempt=attempt)
 
 
 def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, timeout: float, bound: Any,
@@ -472,7 +476,7 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
     """(The node's loop) What `start` does once the launch has returned: park, wait, or hand the started attempt to
     its owner through its acceptance; then the `running` report."""
     from .node import _Local
-    rid = r["run_id"]
+    rid, attempt = r["run_id"], hub_attempt_of(r)
     if la.outcome == shimlaunch.NOT_ADMITTED:
         node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
         node._remove_browser_output(rid, browser_out)
@@ -483,7 +487,7 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
         # refused spawn, the run WAITS: owned until its proof, never reported; once released, the empty run log this
         # attempt made is removed so the next attempt can make its own
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                           retry=True, proof_seconds=bound))
+                           retry=True, proof_seconds=bound, hub_attempt=attempt))
         node._say_wait(rid, "run %s waits: its supervised launch was not started (a fence, or no word from the hub); "
                             "it starts again after its proof (checkout %s)", cwd)
         return
@@ -491,14 +495,14 @@ def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, ti
         # withdrawn at GO, or GO failed or ambiguous: owned (parked) until its proof, then reported ended
         error = (f"{type(la.error).__name__}: {la.error}"[:300] if la.error is not None else STOPPED_BEFORE_GO)
         _park(node, SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                           error=error, proof_seconds=bound))
+                           error=error, proof_seconds=bound, hub_attempt=attempt))
         log.warning("run %s: its supervised launch did not start (%s): it is released on its proof", rid, la.outcome)
         return
     node.waits_said.discard(rid)
     # (Sol's review of 859f45b, finding 1) ONE owner: this SupRun, held by this loop (`accepting`) until `accept()` has
     # answered; then handed to the run owner, attached, or parked as the SAME object
     sr = SupRun(rid, la, grace, timeout, node.clock(), attached=True, browser_out=browser_out, cwd=cwd, accepting=True,
-                proof_seconds=bound)
+                proof_seconds=bound, hub_attempt=attempt)
     local = _Local(rid, None, sr.started, timeout, grace, cwd=cwd, browser_out=browser_out, key=la.key, sup=sr)
     node.running[rid] = local       # (A1: stored where the stops and the shutdown find it, BEFORE `accept`)
     publish(node)
@@ -542,7 +546,7 @@ def _owner_of(node: Any, la: Any) -> Any:
 
 
 def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: float, timeout: float, bound: Any,
-               browser_out: str | None, cwd: str) -> None:
+               browser_out: str | None, cwd: str, hub_attempt: str | None = None) -> None:
     """(C3-2c-b, P0-2; B3) Run `step` (what follows a launch's return) so that nothing it raises reaches
     `Node._start`'s failure handler. On a failure the launch keeps exactly ONE owner, handed to the run owner: the one
     already made, if it was handed over; else the one made but still `accepting` (never accepted: as a refused
@@ -560,14 +564,14 @@ def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: fl
                     rid, hostlog.facts(e))
         why = f"its supervised start failed after its launch ({type(e).__name__})"
     try:
-        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)
+        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)
     except Exception as e:
         log.warning("run %s: keeping its supervised launch owned raised (%s): it is published on the next pass",
                     rid, hostlog.facts(e))
 
 
 def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: float, bound: Any,
-             browser_out: str | None, cwd: str) -> None:
+             browser_out: str | None, cwd: str, hub_attempt: str | None = None) -> None:
     """(`_contained`'s recovery) One owner for the launch, parked and handed to the run owner (see `_contained`)."""
     if getattr(la, "outcome", None) == shimlaunch.NOT_ADMITTED:
         return
@@ -590,7 +594,7 @@ def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: floa
         log.warning("run %s: letting go of its supervised launch raised (%s)", rid, hostlog.facts(e))
     if sr is None:
         sr = SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
-                    error=why, proof_seconds=bound)
+                    error=why, proof_seconds=bound, hub_attempt=hub_attempt)
     else:
         sr.settle(attached=False, state=STOPPING, since=node.clock(), error=why)
     local = node.running.get(rid)
@@ -629,6 +633,8 @@ def disposition(sr: SupRun, evidence: Any = None) -> Any:
         code = record["leader_exit"]
     outcome = getattr(sr.launch, "outcome", None)
     go = True if sr.attached or outcome == shimlaunch.STARTED else False if outcome == shimlaunch.WITHDRAWN else None
+    if getattr(sr.launch, "record", None) is None:
+        go = False      # (the independent review of 06af4bf, finding 1: no record, so never GO, which follows its commit)
     return run_outbox.Disposition(run_id=sr.run_id, hub_attempt=sr.hub_attempt, launch_id=sr.attempt,
                                   exit_code=code if isinstance(code, int) else None, go=go,
                                   error=None if sr.attached else (sr.error or STOPPED_BEFORE_GO)[:run_outbox.ERROR_LIMIT],
@@ -771,7 +777,24 @@ def send_dispositions(node: Any) -> None:
         if why not in node.outbox_said:
             node.outbox_said.add(why)
             log.warning("%s: kept as it is, never sent", why)
-    node.sup_outbox_runs = {d.run_id for d in entries}
+    # (The independent review of 06af4bf, findings 1 and 5) what keeps a run owned here is what is still OWED: a PREPARED
+    # or SENDABLE entry, or an attempt a live owner holds. A REFUSED entry is evidence only (its group proved gone, its
+    # record removed): it no longer owns its run. And a `sup_unreported` note whose attempt no entry will ever match
+    # (none was written, or it was refused or taken) is dropped, so no run stays owned for the life of the process
+    owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
+    try:
+        _send_owed(node, outbox, entries, live, owed, checkout_state)
+    finally:
+        # (computed AFTER this pass's sends: a release refused or taken just now owns its run no more, at once)
+        node.sup_outbox_runs = set(owed.values())
+        for rid, extra in list(node.sup_unreported.items()):
+            if extra.get("attempt") not in owed and extra.get("attempt") not in live:
+                node.sup_unreported.pop(rid, None)
+
+
+def _send_owed(node: Any, outbox: Any, entries: list, live: set, owed: dict, checkout_state: Any) -> None:
+    """(`send_dispositions`) Every SENDABLE entry no live owner holds, sealed then sent; one refused for good or taken
+    leaves `owed`."""
     for d in entries:
         if d.phase != run_outbox.SENDABLE or d.hub_attempt in live:
             continue
@@ -800,10 +823,13 @@ def send_dispositions(node: Any) -> None:
             if not (isinstance(status, int) and 400 <= status < 500):
                 log.warning("could not report run %s as released (%s): it is sent again", d.run_id, type(e).__name__)
                 continue
-            log.warning("hub refused the release of run %s (%s): kept, refused, never sent again", d.run_id, status)
-            _outbox_step(lambda: outbox.refused(d.hub_attempt, status))
+            log.warning("run %s: the hub refused the release of its attempt %s (%s): kept in the run outbox as "
+                        "evidence, never sent again; a person may delete it", d.run_id, d.hub_attempt, status)
+            if _outbox_step(lambda: outbox.refused(d.hub_attempt, status)):
+                owed.pop(d.hub_attempt, None)
             continue
         if _acknowledged(ack, d) and _outbox_step(lambda: outbox.taken(d.hub_attempt)):
+            owed.pop(d.hub_attempt, None)
             if extra.get("attempt") == d.hub_attempt:
                 node.sup_unreported.pop(d.run_id, None)
 

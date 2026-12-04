@@ -84,9 +84,10 @@ ROWS = [
     ('RA8', 'C3-2c-b a confirmed no-GO is released as stopped before start',
      '"stopped before start" if go is False else None', 'None'),
     # Sol's review of 2079517
-    ('NR8', 'Sol 2079517 2 the P0-2 recovery is guarded too',
-     '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)\n    except Exception as e:',
-     '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)\n    except ZeroDivisionError as e:'),
+    ('NR8', 'Sol 2079517 2 the P0-2 recovery is guarded too',     # (re-anchored: review of 06af4bf, the attempt passed)
+     '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)\n    except Exception as e:',
+     '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)\n'
+     '    except ZeroDivisionError as e:'),
     ('RO8', 'Sol 2079517 1 an existing entry is made durable before it is answered as success',
      '                raise ValueError("another launch\'s disposition is kept for this hub attempt")\n'
      '            self._durable()\n',
@@ -213,9 +214,9 @@ ROWS = [
      '    return (isinstance(ack, dict) and ack.get("attempt") == d.hub_attempt and isinstance(disp, dict)\n'
      '            and disp.get("state") == RELEASED)',
      '    return isinstance(ack, dict)'),
-    ('NR9', 'C3-2c-b-2 a release the hub refuses for good is kept, refused',
-     '            _outbox_step(lambda: outbox.refused(d.hub_attempt, status))',
-     '            _outbox_step(lambda: outbox.taken(d.hub_attempt))'),
+    ('NR9', 'C3-2c-b-2 a release the hub refuses for good is kept, refused',     # (re-anchored: review of 06af4bf)
+     '            if _outbox_step(lambda: outbox.refused(d.hub_attempt, status)):',
+     '            if _outbox_step(lambda: outbox.taken(d.hub_attempt)):'),
     # item 5 and B12: restore and the hello
     ('NR9', 'C3-2c-b-2 a restored attempt is reported stopping or held once per change',
      '        if node._held_said.get(rid) != f"{state}:{reason}":', '        if True:'),
@@ -264,6 +265,32 @@ ROWS = [
     ('RO8', 'Sol dd7d687 the refusal status is None outside REFUSED and a 4xx int in it',
      '    if not ((type(st) is int and 400 <= st < 500) if rec["phase"] == REFUSED else st is None):',
      '    if (rec["phase"] == REFUSED) != (type(st) is int and 400 <= st < 500):'),
+    # the independent review of 06af4bf
+    ('NR9', 'Review 06af4bf 1 start gives the assignment\'s attempt to the owner of a launch that raised',
+     '                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound, hub_attempt=attempt)),',
+     '                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound)),'),
+    ('NR9', 'Review 06af4bf 1 a launch with no record never got GO',
+     '    if getattr(sr.launch, "record", None) is None:\n        go = False',
+     '    if False:\n        go = False'),
+    ('NR9', 'Review 06af4bf 1 a note no entry will ever take owns no run',
+     '            if extra.get("attempt") not in owed and extra.get("attempt") not in live:\n'
+     '                node.sup_unreported.pop(rid, None)',
+     '            if False:\n                node.sup_unreported.pop(rid, None)'),
+    ('N9', 'Review 06af4bf 2 a marked run listed running with no local owner gets no unscoped report',
+     'and local is None and not self._sup_owns(rid) and not marked:', 'and local is None and not self._sup_owns(rid):'),
+    ('NR9', 'Review 06af4bf 3 a restored attempt handed to a person is reported held',
+     '        state = HELD if h["final"] else STOPPING', '        state = STOPPING'),
+    ('NR9', 'Review 06af4bf 4 a parked attempt that got GO says so',
+     '    go = True if sr.attached or outcome == shimlaunch.STARTED else False if outcome == shimlaunch.WITHDRAWN else None',
+     '    go = True if sr.attached else False if outcome == shimlaunch.WITHDRAWN else None'),
+    ('NR9', 'Review 06af4bf 5 a refused or taken release owns its run no more, at once',
+     '                owed.pop(d.hub_attempt, None)\n            continue', '                pass\n            continue'),
+    ('N9', 'Review 06af4bf 5 a refused entry owns no run from the start',
+     '                self.sup_outbox_runs = {d.run_id for d in entries if d.phase != run_outbox.REFUSED}',
+     '                self.sup_outbox_runs = {d.run_id for d in entries}'),
+    ('N9', 'Review 06af4bf 5 a refused entry is said once per node start',
+     '                    if d.phase == run_outbox.REFUSED:\n                        log.warning(',
+     '                    if False:\n                        log.warning('),
     ('NR9', 'Sol 5c52fcf a sealed entry is made durable again before every send',
      '            if d.sealed:\n                d = outbox.seal(d.hub_attempt, None, None) or d',
      '            if d.sealed:\n                pass'),
