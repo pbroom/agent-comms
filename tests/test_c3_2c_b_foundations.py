@@ -48,6 +48,18 @@ def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():
             if (isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "launch"
                     and any(k.arg == "hub_attempt" for k in n.keywords)):
                 found.append((path.name, n.lineno, "launch(hub_attempt=)"))
+            # (C3-2c-b-2, P0-8) widened: a module named by text (importlib), a launch given `**` keywords (which may
+            # carry a hub attempt), and version 4 named outside the two modules that define and write it
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.split(".")[-1] in (
+                    "run_outbox", "run_attempts"):
+                found.append((path.name, n.lineno, "by text"))
+            if (isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "launch"
+                    and any(k.arg is None for k in n.keywords)):
+                found.append((path.name, n.lineno, "launch(**kw)"))
+            if ((isinstance(n, ast.Name) and n.id == "HUB_RECORD_VERSION")
+                    or (isinstance(n, ast.Attribute) and n.attr == "HUB_RECORD_VERSION")) \
+                    and path.name not in ("shimjournal.py", "shimlaunch.py"):
+                found.append((path.name, n.lineno, "HUB_RECORD_VERSION"))
     assert found == [], found
 
 
@@ -109,6 +121,11 @@ def dispo(**kw) -> Disposition:
     return Disposition(**({"run_id": "r1", "hub_attempt": A1, "launch_id": L1, "exit_code": 3, "go": True} | kw))
 
 
+def ready(box: Outbox, **kw) -> Disposition:
+    """(C3-2c-b-2, P0-2: `sendable` is private) made sendable the one public way: `release` with the acknowledgment."""
+    return box.release(dispo(**kw), lambda: run_outbox.RECORD_REMOVED)
+
+
 def test_c3_2c_b_the_outbox_is_private_and_each_step_durable(tmp_path):
     """(B7) A private directory (0700), entries 0600; prepare, sendable, taken: each returns only once durable, and
     `taken` removes the entry."""
@@ -120,7 +137,7 @@ def test_c3_2c_b_the_outbox_is_private_and_each_step_durable(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert json.loads(path.read_text())["phase"] == PREPARED
     assert Outbox(box.directory).get(A1) == d       # (another process sees it: on disk)
-    s = box.sendable(A1)
+    s = ready(box)
     assert s.phase == SENDABLE and Outbox(box.directory).get(A1).phase == SENDABLE
     box.taken(A1)
     assert box.get(A1) is None and box.load() == ([], [])
@@ -140,7 +157,7 @@ def test_c3_2c_b_prepare_is_idempotent_and_never_regresses(tmp_path):
     to prepared; another launch's disposition for the same hub attempt is refused."""
     box = Outbox(tmp_path / "run-outbox")
     box.prepare(dispo())
-    box.sendable(A1)
+    ready(box)
     assert box.prepare(dispo(exit_code=9)).phase == SENDABLE and box.get(A1).exit_code == 3
     with pytest.raises(ValueError):
         box.prepare(dispo(launch_id="d" * 32))
@@ -166,13 +183,13 @@ def test_c3_2c_b_a_restart_resumes_from_either_side_of_the_records_removal(tmp_p
         monkeypatch.setattr(shimjournal, "_sync_dir", lambda p: (_ for _ in ()).throw(OSError(5, "sync")))
         with pytest.raises(shimjournal.SyncFailed):
             j.remove(L1)
-        assert Outbox(box.directory).reconcile(Journal(j.directory))[0].phase == PREPARED, "the sync failed again"
+        assert Outbox(box.directory).reconcile(Journal(j.directory))[0][0].phase == PREPARED, "the sync failed again"
         monkeypatch.setattr(shimjournal, "_sync_dir", real)
     elif where == "after-the-hubs-commit-before-its-ack":
         j.remove(L1)
-        sent = box.sendable(A1).report()
-    after = Outbox(box.directory).reconcile(Journal(j.directory))
-    (d,) = after
+        sent = ready(box).report()
+    (d,), problems = Outbox(box.directory).reconcile(Journal(j.directory))
+    assert problems == []
     if where == "before-the-removal":
         assert d.phase == PREPARED and Journal(j.directory).get(L1) is not None
     else:
@@ -188,7 +205,7 @@ def test_c3_2c_b_a_permanently_refused_disposition_stays_visible(tmp_path):
     sendable again; never dropped silently."""
     box = Outbox(tmp_path / "run-outbox")
     box.prepare(dispo())
-    box.sendable(A1)
+    ready(box)
     box.refused(A1, 404)
     (d,), problems = Outbox(box.directory).load()
     assert d.phase == REFUSED and d.refused_status == 404 and problems == []
@@ -219,7 +236,7 @@ def test_c3_2c_b_a_scan_never_removes_a_temporary_file_and_only_the_start_up_swe
         return real(src, dst)
     monkeypatch.setattr(run_outbox.os, "replace", replace)
     box.prepare(dispo(hub_attempt=A2))
-    box.sendable(A2)
+    ready(box, hub_attempt=A2)
     assert len(names) == 2 and len(set(names)) == 2 and all(run_outbox._TMP.fullmatch(n) for n in names)
     in_flight = Path(box.directory) / names[0]
     in_flight.write_text("a write in flight")
@@ -268,9 +285,13 @@ def test_c3_2c_b_release_keeps_the_order_prepare_remove_sendable(tmp_path):
     assert box.release(dispo(), lambda: run_outbox.RECORD_REMOVED).phase == SENDABLE
 
 
+class _Str(str):
+    """(C3-2c-b-2, P0-8) A str subclass equal to the acknowledgment: only the exact type is taken."""
+
+
 @pytest.mark.parametrize("answer", [shimlaunch.KEPT, shimlaunch.REMOVED, shimlaunch.RELEASED, True, 1, "removed",
-                                    run_outbox.RECORD_REMOVED.encode()],
-                         ids=["kept", "removed", "released", "true", "one", "text", "bytes"])
+                                    run_outbox.RECORD_REMOVED.encode(), _Str(run_outbox.RECORD_REMOVED)],
+                         ids=["kept", "removed", "released", "true", "one", "text", "bytes", "str-subclass"])
 def test_c3_2c_b_only_the_explicit_acknowledgment_of_a_durable_removal_makes_a_disposition_sendable(tmp_path, answer):
     """(Sol's approval of b4136c0, finding 1) `release` takes exactly RECORD_REMOVED as the removal's acknowledgment: any
     other answer, truthy ones included (shimlaunch's KEPT above all: no evidence yet, or the removal failed), leaves the
@@ -292,15 +313,106 @@ def test_c3_2c_b_a_prepared_disposition_is_resumed_after_a_failed_start_up_sync_
     box.prepare(dispo())
     real = shimjournal._sync_dir
     monkeypatch.setattr(shimjournal, "_sync_dir", lambda p: (_ for _ in ()).throw(OSError(5, "sync")))
-    (d,) = box.reconcile(j)
+    (d,), _ = box.reconcile(j)
     assert d.phase == PREPARED
     monkeypatch.setattr(shimjournal, "_sync_dir", real)
     in_flight = Path(box.directory) / f"{A2}.json.{'0' * 16}.tmp"
     in_flight.write_text("a write in flight")
-    (d,) = box.resume(j, only={A2})
+    (d,), _ = box.resume(j, only={A2})
     assert d.phase == PREPARED, "not named: left to its owner"
-    (d,) = box.resume(j)
+    (d,), _ = box.resume(j)
     assert d.phase == SENDABLE and box.get(A1).phase == SENDABLE and in_flight.exists()
+
+
+# ---------------------------------------------------------------- C3-2c-b-2, Part 0 (the review of #150)
+
+
+def test_c3_2c_b_2_p0_1_a_missing_journal_directory_lets_a_prepared_disposition_become_sendable(tmp_path):
+    """(P0-1) The journal's directory does not exist: it holds no record (the node's restore reads it as an empty
+    journal; `Journal.remove` as already gone), so `reconcile` and `resume` agree with it: SENDABLE, not prepared for
+    good."""
+    j = Journal(tmp_path / "shim-journal")
+    assert not os.path.lexists(j.directory)
+    for call in ("reconcile", "resume"):
+        box = Outbox(tmp_path / call / "run-outbox")
+        box.prepare(dispo())
+        (d,), problems = getattr(box, call)(j)
+        assert d.phase == SENDABLE and problems == [], call
+
+
+def test_c3_2c_b_2_p0_2_sendable_is_private_and_the_retry_needs_the_record_gone(tmp_path):
+    """(P0-2) No public way to make an entry sendable while its launch record is committed: `sendable` is private; the
+    retry (`resume`) leaves it prepared while the record is in the journal, and only `release` with the acknowledgment
+    or `resume` after the record is gone makes it sendable."""
+    assert not hasattr(Outbox, "sendable")
+    j = Journal(tmp_path / "shim-journal")
+    j.commit(record())
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    (d,), _ = box.resume(j)
+    assert d.phase == PREPARED
+    j.remove(L1)
+    (d,), _ = box.resume(j)
+    assert d.phase == SENDABLE
+
+
+def test_c3_2c_b_2_p0_3_an_ended_record_without_its_release_refuses_the_release(tmp_path):
+    """(P0-3) A supervised record ended but not released (a damaged record: nothing of this PR writes one) takes the
+    node's real release as INVALID, never as a duplicate, and never settles."""
+    r = sup(state="ended")
+    out, why = run_attempts.apply(r, "ended", 9.0, attempt=A1, disposition=RELEASED, exit_code=0, go=True)
+    assert why == run_attempts.INVALID and out is r and not run_attempts.may_settle(r)
+
+
+@pytest.mark.parametrize("state,dispo_,kw", [
+    ("failed", HELD, {}), ("ended", HELD, {}), ("ended", None, {}), ("running", RELEASED, {}),
+    ("ended", RELEASED, {"go": 0}), ("ended", RELEASED, {"go": 1}), ("ended", RELEASED, {"go": 1.0}),
+    ("ended", RELEASED, {"exit_code": True}), ("ended", RELEASED, {"exit_code": "3"}),
+    ("ended", RELEASED, {"exit_code": 2 ** 40})],
+    ids=["unknown-state", "ended-held", "ended-without", "running-released", "go-zero", "go-one", "go-float",
+         "exit-bool", "exit-text", "exit-huge"])
+def test_c3_2c_b_2_p0_4_apply_checks_its_own_report(state, dispo_, kw):
+    """(P0-4, P0-8) `apply` refuses a report whose fields do not fit, whoever called it: a state other than running or
+    ended, a disposition that does not fit the state, a `go` that is not a boolean BY IDENTITY (0, 1, 1.0), an exit
+    code that is not an integer of 32 bits. Nothing is applied."""
+    r = sup(state="running")
+    out, why = run_attempts.apply(r, state, 9.0, attempt=A1, disposition=dispo_, **kw)
+    assert why == run_attempts.MALFORMED and out is r
+
+
+@pytest.mark.parametrize("go", [0, 1, 1.0], ids=["zero", "one", "float"])
+def test_c3_2c_b_2_p0_8_an_outbox_entry_whose_go_is_no_boolean_is_refused(go):
+    rec = dispo().to_json() | {"go": go}
+    with pytest.raises(ValueError):
+        run_outbox._from_json(rec, f"{A1}.json")
+
+
+def test_c3_2c_b_2_p0_8_resume_and_reconcile_return_the_unreadable_entries(tmp_path):
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    bad = Path(box.directory) / f"{A2}.json"
+    bad.write_text("{not json\n")
+    os.chmod(bad, 0o600)
+    j = Journal(tmp_path / "shim-journal")
+    for call in (box.reconcile, box.resume):
+        _entries, problems = call(j)
+        assert len(problems) == 1 and str(bad) in problems[0]
+
+
+def test_c3_2c_b_2_p0_8_a_hub_attempt_on_a_record_before_version_4_is_refused():
+    with pytest.raises(ValueError):
+        record(version=shimjournal.RUN_RECORD_VERSION, hub=A1).check()
+    record().check()
+
+
+def test_c3_2c_b_2_p0_8_an_existing_sendable_entry_is_made_durable_before_it_is_answered(tmp_path, monkeypatch):
+    """(P0-8) `_sendable` on an entry already sendable answers it only once its directory is synced again (an entry
+    whose rename returned and whose sync failed is not yet durable): a failing sync raises."""
+    box = Outbox(tmp_path / "run-outbox")
+    ready(box)
+    monkeypatch.setattr(run_outbox, "_sync_dir", lambda p: (_ for _ in ()).throw(OSError(5, "sync")))
+    with pytest.raises(OSError):
+        box._sendable(A1)
 
 
 # ---------------------------------------------------------------- the hub's attempt decisions

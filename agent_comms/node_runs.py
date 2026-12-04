@@ -189,6 +189,26 @@ class RunOwner:
         if t is not None and t is not threading.current_thread():
             t.join(max(0.0, timeout))
 
+    def finish(self, timeout: float = OWNER_JOIN_SECONDS) -> None:
+        """(Shutdown; C3-2c-b-2, P0-6) The owner ended and joined, then, on the CALLING thread (the only stepper once
+        the owner's thread is gone), its last steps, until no attempt has a proof in flight, a result untaken or a lift
+        owed, or ONE deadline `timeout` from now passes: whatever is proved by then is released and QUEUED before the
+        shutdown's one final read of the queue (`report_stopped`), and nothing can be queued after it. An owner thread
+        that did not end within the deadline still steps: then nothing is stepped here (never two steppers)."""
+        until = time.monotonic() + max(0.0, timeout)
+        self.end(timeout)
+        t = self.thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            return
+        while True:
+            self.step()
+            owed = [sr for sr in self.node.sup_attempts()
+                    if sr.state != RELEASED and not sr.final and (sr.job is not None or sr.result is not None
+                                                                  or sr.lift_owed)]
+            if not owed or time.monotonic() >= until:
+                return
+            time.sleep(STEP_SECONDS)
+
     def _owner_loop(self) -> None:
         """(The `node-runs` thread) A lifecycle thread: it never waits for the log writer, makes no hub call and no
         file read; its one wait is its own cadence."""
@@ -523,13 +543,20 @@ def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: floa
     if getattr(la, "outcome", None) == shimlaunch.NOT_ADMITTED:
         return
     sr = _owner_of(node, la)
-    if sr is not None and not sr.accepting:
+    # (C3-2c-b-2, P0-5) handed over means: parked, or attached to a launch its receiver ACCEPTED. An owner still marked
+    # attached whose launch was abandoned (a refused acceptance whose `abandon` raised after its own `finally` made the
+    # launch ABANDONED) is no hand-over: `remove_record` would answer KEPT for it for ever. Decided on `attached` and the
+    # launch's lifecycle, never on `accepting` alone
+    if sr is not None and not sr.accepting and (not sr.attached or la.lifecycle != shimlaunch.Launch.ABANDONED):
         node.run_owner.start()
         return      # (owned and handed over: the failure was after the hand-off)
     try:
         if la.outcome == shimlaunch.STARTED:
             shimlaunch.abandon(node.groups, la)     # (never accepted: its CLI is let go of, as a refused acceptance)
-        shimlaunch.let_go(la)
+    except Exception as e:
+        log.warning("run %s: abandoning its supervised launch raised (%s)", rid, hostlog.facts(e))
+    try:
+        shimlaunch.let_go(la)       # (P0-5: apart, so an `abandon` that raised never skips it)
     except Exception as e:
         log.warning("run %s: letting go of its supervised launch raised (%s)", rid, hostlog.facts(e))
     if sr is None:

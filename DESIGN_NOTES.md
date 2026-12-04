@@ -26211,8 +26211,10 @@ All three held against the code. Rows "Sol b4136c0 N ...", each applied by hand.
 - **1 An explicit acknowledgment.** `release` took any truthy `remove()` answer, and shimlaunch's KEPT and REMOVED are
   both truthy strings. It now takes exactly `run_outbox.RECORD_REMOVED` (a str equal to it); anything else leaves the
   disposition prepared. Pin `test_c3_2c_b_only_the_explicit_acknowledgment_of_a_durable_removal_makes_a_disposition_
-  sendable[kept|removed|released|true|one|text|bytes]`. Row "only the explicit acknowledgment ..." (`if not ack`: kept,
-  removed, released, true, one, text failed). "the record removal is asked only after the prepare returned" re-anchored
+  sendable[kept|removed|released|true|one|text|bytes]`. Row "only the explicit acknowledgment ..." (`if not ack`: all
+  seven fail, `bytes` included, since every one is truthy; corrected by C3-2c-b-2, P0-8: this said six. No row then
+  isolated the `type(ack) is str` half, which `bytes` cannot tell apart from equality alone: C3-2c-b-2 adds a str
+  subclass case and its own row). "the record removal is asked only after the prepare returned" re-anchored
   (`ack = remove()`); both its pins fail.
 - **2 The marker by identity.** `marker not in (None, False)` took JSON 0 and 0.0 for False (equality). Now `marker is
   not None and marker is not False`. Pin: the malformed-record pin gains `[marker-zero|marker-zero-float]`. Row "the
@@ -26251,3 +26253,68 @@ All three held against the code. Rows "Sol b4136c0 N ...", each applied by hand.
   Pin `test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed` (a 0.5 s close:
   one report, "node shut down" with its exit code, after the record's removal). Row "a released attempt is queued for
   the loop before it is seen RELEASED" (the old order: `ended == []`).
+
+## Ownership C3-2c-b-2: the hub owns a supervised run's attempt, wired through the paired seams (dark)
+
+The second PR of C3-2c-b (the first, #150, landed the inert foundations). The original 2c-b brief and B1 to B15 still
+govern.
+
+### Part 0 (the independent review of #150, and Sol's notes)
+
+Each checked against the code first; all held. Pins in tests/test_c3_2c_b_foundations.py and
+tests/test_supervised_runs.py; rows in scripts/mutation_rows_c3_2c_b.py ("C3-2c-b-2 P0-N ..."), each applied by hand.
+- **P0-1 A missing journal directory.** `resume` asked `Journal.get`, which raises FileNotFoundError on a missing
+  directory, so a prepared disposition stayed prepared for good, while `Journal.remove` takes the same directory as
+  gone. Decided: a journal directory that does not exist HOLDS NO RECORD. The node's own restore reads it as an empty
+  journal (`Journal.load`: absent = []), so nothing fences that launch's checkout again, and `Journal.remove` already
+  says "already gone, nothing to sync"; `resume` now agrees (`os.path.lexists(journal.directory)` first). `Journal.get`
+  itself is unchanged (production release workers read it). Pin `..._p0_1_a_missing_journal_directory_lets_a_prepared_
+  disposition_become_sendable` (reconcile and resume). Row "a missing journal directory holds no record".
+- **P0-2 The order in one place.** `sendable` is now private (`_sendable`), reached only by `release` (after the
+  acknowledged removal) and `resume` (after it found the record gone and synced the directory). Pin `..._p0_2_sendable_
+  is_private_and_the_retry_needs_the_record_gone`. Row "no public way to make a disposition sendable" (a public alias
+  put back: the pin fails). "a restart keeps a disposition prepared while its record is in the journal" re-anchored.
+- **P0-3 Ended without its release.** `apply` refuses it (INVALID) instead of taking the real release as a duplicate.
+  No writer of this PR makes such a record: a supervised run is ended only by `apply`'s release; `run_attempts.stop`
+  never ends one, `lost_ends` is False for one, and the hub's other enders (`end_lost`, `request_stop`'s
+  before-start end, `probe`) are guarded by those two in Part 1. Pin `..._p0_3_...refuses_the_release`. Row.
+- **P0-4 `apply` checks its own report.** It runs `check_report` itself (after identity): a state other than running
+  or ended, a disposition that does not fit, a non-boolean `go`, a bad exit code: MALFORMED, nothing applied. Pin
+  `..._p0_4_apply_checks_its_own_report[10 cases]`. Row. The identity rows re-anchored ("stale, before the terminal
+  shortcut": the STALE check removed; "a duplicate terminal report or a late hold": the `released` shortcut).
+- **P0-5 Handed over, by lifecycle.** `_recover` takes an owner as handed over only when it is parked, or attached to a
+  launch that is not ABANDONED; the refused acceptance whose `abandon` raised after its own `finally` (the launch
+  ABANDONED, the owner still attached) is now parked like any refused acceptance, and the writer's `let_go` runs apart
+  from `abandon`. Pin `..._p0_5_a_refused_acceptance_whose_abandon_raises_is_parked_and_released`. Rows "handed over is
+  decided on attached and the launch's lifecycle" (`sr is not None`), "the writer is let go of apart from the abandon"
+  (never released: `tick_until` False).
+- **P0-6 The shutdown's last steps.** Chosen: END THE OWNER BEFORE THE FINAL READ. `report_stopped` calls
+  `RunOwner.finish`: the owner ended and joined, then its last steps on the calling thread (the only stepper once its
+  thread is gone) until no attempt has a proof in flight, a result untaken or a lift owed, within ONE deadline
+  (OWNER_JOIN_SECONDS); then the one read of the queue. An owner that did not end in time still steps, and nothing is
+  stepped beside it. What is still in flight past the deadline stays unreported here; with the outbox wired (Part 1) its
+  disposition is prepared before the record's removal and sent at the next start. Pin `..._p0_6_a_proof_landing_after_
+  the_shutdowns_window_is_still_reported` (the proof held until the owner is ended). Row (`'stopping' == 'released'`).
+  The 2c-a pin of the parked window was restated (P0-7) so this cannot mask its row: it reads the parked attempt's state
+  where `report_stopped` begins (the 2c-a row "the shutdown waits for a parked attempt too", re-applied: `['stopping']`).
+- **P0-7** `test_c3_2c_a_shutdown_watches_a_parked_attempt_past_its_grace`: the proof is held until the KILL pass begins
+  (after the grace), the window made 30 s so only its own end decides, and RELEASED is asserted at `report_stopped`'s
+  start. Test only.
+- **P0-8 (nits).** `go` by identity in run_outbox's reader and `check_report` (0, 1, 1.0 refused) and `exit_code`
+  validated there; `resume`/`reconcile` return `(entries, problems)`; `Record.check` refuses a hub attempt on a record
+  of a version before 4; the inertness pin also catches a module named by text, a `launch(**kw)` and HUB_RECORD_VERSION
+  named outside shimjournal and shimlaunch; `_sendable`'s durability for an existing entry pinned; the acknowledgment's
+  exact type pinned by a str subclass; the module docstrings name tests/test_c3_2c_b_foundations.py; the tally above
+  corrected. Rows: go by identity (report and outbox), the exit code, the existing sendable entry made durable, the
+  acknowledgment's exact type, the record's hub attempt; "the retry path sweeps nothing" re-anchored.
+- **P0-9 (a)** `test_c3_2c_a_with_the_seam_unset_a_run_is_mains_spawn_exactly`: the legacy state is read at its save,
+  not by a later look (the run can start and be reaped within one pass under load). Test race; the product saves it as
+  main does. **(b)** `test_r4_a_stop_signal_before_go_launches_nothing_and_says_so`: the shim writes `ready.at` BEFORE it
+  reads its NONCE frame, and says nothing when it has (no event; its log is written later), so a signal between them
+  ends it NOSECRET (exit 7, no marker, nothing launched). The test now signals once the frame has left the command pipe
+  (on macOS a pipe's fstat size is its unread bytes; the test checks that fact first) and, for the microseconds between
+  that read and the frame's parse, checks a NOSECRET run launched nothing and tries again (three at most). PRODUCT: not
+  wrong, it fails closed (no CLI; the node holds what it cannot prove). Stated for a later look, groupshim untouched:
+  `_read_frame` checks for a stop before taking a frame already buffered, so a stop signal in the shim's first
+  milliseconds yields no never-started proof, and the launch is held for a person instead of released.
+

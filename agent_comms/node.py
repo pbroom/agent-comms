@@ -1001,7 +1001,9 @@ class Node:
     def report_stopped(self) -> None:
         if self.run_owner is not None:
             # (C3-2c-a) every attempt released on its proof is reported ended; one not proved is NOT reported and stays
-            # held: its record is the next start's (C3-3), never the legacy state's
+            # held: its record is the next start's (C3-3), never the legacy state's. (C3-2c-b-2, P0-6) The owner is
+            # ended FIRST and its last steps taken (bounded), so no attempt can be queued after this one final read
+            self.run_owner.finish(node_runs.OWNER_JOIN_SECONDS)
             node_runs.reap(self, final=True)
         for rid, local in list(self.running.items()):
             if local.sup is not None:

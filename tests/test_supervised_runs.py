@@ -244,12 +244,22 @@ def test_c3_2c_a_with_the_seam_unset_a_run_is_mains_spawn_exactly(worlds):
     u = worlds(sup=False, name="plain", spawner=spawner)
     assert u.node.run_sup is None and u.node.run_owner is None
     prompt = "out one err two stdin out three exit 3"
+    # (C3-2c-b-2, P0-9 a) the legacy state is read AT its save, not by a later look: the run can start and be reaped
+    # within one pass under load (a test race; the product saves it as main does)
+    saves: list = []
+    real_save = u.node._save_state
+
+    def save():
+        real_save()
+        local = u.node.running.get("r1")
+        if local is not None and not saves:
+            saves.append((json.loads((u.log_dir / node_mod.STATE_FILE).read_text()), local.child.pid,
+                          local.proc_start))
+    u.node._save_state = save
     u.hub.assign("r1", prompt)
-    assert u.tick_until(lambda: "r1" in u.node.running)
-    pid = u.node.running["r1"].child.pid
-    saved = json.loads((u.log_dir / node_mod.STATE_FILE).read_text())
-    assert saved == {"r1": {"pid": pid, "proc_start": u.node.running["r1"].proc_start, "cwd": u.work}}
     assert u.tick_until(lambda: u.hub.ended("r1"))
+    (saved, pid, proc_start), = saves
+    assert saved == {"r1": {"pid": pid, "proc_start": proc_start, "cwd": u.work}}
     assert calls == [(render_argv([sys.executable, STAND_IN, "{prompt}"], prompt=prompt, project=u.work, thread_id=1),
                       u.work, child_env("runner", u.config, runtime="runner"), u.log_dir / "r1.log")]
     assert u.log("r1") == b"one\ntwo\nstdin:0\nthree\n"
@@ -686,14 +696,32 @@ def test_c3_2c_a_shutdown_watches_a_parked_attempt_past_its_grace(w, monkeypatch
     w.hub.assign("r2", "out ran")
     w.node.tick()
     parked = w.node.sup_parked["r2"]
+    # (C3-2c-b-2, P0-7) deterministic, not timed: the proof is held until the grace is over (its KILL pass begins),
+    # and the window is made long enough that only its own end, never the clock, decides; that the WINDOW released it
+    # (not the shutdown's last steps, P0-6) is read where `report_stopped` begins
+    after_grace = threading.Event()
     real = shimchild.read_proof
 
-    def slow(snap):
+    def held(snap):
         if snap.marker == parked.launch.handle.marker:
-            time.sleep(1.4)     # (after the 1 s grace, inside the 1 s window that follows it)
+            after_grace.wait(30)
         return real(snap)
-    monkeypatch.setattr(node_runs.shimchild, "read_proof", slow)
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", held)
+    monkeypatch.setattr(node_mod, "POST_KILL_SECONDS", 30.0)
+    real_kill, real_report = w.node.kill_runs, w.node.report_stopped
+    at_report: list = []
+
+    def kill_runs():
+        after_grace.set()
+        return real_kill()
+
+    def report_stopped():
+        at_report.append(parked.state)
+        return real_report()
+    monkeypatch.setattr(w.node, "kill_runs", kill_runs)
+    monkeypatch.setattr(w.node, "report_stopped", report_stopped)
     shut_down(w.node)
+    assert at_report == [node_runs.RELEASED], "released within the post-KILL window, before the reports"
     assert parked.state == node_runs.RELEASED and w.hub.ended("r2") == [
         {"state": "ended", "error": node_runs.STOPPED_BEFORE_GO}]
 
@@ -1154,6 +1182,56 @@ def test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_stil
     assert w.hub.ended("r1") == [{"state": "ended", "exit_code": sr.exit_code, "error": "node shut down",
                                   "checkout": node_mod.checkout_state(w.work)}]
     assert seen == [[]], "one report, after the record's removal"
+
+
+def test_c3_2c_b_2_p0_5_a_refused_acceptance_whose_abandon_raises_is_parked_and_released(w, monkeypatch):
+    """(P0-5) `accept` refuses, and `abandon` raises after its own `finally` made the launch ABANDONED: the owner is not
+    taken as handed over (it is attached to an abandoned launch); it is parked, its writer let go of, released on its
+    proof and reported once, never held at its bound."""
+    monkeypatch.setattr(shimlaunch.Launch, "accept", lambda self, groups, pause=None: False)
+    real = shimlaunch.abandon
+
+    def abandon(groups, la):
+        real(groups, la)
+        raise RuntimeError("abandon raised after its own finally")
+    monkeypatch.setattr(node_runs.shimlaunch, "abandon", abandon)
+    w.hub.assign("r1", f"hold {w.tmp / 'never'}")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and not sr.attached and "r1" not in w.node.running
+    assert sr.launch.lifecycle == shimlaunch.Launch.ABANDONED
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended",
+                                  "error": "its supervised start failed after its launch (RuntimeError)"}]
+    assert w.journal_ids() == [] and sr.state == node_runs.RELEASED
+
+
+def test_c3_2c_b_2_p0_6_a_proof_landing_after_the_shutdowns_window_is_still_reported(w, monkeypatch):
+    """(P0-6) The proof lands only once the shutdown ends the run owner (after its grace and its post-KILL window):
+    the owner is ended and its last steps taken BEFORE the one final read of the queue, so the attempt is released,
+    reported once ("node shut down") after its record's removal, never left queued and unread."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    gate = threading.Event()
+    real_read = shimchild.read_proof
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: gate.wait(30) and real_read(snap))
+    real_end = w.node.run_owner.end
+
+    def end(timeout=node_runs.OWNER_JOIN_SECONDS):
+        gate.set()
+        return real_end(timeout)
+    monkeypatch.setattr(w.node.run_owner, "end", end)
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    shut_down(w.node)
+    assert sr.state == node_runs.RELEASED and len(w.hub.ended("r1")) == 1
+    assert w.hub.ended("r1")[0]["error"] == "node shut down" and seen == [[]]
 
 
 def test_c3_2c_b_a_launch_given_a_hub_attempt_commits_it_in_a_version_4_record_before_go(w):

@@ -2,8 +2,8 @@
 run R was released (its leader's exit code N, or unknown)", kept until the hub has taken it, across node restarts.
 DESIGN_NOTES "Ownership C3-2c-b: the hub owns a supervised run's attempt (dark)" has the rules.
 
-INERT in this commit: no production code imports it (tests/test_run_outbox.py pins that), and nothing in the node
-writes one yet.
+INERT until wired: no production code imports it (tests/test_c3_2c_b_foundations.py pins that), and nothing in the
+node writes one yet.
 
 Why it exists (2c-a's crash gap, A7). A supervised attempt is released only after its proof AND the durable removal of
 its launch record (the record is what fences its checkout after a restart). A node that dies between that removal and
@@ -12,7 +12,8 @@ disposition is made durable HERE, keyed by the hub's attempt, in TWO steps aroun
 - `prepare` (before the removal): the disposition, PREPARED. A prepared disposition is never sent: the removal may
   still fail (and then nothing is released).
 - the launch record's durable removal (the caller's: shimlaunch / shimrestore);
-- `sendable` (after it): the same disposition, SENDABLE. Only a sendable one is ever sent.
+- `_sendable` (after it; private, reached only through `release` and `resume`): the same disposition, SENDABLE. Only
+  a sendable one is ever sent.
 - `taken` (after the hub's acknowledgement of that exact attempt): removed. A hub that committed and whose answer was
   lost gets the same report again: the hub's side is idempotent.
 - `refused` (the hub refused it for good, a 4xx): kept, REFUSED, visible, never sent again and never dropped silently.
@@ -114,7 +115,8 @@ def _from_json(rec: Any, name: str) -> Disposition:
     code = rec["exit_code"]
     if not (code is None or (type(code) is int and -(2 ** 31) <= code < 2 ** 31)):
         raise bad("its exit code is malformed")
-    if rec["go"] not in (None, True, False) or rec["by"] not in (BY_PROOF, BY_PERSON):
+    go = rec["go"]      # (C3-2c-b-2, P0-8: by identity: JSON 0, 1 and 1.0 are no booleans)
+    if not (go is None or go is True or go is False) or rec["by"] not in (BY_PROOF, BY_PERSON):
         raise bad("its go or its releaser is malformed")
     st = rec["refused_status"]
     if (rec["phase"] == REFUSED) != (type(st) is int and 400 <= st < 500):
@@ -204,9 +206,11 @@ class Outbox:
         self._store(d)
         return d
 
-    def sendable(self, hub_attempt: str) -> Disposition | None:
-        """(AFTER the launch record's durable removal) the prepared entry made SENDABLE, durable; one already sendable
-        or refused is returned as it is, once durable (`_durable`); None when there is none."""
+    def _sendable(self, hub_attempt: str) -> Disposition | None:
+        """(AFTER the launch record's durable removal; PRIVATE: C3-2c-b-2, P0-2) the prepared entry made SENDABLE,
+        durable; one already sendable or refused is returned as it is, once durable (`_durable`); None when there is
+        none. Reached only through `release` (after the caller's acknowledged removal) and `resume` (after it found
+        the record gone and synced the journal's directory): the order lives there, in one place."""
         old = self.get(hub_attempt)
         if old is None:
             return None
@@ -228,7 +232,7 @@ class Outbox:
         ack = remove()
         if not (type(ack) is str and ack == RECORD_REMOVED):
             return None
-        return self.sendable(d.hub_attempt)
+        return self._sendable(d.hub_attempt)
 
     def taken(self, hub_attempt: str) -> None:
         """(The hub acknowledged this exact attempt) removed: unlinked, then the directory synced. One already gone is
@@ -294,13 +298,13 @@ class Outbox:
                 except OSError:
                     pass
 
-    def reconcile(self, journal: "shimjournal.Journal") -> list[Disposition]:
+    def reconcile(self, journal: "shimjournal.Journal") -> tuple[list[Disposition], list[str]]:
         """(A restart, before anything is sent) `sweep_temporaries`, then `resume`: START-UP ONLY, before any worker
-        can write. Returns every entry afterwards."""
+        can write. Returns every entry afterwards, and the reasons of the unreadable ones (as `load`)."""
         self.sweep_temporaries()
         return self.resume(journal)
 
-    def resume(self, journal: "shimjournal.Journal", only: Any = None) -> list[Disposition]:
+    def resume(self, journal: "shimjournal.Journal", only: Any = None) -> tuple[list[Disposition], list[str]]:
         """Every PREPARED entry (of `only`'s hub attempts, when given) resumed from its side of the record's removal:
         its launch record still in the journal: it stays prepared (the record's owner, the restore watch, removes it
         on its proof and then makes it sendable); the record gone: the journal's directory synced (completing an
@@ -308,20 +312,23 @@ class Outbox:
         prepared. Returns every entry afterwards. (Sol's approval of b4136c0, finding 3) The RETRY path: it sweeps
         nothing and needs no restored launch, so it can be called again at any time after the start (a directory sync
         that failed at the start is retried here without restarting the node); for an attempt whose removal a live
-        owner of this process may still be making, the caller leaves it out (`only`)."""
-        entries, _problems = self.load()
+        owner of this process may still be making, the caller leaves it out (`only`). (C3-2c-b-2, P0-8) Returns the
+        entries and the reasons of the unreadable ones (as `load`), never dropping them. (P0-1) A journal DIRECTORY that
+        does not exist holds no record: the node's own restore reads it as an empty journal (`Journal.load`), so nothing
+        fences that launch's checkout again, and `Journal.remove` takes it as already gone (nothing to sync); here too."""
+        entries, problems = self.load()
         out = []
         for d in entries:
             if d.phase == PREPARED and (only is None or d.hub_attempt in only):
                 try:
-                    gone = journal.get(d.launch_id) is None
+                    gone = not os.path.lexists(journal.directory) or journal.get(d.launch_id) is None
                     if gone:
                         journal.remove(d.launch_id, unlink=False)
-                        d = self.sendable(d.hub_attempt) or d
+                        d = self._sendable(d.hub_attempt) or d
                 except (OSError, ValueError):
                     pass
             out.append(d)
-        return out
+        return out, problems
 
     def _read(self, name: str) -> Disposition:
         if _NAME.fullmatch(name) is None:

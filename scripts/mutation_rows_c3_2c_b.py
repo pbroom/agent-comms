@@ -45,8 +45,9 @@ ROWS = [
     ('RO8', 'C3-2c-b prepare is idempotent and never regresses a sendable disposition',
      '        if old is not None:\n            if old.launch_id != d.launch_id',
      '        if False:\n            if old.launch_id != d.launch_id'),
-    ('RO8', 'C3-2c-b a restart keeps a disposition prepared while its record is in the journal',
-     '                    gone = journal.get(d.launch_id) is None', '                    gone = True'),
+    ('RO8', 'C3-2c-b a restart keeps a disposition prepared while its record is in the journal',   # (re-anchored: b-2)
+     '                    gone = not os.path.lexists(journal.directory) or journal.get(d.launch_id) is None',
+     '                    gone = True'),
     ('RO8', "C3-2c-b a restart syncs the journal's directory before a disposition is sendable",
      '                        journal.remove(d.launch_id, unlink=False)\n', ''),
     ('RO8', 'C3-2c-b a refused disposition stays visible',
@@ -59,13 +60,10 @@ ROWS = [
      '            except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:\n'
      '                os.unlink(os.path.join(self.directory, name))\n                what'),
     # the hub's attempt decisions (B2, B9, item 3)
-    ('RA8', 'C3-2c-b a report naming another attempt is stale, before the terminal shortcut',
-     '    if attempt != r["attempt"]:\n        return r, STALE\n    if released(r) or r.get("state") == "ended":\n'
-     '        return r, None',
-     '    if released(r) or r.get("state") == "ended":\n        return r, None\n    if attempt != r["attempt"]:\n'
-     '        return r, STALE'),
-    ('RA8', 'C3-2c-b a duplicate terminal report or a late hold never regresses a release',
-     '    if released(r) or r.get("state") == "ended":\n        return r, None          # (a duplicate',
+    ('RA8', 'C3-2c-b a report naming another attempt is stale, before the terminal shortcut',     # (re-anchored: b-2)
+     '    if attempt != r["attempt"]:\n        return r, STALE\n', ''),
+    ('RA8', 'C3-2c-b a duplicate terminal report or a late hold never regresses a release',     # (re-anchored: b-2)
+     '    if released(r):\n        return r, None          # (a duplicate',
      '    if False:\n        return r, None          # (a duplicate'),
     ('RA8', 'C3-2c-b silence never ends a supervised run',
      '    return isinstance(r, dict) and not supervised(r)', '    return isinstance(r, dict)'),
@@ -123,8 +121,45 @@ ROWS = [
      '    return isinstance(r, dict) and marker is not None and marker is not False',
      '    return isinstance(r, dict) and marker not in (None, False)'),
     ('RO8', 'Sol b4136c0 3 the retry path sweeps nothing (only the start-up reconciliation does)',
-     '        entries, _problems = self.load()', '        self.sweep_temporaries()\n        entries, _problems = self.load()'),
+     # (re-anchored for C3-2c-b-2, P0-8: the problems are kept)
+     '        entries, problems = self.load()', '        self.sweep_temporaries()\n        entries, problems = self.load()'),
     ('RO8', 'Sol b4136c0 3 the retry path resumes only the attempts it is given',
      '            if d.phase == PREPARED and (only is None or d.hub_attempt in only):',
      '            if d.phase == PREPARED:'),
+    # C3-2c-b-2, Part 0 (the independent review of #150 and Sol's notes)
+    ('RO8', 'C3-2c-b-2 P0-1 a missing journal directory holds no record',
+     '                    gone = not os.path.lexists(journal.directory) or journal.get(d.launch_id) is None',
+     '                    gone = journal.get(d.launch_id) is None'),
+    ('RO8', 'C3-2c-b-2 P0-2 no public way to make a disposition sendable',
+     '    def release(self, d: Disposition', '    sendable = _sendable\n\n    def release(self, d: Disposition'),
+    ('RA8', 'C3-2c-b-2 P0-3 an ended record without its release refuses the release',
+     '        return r, INVALID\n    out = dict(r)', '        return r, None\n    out = dict(r)'),
+    ('RA8', 'C3-2c-b-2 P0-4 apply checks its own report',
+     '    if check_report(state, attempt, disposition, reason, go, released_by, exit_code) is not None:\n'
+     '        return r, MALFORMED',
+     '    if False:\n        return r, MALFORMED'),
+    ('RA8', 'C3-2c-b-2 P0-8 a report\'s go is a boolean by identity',
+     '    return v is None or v is True or v is False', '    return v in (None, True, False)'),
+    ('RA8', 'C3-2c-b-2 P0-8 a report\'s exit code is a 32-bit integer',
+     '    if exit_code is not None and (type(exit_code) is not int or not -(2 ** 31) <= exit_code < 2 ** 31):',
+     '    if False:'),
+    ('RO8', 'C3-2c-b-2 P0-8 an outbox entry\'s go is a boolean by identity',
+     '    if not (go is None or go is True or go is False) or rec["by"]', '    if go not in (None, True, False) or rec["by"]'),
+    ('RO8', 'C3-2c-b-2 P0-8 an existing sendable entry is made durable before it is answered',
+     '        if old.phase != PREPARED:\n            self._durable()\n            return old',
+     '        if old.phase != PREPARED:\n            return old'),
+    ('RO8', 'C3-2c-b-2 P0-8 only the acknowledgment\'s exact type is taken',
+     '        if not (type(ack) is str and ack == RECORD_REMOVED):', '        if not (ack == RECORD_REMOVED):'),
+    ('SJ8', 'C3-2c-b-2 P0-8 a hub attempt on a record before version 4 is refused',
+     '        if self.hub_attempt is not None and self.version != HUB_RECORD_VERSION:', '        if False:'),
+    ('NR8', 'C3-2c-b-2 P0-5 handed over is decided on attached and the launch\'s lifecycle',
+     '    if sr is not None and not sr.accepting and (not sr.attached or la.lifecycle != shimlaunch.Launch.ABANDONED):',
+     '    if sr is not None and not sr.accepting:'),
+    ('NR8', 'C3-2c-b-2 P0-5 the writer is let go of apart from the abandon',
+     '    except Exception as e:\n        log.warning("run %s: abandoning its supervised launch raised (%s)", rid, '
+     'hostlog.facts(e))\n    try:\n        shimlaunch.let_go(la)',
+     '        shimlaunch.let_go(la)\n    except Exception as e:\n        log.warning("run %s: abandoning its supervised '
+     'launch raised (%s)", rid, hostlog.facts(e))\n    try:\n        pass'),
+    ('N8', 'C3-2c-b-2 P0-6 the run owner is ended and its last steps taken before the final read',
+     '            self.run_owner.finish(node_runs.OWNER_JOIN_SECONDS)\n', ''),
 ]
