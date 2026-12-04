@@ -441,8 +441,9 @@ ROWS = [
     ('HN10', 'C3-2c-b-3 b silence never ends a supervised run',
      ' and run_attempts.lost_ends(r):', ':'),
     ('HN10', 'C3-2c-b-3 b only the captured attempt\'s release is evidence',
-     '    if not isinstance(r, dict) or r.get("attempt") != attempt or not run_attempts.may_settle(r):',
-     '    if not isinstance(r, dict) or not run_attempts.may_settle(r):'),
+     # (re-anchored: Sol 1bfbb6d 3)
+     '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
+     '    if (not run_attempts.identity_ok(r)  # (Sol 1bfbb6d 3'),
     ('HN10', 'C3-2c-b-3 b a supervised child ends only on its release',
      '        if self.attempt is not None or run_attempts.supervised(r):\n            return released_code(',
      '        if False:\n            return released_code('),
@@ -510,8 +511,9 @@ ROWS = [
     ('DS10', 'Sol ee36dc1 2 an earlier dispatcher\'s run\'s stop and its mode commit together',
      '            if run_attempts.supervised(d):\n                # (Sol\'s review of ee36dc1, finding 2)',
      '            if False:\n                # (Sol\'s review of ee36dc1, finding 2)'),
-    ('DS10', 'Sol ee36dc1 2 the stop mode is carried with the stop',
-     '                       also=(Dispatcher.RUN_PREFIX + d["run_id"], rec))', '                       )'),
+    ('DS10', 'Sol ee36dc1 2 the stop mode is carried with the stop',     # (re-anchored: Sol 1bfbb6d 1)
+     '                       also=(Dispatcher.RUN_PREFIX + d["run_id"],',
+     '                       also=None and (Dispatcher.RUN_PREFIX + d["run_id"],'),
     ('DS10', 'Sol ee36dc1 3 with no loop, a supervised run is stopped through its node',
      '        for d in supervised:\n            stop_supervised(board, d, mode)',
      '        for d in supervised:\n            pass'),
@@ -521,4 +523,14 @@ ROWS = [
     ('HN10', 'Sol ee36dc1 4 a marked run takes no stop that names none',
      '            if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):',
      '            if not run_attempts.supervised(r) or (attempt is not None and attempt != r.get("attempt")):'),
+    # Sol's review of 1bfbb6d
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields go only into an active record',
+     '            and cur.get("status") in ACTIVE):', '            ):'),
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields go only into a record of this attempt',
+     'run_attempts.supervised(cur) and cur.get("attempt") == attempt', 'run_attempts.supervised(cur)'),
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields are merged into the record as it is then',
+     '_put(c, also[0], cur | also[1], "dispatcher", now)', '_put(c, also[0], also[1], "dispatcher", now)'),
+    ('HN10', 'Sol 1bfbb6d 3 an unmarked row is never release evidence',
+     '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
+     '    if (not isinstance(r, dict) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3'),
 ]

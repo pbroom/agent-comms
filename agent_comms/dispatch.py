@@ -3694,11 +3694,11 @@ def stop_supervised(board: Board, d: dict, mode: str) -> None:
     """(C3-2c-b-3; Sol's review of ee36dc1, findings 2 and 3) A supervised node run's stop, bound to the attempt its
     record captured, and its dispatch record's stop mode, committed TOGETHER (`nodes.request_stop(also=...)`): the
     reservation stays (the record stays active), and whichever dispatcher settles it after its release settles it
-    "stopped" in this mode."""
-    rec = {k: v for k, v in d.items() if not k.startswith("_")} | {
-        "stop_mode": mode, "note": "stop requested; waiting for its node to confirm"}
+    "stopped" in this mode. (Sol's review of 1bfbb6d, finding 1) Only the stop fields are given: they are merged into
+    the record as it is inside that transaction, and only while it is still active for this attempt."""
     nodes.request_stop(board, d["run_id"], "terminate", attempt=d.get("attempt"),
-                       also=(Dispatcher.RUN_PREFIX + d["run_id"], rec))
+                       also=(Dispatcher.RUN_PREFIX + d["run_id"],
+                             {"stop_mode": mode, "note": "stop requested; waiting for its node to confirm"}))
 
 
 def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_seconds: float | None = None,

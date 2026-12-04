@@ -609,8 +609,22 @@ def _put_also(c, also: tuple[str, Any] | None, now: float) -> None:
         _put(c, also[0], also[1], "dispatcher", now)
 
 
+def _stop_fields(c, also: tuple[str, dict] | None, attempt: Any, now: float) -> None:
+    """(Sol's review of 1bfbb6d, finding 1) The dispatcher's stop fields (`also`: its record's key, the fields),
+    merged into its record AS IT IS NOW, read in this transaction: only while that record still captures this very
+    attempt and is still active. A record settled meanwhile (its release taken, its requests decided) is never
+    overwritten by a snapshot read before."""
+    if also is None:
+        return
+    from .dispatch import ACTIVE
+    cur = _get(c, also[0])
+    if (isinstance(cur, dict) and run_attempts.supervised(cur) and cur.get("attempt") == attempt
+            and cur.get("status") in ACTIVE):
+        _put(c, also[0], cur | also[1], "dispatcher", now)
+
+
 def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
-                 also: tuple[str, Any] | None = None) -> None:
+                 also: tuple[str, dict] | None = None) -> None:
     """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it.
 
     (C3-2c-b-3) A supervised run's stop is an INTENT kept on its record (`run_attempts.stop`), never an end, even
@@ -618,7 +632,8 @@ def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
     and in the answer to its `running` report, and the run ends on its release alone. The stop is BOUND to the
     attempt the dispatcher captured (`attempt`), checked both ways in this transaction: a stop naming an attempt
     changes no unmarked run, and a marked run takes no stop that names none or another. `also`: the dispatcher's
-    record (its stop mode), written in the SAME transaction, so the node never sees a stop whose mode is not durable."""
+    record's key and its stop fields (its stop mode), merged in the SAME transaction into that record as it is then
+    (`_stop_fields`), so the node never sees a stop whose mode is not durable."""
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
@@ -630,7 +645,7 @@ def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
             new, _ = run_attempts.stop(r, how, now, attempt)
             if new is not None:
                 _put(c, RUN_PREFIX + run_id, new, "dispatcher", now)
-            _put_also(c, also, now)
+            _stop_fields(c, also, attempt, now)
             return
         if r.get("state") == "ended":
             return
@@ -667,7 +682,8 @@ def released_code(r: Any, attempt: Any) -> int | None:
     """(C3-2c-b-3) A supervised run's settlement evidence, for the dispatcher that captured `attempt`: its exit code
     (-1 when its node observed none) once THAT attempt is released, else None. A missing record, another attempt, an
     unusable record, a stop, a hold or the node's silence are no release, and none is evidence."""
-    if not isinstance(r, dict) or r.get("attempt") != attempt or not run_attempts.may_settle(r):
+    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3: never an unmarked row's)
+            or not run_attempts.may_settle(r)):
         return None
     code = r["disposition"].get("exit_code")
     return code if type(code) is int else -1

@@ -571,3 +571,52 @@ def test_c3_2c_b_3_a_takeover_keeps_the_released_exit_code_and_takes_the_release
     nenv.clock.advance(nodes.RELEASED_RETAIN_SECONDS + 60)
     nenv.node.hello()
     assert nodes.run(nenv.board, rid) is None
+
+
+# ---------------------------------------------------------------- Sol's review of 1bfbb6d
+
+
+@pytest.mark.parametrize("meanwhile", ["released-and-settled", "record-names-another-attempt"])
+def test_c3_2c_b_3_a_stop_from_a_stale_scan_never_overwrites_the_current_dispatch_record(nenv, meanwhile):
+    """(Finding 1) A stop is decided from a scan (`board dispatch stop` with no loop, a stopping dispatcher), and
+    between that scan and the stop's transaction the run is released and settled by another dispatcher (or its record
+    comes to capture another attempt): the transaction reads the dispatch record as it is THEN and merges only the
+    stop fields, only into an active record of this very attempt, so the settled record (its `released_attempt`, its
+    requeue decision) is never overwritten by the stale snapshot."""
+    from agent_comms import dispatch, requeue
+    rid, a, post_ = published(nenv)
+    stale = drec(nenv, rid)                                 # (the scan)
+    if meanwhile == "released-and-settled":
+        release(nenv, rid, a)
+        nenv.d.tick()
+        assert drec(nenv, rid)["status"] == "exited" and drec(nenv, rid)["released_attempt"] == a
+    else:
+        nenv.d._record(drec(nenv, rid) | {"attempt": B})
+    current = drec(nenv, rid)
+    dispatch.stop_supervised(nenv.board, stale, requeue.REQUEUE)
+    assert drec(nenv, rid) == current
+
+
+def test_c3_2c_b_3_a_stop_merges_only_its_fields_into_the_active_record(nenv):
+    """(Finding 1) An active record gets the stop mode and note merged in; every other field is the record's own as
+    it is at that transaction (one written after the scan included)."""
+    from agent_comms import dispatch, requeue
+    rid, a, post_ = published(nenv)
+    stale = drec(nenv, rid)
+    nenv.d._record(drec(nenv, rid) | {"later": True})       # (written after the scan)
+    dispatch.stop_supervised(nenv.board, stale, requeue.HALT)
+    rec = drec(nenv, rid)
+    assert rec["later"] is True and rec["stop_mode"] == requeue.HALT and rec["status"] == stale["status"]
+
+
+def test_c3_2c_b_3_an_unmarked_ended_row_with_a_stray_attempt_is_no_release_evidence(hub):
+    """(Finding 3) An UNMARKED row that carries a stray `attempt` and ended as an ordinary run: never release evidence
+    for that attempt (no KeyError on a missing disposition either): `released_code` None, the orphan probe 'unknown',
+    a child bound to that attempt still running."""
+    nodes.assign(hub.board, "laptop", {"run_id": "r1", "agent": "grok", "project": PROJECT, "prompt": "p",
+                                       "supervised": False, "attempt": A})
+    nodes.report(hub.board, hub.p["laptop"], "r1", "ended", exit_code=0)
+    assert nodes.run(hub.board, "r1")["state"] == "ended"
+    assert nodes.released_code(nodes.run(hub.board, "r1"), A) is None
+    assert nodes.probe(hub.board, "r1", A) == "unknown"
+    assert nodes.RemoteChild(hub.board, "r1", A).poll() is None
