@@ -417,7 +417,10 @@ class Restored:
                                        else run_outbox.BY_PROOF, cwd=run_outbox.storable_cwd(r.cwd))
         # (Sol's check of 17814fa) prepared only once THIS worker has seen the record it restored, right before its OWN
         # unlink (a record gone by another hand, or replaced, gets no disposition at all)
-        kind, why = self._remove_record(r, unlinked, (lambda: self.outbox.prepare(d)) if d is not None else None)
+        # (Sol's check of 164459f) with `rearm`: this read of the very record is a FRESH authorization, so a disposition
+        # an earlier refused removal VOIDED (the record back since, restored again and proved) is prepared again
+        kind, why = self._remove_record(r, unlinked,
+                                        (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)
         if d is not None and kind == _REMOVED:
             try:
                 self.outbox.release(d, lambda: run_outbox.RECORD_REMOVED)
@@ -454,6 +457,13 @@ class Restored:
             return _VOID, REPLACED
         if before_unlink is not None:
             before_unlink()     # (C3-2c-b-2: the disposition prepared, durable, before this worker's own unlink)
+            # (Sol's check of 164459f) that write synced; the record is read AGAIN, so the last identity check stays
+            # adjacent to the unlink (a replacement during the write is refused, never unlinked)
+            current = self.journal.get(r.launch_id)
+            if current is None:
+                return _VOID, GONE
+            if current != r:
+                return _VOID, REPLACED
         try:
             did = self.journal.remove(r.launch_id)  # (unlink, then the directory's sync)
         except shimjournal.SyncFailed as e:

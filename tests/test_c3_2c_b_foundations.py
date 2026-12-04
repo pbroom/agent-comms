@@ -456,6 +456,17 @@ def test_c3_2c_b_2_a_malformed_existing_prepared_entry_is_refused_before_the_rem
         run_outbox._from_json(dispo().to_json() | {"phase": REFUSED, "refused_status": True}, f"{A1}.json")
 
 
+def test_c3_2c_b_2_a_voided_entry_is_prepared_again_only_with_a_fresh_authorization(tmp_path):
+    """(Sol's check of 164459f) A VOIDED entry stays VOIDED through an ordinary prepare (a `release`'s own); only a
+    prepare with `rearm` (the worker's fresh read of the very record) makes it PREPARED again."""
+    box = Outbox(tmp_path / "run-outbox")
+    box.prepare(dispo())
+    box.void(A1)
+    assert box.prepare(dispo()).phase == run_outbox.VOIDED
+    assert box.release(dispo(), lambda: run_outbox.RECORD_REMOVED).phase == run_outbox.VOIDED
+    assert box.prepare(dispo(), rearm=True).phase == PREPARED and Outbox(box.directory).get(A1).phase == PREPARED
+
+
 def test_c3_2c_b_2_p0_2_sendable_is_private_and_the_retry_needs_the_record_gone(tmp_path):
     """(P0-2) No public way to make an entry sendable while its launch record is committed: `sendable` is private; the
     retry (`resume`) leaves it prepared while the record is in the journal, and only `release` with the acknowledgment

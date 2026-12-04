@@ -559,6 +559,49 @@ def test_c3_2c_b_2_a_restored_record_gone_by_another_hand_is_never_turned_into_a
     assert d.phase == run_outbox.VOIDED
 
 
+def test_c3_2c_b_2_a_valid_release_after_a_reappeared_record_is_sent_not_left_voided(tmp_path, monkeypatch):
+    """(Sol's check of 164459f) A removal refused as REAPPEARED (the record back after the unlink) voids its
+    disposition; the exact record, restored again and proved later, is removed by a worker that has just read it: that
+    fresh authorization re-arms the disposition, so the release is made SENDABLE, never left VOIDED while the record is
+    gone and the checkout free."""
+    from agent_comms.node_groups import Groups
+    j, rec, watch = _one_record(tmp_path)
+    real = j.remove
+
+    def back(lid, unlink=True):
+        did = real(lid, unlink)
+        j.commit(rec)           # (an operator's repair put the exact record back)
+        return did
+    monkeypatch.setattr(j, "remove", back)
+    assert watch._remove(rec, False) == (shimrestore._VOID, shimrestore.REAPPEARED)
+    assert [d.phase for d in watch.outbox.load()[0]] == [run_outbox.VOIDED]
+    monkeypatch.setattr(j, "remove", real)
+    later = shimrestore.Restored(Groups(), j, [rec], None, time.monotonic, 1.0)     # (restored again, then proved)
+    later.outbox = watch.outbox
+    assert later._remove(rec, False) == (shimrestore._REMOVED, None)
+    (d,) = watch.outbox.load()[0]
+    assert d.phase == run_outbox.SENDABLE and j.load() == []
+
+
+def test_c3_2c_b_2_a_record_replaced_while_its_disposition_is_written_is_never_unlinked(tmp_path, monkeypatch):
+    """(Sol's check of 164459f) The record is replaced while the worker writes its disposition (between its identity
+    check and its unlink): the record is read again after that write, the replacement is REFUSED and never unlinked,
+    and the disposition is VOIDED."""
+    j, rec, watch = _one_record(tmp_path)
+    other = shimjournal.Record(**(rec.__dict__ | {"shim_pid": 4242}))
+    real = watch.outbox.prepare
+
+    def replaced(d, rearm=False):
+        got = real(d, rearm=rearm)
+        j.remove(rec.launch_id)
+        j.commit(other)         # (a replacement, during the write)
+        return got
+    monkeypatch.setattr(watch.outbox, "prepare", replaced)
+    assert watch._remove(rec, False) == (shimrestore._VOID, shimrestore.REPLACED)
+    assert j.get(rec.launch_id) == other, "the replacement is not unlinked"
+    assert [d.phase for d in watch.outbox.load()[0]] == [run_outbox.VOIDED]
+
+
 def test_c3_2c_b_2_a_restored_records_own_unlink_whose_sync_failed_is_still_released(tmp_path, monkeypatch):
     """(Sol's check of 17814fa, apart from the refusals) The worker's OWN unlink succeeded and the directory's sync
     failed: its disposition stays prepared, and is made sendable once a sync works (here by `resume`), never voided."""

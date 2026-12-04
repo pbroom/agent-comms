@@ -249,14 +249,21 @@ class Outbox:
         self._make()
         _sync_dir(self.directory)
 
-    def prepare(self, d: Disposition) -> Disposition:
+    def prepare(self, d: Disposition, rearm: bool = False) -> Disposition:
         """(BEFORE the launch record's removal) `d`, PREPARED, durable. Idempotent: an entry already there for this
         attempt is kept as it is (a sendable or refused one never goes back to prepared) and returned, once its
-        durability is re-established (`_durable`)."""
+        durability is re-established (`_durable`). (Sol's check of 164459f) A VOIDED one is made PREPARED again only
+        with `rearm`: the FRESH authorization of a worker that has just read the very record again, right before its
+        own unlink; any other prepare (`release`'s own) leaves it VOIDED."""
         old = self.get(d.hub_attempt)
         if old is not None:
             if old.launch_id != d.launch_id or old.run_id != d.run_id:
                 raise ValueError("another launch's disposition is kept for this hub attempt")
+            if old.phase == VOIDED and rearm:
+                new = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None, "sealed": False,
+                                                  "checkout": None}))
+                self._store(new)
+                return new
             self._durable()
             return old
         d = Disposition(**(asdict(d) | {"phase": PREPARED, "refused_status": None}))

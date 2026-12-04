@@ -26563,3 +26563,19 @@ NOT OK to merge on 06af4bf: one blocker (reproduced), four shoulds, two nits. Al
   `..._a_restored_records_own_unlink_whose_sync_failed_is_still_released`; the operator pin restated (a replaced
   record: no entry). Rows: prepared only before the worker's own unlink (the entry existed); a refused removal voids it
   (`sendable` after resume).
+
+### Sol's check of 164459f
+
+- **(blocker) A voided disposition never swallows a later valid release.** `prepare` answered an existing VOIDED entry
+  as it was, so the exact record, back after a REAPPEARED refusal, restored again and proved later, would be removed
+  (its checkout freed) with its release left VOIDED for good. Now a VOIDED entry is made PREPARED again only by a FRESH
+  authorization: `prepare(..., rearm=True)`, which only the restore worker passes, right after it has read the very
+  record again before its own unlink; any other prepare (`release`'s own) leaves it VOIDED. Pins N `..._a_valid_release_
+  after_a_reappeared_record_is_sent_not_left_voided`, foundations `..._a_voided_entry_is_prepared_again_only_with_a_
+  fresh_authorization`. Rows: the worker's read re-arms (left `voided`); only a fresh authorization replaces it (an
+  ordinary prepare made it `prepared`). "Sol 17814fa 2 ... prepared only right before the worker's own unlink" and "Sol
+  2079517 1 ... made durable" re-anchored and re-applied.
+- **(should) The last identity check stays next to the unlink.** The disposition's write (with its syncs) now sits
+  between the worker's identity check and its unlink, so the record is read AGAIN after that write: gone, GONE;
+  replaced, REPLACED, never unlinked; either way the prepared disposition is VOIDED. Pin N `..._a_record_replaced_while_
+  its_disposition_is_written_is_never_unlinked`. Row: the re-read removed (the replacement unlinked).

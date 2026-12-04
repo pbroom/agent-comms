@@ -88,10 +88,9 @@ ROWS = [
      '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)\n    except Exception as e:',
      '        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd, hub_attempt)\n'
      '    except ZeroDivisionError as e:'),
-    ('RO8', 'Sol 2079517 1 an existing entry is made durable before it is answered as success',
-     '                raise ValueError("another launch\'s disposition is kept for this hub attempt")\n'
-     '            self._durable()\n',
-     '                raise ValueError("another launch\'s disposition is kept for this hub attempt")\n'),
+    ('RO8', 'Sol 2079517 1 an existing entry is made durable before it is answered as success',   # (re-anchored: 164459f)
+     '            self._durable()\n            return old\n        d = Disposition(',
+     '            return old\n        d = Disposition('),
     ('RO8', 'Sol 2079517 1 the record removal is asked only after the prepare returned',
      # (re-anchored for Sol's approval of b4136c0, finding 1: the acknowledgment is read into `ack`)
      '        self.prepare(d)\n        ack = remove()\n', '        ack = remove()\n        self.prepare(d)\n'),
@@ -303,8 +302,20 @@ ROWS = [
      '                self.sup_done_attempts = {d.hub_attempt for d in entries}',
      '                self.sup_done_attempts = set()'),
     ('SR9', 'Sol 17814fa 2 a restored disposition is prepared only right before the worker\'s own unlink',
-     '        kind, why = self._remove_record(r, unlinked, (lambda: self.outbox.prepare(d)) if d is not None else None)',
+     # (re-anchored for Sol's check of 164459f: the re-armed prepare)
+     '        kind, why = self._remove_record(r, unlinked,\n'
+     '                                        (lambda: self.outbox.prepare(d, rearm=True)) if d is not None else None)',
      '        if d is not None:\n            self.outbox.prepare(d)\n        kind, why = self._remove_record(r, unlinked, None)'),
+    # Sol's check of 164459f
+    ('SR9', 'Sol 164459f 1 the worker\'s fresh read re-arms a voided disposition',
+     '(lambda: self.outbox.prepare(d, rearm=True))', '(lambda: self.outbox.prepare(d))'),
+    ('RO8', 'Sol 164459f 1 only a fresh authorization replaces a voided entry',
+     '            if old.phase == VOIDED and rearm:', '            if old.phase == VOIDED:'),
+    ('SR9', 'Sol 164459f 2 the record is read again after the disposition\'s write',
+     '            current = self.journal.get(r.launch_id)\n            if current is None:\n'
+     '                return _VOID, GONE\n            if current != r:\n                return _VOID, REPLACED\n'
+     '        try:',
+     '        try:'),
     ('SR9', 'Sol 17814fa 2 a refused removal voids its prepared disposition',
      '        elif d is not None and kind == _VOID:', '        elif False:'),
     ('NR9', 'Sol 5c52fcf a sealed entry is made durable again before every send',
