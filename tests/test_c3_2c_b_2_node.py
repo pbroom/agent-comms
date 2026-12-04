@@ -988,7 +988,7 @@ def test_c3_2c_b_2_a_voided_entry_is_said_once_per_node_start_and_fences_its_att
     w3.node.tick()
     said = [r.getMessage() for r in caplog.records if "was voided" in r.getMessage()]
     assert len(said) == 2 and all("r9" in m and A in m for m in said), said
-    assert w.hub.tried == [] and node_runs.fenced(w3.node, A)
+    assert w3.hub is w.hub and w3.hub.tried == [] and node_runs.fenced(w3.node, A)     # (one hub for all three)
     assert [d.phase for d in box.load()[0]] == [run_outbox.VOIDED]
 
 
@@ -1073,8 +1073,10 @@ def test_c3_2c_b_2_a_prepared_release_is_never_promoted_by_absence_from_a_journa
     assert [d.phase for d in outbox_of(w2).load()[0]] == [run_outbox.PREPARED], "not promoted at the start"
     for _ in range(3):
         w2.node.tick()
+    # (Sol's approval of 8aaf4f6) what the RESTARTED node sent: its own hub (`worlds` gives it one; only the runs and
+    # attempts are shared), checked before the phase so a promotion that was sent fails here
+    assert [b for _r, b in w2.hub.tried if b.get("attempt") == a and b["state"] == "ended"] == [], w2.hub.tried
     assert [d.phase for d in outbox_of(w2).load()[0]] == [run_outbox.PREPARED], "nor on a later pass"
-    assert [b for _r, b in w.hub.tried if b.get("attempt") == a and b["state"] == "ended"] == []
     assert shimjournal.journal_for(w.node.state.root).get(sr.attempt) is not None, "its record: still at the old place"
     sr.launch.handle.close_commands()
 
