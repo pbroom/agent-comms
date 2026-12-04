@@ -1,0 +1,154 @@
+"""(Ownership C3-2c-b) The hub's ownership of a supervised dispatched run's ATTEMPT, as pure decisions over a run's
+record (nodes.py RUN_PREFIX, `board_state`). DESIGN_NOTES "Ownership C3-2c-b: the hub owns a supervised run's attempt
+(dark)" has the rules.
+
+INERT in this commit: no production code imports it (tests/test_run_attempts.py pins that); nothing marks an
+assignment supervised. The functions take and return plain dicts and do no I/O, so the hub's transaction that reads a
+run's record applies them and writes the result (the second half of this PR).
+
+A supervised run's record carries, beside main's fields (all additive, so an ordinary run's record is main's):
+- `supervised: true` and `attempt`: the hub's attempt id (32 lowercase hex), minted when the assignment is published
+  (`new_attempt`), before any node sees it; a retry is a NEW run id, so a new attempt too;
+- `disposition`: None until the node says, then {"state": "stopping" | "held" | "released", "reason": text or None,
+  "exit_code": int or None, "go": bool or None, "by": "proof" | "person" | None}. Only "released" is terminal.
+Rules:
+- IDENTITY FIRST (B2): a report about a supervised run must name its attempt, and is applied only to the attempt it
+  names: one naming another attempt is STALE (refused, nothing changed), whatever the record's state; then main's
+  terminal idempotency (a duplicate terminal report changes nothing).
+- A delayed "stopping" or "held" never regresses a release (B9); "running" only moves an assigned run to running.
+- `may_settle`: an ordinary run settles as on main (`ended`); a supervised one only once its attempt is RELEASED.
+  Silence never settles it (`lost_ends` False while not released): nothing on the hub substitutes for its node's word.
+- `stop` (B2): a stop of a supervised run is an INTENT kept on the record (`stop`), never an end, even while it is
+  `assigned` (it may have passed GO with its `running` report lost); it ends only on a release (a confirmed no-GO
+  included).
+"""
+from __future__ import annotations
+
+import secrets
+from typing import Any
+
+STOPPING, HELD, RELEASED = "stopping", "held", "released"
+DISPOSITIONS = (STOPPING, HELD, RELEASED)
+REASON_LIMIT = 300
+STALE = "stale"                 # a report or stop that names another attempt: refused, nothing changed
+NOT_SUPERVISED = "not_supervised"   # a report naming an attempt for a run that has none
+MISSING = "missing_attempt"     # a supervised run's report that names no attempt
+INVALID = "invalid_record"      # a supervised run's record whose own identity is malformed: owned, nothing applied
+
+
+def new_attempt() -> str:
+    """A fresh hub attempt id: 32 lowercase hex digits (the shape `shimjournal.is_attempt_id` accepts)."""
+    return secrets.token_hex(16)
+
+
+def is_attempt(value: Any) -> bool:
+    return (type(value) is str and len(value) == 32 and all(c in "0123456789abcdef" for c in value))
+
+
+def supervised(r: Any) -> bool:
+    """The record is OWNED as a supervised run's: it carries the marker, whatever its value or its attempt. (Sol's
+    review of 2079517, finding 3) Ownership is apart from identity: a marker with a missing or malformed attempt (or a
+    marker that is not exactly `true`) is still owned (silence never ends it, nothing settles it) and its identity is
+    invalid (`identity_ok`: every report refused). Only a record without the marker (or with it null or false) is an
+    ordinary run's, as on main."""
+    # (Sol's approval of b4136c0, finding 2) by IDENTITY, never equality: JSON 0 and 0.0 equal False, and are no
+    # ordinary run's marker
+    marker = r.get("supervised") if isinstance(r, dict) else None
+    return isinstance(r, dict) and marker is not None and marker is not False
+
+
+def identity_ok(r: Any) -> bool:
+    """A supervised record's identity is well-formed: the marker exactly `true` and a well-formed attempt."""
+    return isinstance(r, dict) and r.get("supervised") is True and is_attempt(r.get("attempt"))
+
+
+def released(r: Any) -> bool:
+    d = r.get("disposition") if isinstance(r, dict) else None
+    return isinstance(d, dict) and d.get("state") == RELEASED
+
+
+def may_settle(r: Any) -> bool:
+    """Whether the dispatcher may treat the run as ended (settle, requeue, clean up): an ordinary run once `ended` (as
+    main); a supervised one only once its attempt is released."""
+    if not isinstance(r, dict):
+        return False
+    if supervised(r):
+        return identity_ok(r) and released(r) and r.get("state") == "ended"
+    return r.get("state") == "ended"
+
+
+def lost_ends(r: Any) -> bool:
+    """Whether node silence may end this run (`nodes.end_lost`): an ordinary run's, as main; never a supervised one's
+    (silence proves neither exit nor release)."""
+    return isinstance(r, dict) and not supervised(r)
+
+
+def check_report(state: Any, attempt: Any = None, disposition: Any = None, reason: Any = None, go: Any = None,
+                 released_by: Any = None) -> str | None:
+    """Why the attempt-scoped fields of a report are malformed, else None (the hub answers 422 for one)."""
+    if attempt is None:
+        return None if disposition is None and reason is None and go is None and released_by is None \
+            else "attempt-scoped fields need an attempt"
+    if not is_attempt(attempt):
+        return "attempt must be 32 lowercase hex digits"
+    if state == "running":
+        if disposition not in (None, STOPPING, HELD):
+            return "a running report's disposition is stopping or held"
+    elif state == "ended":
+        if disposition != RELEASED:
+            return "an ended report of an attempt is its release"
+    else:
+        return "state must be running or ended"
+    if reason is not None and (not isinstance(reason, str) or not 0 < len(reason) <= REASON_LIMIT
+                               or any(ord(c) < 32 or ord(c) == 127 for c in reason)):
+        return f"reason must be text of at most {REASON_LIMIT} characters"
+    if go not in (None, True, False) or released_by not in (None, "proof", "person"):
+        return "go is a boolean, released_by proof or person"
+    return None
+
+
+def apply(r: dict, state: str, now: float, *, attempt: Any = None, disposition: Any = None, reason: Any = None,
+          exit_code: Any = None, error: Any = None, checkout: Any = None, go: Any = None,
+          released_by: Any = None) -> tuple[dict, str | None]:
+    """A report applied to a run's record: (the record to keep, None) or (the record unchanged, why refused). Only
+    for a report that names an attempt or a supervised run's record; an ordinary run's ordinary report is main's
+    (`nodes.report`), untouched. The checks run IDENTITY FIRST (B2), then terminal idempotency."""
+    if not supervised(r):
+        return r, NOT_SUPERVISED
+    if not identity_ok(r):
+        return r, INVALID       # (finding 3: owned, its identity unusable: nothing a node says is applied)
+    if attempt is None:
+        return r, MISSING
+    if attempt != r["attempt"]:
+        return r, STALE
+    if released(r) or r.get("state") == "ended":
+        return r, None          # (a duplicate terminal report, or a delayed stopping/held: never regresses)
+    out = dict(r) | {"updated_at": now, "node_reported_at": now}
+    if state == "running":
+        if r.get("state") == "assigned":
+            out["state"] = "running"
+        if disposition in (STOPPING, HELD):
+            out["disposition"] = {"state": disposition, "reason": reason, "exit_code": exit_code, "go": go,
+                                  "by": None}
+        return out, None
+    # ended: the attempt's release (its proof, or a person's), with its observed exit code or none (unknown)
+    out |= {"state": "ended", "exit_code": exit_code,
+            "error": error if error is not None else ("stopped before start" if go is False else None),
+            "disposition": {"state": RELEASED, "reason": None, "exit_code": exit_code, "go": go,
+                            "by": released_by}}
+    if checkout is not None:
+        out["checkout"] = checkout
+    return out, None
+
+
+def stop(r: dict, how: str, now: float, attempt: Any = None) -> tuple[dict | None, str | None]:
+    """A stop of a supervised run: (the record to keep, None), (None, None) for nothing to write, or (None, STALE) for
+    a stop that names another attempt (B10: a stop bound to an earlier attempt is no stop of this one). The intent is
+    kept (`stop`, escalating only), never an end: the run ends on its release alone."""
+    if attempt is not None and attempt != r.get("attempt"):
+        return None, STALE
+    if released(r) or r.get("state") == "ended":
+        return None, None
+    if r.get("stop") == "kill" or r.get("stop") == how:
+        return None, None
+    return dict(r) | {"stop": how, "updated_at": now}, None

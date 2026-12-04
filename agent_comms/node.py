@@ -797,7 +797,10 @@ class Node:
                 make_browser_output(self.config, out_dir)   # validated, then made exclusively
                 made = True
             if self.run_sup is not None:
-                # (C3-2c-a) THE seam, unset on every production node: main's spawn below runs there unchanged
+                # (C3-2c-a) THE seam, unset on every production node: main's spawn below runs there unchanged.
+                # (C3-2c-b, P0-2) Only a failure BEFORE the supervised launch is made reaches the handler below (no
+                # ownership yet: main's handling is right for it); the launch's own failures and every step after its
+                # return are `node_runs.start`'s, which leaves what was committed owned and unreported until its proof
                 node_runs.start(self, r, argv, child_env(agent, self.config, runtime=r.get("runtime")), cwd,
                                 str(out_dir) if made else None)
                 return

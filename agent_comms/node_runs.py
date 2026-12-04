@@ -160,12 +160,20 @@ class RunOwner:
         self.thread: threading.Thread | None = None
         self.ended = False
 
+    def alive(self) -> bool:
+        """(C3-2c-b, P0-1) The owner's thread exists AND runs: a thread that died owns nothing."""
+        t = self.thread
+        return t is not None and t.is_alive()
+
     def start(self) -> None:
         """Started once; never raises. (Sol's review of 6120165, finding 2) A thread that cannot be started is not
         kept: the next call (every pass of the node's loop, `reap`) tries again, and the attempts stay owned meanwhile
-        (their supervisors keep their own clocks: a stop is asked, and acted on once the owner runs)."""
-        if self.thread is not None or self.ended:
+        (their supervisors keep their own clocks: a stop is asked, and acted on once the owner runs). (C3-2c-b, P0-1)
+        A thread that DIED is dropped and started again here: liveness, not existence, decides. A dead thread steps no
+        more, and an alive one is never replaced, so there is never more than ONE owner."""
+        if self.alive() or self.ended:
             return
+        self.thread = None
         t = threading.Thread(target=self._owner_loop, name="node-runs", daemon=True)
         try:
             t.start()
@@ -309,15 +317,21 @@ class RunOwner:
         # (BUSY: a lock was held; asked again on the next step)
 
     def _released(self, sr: SupRun) -> None:
+        """Called once per attempt, on this thread, after its proof AND its record's durable removal (and the fence's
+        lift). (C3-2c-b: the lost report at shutdown) Its exit code is settled, THEN it is queued for the loop, THEN it is
+        made RELEASED, THEN its pipes are closed: whoever sees RELEASED (the shutdown's grace wait, its post-KILL window,
+        then `report_stopped`'s one read of the queue) finds it queued. The loop may take it from the queue a moment
+        before RELEASED is set; `reap` reads only what was settled before the queueing (its exit code and placement)."""
         h = sr.launch.handle
         code = sr.exit_code if sr.exit_code is not None or h is None else h.leader_code    # (or the proof's marker's)
-        sr.settle(exit_code=code, state=RELEASED, reason=None)
+        sr.settle(exit_code=code)
+        self.done.put(sr)
+        sr.settle(state=RELEASED, reason=None)
         try:
             if h is not None:
                 h.close()       # (its supervisor is over: its pipes)
         except Exception:
             pass
-        self.done.put(sr)
 
     def _hold(self, sr: SupRun, why: str, final: bool) -> None:
         """HELD, visibly (its fence and its record kept). `final`: no proof can come (lost, or its exit unobserved):
@@ -334,7 +348,6 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     """(The node's loop) One run's supervised start, in place of main's spawn. Called with the run's checks done and its
     browser output made; it reports, waits or keeps exactly as main's start would, except that what a launch left
     (anything committed and not started) stays owned and is reported only once released."""
-    from .node import _Local
     rid = r["run_id"]
     grace, timeout = float(r.get("kill_grace_seconds") or 10), float(r.get("timeout_seconds") or 1800)
     sup = node.run_sup
@@ -358,7 +371,7 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         a well-formed one (no `runs` list, or this run listed more than once, or not as an object with a text state):
         only a well-formed listing is the hub's word."""
         node.run_owner.start()
-        if node.run_owner.thread is None:
+        if not node.run_owner.alive():      # (C3-2c-b, P0-1: a thread that died is no owner)
             uncertain.append("the run owner could not be started")
             return False
         if node.lost_contact(node.clock()):
@@ -391,8 +404,9 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     except BaseException as e:
         left = [la for la in sup.owners.parked() if la.launch_id not in before]
         if left:        # (b): committed and fenced, the writer closed: owned until its proof, reported after
-            _park(node, SupRun(rid, left[0], grace, timeout, node.clock(), attached=False, browser_out=browser_out,
-                               cwd=cwd, error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound))
+            _contained(node, rid, left[0], lambda: _park(node, SupRun(
+                rid, left[0], grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
+                error=f"{type(e).__name__}: {e}"[:300], proof_seconds=bound)), grace, timeout, bound, browser_out, cwd)
         if not isinstance(e, Exception):
             raise
         log.warning("could not start run %s: %s", rid, hostlog.facts(e))
@@ -400,6 +414,19 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
             node._remove_browser_output(rid, browser_out)
             _post(node, rid, {"state": "ended", "error": f"{type(e).__name__}: {e}"[:300]})
         return
+    # (C3-2c-b, P0-2; B3) from here the launch has returned: what it committed is OWNED, so nothing after this point may
+    # reach `Node._start`'s failure handler (main's: it removes the browser output and reports the run ended, before any
+    # proof). A step that raises leaves the attempt owned (one owner, handed to the run owner) and unreported
+    _contained(node, rid, la, lambda: _after_launch(node, r, la, uncertain, grace, timeout, bound, browser_out, cwd),
+               grace, timeout, bound, browser_out, cwd)
+
+
+def _after_launch(node: Any, r: dict, la: Any, uncertain: list, grace: float, timeout: float, bound: Any,
+                  browser_out: str | None, cwd: str) -> None:
+    """(The node's loop) What `start` does once the launch has returned: park, wait, or hand the started attempt to
+    its owner through its acceptance; then the `running` report."""
+    from .node import _Local
+    rid = r["run_id"]
     if la.outcome == shimlaunch.NOT_ADMITTED:
         node._say_wait(rid, "run %s waits: a process group in %s is now being stopped", cwd)
         node._remove_browser_output(rid, browser_out)
@@ -455,6 +482,68 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     if isinstance(ack, dict) and ack.get("state") == "ended":
         sr.ask("terminate", "the hub stopped it while it started")
     log.info("started %s for thread %s (run %s)", r.get("agent"), r.get("thread_id"), rid)
+
+
+def _owner_of(node: Any, la: Any) -> Any:
+    """The SupRun that holds this launch now (running or parked), else None. Memory only (the node's loop)."""
+    for sr in [l.sup for l in node.running.values() if l.sup is not None] + list(node.sup_parked.values()):
+        if sr.launch is la:
+            return sr
+    return None
+
+
+def _contained(node: Any, rid: str, la: Any, step: Callable[[], None], grace: float, timeout: float, bound: Any,
+               browser_out: str | None, cwd: str) -> None:
+    """(C3-2c-b, P0-2; B3) Run `step` (what follows a launch's return) so that nothing it raises reaches
+    `Node._start`'s failure handler. On a failure the launch keeps exactly ONE owner, handed to the run owner: the one
+    already made, if it was handed over; else the one made but still `accepting` (never accepted: as a refused
+    acceptance, `abandon` and `let_go`), parked; else a new one, parked. A launch that committed nothing
+    (NOT_ADMITTED) owns nothing. The parked owner is released on its proof and only then reported, ended with the
+    failure's type (never its text). (Sol's review of 2079517, finding 2) The recovery itself is guarded too: a fault
+    that interrupted the hand-off and strikes again in the recovery (a publication that keeps failing) is said by type
+    and goes no further; the owner is recorded (`sup_parked`) before anything that can fail, and the loop's next pass
+    publishes it (`reap`)."""
+    try:
+        step()
+        return
+    except Exception as e:
+        log.warning("run %s: a step after its supervised launch raised (%s): the attempt stays owned until its proof",
+                    rid, hostlog.facts(e))
+        why = f"its supervised start failed after its launch ({type(e).__name__})"
+    try:
+        _recover(node, rid, la, why, grace, timeout, bound, browser_out, cwd)
+    except Exception as e:
+        log.warning("run %s: keeping its supervised launch owned raised (%s): it is published on the next pass",
+                    rid, hostlog.facts(e))
+
+
+def _recover(node: Any, rid: str, la: Any, why: str, grace: float, timeout: float, bound: Any,
+             browser_out: str | None, cwd: str) -> None:
+    """(`_contained`'s recovery) One owner for the launch, parked and handed to the run owner (see `_contained`)."""
+    if getattr(la, "outcome", None) == shimlaunch.NOT_ADMITTED:
+        return
+    sr = _owner_of(node, la)
+    if sr is not None and not sr.accepting:
+        node.run_owner.start()
+        return      # (owned and handed over: the failure was after the hand-off)
+    try:
+        if la.outcome == shimlaunch.STARTED:
+            shimlaunch.abandon(node.groups, la)     # (never accepted: its CLI is let go of, as a refused acceptance)
+        shimlaunch.let_go(la)
+    except Exception as e:
+        log.warning("run %s: letting go of its supervised launch raised (%s)", rid, hostlog.facts(e))
+    if sr is None:
+        sr = SupRun(rid, la, grace, timeout, node.clock(), attached=False, browser_out=browser_out, cwd=cwd,
+                    error=why, proof_seconds=bound)
+    else:
+        sr.settle(attached=False, state=STOPPING, since=node.clock(), error=why)
+    local = node.running.get(rid)
+    if local is not None and local.sup is sr:
+        node.running.pop(rid, None)
+    node.sup_parked[rid] = sr
+    sr.accepting = False
+    publish(node)
+    node.run_owner.start()
 
 
 def _post(node: Any, rid: str, body: dict) -> Any:

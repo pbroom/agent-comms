@@ -133,9 +133,11 @@ ROWS = [
     ('NR7', 'Sol 6120165 5 the running report is said by type only',
      '    ack = _post(node, rid, {"state": "running", "pid": None})', '    ack = node._report(rid, "running", pid=None)'),
     # Sol's review of b61c43c
-    ('NR7', 'Sol b61c43c 1 no GO without a running run owner',
-     '        if node.run_owner.thread is None:\n            uncertain.append("the run owner could not be started")',
-     '        if False:\n            uncertain.append("the run owner could not be started")'),
+    ('NR7', 'Sol b61c43c 1 no GO without a running run owner',    # (re-anchored for C3-2c-b P0-1: liveness)
+     '        if not node.run_owner.alive():      # (C3-2c-b, P0-1: a thread that died is no owner)\n'
+     '            uncertain.append("the run owner could not be started")',
+     '        if False:      # (C3-2c-b, P0-1: a thread that died is no owner)\n'
+     '            uncertain.append("the run owner could not be started")'),
     # (re-anchored for Sol's approval of ae066d3: the guard is now three, one row each)
     ('NR7', "Sol b61c43c 2 only a well-formed listing is the hub's word (this run's entry)",
      '        if len(mine) > 1 or (mine and not isinstance(mine[0].get("state"), str)):\n'

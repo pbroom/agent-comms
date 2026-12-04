@@ -25756,9 +25756,11 @@ true for every production node after this PR.
   STOPPING, HELD with `reason`, RELEASED: the ownership); `Node.run_ownership()` gives both, node state only. A live
   held or stopping run's checkout is said in `held_checkouts` (its reason text names the run: `fence_reason`); no new
   wire field.
-- **Locks.** None new: the owner and its worker coordinate by attribute writes and one `queue.SimpleQueue`; the locks
-  they take are existing host locks (the registry's, a launch's, a handle's). tests/test_hostlog.py lists node_runs.py
-  as host-side, its logger and its two threads; all of it passes.
+- **Locks.** One new (corrected by C3-2c-b, P0-4: this said "none new"): `SupRun._lock`, each attempt's own, memory
+  only (no log call, no I/O, no other lock under it), added by Sol's review of 859f45b (finding 2) and reviewed in
+  test_hostlog's NOT_BOUNDARIES. Otherwise the owner and its worker coordinate by attribute writes and one
+  `queue.SimpleQueue`; the other locks they take are existing host locks (the registry's, a launch's, a handle's).
+  tests/test_hostlog.py lists node_runs.py as host-side, its logger and its two threads; all of it passes.
 
 ### Part 0 (the review of #148)
 
@@ -25817,11 +25819,12 @@ Every edit on a path a production node runs, and why it behaves as on main there
 - Not pinned with real processes: GO failed or ambiguous, a launch that raised after its commit (an interrupt
   included: the `BaseException` path parks what the launch left, from the owners' table), a start refused at
   acceptance. Their parking reuses shimlaunch's own state rules, pinned there.
-- A launch refused after its commit (a fence that came between the first look and the admission) leaves its run log
-  (O_EXCL) behind: the run is reported ended once released, instead of waiting as main's refused spawn does.
-- No proof-pending bound for a LIVE node: an attempt whose supervisor never ends stays stopping until the shutdown,
-  which then keeps it held (sessions have L4's bound; runs do not yet).
-- The `running` report's pid is the CLI's when its STARTED event was already read, else none (diagnostic only).
+- (Three bullets here contradicted the code as merged, corrected by C3-2c-b, P0-4.) A launch refused after its
+  commit (a fence that came between the first look and the admission) WAITS, as main's refused spawn does: parked with
+  `retry`, released on its proof unreported, its empty run log removed, then started again (Sol's review of 859f45b,
+  finding 5). A LIVE node has a proof-pending bound: a stopping attempt unproved for `RunSupervision.proof_seconds` is
+  HELD with the EXPIRED reason, visibly, and a later proof still releases it (finding 4). The `running` report's pid is
+  ALWAYS None: it means GO was confirmed whole, not that the CLI exec'd (finding 6).
 - A leader that exits with no member left can be sent a TERM in the instant before its supervisor exits (harmless:
   the group is empty).
 - A version-3 record is unreadable to code from before this PR: rolling back after a seam-set run closes admission
@@ -25983,3 +25986,268 @@ All three held. Rows "Sol b61c43c N ..."; the two "Sol 6120165 2" rows re-checke
 - **3 (nit)** `_post`'s docstring now says what changed: one WARNING with the exception's facts and no traceback
   (hostlog never rendered the exception's text).
 - **Not proved:** a run owner that can never be started leaves its parked attempt (no CLI) owned for the process's life.
+
+## Ownership C3-2c-b: the hub owns a supervised run's attempt (dark)
+
+The second of three PRs that make dispatched runs supervised. 2c-a gave the NODE a supervised run behind a test seam;
+here the HUB is to own the run's ATTEMPT, still dark (no config key; no production path marks an assignment supervised).
+The plan check's amendments B1 to B15 are binding; they are named below.
+
+**State of this branch (the cut, B15).** Part 0 and the INERT foundations: the version-4 launch record, the node's
+disposition outbox (run_outbox.py) and the hub's attempt decisions (run_attempts.py). Nothing here can publish or
+execute a supervised assignment, even through the seams: no production module imports the two new modules and no call
+passes a hub attempt to a launch (`test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them`). The second
+half (publication through the paired seams, every no-settlement guard, restore and disposition replay) lands together,
+as B15 requires; "What the second half does" below is its plan.
+
+### Part 0 (the independent review of #149)
+
+- **P0-1 (B3).** `RunOwner.alive()`: the thread exists AND runs. `start()` drops a dead thread and starts another (an
+  alive one is never replaced: one owner); the GO boundary asks `alive()`, so while no owner runs GO stays closed
+  (parked with `retry`, nothing reported). Pins `test_c3_2c_b_p0_1_a_run_owner_thread_that_died_is_replaced_by_one_
+  owner` (the owner's step raises out of its loop; the next run completes; one `node-runs` thread), `test_c3_2c_b_p0_1_
+  no_go_while_the_run_owners_thread_is_not_alive` (a thread dead by GO: no CLI, parked; then completes once).
+- **P0-2 (B3).** `node_runs.start` runs every step after the launch's return, and the parking of what a raising launch
+  committed, through `_contained`: a step that raises leaves the launch with exactly ONE owner, handed to the run
+  owner (the one already handed over; else the one still `accepting`, never accepted, so `abandon` and `let_go` as a
+  refused acceptance, then parked; else a new parked one), released on its proof and only then reported ended with the
+  failure's TYPE. Only a failure before the launch is made reaches `Node._start`'s handler (main's; no ownership yet).
+  Pin `test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unreported` (`publish` raises right
+  after the start is stored: no `ended` before the record's removal, one report after it, no text of the exception).
+- **P0-3 (B3).** Pin `test_c3_2c_b_p0_3_the_shutdown_waits_its_grace_for_a_supervised_attempt_before_any_kill`: the
+  grace wait observes the attempt still owned with only a terminate asked, released within the grace, never a kill.
+- **P0-4.** The C3-2c-a notes above: three "Not proved" bullets and "Locks: none new" corrected.
+
+### Item 1: the attempt before GO, (b) (B4, ruled)
+
+The hub mints the attempt id (`run_attempts.new_attempt`, 32 lowercase hex) when it publishes the assignment
+supervised, and keeps it on the run's record in its own transaction, so the attempt is in the hub's durable state
+before any node sees the assignment; no round trip is added to the launch path; every report names an id the hub
+already holds. (a) would put a hub call and a wait on the GO boundary, and leaves a window where the node owns a launch
+the hub has never heard of. The code shows nothing that makes (b) worse: run ids are fresh per dispatcher retry (B1),
+so a second assignment of a run is a new run id with a new attempt.
+
+The node records it in the run's launch record: **version 4**, `run: {"run_id", "attempt": the launch id, "hub_attempt":
+the hub's}`. The hub attempt is APART from the launch id, which stays the local launch, its fence and its proof.
+`shimlaunch.launch(..., hub_attempt=)` writes version 4 only when given one (with a run; a malformed one or one without
+a run: ValueError before anything is done, B6's fail-closed side). A version-3 record still loads and is never taken as
+carrying a hub attempt; a version-3 record that names one, and a version-4 one without a well-formed one, are refused.
+Pins (tests/test_c3_2c_b_foundations.py unless said): `..._a_version_4_record_keeps_the_hubs_attempt_apart_from_the_
+launch`, `..._a_version_3_record_still_loads_and_never_carries_a_hub_attempt`, `..._a_malformed_hub_attempt_is_refused
+[4 cases]`, `..._a_launch_refuses_a_hub_attempt_without_a_run_or_malformed`, and in tests/test_supervised_runs.py
+`test_c3_2c_b_a_launch_given_a_hub_attempt_commits_it_in_a_version_4_record_before_go` (a real shim: the record at the
+commit, before GO).
+
+### Items 2, 3 and 6: the hub's decisions (run_attempts.py, inert)
+
+Pure functions over a run's record (`nodes.run.<id>`), applied in the transaction that reads it. A supervised run's
+record gains, additively (B14: no new storage; an ordinary run's record is main's): `supervised: true`, `attempt`, and
+`disposition` (None, then {"state": stopping | held | released, "reason", "exit_code", "go", "by"}).
+- IDENTITY FIRST (B2): a report naming another attempt is STALE (refused, nothing changed) whatever the record's state,
+  then main's terminal idempotency; a report without an attempt for a supervised run is refused. Pin `..._a_report_
+  naming_another_attempt_is_stale_before_the_terminal_shortcut`.
+- A duplicate terminal report changes nothing; a delayed held or stopping never regresses a release (B9). Pin
+  `..._a_duplicate_terminal_report_is_idempotent_and_a_late_hold_never_regresses_a_release`.
+- A confirmed no-GO is a release, said "stopped before start". Pin `..._a_confirmed_no_go_releases_as_stopped_before_
+  start`.
+- `may_settle`: an ordinary run once ended (main); a supervised one only once released. `lost_ends`: never for a
+  supervised run (silence proves neither exit nor release). Pins `..._stopping_and_held_are_kept_and_settle_nothing`,
+  `..._silence_never_settles_a_supervised_run_and_an_ordinary_one_is_mains`.
+- `stop` (B2, item 6): a stop of a supervised run is an INTENT on the record (escalating only), never an end, even while
+  `assigned` (it may have passed GO with its running report lost); a stop naming another attempt is stale; a released
+  run takes none. Pin `..._a_stop_of_a_supervised_run_is_an_intent_never_an_end`.
+- `check_report`: the attempt-scoped report fields' shapes (the hub's 422). Pin `..._the_attempt_scoped_report_fields_
+  are_checked`.
+
+The wire these decide (the second half): an assignment item gains `supervised: {"attempt": id}` only for a supervised
+run; a report gains `attempt` and, for a supervised run, `disposition` (`running` + stopping/held with a fixed-text
+reason; `ended` + released with the observed exit code or none, `go`, `released_by`). `NodeReportIn` forbids extra
+fields, so an old hub refuses them (422): a new node sends them only for a supervised assignment, which only a new hub
+publishes.
+
+### Item 4: the crash gap, the outbox (run_outbox.py, inert; B7, B8, B9 ruled)
+
+A separate durable outbox, one file per HUB attempt (`<data dir>/run-outbox/<hub attempt>.json`, 0700/0600), with the
+report journal's durability rules (written whole to a temporary name, synced, renamed, the directory synced; only a
+write that returns is durable; a private directory; never through a symlink) and none of its session sequencing,
+fallback or expiry. Only terminal RELEASED dispositions are kept: held and stopping are re-derived from the launch
+records a restart restores (C3-3) and are sent best-effort.
+- PREPARED (before the launch record's removal), then the record's durable removal (the caller's), then SENDABLE; only a
+  sendable one is ever sent, and `taken` (the hub acknowledged that exact attempt) removes it. A prepared one is never
+  taken. Pins `..._the_outbox_is_private_and_each_step_durable`, `..._a_prepared_disposition_is_never_sent_nor_taken`.
+- `prepare` is idempotent and never regresses a sendable one. Pin `..._prepare_is_idempotent_and_never_regresses`.
+- `reconcile` (a restart): a prepared one whose record is still in the journal stays prepared; one whose record is gone
+  has the journal's directory synced first (an unlink whose sync failed is completed), then is sendable; a failing sync
+  leaves it prepared. A sendable one survives the hub's commit with a lost acknowledgement and is sent again, the same
+  body. Pin `..._a_restart_resumes_from_either_side_of_the_records_removal[before-the-removal|after-the-removal|unlink-
+  then-failed-sync|after-the-hubs-commit-before-its-ack]`.
+- A permanent refusal (4xx) is kept, REFUSED, visible, never sent again. Pin `..._a_permanently_refused_disposition_
+  stays_visible`. An unreadable entry is kept and named (path, never content). Pin `..._an_unreadable_entry_is_kept_
+  and_said`. (Temporary files: see Sol's review of 2079517, finding 4, below.)
+- The launch journal keeps its meaning: the outbox is never read by the restore, so an unacknowledged disposition never
+  fences a proved and released checkout. run_outbox imports shimjournal's id shapes and durability helpers only, and of
+  a journal it is handed calls only `get` and `remove(..., unlink=False)` (tests/test_shim_static.py: the importers'
+  list gains run_outbox.py; `test_the_run_outbox_uses_nothing_of_the_journal_but_its_helpers`).
+- `restart_proof` returns no exit code (B9): a restored completion's disposition says `exit_code` None (unknown),
+  explicitly.
+
+### What a production hub, dispatcher and node run (nothing new)
+
+- node_runs.py (P0-1, P0-2): only with the seam set (`run_owner` is None otherwise).
+- node.py: a comment only.
+- shimjournal.py: `_from_json` accepts version 4 (`>= RUN_RECORD_VERSION` reads a version-3 record exactly as `==` did);
+  `Record.hub_attempt` defaults to None and `to_json` adds it only for version 4, so every record a production node
+  writes (version 2, a session's) is byte for byte main's. `is_attempt_id` is new and used only by the new paths.
+- shimlaunch.py: `hub_attempt` defaults to None; its check needs one; the record's replacement needs one.
+- run_outbox.py, run_attempts.py: imported by nothing in production.
+- Hub, dispatcher, wire, tables: unchanged.
+
+### What the second half does (the plan; B1 to B14)
+
+- Publication (B1, B6): a hub-side test seam (the dispatcher's, pinned as the node's: no production construction point
+  sets it) mints the attempt and writes it with `supervised: true` on BOTH records (`dispatch.run.<id>` before
+  `nodes.assign`, then the assignment in one transaction); the listing carries `supervised` only for such a run.
+  Dispatcher death around the assignment commit: a dispatch record marked supervised with no `nodes.run` record was
+  never published (the assignment is one transaction) and settles as today; with one, it is guarded below. Published
+  only through the paired seams (a positively identified compatible node is 2c-c's capability).
+- The node (B5): `proceed` requires the exact run AND attempt, still assigned and unstopped; an unreachable hub or a
+  malformed answer keeps GO closed; the launch is given the hub attempt; a supervised assignment without a valid one
+  fails closed; an ordinary assignment takes the ordinary path. Every report of a supervised run names its attempt; a
+  stop for an attempt the node does not own is ignored.
+- Guards (B10, B11): `nodes.report` (identity first), `request_stop` (intent, `run_attempts.stop`), `end_lost`,
+  `probe`, `RemoteChild.poll/terminate/kill` (bound to the captured attempt), `Dispatcher._finish`, `check_orphans`,
+  `_reconcile_ended_requests`, the post-assignment exception path in `_launch`, `_reap_orphans`, `stop_children` (stop
+  mode kept across a restart; settle or requeue at most once after release); browser-output deletion and any reuse of a
+  checkout wait for the release; a released supervised run's record is pruned only once settled.
+- Disposition and restore (items 4, 5; B8, B9, B12): the proof worker and both of `shimrestore._remove()`'s paths
+  (proved, operator) prepare, remove, then make sendable; the loop replays sendable dispositions until taken; a restored
+  run's record reports held or stopping; the hello's `held_launches` gains an optional `run` (refused-field fallback);
+  `board node-release` produces the same disposition; the dispatch status view shows the attempt, its stop, its hold or
+  its node's silence.
+- Tests (B13): a new file driving both seams with a real hub, a real supervisor and the stand-in CLI; node death before
+  the first running report and dispatcher death before settlement pinned SEPARATELY; one retry only where the request
+  policy calls for one; a database made by main opened and used.
+
+### What 2c-c needs
+
+The key, the node's capability in its hello (routing readiness: B6's "positively identified compatible node"), the
+pre-GO refusal policy at the hub, and a rollback floor that reads and preserves version-3 and version-4 holds.
+
+### Not proved (this cut)
+
+- Everything of the second half above: nothing here is wired.
+- The outbox's durability is pinned by restarts within the process (new objects over the same files) and a failing
+  directory sync, not by a power loss.
+- A version-4 record is unreadable to code from before this PR (as 2c-a's version 3 was): only tests write one.
+
+### Mutation rows (scripts/mutation_rows_c3_2c_b.py; anchor tests/test_c3_2c_b_rows.py)
+
+Each applied by hand on its key's test files; every one failed:
+
+| Row | The pin that fails under it |
+|---|---|
+| P0-1 a run owner thread that died is replaced | both P0-1 pins (the run never completes) |
+| P0-1 no GO while the run owner's thread is not alive | the dead-by-GO pin (GO went through: nothing parked) |
+| P0-2 a step after the launch's return never reaches main's failure handler | the late-step pin (not parked; reported before its proof) |
+| P0-3 the shutdown's grace waits for a supervised attempt | the grace pin (every look saw a kill already asked) |
+| a version-3 record never carries a hub attempt | malformed [v3-with-hub-attempt, v4-without] |
+| a version-4 record's hub attempt is well-formed | malformed [v4-malformed, v4-uppercase] |
+| a hub attempt is a run's and well-formed, or the launch refuses | the launch refusal pin [both] |
+| a launch given a hub attempt commits it in a version-4 record | the real-launch pin (version 3) |
+| a prepared disposition is never taken as sent | the prepared pin |
+| prepare is idempotent and never regresses | the idempotency pin |
+| a restart keeps a disposition prepared while its record is in the journal | restart [before-the-removal] |
+| a restart syncs the journal's directory before a disposition is sendable | restart [unlink-then-failed-sync] |
+| a refused disposition stays visible | the refusal pin |
+| an unreadable outbox entry is kept and said | the unreadable pin |
+| a report naming another attempt is stale, before the terminal shortcut | the identity pin |
+| a duplicate terminal report or a late hold never regresses a release | the idempotency pin |
+| silence never ends a supervised run | held-settles-nothing; silence |
+| a supervised run settles only once its attempt is released | silence |
+| a stop of a supervised run is an intent, never an end | the stop pin |
+| a stop naming another attempt is stale | the stop pin |
+| a confirmed no-GO is released as stopped before start | the no-GO pin |
+
+Re-anchored: C3-2c-a "Sol b61c43c 1 no GO without a running run owner" (the liveness check's text): its pin fails.
+
+### Sol's review of 2079517
+
+Ruling on the cut: split (option A); this branch is the first PR. All four findings held against the code. Rows
+"Sol 2079517 N ...", each applied by hand.
+- **1 (blocker) Durability of an entry found in place.** `_store` could rename and then fail its directory sync; the
+  next `prepare` found the entry and answered success without syncing, so a caller could remove the launch record with
+  neither file durable. Now every answer of an EXISTING entry as success (`prepare`, `sendable`, `refused`) first
+  re-establishes durability (`_durable`: the directory, and its parent until once synced; a failure raises). And B8's
+  order is now code, in one place: `Outbox.release(d, remove)`: prepared and durable (or it raises), THEN the caller's
+  durable record removal, THEN sendable. Pins `test_c3_2c_b_a_failed_sync_after_the_rename_blocks_the_records_removal_
+  until_a_sync_succeeds` (two failing syncs: `release` raises, `remove` never asked; then it runs once, sendable),
+  `test_c3_2c_b_release_keeps_the_order_prepare_remove_sendable`. Rows: "an existing entry is made durable before it is
+  answered as success" (the removal was asked), "the record removal is asked only after the prepare returned".
+- **2 (blocker) The P0-2 recovery.** `_contained`'s recovery (`_recover`) is itself guarded: a fault that strikes
+  again there is said by type and goes no further; the owner is recorded (`sup_parked`, `accepting` False) before the
+  publication that can fail, and the loop's next pass publishes it. Pin: the P0-2 pin, parametrized
+  `[once|again-in-the-recovery]` (publication fails at the hand-off AND in the recovery: no `ended` before the record's
+  removal, one after). Row "the P0-2 recovery is guarded too" ([again-in-the-recovery] got "RuntimeError: SECRET-LATE-
+  TEXT" reported at once).
+- **3 (should) Ownership apart from identity.** `run_attempts.supervised` is the marker alone (any value but absent,
+  null or false); `identity_ok` is the marker exactly `true` with a well-formed attempt. A marked record with a bad
+  identity stays owned (`lost_ends` False, `may_settle` False even ended and released) and takes no report (`INVALID`,
+  before any other check but the marker). Pin `test_c3_2c_b_a_malformed_persisted_supervised_record_stays_owned_and_
+  takes_no_report[attempt-missing|attempt-not-hex|attempt-not-text|attempt-uppercase|marker-text|marker-number]`. Rows
+  "the supervised marker is ownership, whatever its identity", "an invalid identity takes no report", "an invalid
+  identity never settles" (all six cases fail under each); "a supervised run settles only once its attempt is
+  released" re-anchored (its line now begins with `identity_ok(r)`; the silence pin fails).
+- **4 (should) Temporary files.** Each write has a temporary name of its own (`<attempt>.json.<16 hex>.tmp`); `load`
+  (a scan) never removes one; only `sweep_temporaries`, which `reconcile` calls first, removes them: START-UP ONLY,
+  before any worker writes. Pin `test_c3_2c_b_a_scan_never_removes_a_temporary_file_and_only_the_start_up_sweep_does`.
+  Rows "a scan never removes a temporary file", "the start-up sweep removes a left temporary file", "each write has a
+  temporary name of its own". NOT done here (the second PR's): the integration's serialization of one attempt's
+  mutations (its one owner) and its pin; the outbox has no lock and says so.
+- **Production:** unchanged (node_runs only with the seam set; the two modules imported by nothing).
+
+### Sol's approval of b4136c0 (three shoulds)
+
+All three held against the code. Rows "Sol b4136c0 N ...", each applied by hand.
+- **1 An explicit acknowledgment.** `release` took any truthy `remove()` answer, and shimlaunch's KEPT and REMOVED are
+  both truthy strings. It now takes exactly `run_outbox.RECORD_REMOVED` (a str equal to it); anything else leaves the
+  disposition prepared. Pin `test_c3_2c_b_only_the_explicit_acknowledgment_of_a_durable_removal_makes_a_disposition_
+  sendable[kept|removed|released|true|one|text|bytes]`. Row "only the explicit acknowledgment ..." (`if not ack`: kept,
+  removed, released, true, one, text failed). "the record removal is asked only after the prepare returned" re-anchored
+  (`ack = remove()`); both its pins fail.
+- **2 The marker by identity.** `marker not in (None, False)` took JSON 0 and 0.0 for False (equality). Now `marker is
+  not None and marker is not False`. Pin: the malformed-record pin gains `[marker-zero|marker-zero-float]`. Row "the
+  ownership marker is checked by identity, never equality" (those two fail). "the supervised marker is ownership"
+  re-anchored (eight cases fail).
+- **3 A retry path.** `reconcile` is now `sweep_temporaries` + `resume`; `resume(journal, only=None)` is the retry: no
+  sweep, no restored launch needed, callable at any time after the start, limited to the hub attempts the caller names.
+  Pin `test_c3_2c_b_a_prepared_disposition_is_resumed_after_a_failed_start_up_sync_without_a_restart` (the start-up
+  sync fails: prepared; later, same process: `resume(only={other})` leaves it, `resume()` makes it sendable; a
+  temporary file in flight survives). Rows "the retry path sweeps nothing", "the retry path resumes only the attempts
+  it is given".
+- **For PR 2 (only the integration can do these):** call `reconcile` once at the node's start, before any worker
+  (the restore watch's, the run owner's) can write; call `resume(journal, only=...)` on later passes (e.g. the node's
+  loop, at the outbox's replay cadence) with exactly the prepared attempts that NO live owner in this process is still
+  removing (the run owner's and the restore watch's attempts in flight left out), so one attempt's mutations stay
+  serialized; map `shimlaunch.remove_record`'s REMOVED, `release_if_abandoned`'s RELEASED and ALREADY_RELEASED, and
+  shimrestore's proved and operator removals, to `RECORD_REMOVED`, never KEPT, SKIPPED or BUSY; pin each.
+
+### Two flaky 2c-a pins, and the lost report at shutdown (Option A ruled)
+
+- **The flaky pins (test races).** `test_c3_2c_a_backpressure_and_a_closed_channel` now pins the closed channel's two
+  legitimate orders apart (a paused supervisor: one write, answered CLOSED, never repeated; a supervisor already over:
+  no command at all); `[lost-hub]` awaits the report over passes. The file at `-n 4`: 0 failures in 30 runs.
+- **The window (a product race in 2c-a's code, reachable only with the seam set).** `RunOwner._released` made the
+  attempt RELEASED, then closed its supervisor's pipes, then queued it for the loop. At shutdown the grace wait and the
+  post-KILL window end on RELEASED, and `report_stopped` reads the queue once: an owner still closing the pipes then
+  left the attempt unqueued, so a released attempt (its record already removed) was never reported; the next start
+  said only "node restarted while the run was going", with no exit code. Now: exit code settled, QUEUED, then RELEASED,
+  then the pipes closed. Readers checked: `runs_alive` (the grace wait), `_proved_gone` and the parked half of
+  `await_kills` (the post-KILL window), `report_stopped` → `reap(final=True)`: whoever sees RELEASED finds it queued;
+  the loop's `reap` may take it a moment before RELEASED is set and reads only what was settled before the queueing
+  (exit code, attached/retry/error, browser output, checkout); a parked attempt's release is the same `_released`;
+  `_released` runs once per attempt on the owner's thread, after the proof, the record's durable removal and the
+  fence's lift, and its next step returns at RELEASED, so there is one terminal report, never before the removal; the
+  sole-writer `_sup_owns` sets (`sup_parked`, `sup_unreported`) are changed together in `reap`, on the loop's thread.
+  Pin `test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed` (a 0.5 s close:
+  one report, "node shut down" with its exit code, after the record's removal). Row "a released attempt is queued for
+  the loop before it is seen RELEASED" (the old order: `ended == []`).

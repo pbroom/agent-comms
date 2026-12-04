@@ -889,6 +889,10 @@ def main() -> int:
     FILES.update(c3_2c_a.FILES)
     ONLY.update(c3_2c_a.ONLY)
     ROWS.extend(c3_2c_a.ROWS)
+    import mutation_rows_c3_2c_b as c3_2c_b     # (Ownership C3-2c-b) the hub owns a supervised run's attempt (dark)
+    FILES.update(c3_2c_b.FILES)
+    ONLY.update(c3_2c_b.ONLY)
+    ROWS.extend(c3_2c_b.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

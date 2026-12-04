@@ -356,7 +356,9 @@ def test_c3_2c_a_every_stop_of_a_supervised_run_is_a_command_never_a_number(w, m
     elif how == "lost-hub":
         assert wait_for(lambda: sr.state == node_runs.RELEASED), "the owner alone (no tick)"
         w.hub.down = False
-        w.node.tick()
+        # (C3-2c-b) the report is the loop's (`reap`, on a pass), not the owner's: awaited over passes, never assumed
+        # to take exactly one (the owner queues the attempt before it is RELEASED, then closes its pipes)
+        assert w.tick_until(lambda: w.hub.ended("r1"))
     else:
         assert w.tick_until(lambda: w.hub.ended("r1"))
     assert w.hub.ended("r1") and sr.state == node_runs.RELEASED and w.journal_ids() == []
@@ -448,9 +450,29 @@ def test_c3_2c_a_deadlines_progress_while_a_hub_call_blocks(w):
     assert w.tick_until(lambda: w.hub.ended("r1"))
 
 
-def test_c3_2c_a_backpressure_and_a_closed_channel(w):
+class _Recording:
+    """An attempt's command capability, every write and its answer recorded."""
+
+    def __init__(self, real):
+        self.real, self.calls = real, []
+
+    def term(self):
+        got = self.real.term()
+        self.calls.append(("term", got))
+        return got
+
+    def kill(self):
+        got = self.real.kill()
+        self.calls.append(("kill", got))
+        return got
+
+
+def test_c3_2c_a_backpressure_and_a_closed_channel(w, monkeypatch):
     """(A3) A full command pipe (PENDING) is asked again on the next step, never waited on; a channel found CLOSED is not
-    written again, and the supervisor's own end (it takes the closed channel as the node letting go) is proved."""
+    written again, and the supervisor's own end (it takes the closed channel as the node letting go) is proved.
+    (C3-2c-b, the flaky pin) The closed channel's two legitimate orders are each made deterministic: (r2) the stop is
+    asked while the supervisor cannot end (paused): ONE write, answered CLOSED, never repeated; (r3) the supervisor is
+    already over (its end observed, its proof under way) when the stop is asked: no command is written at all."""
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
     answers = [shimchild.PENDING, shimchild.PENDING]
     real = sr.commands
@@ -465,12 +487,61 @@ def test_c3_2c_a_backpressure_and_a_closed_channel(w):
     w.hub.runs["r1"]["stop"] = "terminate"
     assert w.tick_until(lambda: w.hub.ended("r1"))
     assert answers == [] and sr.term_queued
+    # (r2) a write that finds the channel closed: the supervisor paused, so it cannot end before the owner writes
     sr2 = started(w, "r2", f"ignore-term {w.tmp / 'terms'} hold {w.tmp / 'never'}")
-    assert wait_for(lambda: sr2.launch.handle.cli_pid is not None)
-    sr2.launch.handle.close_commands()
-    w.hub.runs["r2"]["stop"] = "terminate"
+    h2 = sr2.launch.handle
+    assert wait_for(lambda: h2.cli_pid is not None)
+    rec2 = sr2.commands = _Recording(sr2.commands)
+    h2._kill_shim(signal.SIGSTOP)
+    try:
+        h2.close_commands()
+        w.hub.runs["r2"]["stop"] = "terminate"
+        w.node.tick()
+        assert wait_for(lambda: sr2.closed)
+        time.sleep(10 * node_runs.STEP_SECONDS)
+        assert rec2.calls == [("term", shimchild.CLOSED)] and not sr2.term_queued
+    finally:
+        h2._kill_shim(signal.SIGCONT)
     assert w.tick_until(lambda: w.hub.ended("r2"))
-    assert sr2.closed and not sr2.term_queued
+    assert rec2.calls == [("term", shimchild.CLOSED)], "never written again"
+    # (r3) the supervisor already over (its proof held under way) when the stop is asked: no command at all
+    sr3 = started(w, "r3", f"hold {w.tmp / 'never'}")
+    h3 = sr3.launch.handle
+    assert wait_for(lambda: h3.cli_pid is not None)
+    rec3 = sr3.commands = _Recording(sr3.commands)
+    gate = threading.Event()
+    real_read = shimchild.read_proof
+    monkeypatch.setattr(node_runs.shimchild, "read_proof", lambda snap: gate.wait(30) and real_read(snap))
+    # (the owner kept from looking until the supervisor is over: a leader seen gone while its supervisor still runs is
+    # cleaned up BY COMMAND, legitimately, which is not the order this half pins)
+    # (Sol's approval of f3cb883) a pass that captured the attempts before they were hidden may still step r3: the
+    # channel is closed only once the owner has STARTED a pass that saw none (its earlier pass is then over)
+    hidden = [True]
+    skipped = threading.Event()
+    real_attempts = w.node.sup_attempts
+
+    def attempts():
+        if not hidden:
+            return real_attempts()
+        if threading.current_thread().name == "node-runs":
+            skipped.set()
+        return []
+    monkeypatch.setattr(w.node, "sup_attempts", attempts)
+    try:
+        assert skipped.wait(5), "the owner took a pass without r3"
+        h3.close_commands()     # (it takes the closed channel as the node letting go, and ends)
+        assert wait_for(lambda: h3.shim_poll() is not None), "its supervisor is over"
+        hidden.clear()
+        assert wait_for(lambda: sr3.job is not None), "the owner observed its end"
+        w.hub.runs["r3"]["stop"] = "terminate"
+        w.node.tick()
+        assert sr3.wanted() == "term"
+        time.sleep(10 * node_runs.STEP_SECONDS)
+        assert rec3.calls == [] and not sr3.closed and not sr3.term_queued
+    finally:
+        gate.set()
+    assert w.tick_until(lambda: w.hub.ended("r3"))
+    assert rec3.calls == []
 
 
 # ---------------------------------------------------------------- proof before release
@@ -939,3 +1010,171 @@ def test_sol_6120165_5_a_failed_running_report_is_said_by_type_only(w, caplog):
     assert all("SECRET-RUNNING-TEXT" not in r.getMessage() and r.exc_info is None and not getattr(r, "exc_text", None)
                for r in caplog.records), [(r.getMessage(), getattr(r, "exc_text", None)) for r in caplog.records]
     assert w.tick_until(lambda: w.hub.ended("r1"))
+
+
+# ---------------------------------------------------------------- C3-2c-b, Part 0 (the review of #149)
+
+
+def _owner_threads() -> list:
+    return [t for t in threading.enumerate() if t.name == "node-runs" and t.is_alive()]
+
+
+def test_c3_2c_b_p0_1_a_run_owner_thread_that_died_is_replaced_by_one_owner(w, monkeypatch):
+    """(P0-1; B3) The run owner's thread dies (its step raises out of its loop). The next start replaces it (liveness,
+    not existence, decides): the next run is owned, completes and is reported once, and ONE `node-runs` thread runs."""
+    started(w, "r0", "out first")
+    assert w.tick_until(lambda: w.hub.ended("r0"))
+    owner = w.node.run_owner
+    first = owner.thread
+    assert first is not None and first.is_alive()
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)     # (the planted death, not a test failure)
+    real = w.node.sup_attempts
+    died: list = []
+
+    def dies():
+        if not died:
+            died.append(threading.current_thread().name)
+            raise RuntimeError("the owner's step raised out of its loop")
+        return real()
+    monkeypatch.setattr(w.node, "sup_attempts", dies)
+    assert wait_for(lambda: not first.is_alive()) and died == ["node-runs"]
+    w.hub.assign("r1", "out x exit 3")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+    assert owner.thread is not first and _owner_threads() == [owner.thread]
+
+
+def test_c3_2c_b_p0_1_no_go_while_the_run_owners_thread_is_not_alive(w, monkeypatch):
+    """(P0-1) The owner's thread starts but is dead by the GO boundary (it exits at once): GO stays closed as without
+    an owner (no CLI, parked with `retry`, nothing reported); once an owner runs, the attempt is released unreported and
+    the run starts again and completes once."""
+    owner = w.node.run_owner
+    real_loop, real_start = owner._owner_loop, owner.start
+    dying = [True]
+
+    def start_then_die():
+        real_start()
+        if dying and owner.thread is not None:
+            owner.thread.join(5)        # (dead, deterministically, before anything looks at it)
+    monkeypatch.setattr(owner, "_owner_loop", lambda: None if dying else real_loop())
+    monkeypatch.setattr(owner, "start", start_then_die)
+    w.hub.assign("r1", "out x exit 3")
+    for _ in range(3):
+        w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert sr is not None and sr.retry and sr.launch.outcome == shimlaunch.WITHDRAWN and "r1" not in w.node.running
+    assert sr.launch.handle.cli_pid is None and w.log("r1") == b"" and w.hub.ended("r1") == []
+    dying.clear()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
+    assert _owner_threads() == [owner.thread]
+
+
+@pytest.mark.parametrize("faults", [1, 2], ids=["once", "again-in-the-recovery"])
+def test_c3_2c_b_p0_2_a_late_step_that_raises_leaves_the_attempt_owned_and_unreported(w, monkeypatch, caplog, faults):
+    """(P0-2; B3) A step after the supervised launch returned (here: publishing the started attempt, before its
+    acceptance) raises. Nothing reaches `Node._start`'s failure handler: no `ended` report and no browser output removed
+    before the proof; the attempt keeps ONE owner (parked: never accepted), is released on its proof, and only then
+    reported ended, once, with the failure's type and not its text. (Sol's review of 2079517, finding 2) `again-in-the-
+    recovery`: the same fault strikes the recovery's publication too; still nothing reaches that handler, and the next
+    pass publishes the parked owner."""
+    import logging
+    caplog.set_level(logging.INFO, logger="agent_comms")
+    real = node_runs.publish
+    raised: list = []
+
+    def late(node):
+        if ("r1" in node.running or "r1" in node.sup_parked) and len(raised) < faults:
+            raised.append(1)
+            raise RuntimeError("SECRET-LATE-TEXT")
+        return real(node)
+    monkeypatch.setattr(node_runs, "publish", late)
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    w.hub.assign("r1", f"hold {w.tmp / 'never'}")
+    w.node.tick()
+    sr = w.node.sup_parked.get("r1")
+    assert len(raised) == faults and sr is not None and not sr.accepting and "r1" not in w.node.running
+    assert w.hub.ended("r1") == [] and w.journal_ids() == [sr.attempt]
+    assert [s.run_id for s in w.node.sup_attempts()] == ["r1"]
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert w.hub.ended("r1") == [{"state": "ended",
+                                  "error": "its supervised start failed after its launch (RuntimeError)"}]
+    assert seen == [[]], "reported only once its record was removed"
+    assert all("SECRET-LATE-TEXT" not in r.getMessage() for r in caplog.records)
+
+
+def test_c3_2c_b_p0_3_the_shutdown_waits_its_grace_for_a_supervised_attempt_before_any_kill(w):
+    """(P0-3; B3) Shutdown with a running supervised attempt that ends on TERM: the grace wait observes it still owned
+    (not released) with only a terminate asked, and it is released within the grace: no KILL is ever asked of it."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    seen = []
+    real = w.node.sleep
+
+    def sleep(s):
+        seen.append((sr.view()["state"], sr.wanted()))
+        real(s)
+    w.node.sleep = sleep
+    shut_down(w.node)
+    assert any(state != node_runs.RELEASED and want == "term" for state, want in seen), seen
+    assert sr.wanted() == "term" and sr.state == node_runs.RELEASED
+    assert len(w.hub.ended("r1")) == 1 and w.hub.ended("r1")[0]["error"] == "node shut down"
+
+
+def test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_still_being_closed(w, monkeypatch):
+    """(C3-2c-b: the lost report at shutdown, in 2c-a's code) The owner releases the attempt during the shutdown and is
+    slow to close its supervisor's pipes: whatever saw it RELEASED (the grace wait, then `report_stopped`) finds it
+    queued, so it is reported ended ONCE, "node shut down" with its leader's exit code, and only after its record's
+    removal."""
+    sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
+    real = shimchild.ShimChild.close
+
+    def slow(self):
+        time.sleep(0.5)
+        return real(self)
+    monkeypatch.setattr(shimchild.ShimChild, "close", slow)
+    seen = []
+    real_call = w.node._call
+
+    def call(method, path, **kw):
+        if kw.get("json", {}).get("state") == "ended":
+            seen.append(w.journal_ids())
+        return real_call(method, path, **kw)
+    monkeypatch.setattr(w.node, "_call", call)
+    shut_down(w.node)
+    assert sr.state == node_runs.RELEASED and isinstance(sr.exit_code, int)
+    assert w.hub.ended("r1") == [{"state": "ended", "exit_code": sr.exit_code, "error": "node shut down",
+                                  "checkout": node_mod.checkout_state(w.work)}]
+    assert seen == [[]], "one report, after the record's removal"
+
+
+def test_c3_2c_b_a_launch_given_a_hub_attempt_commits_it_in_a_version_4_record_before_go(w):
+    """(C3-2c-b, item 1 and B4; the foundation) A real supervised launch given the hub's attempt: its record, durable
+    at the commit (before any GO), is version 4 with the run, this launch's id as its local attempt and the hub's
+    attempt apart. Withdrawn at GO here (no CLI), it is released on its never-started proof and its record removed."""
+    sup = w.node.run_sup
+    hub_attempt = "a" * 32
+    at = []
+    w.at["committed"] = lambda la: at.append(sup.journal.get(la.launch_id))
+    la = shimlaunch.launch(groups=w.node.groups, journal=sup.journal, owners=sup.owners, marker_dir=sup.marker_dir,
+                           cwd=w.work, argv=[sys.executable, "-c", "pass"], env=dict(os.environ), kill_grace=1,
+                           log=str(w.log_dir / "r1.shim.log"), stderr_log=str(w.tmp / "r1.out"), piped=False,
+                           python=sup.python, go_timeout=WAIT, pause=w._pause, run="r1", hub_attempt=hub_attempt,
+                           proceed=lambda la: False)
+    (rec,) = at
+    assert rec.version == shimjournal.HUB_RECORD_VERSION and rec.run == "r1" and rec.hub_attempt == hub_attempt
+    assert rec.launch_id == la.launch_id != hub_attempt
+    assert rec.to_json()["run"] == {"run_id": "r1", "attempt": la.launch_id, "hub_attempt": hub_attempt}
+    assert la.outcome == shimlaunch.WITHDRAWN and la.handle.cli_pid is None
+    assert wait_for(lambda: la.handle.shim_poll() is not None)
+    read = shimchild.read_proof(la.handle.proof_snapshot())
+    got = shimlaunch.release_if_abandoned(w.node.groups, sup.journal, sup.owners, la, evidence=read)
+    assert got in (shimlaunch.RELEASED, shimlaunch.ALREADY_RELEASED) and w.journal_ids() == []
