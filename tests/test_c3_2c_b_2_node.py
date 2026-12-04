@@ -1117,3 +1117,41 @@ def test_c3_2c_b_2_a_restored_release_meeting_another_launchs_entry_is_held_for_
     watch.removing.add(rec.launch_id)
     watch._apply(rec.launch_id, kind, why)
     assert watch.final[rec.launch_id] == why and rec.launch_id not in watch.removing
+
+
+# ---------------------------------------------------------------- (i) C3-2c-b-3, Part 0 (the independent review of #151)
+
+
+@pytest.mark.parametrize("stop", [None, "terminate"], ids=["listed-assigned", "listed-stopped"])
+def test_c3_2c_b_3_p0_1_an_attempt_whose_release_the_hub_took_is_never_started_or_no_go_reported_again(w, stop):
+    """(P0-1) The attempt fence is never forgotten in a process: its release sent and TAKEN (the hub acknowledged it,
+    so its outbox entry is deleted and no later read lists it), then that SAME attempt listed again (assigned, or
+    assigned and stopped): nothing is launched and no no-GO release is sent for it."""
+    started(w, "r1", "out x")
+    a = w.hub.attempts["r1"]
+    assert w.tick_until(lambda: w.hub.ended("r1") and outbox_of(w).load() == ([], []))
+    w.hub.runs["r1"] = {"run_id": "r1", "state": "assigned", "agent": "runner", "runtime": "runner",
+                        "project": T.PROJECT, "prompt": "out again", "thread_id": 1, "timeout_seconds": 60,
+                        "kill_grace_seconds": 1, "supervised": {"attempt": a}} | ({"stop": stop} if stop else {})
+    before = list(w.hub.tried)
+    for _ in range(3):
+        w.node.tick()
+    assert w.hub.tried == before, "nothing started or reported for that attempt"
+    assert w.journal_ids() == [] and w.node.running == {} and w.node.sup_snapshot == ()
+
+
+def test_c3_2c_b_3_p0_2_a_stopped_marked_assignment_without_the_whole_journal_is_said_once(worlds, caplog):
+    """(P0-2) The launch journal was not restored whole; the only marked assignment is listed STOPPED before its start:
+    it is not no-GO reported, and that is said once (the same fixed text `_start` says), over every pass."""
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    os.makedirs(w.node.run_sup.journal.directory, mode=0o700, exist_ok=True)
+    with open(os.path.join(w.node.run_sup.journal.directory, "junk"), "w") as f:
+        f.write("not a record\n")
+    w2 = _restart(worlds, w)
+    w2.hub.assign("r1", "out x", stop="terminate")
+    for _ in range(3):
+        w2.node.tick()
+    assert w2.hub.tried == [] and w2.node.sup_snapshot == ()
+    said = [r.getMessage() for r in caplog.records if "neither started nor reported" in r.getMessage()]
+    assert len(said) == 1, said

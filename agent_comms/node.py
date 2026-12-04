@@ -539,6 +539,9 @@ class Node:
                                   and node_runs.knows_all(self)
                                   and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):
                                 node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")
+                            elif self.run_sup is not None and node_runs.hub_attempt_of(r) is not None:
+                                # (C3-2c-b-3, P0-2) not reported: said once, as `_start` says it
+                                self._say_journal_wait()
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):
@@ -796,6 +799,17 @@ class Node:
                 log.warning("a supervised launch restored from the journal (%s) stays held for a person: its "
                             "checkout %s admits nothing (%s)", held["launch"], held["checkout"], held["reason"])
 
+    def _say_journal_wait(self) -> None:
+        """(Sol's check of 72ec6de; C3-2c-b-3, P0-2) A marked assignment neither started nor no-GO reported because the
+        launch journal was not restored whole at this start: said ONCE per node process, from either path (a fixed
+        text: no message, no exception text). Nothing is said for the other reasons (`knows_all`'s outbox read, said
+        where it fails; the attempt fence, said by `_start`)."""
+        if not self.journal_whole and not self._journal_wait_said:
+            self._journal_wait_said = True
+            log.warning("supervised assignments are neither started nor reported on this node: its supervised-launch "
+                        "journal was not restored whole at its start (see the start's warning); repair it and restart "
+                        "the node")
+
     def _start(self, r: dict) -> None:
         rid, agent, project = r["run_id"], r.get("agent"), r.get("project")
         if self.run_sup is not None and self._sup_owns(rid):
@@ -807,12 +821,8 @@ class Node:
         hub_attempt = node_runs.hub_attempt_of(r)
         if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):
             # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass, said there; Sol's check
-            # of 72ec6de: the journal not restored whole at this start, said once here)
-            if not self.journal_whole and not self._journal_wait_said:
-                self._journal_wait_said = True
-                log.warning("supervised assignments are neither started nor reported on this node: its supervised-"
-                            "launch journal was not restored whole at its start (see the start's warning); repair it "
-                            "and restart the node")
+            # of 72ec6de: the journal not restored whole at this start, said once)
+            self._say_journal_wait()
             return
         if hub_attempt is not None and self.run_sup is not None and node_runs.fenced(self, hub_attempt):
             # (Sol's check of 17814fa) this very attempt was already released here (its release refused, or still owed;

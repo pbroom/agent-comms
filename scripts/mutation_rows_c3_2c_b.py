@@ -389,8 +389,8 @@ ROWS = [
     ('N9', 'Sol 72ec6de 1 records at another location are not a whole journal',
      '        self.journal_whole = closed is None and self.state.refusal is None',
      '        self.journal_whole = closed is None'),
-    ('N9', 'Sol 72ec6de 1 said once',
-     '            if not self.journal_whole and not self._journal_wait_said:', '            if not self.journal_whole:'),
+    ('N9', 'Sol 72ec6de 1 said once',     # (re-anchored: C3-2c-b-3 P0-2, one helper for both paths)
+     '        if not self.journal_whole and not self._journal_wait_said:', '        if not self.journal_whole:'),
     ('N9', 'Sol 72ec6de 2 the start leaves the restored attempts prepared',
      'skip={a for a, _ in start_restored if a is not None},', 'skip=set(),'),     # (re-anchored: Sol 0aa3bdf)
     ('RO8', 'Sol 72ec6de 2 resume leaves a skipped attempt prepared',
@@ -402,4 +402,10 @@ ROWS = [
      '        if not node.journal_whole:\n            only = set()', '        if False:\n            only = set()'),
     ('RO8', 'Sol 0aa3bdf reconcile passes its only to resume',
      '        return self.resume(journal, only=only, skip=skip)', '        return self.resume(journal, skip=skip)'),
+    # C3-2c-b-3, Part 0 (the independent review of #151)
+    ('NR9', 'C3-2c-b-3 P0-1 the attempt fence is never forgotten in a process',
+     '    node.sup_done_attempts |= {d.hub_attempt for d in entries}',
+     '    node.sup_done_attempts = {d.hub_attempt for d in entries}'),
+    ('N9', 'C3-2c-b-3 P0-2 a stopped marked assignment without the whole journal is said',
+     '                                self._say_journal_wait()', '                                pass'),
 ]

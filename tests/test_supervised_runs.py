@@ -1251,7 +1251,11 @@ def test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_stil
     (The mutation rows on 77df2cc) Since P0-6 the shutdown joins the run owner (`finish`, bounded by
     OWNER_JOIN_SECONDS) before that read, so a close shorter than the bound hides the order. The close is held, on an
     event, until the shutdown has returned: the join's bound passes with the owner still inside `_released`, and only
-    an attempt queued BEFORE its pipes are closed is read."""
+    an attempt queued BEFORE its pipes are closed is read.
+
+    (C3-2c-b-3, P0-3) And the owner's arrival there is not left to the clock: the shutdown's `finish` (the join, then
+    the one read of the queue) begins only once the owner is INSIDE that close, past every step `_released` takes
+    before it (the test waits for it there), so the order alone decides what the read finds."""
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
     assert wait_for(lambda: sr.launch.handle.cli_pid is not None)
     real = shimchild.ShimChild.close
@@ -1264,6 +1268,12 @@ def test_c3_2c_b_a_shutdown_reports_an_attempt_released_while_its_pipes_are_stil
             let_close.wait(60)
         return real(self)
     monkeypatch.setattr(shimchild.ShimChild, "close", held)
+    real_finish = w.node.run_owner.finish
+
+    def finish(timeout=node_runs.OWNER_JOIN_SECONDS):
+        assert closing.wait(60), "the owner reached the release's close before the shutdown's join and read"
+        return real_finish(timeout)
+    monkeypatch.setattr(w.node.run_owner, "finish", finish)
     seen = []
     real_call = w.node._call
 

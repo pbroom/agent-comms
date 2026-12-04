@@ -26764,3 +26764,27 @@ rows nor the product changed.
   - The pins changed in test_shim_held.py and test_review_fixes_signals.py were changed for races, not these causes.
   - Not proved: tests this PR did not touch whose only signal was a body built at `reap`. The full row run is the
     check for those, and it found only these two.
+
+## Ownership C3-2c-b-3: the hub and dispatcher side of the hub owning a supervised run's attempt (dark)
+
+PR 3 of C3-2c-b, from main 3d2d732 (#151 merged). Part 0 first, then Part 1 in the ruled order: the wire contract,
+then the dispatcher's guards, then retention, and the publication seam LAST.
+
+### Part 0 (the independent review of #151)
+
+All three held against the code. Rows (scripts/mutation_rows_c3_2c_b.py), each applied by hand, each caught.
+- **P0-1 The attempt fence is never forgotten in a process.** `_view`'s `|=` changed to `=` passed every test: no pin
+  had a release TAKEN (its entry deleted) and then the same attempt listed again in that process. Pin N `test_c3_2c_b_3_
+  p0_1_an_attempt_whose_release_the_hub_took_is_never_started_or_no_go_reported_again[listed-assigned|listed-stopped]`
+  (nothing sent, nothing launched). Row "C3-2c-b-3 P0-1 the attempt fence is never forgotten in a process".
+- **P0-2 Said from both paths.** With the launch journal not restored whole, a marked assignment listed stopped before
+  its start was skipped without a word (the warning was said only by `_start`). Now `Node._say_journal_wait` says the
+  same fixed text (no message, no exception text) once per process, from `_start` and from that branch; nothing else
+  changes (no report either way). With the seam unset neither path is reached. Pin N `test_c3_2c_b_3_p0_2_a_stopped_
+  marked_assignment_without_the_whole_journal_is_said_once`. Row "C3-2c-b-3 P0-2 ... is said"; "Sol 72ec6de 1 said
+  once" re-anchored into the helper and re-applied.
+- **P0-3 The NR8 shutdown pin, synchronised.** It still assumed the run owner reached `_released` within
+  OWNER_JOIN_SECONDS of the shutdown starting. Now the shutdown's `finish` (its join, then its one read of the queue)
+  begins only once the owner is inside the release's held close, which the test waits for. Nothing it pins changed. Row
+  NR8 "a released attempt is queued for the loop before it is seen RELEASED" applied by hand: still caught, with the
+  same assertion.
