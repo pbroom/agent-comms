@@ -91,14 +91,21 @@ def test_c3_2c_b_3_a_stop_of_a_marked_assigned_run_is_intent_never_stopped_befor
     assert nodes.run(hub.board, "r1")["stop"] == "terminate"
 
 
-@pytest.mark.parametrize("case", ["attempt-on-ordinary", "none-on-marked", "another-on-marked"])
+@pytest.mark.parametrize("case", ["attempt-on-ordinary", "attempt-on-unmarked-with-a-stray-attempt",
+                                  "none-on-marked", "another-on-marked"])
 def test_c3_2c_b_3_a_stop_whose_identity_does_not_match_changes_nothing(hub, case):
     """(Sol's review of ee36dc1, finding 4) Checked both ways inside the transaction: a stop naming an attempt
-    changes no ordinary run (an assigned one is NOT "stopped before start"); a marked run takes no stop that names no
-    attempt or another; and the record carried with it (`also`) is not written either."""
-    assign(hub, "r1", attempt=None if case == "attempt-on-ordinary" else A)
+    changes no ordinary run (an assigned one is NOT "stopped before start"), even one whose record carries a stray
+    `attempt` field without the marker (the marker, not the field, decides ownership); a marked run takes no stop
+    that names no attempt or another; and the record carried with it (`also`) is not written either."""
+    if case == "attempt-on-unmarked-with-a-stray-attempt":
+        nodes.assign(hub.board, "laptop", {"run_id": "r1", "agent": "grok", "project": PROJECT, "prompt": "p",
+                                           "supervised": False, "attempt": A})
+    else:
+        assign(hub, "r1", attempt=None if case == "attempt-on-ordinary" else A)
     before = nodes.run(hub.board, "r1")
-    attempt = {"attempt-on-ordinary": A, "none-on-marked": None, "another-on-marked": B}[case]
+    attempt = {"attempt-on-ordinary": A, "attempt-on-unmarked-with-a-stray-attempt": A, "none-on-marked": None,
+               "another-on-marked": B}[case]
     nodes.request_stop(hub.board, "r1", "terminate", attempt=attempt, also=("dispatch.run.r1", {"x": 1}))
     assert nodes.run(hub.board, "r1") == before
     assert nodes._get(hub.board.conn, "dispatch.run.r1") is None

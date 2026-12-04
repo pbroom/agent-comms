@@ -26977,3 +26977,61 @@ assignment for it.
 or later) until every attempt in it is released and settled. A seam-written database is kept isolated (tests and
 experiments only; no seam is set in production). Rollout and its mechanics are 2c-c's. No SQL migration: the new
 fields are additive JSON, and the forward test shows main's database is used as it is.
+
+### Sol's review of ee36dc1
+
+All five held. Pins in H; rows "Sol ee36dc1 ...", each applied by hand, each caught.
+
+**1 (blocker) The prune could outrun settlement.**
+- The problem: `_finish` writes the inactive status BEFORE settling the requests. A release already past its window,
+  then a dispatcher that died right after that write, let a hello prune the release; the next dispatcher's
+  reconciliation then found no evidence and skipped the request for good.
+- Now the dispatch record takes the release durably: `released_attempt`, written in the same write as the settled
+  status, by `_finish` and by `check_orphans`. `_unreleased` accepts it in place of the hub's record. The prune keeps a
+  supervised release until its dispatch record carries that EXACT attempt as `released_attempt` (no longer merely "not
+  active").
+- Pin `..._a_crash_between_the_settled_status_and_its_requests_still_settles_after_the_prune` (the request settled
+  once, after the prune).
+- Rows:
+  - the prune gate (`AND 1`): "unsettled: kept whatever its age";
+  - `_finish` takes it (`pass`): "settled and past the window: pruned", `KeyError: 'released_attempt'`;
+  - stored evidence (`if False`): `[] == ['s1-grok']`;
+  - the orphan's (finding 5's row): `KeyError: 'released_attempt'`.
+
+**2 (blocker) The stop mode is committed with the stop.**
+- `stop_supervised` sends the bound stop and writes the dispatch record's `stop_mode` in ONE transaction
+  (`nodes.request_stop(also=...)`), for a child this dispatcher tracks and for a run an earlier one left. The node never
+  sees a stop whose mode a death could lose. Ordinary runs keep main's order.
+- Pin `..._a_dispatcher_dying_right_after_its_stop_commit_keeps_the_stop_mode[halt|requeue][tracked|orphan]`: death
+  at that commit; the successor settles "stopped" in that mode after the release.
+- Rows:
+  - tracked (`if False`): `KeyError: 'stop_mode'` [tracked];
+  - orphan: the same [orphan];
+  - the mode carried (`also` dropped): all four;
+  - "both records commit together", re-anchored into `_put_also`: three pins.
+
+**3 (should) `board dispatch stop` with no loop.** A supervised node run needs no local process to be stopped: it gets
+the same bound stop and mode, is reported in `stop_requested_runs` (not `unverified_runs`), and its requests are listed
+in `requeue_pending` in requeue mode. It stays reserved (`orphaned`, active) until its release, then is settled
+"stopped" in that mode. Ordinary runs: main's. Pin `..._board_dispatch_stop_with_no_loop_stops_a_supervised_run_and_
+keeps_it_until_release[halt|requeue]`. Row (`pass`): `('assigned', None) == ('assigned', 'terminate')`.
+
+**4 (should) Stop identity both ways, inside the transaction.**
+- A stop naming an attempt changes no unmarked run, even one carrying a stray `attempt` field (the marker decides). A
+  marked run takes no stop that names none or another. `also` is not written then either.
+- The callers that stopped a marked run without an attempt were tests only; the dispatcher always passes its captured
+  attempt.
+- Pin `..._a_stop_whose_identity_does_not_match_changes_nothing[attempt-on-ordinary|attempt-on-unmarked-with-a-stray-
+  attempt|none-on-marked|another-on-marked]`.
+- Rows:
+  - "changes no ordinary run": first SURVIVED (on a row with no attempt the comparison already refuses); the
+    stray-field case was added, now caught;
+  - "names none": caught [none-on-marked].
+
+**5 (should) An orphan's release keeps its exit code.** `check_orphans` records the code the node durably reported
+(`nodes.released_code`), with `released_attempt`, instead of "exit code unknown". Pins `..._a_takeover_keeps_the_
+released_exit_code_and_takes_the_release_durably` (4 kept; prunable afterwards). The e2e dispatcher-death pin now
+expects the one difference from an ordinary run, the kept code (4 vs None).
+
+**Re-anchored rows**, each re-applied: "a marked run's stop is intent" (three pins), "kept for its replay window"
+(settled release pruned at two days), "a stopping dispatcher's stop is bound" (now in `stop_supervised`: four pins).
