@@ -17,7 +17,8 @@ ONLY |= {"HS12": ["tests/test_c3_2c_c_2_part0.py"]}
 _PART2 = ["tests/test_c3_2c_c_2.py"]
 _P2_HUB = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
 _P2_NODE = _PART2 + ["tests/test_c3_2c_b_2_node.py", "tests/test_c3_2c_b_3_e2e.py"]
-_P2_DISPATCH = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_c3_2c_b_3_e2e.py"]
+_P2_DISPATCH = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_c3_2c_b_3_e2e.py",
+                         "tests/test_c3_2c_d.py"]     # (C3-2c-d: the re-anchored rows' pins there too)
 FILES |= {"HN12": "agent_comms/nodes.py", "N12": "agent_comms/node.py", "NR12": "agent_comms/node_runs.py",
           "DS12": "agent_comms/dispatch.py", "RA12": "agent_comms/run_attempts.py", "HA12": "agent_comms/api.py",
           "CL12": "agent_comms/cli.py"}
@@ -304,8 +305,8 @@ ROWS = [
     ('DS12', "C3-2c-c-2 the signed-in route's node choice asks readiness",
      '                              browser_origins=origins, room=room, ready=self.supervised_runs)',
      '                              browser_origins=origins, room=room)'),
-    ('DS12', 'C3-2c-c-2 with no ready node the run waits',
-     '                waits = self._ready_wait(agent, rule[\'project\'], thread_id, item)', '                waits = None'),
+    ('DS12', 'C3-2c-c-2 with no ready node the run waits',     # (re-anchored: C3-2c-d, the wait is the decision's)
+     '            d.waits = self._ready_wait(agent, project, thread_id, item)', '            d.waits = None'),
     ('DS12', 'C3-2c-c-2 a run for a node waits when no node it could go to is ready',
      '        if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:\n'
      '            return nodes.unready(self.board, project, agent, rt, allowed) or None',
@@ -440,15 +441,20 @@ ROWS = [
      'is unreadable, malformed or not absolute"\n                           + clears)',
      'is unreadable, malformed or not absolute")'),
     # The Codex review bot's finding on 312e9dc: "no ready node" never read as "no node"
+    # (re-anchored in C3-2c-d: `_node_wait`'s three rechecks are gone; each decision is now the pass's one decision,
+    # and these rows sit at the boundary that now makes it)
     ('DS12', 'Bot 312e9dc the reservation never takes no ready node for a local run',
-     '            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:',
+     '            if decision is not None and (why := self._route_check(decision)) is not None:',
      '            if False:'),
     ('DS12', 'Bot 312e9dc a failed preflight is no failure while the node is not ready',
-     "            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:",
-     '            if False:'),
+     '            if decision.base is not None:\n                return None   # the node checks',
+     '            if self._remote_node(agent, project, cwd) is not None:\n                return None   # the node checks'),
     ('DS12', 'Bot 312e9dc routing by access never reroutes while the node is not ready',
-     "        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:", '        if False:'),
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(',
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or False and nodes.unready('),
     ('DS12', 'Bot 312e9dc the recheck is the key on only',
-     '        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):',
-     '        if inbox or item.get("managed") or not isinstance(project, str):'),
+     "            if self.supervised_runs and not inbox and not item.get('managed'):\n"
+     "                # (C3-2c-c part 2) the key on: a run for a node waits",
+     "            if not inbox and not item.get('managed'):\n"
+     "                # (C3-2c-c part 2) the key on: a run for a node waits"),
 ]

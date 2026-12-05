@@ -72,17 +72,32 @@ def routed_successor(board, post_id: int) -> dict | None:
     return json.loads(row["value"]) if row else None
 
 
-def route_successor(board, human, post_id: int, recipient: str, to_agent: str, origins: list[str], where: str) -> int:
+class HandoffDeferred(Exception):
+    """(C3-2c-d) The handoff's own revalidation (`route_successor`'s `revalidate`, inside its write transaction) found
+    that the original no longer qualifies for a handoff or the chosen successor's route no longer holds: nothing was
+    written (no successor, the original not blocked, its trigger kept). `why` is a typed word, never request text."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why
+
+
+def route_successor(board, human, post_id: int, recipient: str, to_agent: str, origins: list[str], where: str,
+                    revalidate=None) -> int:
     """Hand a signed-in browser request to another agent whose runner holds that access, the way a human repost does
     (decision_actions.execute 'repost'): a successor request in the same thread addressed to `to_agent`, carrying the
     same bound target, and the original blocked with the destination named. The successor's evidenced completion
     finishes the original (decision_actions.reconcile_successor). No new scope is granted: the successor points at the
-    original and its existing authorization. Returns the successor post id."""
+    original and its existing authorization. Returns the successor post id. (C3-2c-d) `revalidate` (the key-on
+    dispatcher's): asked FIRST inside this write transaction, before anything is read for the handoff or written; a
+    reason (a typed word) raises `HandoffDeferred` and nothing is written. None: main's handoff."""
     import json
     from . import browser_readiness, db, decision_actions, requests, workstreams
     from .core import Conflict
     sid = board.human_session(human)
     with db.write_tx(board.conn):
+        if revalidate is not None and (why := revalidate()) is not None:
+            raise HandoffDeferred(why)
         source, row = requests._context(board, human, sid, post_id, recipient)
         if source['sealed'] or workstreams.get_for_post(board, post_id) is not None:
             raise Conflict('sealed or managed requests are not routed by access')
