@@ -28225,11 +28225,76 @@ decision).**
   but not read (mode 0300), which locked before this PR. On `PermissionError` the lock file is opened by path, as
   before (the identity check then uses `lstat`). Pin P `..._a_data_directory_writable_and_searchable_but_not_readable_
   still_starts`. Row (SS12, `NodeLocked`, `PermissionError`).
-- **1 to 3 not changed here (raised as a decision):** a same-user process renaming or replacing the node's own state
-  directories while `resolve` and `take` run (1), while the data directory's lock and the pointer are used by path
-  (2), or while a key-off node with restored records runs (3). Closing them binds every step to descriptors across
-  `supervisor_state`, `node`, `node_runs` and `run_outbox`: far more than the orchestrator's "about 40 lines".
+- **1 to 3 not changed (ruled: the stated limit, next subsection):** a same-user process renaming or replacing the
+  node's own state directories while `resolve` and `take` run (1), while the data directory's lock and the pointer are
+  used by path (2), or while a key-off node with restored records runs (3). Closing them binds every step to
+  descriptors across `supervisor_state`, `node`, `node_runs` and `run_outbox`.
 - **Restated:** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`: its stand-in reports no mode at
   all, so since Part 0 (a) the hub's up-front refusal is `cli_unsaid` (whose second half is this case), not `cli`.
 - Both keys off: 4 needs an outbox; 5 turns an unhandled `ValueError` into a refused start; the `_lock` fallback is
   main's behaviour.
+
+### Stated limit: the state directories replaced while the node resolves, locks or runs
+
+The orchestrator's ruling on Sol's review of c4a2f05: the owner's decision in "The supervisor's trust boundary (stated;
+cheap checks)" (one macOS user; a same-user process changing the node's own state is out of scope) covers this. No code.
+
+**(a) Known and NOT closed.**
+- 1: another process replaces or renames the state root, or its run outbox's parent, while `resolve` looks and `take`
+  locks: the identity is sampled once per look, and a root that vanishes between two looks is judged on whichever look
+  saw it.
+- 2: the data directory's lock and the pointer are found by path: a data directory replaced between the lock and the
+  pointer's read or write is not caught.
+- 3: a key-off node with restored records keeps what it learned at its start (`journal_whole`, its run supervision)
+  while its root is replaced under it, so a later marked start or promotion is judged on state no longer there.
+
+**(b) The checks are cheap checks.** The identity checks (the root's device and inode from `resolve` through `_lock` to
+the node's baseline; the outbox looked up through a descriptor; Sol's reviews of 874c511 and c6eea71) and the file-type
+checks (the pointer a regular file, not a link; the outbox a plain directory) narrow the window and catch a replacement
+seen at a check. They do not bind the steps between checks: they are no guarantee.
+
+**(c) Why an ordinary unmount is not this case, as far as the code shows.** The node holds no descriptor on its state
+root DIRECTORY for its life (`_lock` closes the one it opens). It holds open descriptors on FILES inside it for its
+life: the lock file in the data directory and, for an external root, the lock file in that root (`take`'s
+`Ownership.fds`; `node._run` keeps `ownership` and never closes it). Pins that these hold the lock while held:
+`test_r5_s3_a_second_node_process_on_one_data_directory_is_refused_and_a_crash_releases_it`,
+`test_r5_s3_two_data_directories_never_share_one_external_root` (tests/test_review_fixes_storage.py). No pin covers
+`_run` keeping them, and no test unmounts a volume. macOS refuses an ordinary unmount of a volume with an open file
+(busy); a FORCED unmount is not refused. It then leaves the mount point, another directory, at the root's path: the
+node's identity checks catch that where they look (`..._sol_c6eea71_2_...`: a replaced root proves nothing).
+
+**(d) The worst case when the limit is crossed.**
+- A dispatched run: a key-off node with no run supervision takes its run state as absent while an attempt of a marked
+  run DID start (by an earlier node process; its CLI may still run, unwatched).
+  - Asked to start it: the typed refusal `refused_key_off`. The hub releases the attempt (`go` False, the reason
+    kept). The dispatcher records `refused_before_go` with its fixed text, and settles the requests as a failed
+    start: blocked, never requeued (`_requeues`). Nothing is launched again without a person. A person who requeues
+    may start a second run beside the first.
+  - Asked to stop it first (the tick's stop branch): an untyped no-GO, "stopped before start". The dispatcher settles
+    the run by its own stop. A halt stop: "stopped", blocked. A `--requeue` stop: requeued (a person asked). A
+    TIMEOUT (the dispatcher's own terminate, `_reap`): "timeout", which `requeue.requeue_stop` requeues. Then the
+    dispatcher launches the request again WITHOUT A PERSON, the run's agent and directory freed by the release, while
+    the first CLI may still run. This is the worst case: one request run twice at once, the first unsupervised.
+- A hosted session: its journal and markers are at the root, opened by path. A node started over a replaced root
+  restores no supervised launch: their supervisors and CLIs run on, unwatched. The hub fails the turn in flight as
+  lost and never retries it (hosted.py: the human sends again), so nothing is re-sent without a person. A later turn
+  or session may run beside the unwatched CLI. Crossed mid-life, new journal records go to whatever the path names
+  then, and the same happens one restart later.
+
+**What changes with both keys off: the complete list at this head** (resolver and `take`, against main). Every
+refusal is a refused start: admission closed, the reason in the log, the hello and `board node-held`; a hosted session
+start waits (`waiting_on_node`), as above.
+
+| Difference | Main | This PR | Real layouts that meet it | Pin |
+|---|---|---|---|---|
+| Pointer not a regular file | a link followed; a dangling link read as no pointer; a FIFO blocks the start | refused, pointer kept | a pointer replaced by a link (a sync or restore tool); a FIFO: none known | `..._sol_874c511_1_...`, `..._sol_c6eea71_3_...` |
+| Pointer root relative, or with a NUL | relative: read from the cwd; NUL: an unhandled `ValueError` ends the start | refused, pointer kept | a hand-edited pointer only (the node writes absolute, resolved roots) | `..._sol_874c511_1_...[relative-root]`, `..._sol_c4a2f05_5_...` |
+| Last-used root missing or not listable (row 5) | the variable naming it: recreated empty and admitted; a missing one moved away from: the move taken | refused, nothing made | an external root on an unmounted volume, deleted, or without read permission (mode 0300 included) | `..._sol_9861f0a_a_restart_over_the_same_root_...`, `..._sol_e245485_...` |
+| A run outbox entry left by a move (rows 3, 7) | taken | refused | only a node that once ran supervised runs (key on) | `..._sol_39ea92c_...` |
+| Non-creating lock | the root made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory (its refusal unchanged) | a volume unmounted at the instant of the start | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...` |
+| Identity check in `_lock` | none | a root replaced since `resolve`: refused (ESTALE) | a same-user replacement (the limit above); a volume mounted at the root's path at that instant | `..._sol_c6eea71_1_...` |
+| `PermissionError` fallback in `_lock` | the lock file opened by path | the same, for a directory this user may not read (other directories: through a descriptor, the same result) | a 0300 data directory or root | `..._sol_c4a2f05_a_data_directory_writable_...` |
+
+**Not covered.**
+- The state directories replaced or renamed by a same-user process while the node resolves, locks or runs (the stated
+  limit above).
