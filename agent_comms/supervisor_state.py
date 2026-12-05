@@ -67,6 +67,18 @@ def _has_records(journal_dir: str) -> bool:
     return any(n != shimjournal.FINDER_FILE for n in names)
 
 
+# (Sol's review of 39ea92c) the run outbox's directory under a root (run_outbox.OUTBOX_DIR; its own constant here, as
+# this module stays apart from run_outbox: tests/test_c3_2c_c_2.py pins that the two agree)
+OUTBOX_DIR = "run-outbox"
+
+
+def _left_releases(root: str) -> bool:
+    """(Sol's review of 39ea92c) Whether a run outbox at `root` holds anything (a release prepared or owed, a refused or
+    voided one, an unreadable one, a write in flight): state a move must not leave behind, as a journal record. Its
+    launch record may be gone already (removed after the disposition was prepared), so the journal alone cannot say."""
+    return _has_records(os.path.join(root, OUTBOX_DIR))
+
+
 def _same_dir(a: str, b: str) -> bool:
     """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
     matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
@@ -114,6 +126,10 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             refusal = (f"supervised launches are journalled at {here!r}, but {ENV} places the journal at "
                        f"{shimjournal.journal_for(root).directory!r}: move the records there (no CLI of theirs "
                        f"running) or unset the variable")
+        elif external and _left_releases(data):
+            # (Sol's review of 39ea92c) a run's release left in the data directory's run outbox, its record gone
+            refusal = (f"run releases are kept at {os.path.join(data, OUTBOX_DIR)!r}, but {ENV} places this node's "
+                       f"state at {root!r}: move them there (with the journal) or unset the variable")
         last = _pointer(data)
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
@@ -121,6 +137,10 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                 refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "
                            f"this node's journal is at {shimjournal.journal_for(root).directory!r}: move the records "
                            f"here (no CLI of theirs running) or set {ENV} back")
+            elif _left_releases(last):
+                # (Sol's review of 39ea92c) the same for a release left in the run outbox the pointer's root holds
+                refusal = (f"run releases are kept at {os.path.join(last, OUTBOX_DIR)!r} (the location this node "
+                           f"last used), but this node's state is at {root!r}: move them here or set {ENV} back")
     return State(data_dir=data, root=root, journal=shimjournal.journal_for(root).directory,
                  markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal)
 

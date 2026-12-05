@@ -513,14 +513,17 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
     finally:
         if ext.exists():
             os.chmod(ext, 0o700)
-    want = {"outbox-entry-only-there": "no", "root-there-and-empty": "yes"}.get(case, "unknown")
+    # (Restated by C3-2c-c part 2, Sol's review of 39ea92c) the reviewer's case, a release left at X with no journal
+    # record, is now a move the resolver refuses ("no single location", naming X's run outbox), as a journal record
+    # left there always was: "unknown", never "yes"
+    want = {"root-there-and-empty": "yes"}.get(case, "unknown")
     assert got["drained"] == want, got
     if case in ("outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable"):
         assert got["read"] == [os.path.realpath(data), os.path.realpath(ext)]
     if case == "root-missing-with-the-variable-set-to-it":
         assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 1
     if case == "outbox-entry-only-there":
-        assert [p["attempt"] for p in got["pending"]] == [A1] and got["unknown"] == []
+        assert "no single location" in got["unknown"][0] and "run-outbox" in got["unknown"][0], got
 
 
 @pytest.mark.parametrize("case", ["root-deleted", "pointer-a-dangling-link"])

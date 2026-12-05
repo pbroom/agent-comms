@@ -7,7 +7,9 @@ fake hub (`worlds`, tests/test_supervised_runs.py) or the real one (`e2e`, tests
 from __future__ import annotations
 
 import inspect
+import json
 import os
+import shutil
 import sys
 
 import pytest
@@ -765,6 +767,75 @@ def test_c3_2c_c_2_sol_fb13118_6_an_unreadable_outbox_entry_makes_the_node_not_r
     finally:
         os.unlink(entry)
     assert node_runs.readiness(w.node) == {"version": V, "ready": True}
+
+
+# ---------------------------------------------------------------- Sol's review of 39ea92c
+
+
+def _release_at(root, rid: str, attempt: str):
+    """A run's release left in a root's run outbox (its launch record already removed): the attempt RAN (go true)."""
+    from agent_comms import run_outbox
+    from test_c3_2c_b_foundations import ready
+    return ready(run_outbox.outbox_for(root), run_id=rid, hub_attempt=attempt)
+
+
+@pytest.mark.parametrize("where", ["data-directory-then-the-variable", "pointed-root-then-unset"])
+def test_c3_2c_c_2_sol_39ea92c_a_move_never_leaves_a_release_behind(tmp_path, where):
+    """A change of the state root with ONLY a run's release left at the old one (no journal record): the move is
+    refused (admission closed, naming the outbox) and the pointer is not replaced; an empty run outbox is no state."""
+    from agent_comms import run_outbox, supervisor_state as ss
+    assert ss.OUTBOX_DIR == run_outbox.OUTBOX_DIR
+    data, ext = tmp_path / "node-logs", tmp_path / "ext"
+    data.mkdir()
+    ext.mkdir()
+    if where == "data-directory-then-the-variable":
+        _release_at(data, "r1", "a" * 32)
+        env = {ss.ENV: str(ext)}
+    else:
+        (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(ext)}))
+        _release_at(ext, "r1", "a" * 32)
+        env = {}
+    before = (data / ss.POINTER_FILE).read_text() if (data / ss.POINTER_FILE).exists() else None
+    state, own = ss.take(data, env)
+    try:
+        assert state.refusal is not None and "run releases are kept at" in state.refusal, state.refusal
+        after = (data / ss.POINTER_FILE).read_text() if (data / ss.POINTER_FILE).exists() else None
+        assert after == before, "the pointer is not replaced"
+    finally:
+        for fd in own.fds:
+            os.close(fd)
+    # (an empty run outbox, left by any node that once ran supervised, holds nothing: no refusal for it)
+    shutil.rmtree(tmp_path)
+    data.mkdir(parents=True)
+    ext.mkdir()
+    os.makedirs(run_outbox.outbox_for(data).directory, mode=0o700)
+    assert ss.resolve(data, {ss.ENV: str(ext)}).refusal is None
+
+
+def test_c3_2c_c_2_sol_39ea92c_a_key_off_node_moved_away_from_a_release_never_says_no_go(nenv, tmp_path):
+    """The run RAN on this node and its release waits in the data directory's run outbox (its record removed). The node
+    is restarted, key off, with its state root moved: the move is refused, so it cannot prove nothing of the run is
+    here; it sends no `refused_key_off` and no "stopped before start", and the release is kept, untouched."""
+    from agent_comms import run_outbox, supervisor_state as ss
+    rid, a, _ = published(nenv)
+    log_dir = nenv.node.log_dir
+    entry = _release_at(log_dir, rid, a)
+    state = ss.resolve(log_dir, {ss.ENV: str(tmp_path / "new-root")})
+    assert state.refusal is not None
+    from test_nodes import Clock, fake_os
+    node = Node(nenv.node.client, nenv.node.config, log_dir, state=state, spawner=nenv.node_spawner,
+                clock=Clock(nenv), **fake_os(nenv.node_procs))
+    assert node.run_sup is None and node.journal_whole is False and node.owns_no_run_state() is False
+    for _ in range(2):
+        node.last_hello = float("-inf")
+        node.tick()
+    r = nodes.run(nenv.board, rid)
+    assert r["state"] == "assigned" and r.get("disposition") is None and nenv.node_spawner.calls == []
+    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    node.tick()
+    assert nodes.run(nenv.board, rid).get("disposition") is None, "no stopped-before-start either"
+    [kept], _ = run_outbox.outbox_for(log_dir).load()
+    assert (kept.hub_attempt, kept.phase, kept.go) == (a, entry.phase, True)
 
 
 # ---------------------------------------------------------------- Sol's review of dcfe0d0

@@ -23,6 +23,8 @@ FILES |= {"HN12": "agent_comms/nodes.py", "N12": "agent_comms/node.py", "NR12": 
           "CL12": "agent_comms/cli.py"}
 ONLY |= {"HN12": _P2_HUB, "N12": _P2_NODE, "NR12": _P2_NODE, "DS12": _P2_DISPATCH, "RA12": _PART2,
          "HA12": _PART2, "CL12": _PART2}
+FILES |= {"SS12": "agent_comms/supervisor_state.py"}     # (Sol's review of 39ea92c)
+ONLY |= {"SS12": _PART2 + ["tests/test_supervisor_layout.py"]}
 
 ROWS = [
     # Part 1: a person's release of a supervised attempt whose node is gone
@@ -362,6 +364,13 @@ ROWS = [
      # (re-anchored: Sol dcfe0d0 2, the affirmation now its own branch before it)
      '                            elif node_runs.hub_attempt_of(r) is not None and self.owns_no_run_state():',
      '                            elif False:'),
+    # Sol's review of 39ea92c
+    ('SS12', 'Sol 39ea92c a release left in the data directory refuses a move',
+     '        elif external and _left_releases(data):', '        elif False:'),
+    ('SS12', "Sol 39ea92c a release left at the pointer's root refuses a move",
+     '            elif _left_releases(last):', '            elif False:'),
+    ('SS12', 'Sol 39ea92c the run outbox is looked for under its own name',
+     'OUTBOX_DIR = "run-outbox"', 'OUTBOX_DIR = "run-outbox-elsewhere"'),
     # Sol's review of dcfe0d0
     ('N12', 'Sol dcfe0d0 2 no release of a marked run on a listing whose hub did not affirm the protocol',
      "                            elif not self.hub_speaks:\n                                # (Sol's review of dcfe0d0",

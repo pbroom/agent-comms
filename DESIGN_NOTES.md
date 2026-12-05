@@ -28035,3 +28035,28 @@ re-applied (caught).
 - Re-anchored: "the hub's word is its affirmation" (5 pins), "a run outbox takes the proof of nothing away"
   (`'ended' == 'assigned'`), "a stop before start reaches a key-off node" (2 pins).
 - Production with the key off: unchanged (each new check needs a mark).
+
+### Sol's review of 39ea92c
+
+- **(blocker) A move of the state root could leave a release behind.** Held. `supervisor_state.resolve` refused a move
+  only for journal records; a run's release left in the old root's run outbox (its launch record already removed) was
+  not looked at, the move was accepted and the pointer replaced, and a key-off node at the new, empty root could then
+  "prove" nothing of the run and send `refused_key_off` for an attempt that RAN (a key-on node would equally have
+  lost that attempt's fence). Now the ONE resolver also refuses while a run outbox holds anything, at the data
+  directory (the variable newly set) and at the root the pointer names (the variable changed or unset): admission
+  closed with a reason naming the outbox, the journal not "whole", the pointer not replaced (`take` writes it only
+  without a refusal). An empty run outbox (left by any node that once ran supervised) is no state. The node, the
+  restore and `board drain-check node` all take the location from here. The resolver keeps its own `OUTBOX_DIR` (it
+  stays apart from run_outbox), pinned equal.
+- Pins P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[data-directory-then-the-variable|pointed-root-then-
+  unset]` (refused; the pointer unchanged; an empty outbox no refusal), `..._sol_39ea92c_a_key_off_node_moved_away_from_a
+  _release_never_says_no_go` (the node restarted key-off with its root moved: no `refused_key_off`, no "stopped before
+  start"; the release kept, untouched, `go: true`).
+- Rows (new key SS12, agent_comms/supervisor_state.py), each applied by hand: the data directory's release refuses a move
+  (`None is not None`: 2 pins); the pointer's root's (`None is not None`); the outbox's own name (`'run-outbox-elsewhere'
+  == 'run-outbox'`, and both move cases).
+- Restated: part 1's `..._node_the_root_its_pointer_names_is_read_too[outbox-entry-only-there]` (the independent review
+  of 46d9e19's case) now answers "unknown" naming that run outbox (the resolver's refusal), as a journal record left
+  there always did, where it answered "no"; never "yes". Its row ("the root the pointer names is read too") re-applied:
+  still caught (4 cases).
+- Production with the key off: a node that never ran a supervised run has no run outbox, so `resolve` decides as before.
