@@ -288,6 +288,27 @@ def test_c3_2c_c_2_browser_aware_routing_counts_only_a_ready_node(nenv):
     assert nodes.unready(*args, headless_browser=True) == {}
 
 
+def test_c3_2c_c_2_board_dispatch_list_shows_a_canary_nodes_readiness_before_the_dispatchers_key(nenv, monkeypatch,
+                                                                                               capsys):
+    """The rollout's check: with the dispatcher's key still off, `board dispatch list` says each node whose key is on,
+    ready or why not; a node with its key off adds nothing (the output as before)."""
+    import json as _json
+    from agent_comms import cli
+    from test_c3_2c_c_release import _cli
+    _cli(nenv, monkeypatch, nenv.tokens["human"])
+    say(nenv, None)
+    cli.main(["--json", "dispatch", "list"])
+    assert "supervised_run_readiness" not in _json.loads(capsys.readouterr().out)
+    cli.main(["dispatch", "list"])
+    assert "supervised runs" not in capsys.readouterr().out
+    say(nenv, ready())
+    cli.main(["dispatch", "list"])
+    assert "node laptop: supervised runs ready" in capsys.readouterr().out
+    say(nenv, {"version": V, "ready": False, "reason": "outbox_unreadable"})
+    cli.main(["--json", "dispatch", "list"])
+    assert _json.loads(capsys.readouterr().out)["supervised_run_readiness"] == {"laptop": "outbox_unreadable"}
+
+
 # ---------------------------------------------------------------- Part 3: the publication gate, the race both ways
 
 

@@ -998,9 +998,13 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
         runners.append("(runners are keyed by agent name, else by the agent's runtime)")
         # (C3-2c-c part 2) launches waiting for a node ready for supervised runs: only while there is one
         waiting = dispatch.waiting_runs(board, p)
+        stated = dispatch.stated_readiness(board, p)    # (only nodes whose key is on say anything)
         out({"dispatcher": status, "rules": rules, "inbox_policies": policies, "runs": runs, "runners": config.runners}
-            | ({"waiting_for_ready_node": waiting} if waiting else {}),
-            "\n".join([st] + runners + [_fmt_rule(r) for r in rules + policies]
+            | ({"waiting_for_ready_node": waiting} if waiting else {})
+            | ({"supervised_run_readiness": stated} if stated else {}),
+            "\n".join([st] + runners
+                      + [f"node {n}: supervised runs {why}" for n, why in sorted(stated.items())]
+                      + [_fmt_rule(r) for r in rules + policies]
                       + (["(no approvals)"] if not rules and not policies else [])
                       + (["waiting for a node ready for supervised runs:"]
                          + [f"  {w['agent']} thread {w['thread_id']} request {w['post_id']}: "

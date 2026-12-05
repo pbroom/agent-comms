@@ -3837,6 +3837,16 @@ def list_runs(board: Board, p: Principal, limit: int = 20) -> list[dict]:
     return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
 
 
+def stated_readiness(board: Board, p: Principal) -> dict[str, str]:
+    """(C3-2c-c part 2) Each node whose latest hello states the run-attempt capability (its key on): "ready", or why
+    not (`nodes.readiness`). What a person checks on a canary node before turning the dispatcher's key on. Empty while
+    no node states it (every node with its key off)."""
+    board._require_human(p, "view dispatcher launches")
+    now = board.now()
+    return {i["node"]: nodes.readiness(i, now) or "ready" for i in nodes.nodes(board)
+            if isinstance(i.get("run_attempts"), dict)}
+
+
 def waiting_runs(board: Board, p: Principal) -> list[dict]:
     """(C3-2c-c part 2) The launches that wait for a node ready for supervised runs (`[dispatch.runs] supervisor` on,
     and no node they could go to is ready): each trigger's agent, thread and request, and for each node it could go to
