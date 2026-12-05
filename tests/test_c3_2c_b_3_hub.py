@@ -483,6 +483,12 @@ def test_c3_2c_b_3_every_stop_the_dispatcher_sends_reaches_its_own_attempt(nenv,
         new_dispatcher(nenv).tick()
     r = nodes.run(nenv.board, rid)
     assert (r["state"], r["stop"]) == ("assigned", "terminate"), "stopped as intent, through its own attempt"
+    if how == "dispatcher-timeout":
+        # (C3-2c-c part 0) and `_reap`'s kill after the grace, through the same bound child
+        nenv.clock.advance(nenv.config.kill_grace_seconds)
+        nenv.d.tick()
+        r = nodes.run(nenv.board, rid)
+        assert (r["state"], r["stop"]) == ("assigned", "kill"), "escalated after the grace, through its own attempt"
 
 
 def test_c3_2c_b_3_the_orphan_probe_never_ends_a_hub_row_that_is_not_the_scanned_attempts(nenv):
