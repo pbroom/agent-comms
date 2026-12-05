@@ -28003,7 +28003,7 @@ then restored. All 46 caught.
 | DS12 the dispatcher reads the key | the key-off restart e2e (`False is True`) |
 | DS12 the dispatcher's / headless check's / signed-in route's node choice asks readiness (3) | the static pin (each its line); the dispatcher's also the two-node pin |
 | DS12 with no ready node the run waits | since 5fae418 the later rechecks (`_node_wait`) reach the same wait, so its own decision is that the wait comes FIRST: the 4 cases of P `..._with_no_ready_node_the_run_gets_no_assignment_and_the_status_says_why` (`['_route_by_access', '_preflight', ...] == []`: neither asked for a run that waits) |
-| DS12 a run for a node waits when no node it could go to is ready | the same 6 |
+| DS12 a run for a node waits when no node it could go to is ready | (corrected in C3-2c-d part 0; re-applied by hand on c648b33) 14 pins, not "the same 6": the 4 cases of P `..._with_no_ready_node_the_run_gets_no_assignment_and_the_status_says_why`, P `..._revoked_readiness_...`, `..._this_hub_with_a_node_that_speaks_as_mains`, `..._sol_fb13118_4_...`, both cases of `..._bot_312e9dc_readiness_lost_before_the_reservation_...`, `..._bot_312e9dc_..._before_the_preflight_...`, `..._readiness_changing_between_the_choice_and_the_commit[unready-at-commit]`, the key-off restart e2e, the static `..._every_node_choice_the_dispatcher_makes_asks_readiness` (its text), and tests/test_c3_2c_b_3_e2e.py's dispatcher-death pin |
 | DS12 a node no longer ready at publication: nothing failed, the trigger waits | `'spawn_failed' == 'unpublished'` |
 | DS12 an unpublished record settles nothing | re-anchored (the independent review of 312e9dc) on its ids kept as `unpublished_request_ids`: both cases of P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle` and the race pin (`ValueError: not enough values to unpack`: the request blocked by reconciliation, so no later run) |
 | DS12 a typed refusal is kept on the dispatch record | `KeyError: 'refused_before_go'` |
@@ -28504,9 +28504,12 @@ Each was caught on part 1's head; a part 2 change made it miss. Tests only; each
   exactly equivalent to its mutant. Kept as defense in depth (the drain check judges what any reader gives it), each
   pinned with the reader stubbed: P `test_c3_2c_c_drain_node_keeps_its_own_pointer_checks_whatever_the_reader_says
   [absent-but-the-name-is-there|a-relative-root]` (`'yes' == 'unknown'` under each row). Removing the two guards (or
-  folding them into the reader) is a later PR's choice, not this one's.
+  folding them into the reader) is a later PR's choice, not this one's. (C3-2c-d part 0 e) As the code stands,
+  `supervisor_state._pointer` rejects both cases first (a link, dangling or not, and a relative root both read as
+  ""), so through the real reader neither guard of `drain.node` decides; both guards and their rows stay intact.
 - **DS12 "with no ready node the run waits"** (`_launch_due`'s first `_ready_wait`): since 5fae418 the preflight error
   path's `_node_wait` reaches the same wait later in the pass. Its own decision, documented in Part 3, is that the
   wait comes FIRST: routing by access and the preflight are not asked for a run that waits. The pin `..._with_no_ready_
   node_the_run_gets_no_assignment_and_the_status_says_why` now spies on both (`['_route_by_access', '_preflight', ...]
-  == []` under the row, 4 cases).
+  == []` under the row, 4 cases). (C3-2c-d part 0 d) Its neighbour in the rows table, "a run for a node waits when no
+  node it could go to is ready", said "the same 6": wrong; applied by hand on c648b33 it fails 14 pins, listed there.

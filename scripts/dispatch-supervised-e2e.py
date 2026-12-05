@@ -12,11 +12,13 @@ the real token files, ~/Library/LaunchAgents or ~/Library/Logs; every process it
 With the stand-in:
 P0. Both drain checks before anything ran: "yes" (exit 0).
 P1. A supervised dispatched run that succeeds: published marked to the node (its hello said ready), started under
-    its supervisor through the exact-attempt GO read, released through the node's outbox, settled ONCE (exit 0).
+    its supervisor through the exact-attempt GO read, released through the node's outbox, settled from that
+    attempt's release (exit 0).
 P2. A run stopped live with `board dispatch stop`: its CLI and a member of its process group that ignores SIGTERM
     are running; the stop is bound to its attempt; the node's supervisor stops the whole group (the member is gone:
-    the KILL after the grace); the attempt is released; the next dispatcher settles the run ONCE, "stopped". While it
-    ran, both drain checks answered "no" (exit 1).
+    the KILL after the grace); the attempt is released, by its supervisor's proof as the hub's own record says; the
+    next dispatcher settles the run "stopped" from that attempt's release. While it ran, both drain checks answered
+    "no" (exit 1).
 P3. A run refused before GO: assigned while the node was ready; the node is restarted with its key OFF (it still owns
     run state, so it fetches marked work): it refuses the attempt before any launch with its typed reason; the hub
     keeps the reason; the dispatcher settles the run ONCE as a failed start (`refused_before_go`, its request
@@ -311,6 +313,21 @@ supervisor = {"true" if key else "false"}
         x = self.run(rid)
         return x if x.get("status") == status and x.get("requests_settled") is not None else None
 
+    def hub_record(self, rid: str) -> dict:
+        """The hub's own record of a run (`node.run.<rid>` in THIS run's temporary hub database, opened read-only): its
+        attempt and disposition as the hub keeps them, whatever the dispatch status view shows of a settled run."""
+        import sqlite3
+        conn = sqlite3.connect(f"file:{self.hub_home / 'data' / 'board.db'}?mode=ro", uri=True, timeout=30)
+        try:
+            row = conn.execute("SELECT value FROM board_state WHERE key = ?", ("node.run." + rid,)).fetchone()
+        finally:
+            conn.close()
+        try:
+            value = json.loads(row[0]) if row else None
+        except ValueError:
+            value = None
+        return value if isinstance(value, dict) else {}
+
     def request(self, agent: str) -> str:
         p = self.jboard("post", f"please do the next step ({agent})", "--thread", str(self.thread), "--type", "request",
                         "--to", agent)
@@ -340,7 +357,7 @@ supervisor = {"true" if key else "false"}
         r = self.wait_for(f"{rid} to be settled (status exited and requests_settled written)",
                           lambda: self.settled(rid, "exited"), 600 if self.real else 90)
         self.check(r.get("released_attempt") == a and r.get("requests_settled") == a,
-                   f"{rid}: settled once from its attempt's release (attempt {a})")
+                   f"{rid}: settled from this attempt's release (released_attempt and requests_settled both {a})")
         self.check(r.get("exit_code") == 0, f"{rid}: its CLI's exit code 0 (got {r.get('exit_code')})")
         self.check("refused_before_go" not in r, f"{rid}: not a refusal")
 
@@ -377,9 +394,16 @@ supervisor = {"true" if key else "false"}
         r = self.wait_for(f"{rid} to be settled stopped (status stopped and requests_settled written)",
                           lambda: self.settled(rid, "stopped"), 60)
         self.check(r.get("released_attempt") == a and r.get("requests_settled") == a and r.get("stop_mode") == "halt",
-                   f"{rid}: settled once, stopped (halt), from its attempt's release")
-        disp = (r.get("supervised_attempt") or {}).get("disposition") or {}
-        self.check(disp.get("by") in (None, "proof"), f"{rid}: released by its supervisor's proof")
+                   f"{rid}: settled stopped (halt) from this attempt's release (released_attempt and "
+                   f"requests_settled both {a})")
+        # (C3-2c-d part 0 a) The proof is read from the HUB's record of the run, not from the settled dispatch record
+        # (`list_runs` no longer adds `supervised_attempt` once `ended_at` is set, so that read could never fail): this
+        # exact attempt, released, `by` "proof". A release by anything else (a person's, or none recorded) fails here.
+        hub = self.hub_record(rid)
+        disp = hub.get("disposition") or {}
+        self.check(hub.get("attempt") == a and disp.get("state") == "released" and disp.get("by") == "proof",
+                   f"{rid}: released by its supervisor's proof (the hub's record: attempt {hub.get('attempt')}, "
+                   f"disposition {disp.get('state')}, by {disp.get('by')})")
         if not self.real:
             self.hold.touch()
 
