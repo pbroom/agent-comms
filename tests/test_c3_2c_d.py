@@ -731,6 +731,73 @@ def test_c3_2c_e21_4_an_unexpected_error_in_the_eligibility_check_is_no_denial(n
     assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_CHECK_FAILED, None)]
 
 
+def deny(env, origin=ORIGIN) -> None:
+    """A browser policy denial for `origin` in the project (`browser_permission_gates`), as a recorded failure makes."""
+    env.board.conn.execute(
+        "INSERT INTO browser_permission_gates(project,origin,denied,epoch,reason,created_by) VALUES (?,?,1,1,?,?)",
+        (PROJECT, origin, "denied by policy", "human"))
+
+
+@pytest.mark.parametrize("when", ["at-the-selection", "before-the-commit"])
+def test_c3_2c_209_1_a_denied_request_is_never_handed_off(nenv, monkeypatch, when):
+    """(Sol's review of 20980fe, finding 1) grok's signed-in request would go to codex on the desk; a policy denial of
+    its origin (the origins unchanged) is recorded before the selection, or after it and just before the handoff's
+    transaction. No successor either way (before the commit: deferred, `browser_denied`, the original not blocked by a
+    handoff); then the preflight fails it as any denied request: blocked, never routed around."""
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+    tried = []
+    if when == "at-the-selection":
+        deny(nenv)
+        real_route = access.route_successor
+        monkeypatch.setattr(access, "route_successor", lambda *a, **k: (tried.append(a[4]), real_route(*a, **k))[1])
+    else:
+        before(monkeypatch, access, "route_successor", lambda: deny(nenv))
+        nenv.d.tick()
+        assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
+        assert deferred(nenv) == [(post["id"], dispatch.BROWSER_DENIED, None)]
+        nenv.clock.advance(1)
+        grok(ready(), held=False)
+        codex(ready())
+    nenv.d.tick()
+    assert routed(nenv) == [] and tried == [] and assigned(nenv) == []
+    [r] = runs(nenv)
+    assert r["status"] == "preflight_failed" and "browser policy denied" in r["error"], r
+    assert request_state(nenv, post) == "blocked"
+
+
+@pytest.mark.parametrize("when", ["at-the-selection", "before-the-commit"])
+def test_c3_2c_209_2_a_successor_whose_signed_in_browser_is_in_use_is_not_handed_the_request(nenv, monkeypatch,
+                                                                                              when):
+    """(Sol's review of 20980fe, finding 2) The desk has a run slot free but its signed-in browser is in use (one
+    signed-in run per machine). In use at the selection: no handoff, the item waits (`successor_full`, said),
+    `route_successor` never called; in use by the commit: nothing written (`successor_busy`). Free again: handed off."""
+    grok, desk = two_holders(nenv)
+    busy = {"desk": False}
+    monkeypatch.setattr(nenv.d, "_signed_in_busy", lambda where: busy.get(where, False))
+    tried = []
+    if when == "at-the-selection":
+        busy["desk"] = True
+        real_route = access.route_successor
+        monkeypatch.setattr(access, "route_successor", lambda *a, **k: (tried.append(a[4]), real_route(*a, **k))[1])
+        word = dispatch.SUCCESSOR_FULL
+    else:
+        before(monkeypatch, access, "route_successor", lambda: busy.update(desk=True))
+        word = "successor_busy"
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == [] and tried == []
+    assert deferred(nenv) == [(post["id"], word, None)]
+    busy["desk"] = False
+    nenv.clock.advance(1)
+    desk()
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.tick()
+    assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
+
+
 def test_c3_2c_e21_5_requirements_changed_after_the_reservation_are_said_that_pass(nenv, monkeypatch):
     """(Sol's review of e21d9c4, finding 5) A browser requirement bound after the reservation and before `_launch`'s
     first check: the launch refunded, the trigger kept, and `requirements_changed` said from that pass."""

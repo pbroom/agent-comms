@@ -3091,6 +3091,10 @@ class Dispatcher:
         if not rows or access.routed_successor(self.board, d.post_id) is not None:
             return d    # (no request to hand, or routed once already: main's preflight blocks it with the reason)
         d.request_row = dict(rows[0])
+        if self._denied(d.agent, d.thread_id, d.post_id):
+            # (Sol's review of 20980fe, finding 1) a denial is never routed around: no successor, and main's preflight
+            # fails the request on its blocker. (The key-off handoff is main's: it routes before any browser check.)
+            return d
         rules, full = self.board.active_dispatch_rules(self.human), False
         for to_agent, route in d.successors:
             if not self._dispatchable(rules, to_agent, d.thread_id, self.board.now()) or self._account_blocker(
@@ -3107,6 +3111,9 @@ class Dispatcher:
                 continue
             if self._signed_in_route(to_agent, d.project, d.signed_in) != route:
                 full = True     # (it holds the sign-in, room aside, but has no room now)
+                continue
+            if self._signed_in_busy(route):
+                full = True     # (Sol's review of 20980fe, finding 2: one signed-in run per machine, in use now)
                 continue
             d.successor = (to_agent, route)
             return d
@@ -3137,15 +3144,21 @@ class Dispatcher:
         # (Sol's review of e21d9c4, finding 3) the request's browser policy too: a denial recorded since the last
         # browser check leaves the origin lists as they were (a signed-in origin is never filtered by it), so it is
         # asked here, of each requirement the run would carry (`_headless_blocker`'s gate). The item defers; the next
-        # pass's preflight then fails it as it would any denied request (never published, never routed around)
-        from . import browser_readiness
-        for req in self._execution_browser_requirements(d.agent, d.thread_id, [d.post_id] if d.post_id else [],
-                                                        include_thread_fallback=False):
-            if browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']):
-                return BROWSER_DENIED
+        # pass's preflight then fails it as it would any denied request (never published)
+        if self._denied(d.agent, d.thread_id, d.post_id):
+            return BROWSER_DENIED
         if d.kind != REMOTE or d.node is None:
             return None
         return nodes.fits(self.board, d.node, d.project, d.agent, d.runtime, self.config.nodes, **d.needs())
+
+    def _denied(self, agent: str, thread_id: int, post_id: int | None) -> bool:
+        """(C3-2c-d) Whether browser policy denies a requirement this request's run (or its handoff) would carry
+        (`browser_readiness.request_blocker`, `_headless_blocker`'s gate, over the execution requirements). Asked by the
+        route check and, for the key-on handoff, at the selection and in its transaction (Sol's review of 20980fe)."""
+        from . import browser_readiness
+        return any(browser_readiness.request_blocker(self.board, req['post_id'], req['recipient'])
+                   for req in self._execution_browser_requirements(agent, thread_id, [post_id] if post_id else [],
+                                                                   include_thread_fallback=False))
 
     # (C3-2c-d) `_node_wait`, the bot's three rechecks of readiness, is gone: with the key on every step takes the
     # pass's decision instead (and a later check only invalidates it); with the key off it answered None, always.
@@ -3323,6 +3336,12 @@ class Dispatcher:
                 # route for a handoff that would block the original for a successor that must wait
                 return ("successor_full" if self._signed_in_route(to_agent, project, origins, room=False) == route
                         else "successor_route_changed")
+            # (Sol's review of 20980fe) its signed-in browser in use now (one signed-in run per machine), and a browser
+            # denial recorded since the selection: neither is handed off
+            if self._signed_in_busy(route):
+                return "successor_busy"
+            if self._denied(agent, thread_id, post_id):
+                return BROWSER_DENIED
             return None
         return check
 

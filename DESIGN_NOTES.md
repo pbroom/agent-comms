@@ -28772,3 +28772,25 @@ hand, each caught; five rows re-anchored and re-applied.
   and sol_1; W4 the W4 pins, sol_3 and e21_1, e21_2). Not proved beyond the pins: a hello from another process inside
   the snapshot (stood in for in-process), a refusal inside the handoff that recurs every pass while the selection's
   probe keeps passing (deferred each pass, said, never failed).
+
+### Sol's review of 20980fe (one blocker, one should)
+
+Both held. Pins D `test_c3_2c_209_*`; rows "Sol 20980fe ..." (DS13), each applied by hand, each caught.
+- **1 A handoff could route around a browser denial.** The route check guarded launches only. Now one helper,
+  `_denied` (`request_blocker` over the execution requirements), is asked by the route check, by the selection (a
+  denied request gets no successor; the preflight then fails it on its blocker) and inside the handoff's transaction
+  (`browser_denied`: nothing written, deferred). Pin D `..._209_1_a_denied_request_is_never_handed_off[at-the-
+  selection|before-the-commit]` (the origins unchanged; no successor, `route_successor` never called at the selection,
+  then `preflight_failed`, blocked). Rows: the selection's (both cases: deferred each pass, never failed), the
+  transaction's ([before-the-commit]); "Sol e21d9c4 3 ..." re-anchored onto `_denied` (e21_3). **Qualified:** a
+  key-on handoff never routes around a denial; a key-OFF dispatcher's handoff is main's and, as on c648b33, runs before
+  any browser check (unchanged here, by the parity rule).
+- **2 A successor whose signed-in browser is in use.** `_signed_in_busy(route)` (one signed-in run per machine) is
+  asked at the selection (counted as no room: a WAIT, `successor_full`, if every eligible holder is full or busy) and
+  in the transaction (`successor_busy`). Pin D `..._209_2_a_successor_whose_signed_in_browser_is_in_use_is_not_handed_
+  the_request[at-the-selection|before-the-commit]` (the busy answer stubbed per machine). Rows: the selection's
+  (`[] == []`... `tried`/deferred), the transaction's ([before-the-commit]).
+- **Re-applied, all caught:** "a holder without room is not selected", "every eligible holder full is a wait" (now
+  also 209_2), "the route check compares the request's current requirements", "the handoff's successor route must
+  still hold".
+- **Key off:** none of it runs (selection, `_hand_off` and the route check need a decision).
