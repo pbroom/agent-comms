@@ -90,7 +90,14 @@ def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_clos
         u.node.tick()
     assert spawned == [] and u.hub.tried == [] and u.node.running == {}
     said = [r.getMessage() for r in caplog.records if "r1" in r.getMessage()]
-    assert len(said) == 1 and "cannot run supervised" in said[0] and "no supervision here" in said[0], said
+    # (Restated by Sol's review of fb13118, finding 2) such a node states no protocol on its fetch (no run state, no
+    # `marked_runs` from its hub), so a mark on its listing comes from a hub that did not affirm the protocol: held on
+    # that, first; the same outcome (nothing started, nothing sent, said once)
+    assert len(said) == 1 and "did not affirm the run-attempt protocol: held, nothing started" in said[0], said
+    # With the hub's word, such a node (its key off, provably no run state) refuses it before GO, typed (finding 3)
+    u.node.hub_speaks = True
+    u.node._start(u.hub.runs["r1"])
+    assert spawned == [] and [b.get("reason") for _r, b in u.hub.tried] == ["refused_key_off"]
 
 
 def test_c3_2c_b_2_a_supervised_assignment_failing_before_its_launch_is_a_no_go_release(w):

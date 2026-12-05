@@ -618,3 +618,150 @@ def test_c3_2c_c_2_this_hub_with_a_node_that_speaks_as_mains(nenv):
         nenv.node.tick()
     assert nodes.run(nenv.board, f"s{post_['seq']}-grok") is None and nenv.node_spawner.calls == []
     assert dispatch.waiting_runs(nenv.board, nenv.p["human"])[0]["nodes"] == {"laptop": nodes.NOT_ADVERTISED}
+
+
+# ---------------------------------------------------------------- Sol's review of fb13118
+
+
+def no_echo(w, after: int = 0) -> list:
+    """The fake hub as the BASE build (666d960) answers: it lists a mark whatever the fetch stated, and never affirms
+    the protocol; `after`: only from that many listings on (the earlier ones affirm it)."""
+    real, seen = w.hub.request, []
+
+    def request(method, path, json=None, **kw):
+        out = real(method, path, json=json, **kw)
+        if path == "/api/nodes/assignments":
+            seen.append(1)
+            if len(seen) > after:
+                out.body.pop("run_attempts", None)
+        return out
+    w.hub.request = request
+    w.hub.word_back = lambda: setattr(w.hub, "request", real)
+    return seen
+
+
+def test_c3_2c_c_2_sol_fb13118_2_a_hub_that_lists_a_mark_without_affirming_the_protocol_starts_nothing(worlds, caplog):
+    """(Finding 2) A hub rolled back to the base build lists the exact marked row and ignores `?run_attempts=`: the
+    node (key on) starts nothing, launches nothing, sends nothing, said once; with the hub's word back, it runs."""
+    import logging
+    caplog.set_level(logging.WARNING, logger="agent_comms")
+    w = worlds()
+    no_echo(w)
+    w.hub.assign("r1", "out x exit 0")
+    for _ in range(4):
+        w.node.tick()
+    assert w.seen == [] and w.hub.tried == [] and w.node.running == {}
+    assert sum("did not affirm the run-attempt protocol" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_c3_2c_c_2_sol_fb13118_2_the_go_read_needs_the_hubs_affirmative_word(worlds):
+    """(Finding 2) The pass's listing affirms the protocol, the GO read's does not (the hub rolled back in between):
+    no GO, no CLI; uncertain (released unreported, started again), and with the word back it completes once."""
+    w = worlds()
+    no_echo(w, after=1)
+    w.hub.assign("r1", "out ran exit 0")
+    w.node.tick()
+    assert len(w.seen) == 1 and w.seen[0].outcome == "withdrawn"
+    assert not any(b["state"] == "running" for _r, b in w.hub.tried), "no GO"
+    w.hub.word_back()
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    assert [b["state"] for r, b in w.hub.reports if r == "r1"] == ["running", "ended"]
+
+
+def test_c3_2c_c_2_sol_fb13118_3_a_fresh_node_turned_off_before_its_first_launch_refuses_the_run(nenv):
+    """(Finding 3) The node was ready and the run published to it; it is restarted with its key OFF before any launch,
+    with no run state at all (no journal record, no run outbox): its hub's hello answer says marked runs wait for it,
+    so it fetches them stating the protocol and refuses the run before GO, typed; the dispatcher settles it once as a
+    failed start. Never stranded."""
+    rid, a, post_ = published(nenv)
+    node = nenv.node            # (key off, no run state: as restarted)
+    assert node.run_sup is None and node.owns_no_run_state()
+    node.last_hello = float("-inf")
+    node.tick()
+    assert node.hub_marked is True and node.hub_speaks is True
+    r = nodes.run(nenv.board, rid)
+    assert r["disposition"]["reason"] == node_runs.REFUSED_KEY_OFF and r["disposition"]["go"] is False
+    assert nenv.node_spawner.calls == []
+    nenv.d.tick()
+    d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
+    assert d["refused_before_go"] == node_runs.REFUSED_KEY_OFF and request_state(nenv, post_) == "blocked"
+    node.last_hello = float("-inf")
+    node.tick()
+    assert node.hub_marked is False, "no marked run left: its hello answer is main's again"
+
+
+def test_c3_2c_c_2_sol_fb13118_3_a_stop_before_start_reaches_a_fresh_key_off_node_too(nenv):
+    rid, a, post_ = published(nenv)
+    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    nenv.node.last_hello = float("-inf")
+    nenv.node.tick()
+    r = nodes.run(nenv.board, rid)
+    assert r["state"] == "ended" and r["disposition"]["go"] is False and r["error"] == "stopped before start"
+
+
+def test_c3_2c_c_2_sol_fb13118_3_a_run_outbox_appearing_after_the_start_is_no_proof_of_nothing(nenv):
+    """Without run supervision the node refuses only while it can prove nothing of a run is here: a run outbox that
+    appears at its state root (another hand) takes that proof away: held, never refused."""
+    rid, a, _ = published(nenv)
+    from agent_comms import run_outbox
+    os.makedirs(os.path.join(nenv.node.state.root, run_outbox.OUTBOX_DIR), mode=0o700)
+    nenv.node.last_hello = float("-inf")
+    nenv.node.tick()
+    assert nodes.run(nenv.board, rid)["state"] == "assigned" and nenv.node_spawner.calls == []
+
+
+def test_c3_2c_c_2_sol_fb13118_4_a_run_whose_node_went_silent_waits_and_launches_when_it_is_ready(nenv):
+    """(Finding 4) The one node it could go to was ready, then silent past NODE_STALE_SECONDS: the run WAITS (said
+    `readiness_stale`), never preflight-failed and dropped; the same pending request is published once it is ready."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    nenv.clock.advance(nodes.NODE_STALE_SECONDS + 5)
+    post_ = queued_post(nenv)
+    for _ in range(3):
+        nenv.d.tick()
+    assert runs(nenv) == [] and request_state(nenv, post_) == "queued"
+    [w] = dispatch.waiting_runs(nenv.board, nenv.p["human"])
+    assert w["post_id"] == post_["id"] and w["nodes"] == {"laptop": nodes.STALE}
+    say(nenv, ready())
+    nenv.d.tick()
+    r = nodes.run(nenv.board, f"s{post_['seq']}-grok")
+    assert r is not None and r["supervised"] is True
+
+
+def test_c3_2c_c_2_sol_fb13118_5_readiness_expiring_while_the_publication_waits_for_its_lock(hub, monkeypatch):
+    """(Finding 5) Ready when `assign` is called; the wait for the write lock crosses the freshness deadline: judged
+    at the time inside the transaction, nothing is published."""
+    import contextlib
+    run = {"run_id": "r1", "agent": "grok", "runtime": None, "thread_id": 1, "project": PROJECT, "prompt": "p",
+           "timeout_seconds": 60, "kill_grace_seconds": 1, "headless_browser": None, "supervised": True,
+           "attempt": "a" * 32}
+    say(hub, ready())
+    real = nodes.db.write_tx
+
+    @contextlib.contextmanager
+    def slow(conn):
+        hub.clock.advance(nodes.NODE_STALE_SECONDS + 1)     # (the lock was held by another writer meanwhile)
+        with real(conn) as c:
+            yield c
+    monkeypatch.setattr(nodes.db, "write_tx", slow)
+    with pytest.raises(nodes.NotReady, match="readiness_stale"):
+        nodes.assign(hub.board, "laptop", run)
+    monkeypatch.setattr(nodes.db, "write_tx", real)
+    assert nodes.run(hub.board, "r1") is None
+
+
+def test_c3_2c_c_2_sol_fb13118_6_an_unreadable_outbox_entry_makes_the_node_not_ready(worlds):
+    """(Finding 6) One unreadable entry in the run outbox: the read succeeds (its attempt fenced, the file kept, as
+    before), but the node says it is not ready (`outbox_unreadable`) until the file is gone."""
+    w = worlds()
+    entry = os.path.join(w.node.outbox.directory, "c" * 32 + ".json")
+    os.makedirs(w.node.outbox.directory, mode=0o700, exist_ok=True)
+    with open(entry, "w") as f:
+        f.write("not json")
+    try:
+        got = node_runs.readiness(w.node)
+        assert w.node.outbox_read is True and "c" * 32 in w.node.sup_unreadable_attempts
+        assert got == {"version": V, "ready": False, "reason": node_runs.NOT_READY_OUTBOX}
+    finally:
+        os.unlink(entry)
+    assert node_runs.readiness(w.node) == {"version": V, "ready": True}

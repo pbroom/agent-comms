@@ -260,12 +260,25 @@ def test_c3_2c_b_3_e2e_dispatcher_death_before_settlement_settles_once_as_an_ord
     dispatcher settles it ONCE from the release, and its request then fares exactly as an ORDINARY run's in the same
     case: the same status, the same request state, the same number of launches (a retry only where the request
     policy calls for one, never one more)."""
-    sup = _dispatcher_dies_before_settlement(e2e("out hi exit 4"))
+    w = e2e("out hi exit 4")
+    sup = _dispatcher_dies_before_settlement(w)
     ordinary = _dispatcher_dies_before_settlement(e2e("out hi exit 4", supervised=False, name="two"))
-    # (Sol's review of ee36dc1, finding 5) the one difference: the release's exit code, durably reported, is kept
-    # (main's ordinary orphan settles with its code unknown)
+    # (Sol's review of ee36dc1, finding 5) the release's exit code, durably reported, is kept (main's ordinary orphan
+    # settles with its code unknown)
     assert (sup[1], ordinary[1]) == (4, None)
-    assert sup[0] == "gone" and (sup[0],) + sup[2:] == (ordinary[0],) + ordinary[2:], (sup, ordinary)
+    # Both settled "gone", and both requests requeued ONCE by the request policy. (Restated by Sol's review of fb13118,
+    # finding 4) Then, its node silent past NODE_STALE_SECONDS: the ordinary retry takes main's path (no live node: its
+    # preflight fails, blocked, a second record); the supervised one, the key on, WAITS for its node (queued, no
+    # second record, said `readiness_stale`), and is published once its node says ready again
+    assert sup == ("gone", 4, "queued", 1) and ordinary == ("gone", None, "blocked", 2), (sup, ordinary)
+    [waiting] = dispatch.waiting_runs(w.env.board, w.env.p["human"])
+    assert waiting["nodes"] == {"laptop": nodes.STALE}
+    w.env.clock.advance(120)            # (that dispatcher left too; the next one takes over)
+    w.node.last_hello = float("-inf")
+    w.node.tick()                       # (its hello: ready again)
+    new_dispatcher(w.env).tick()
+    runs = [r for r in dispatch.list_runs(w.env.board, w.env.p["human"], limit=100) if r["agent"] == "grok"]
+    assert len(runs) == 2 and all(r.get("supervised") is True for r in runs), runs
 
 
 def test_c3_2c_b_3_e2e_a_lost_acknowledgment_is_replayed_across_the_prune_boundary(e2e):

@@ -97,7 +97,10 @@ class Hub:
             if self.gate is not None:
                 self.in_call.set()
                 self.gate.wait(60)
-            return Resp({"runs": [dict(r) for r in self.runs.values()]})
+            # (C3-2c-c part 2; Sol's review of fb13118, finding 2) the real hub's affirmative word, to a stating fetch
+            stated = (kw.get("params") or {}).get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
+            return Resp({"runs": [dict(r) for r in self.runs.values()]}
+                        | ({"run_attempts": node_runs.RUN_ATTEMPTS_VERSION} if stated else {}))
         if path == "/api/nodes/hello":
             return Resp({"node": "laptop", "projects": [PROJECT], "runners": ["runner"]})
         if path.startswith("/api/nodes/runs/"):

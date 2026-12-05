@@ -170,6 +170,8 @@ class Node:
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         self._held_runs_refused = False     # (C3-2c-b-2) ... and the held runs
         self._run_attempts_refused = False  # (C3-2c-c part 2) ... and the run-attempt capability
+        self.hub_marked = False     # (Sol's review of fb13118, 3) the last hello's answer said marked runs wait here
+        self.hub_speaks = False     # (... 2) the last fetch's answer affirmed the run-attempt protocol
         # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
         # hello: not sent again
         self._checkouts_refused = self._closed_refused = False
@@ -226,6 +228,7 @@ class Node:
         self.outbox_read = False
         self.outbox_unread_said = False
         self.sup_unreadable_attempts: set[str] = set()
+        self.outbox_problems = 0                    # (Sol's review of fb13118, 6) unreadable entries at the last read
         self.outbox_said: set[str] = set()          # unreadable entries already said
         self.evidence_said: set[tuple] = set()      # (attempt, phase) of REFUSED and VOIDED entries already said
         self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt
@@ -511,6 +514,8 @@ class Node:
         # Account pools (account_pools.py): the hub asks for the usage this node's sessions see, only while it has
         # pools; an older hub never does. Read from each answer, so a hub that stops asking gets none.
         self.report_usage = isinstance(out, dict) and out.get("report_usage") is True
+        # (Sol's review of fb13118, finding 3) marked runs are assigned to this node: fetch them (stating the protocol)
+        self.hub_marked = isinstance(out, dict) and out.get("marked_runs") is True
         self.last_hello = self.clock()
         if self.sessions is not None:
             self.sessions.note_hello(sent)      # (node_sessions: a steer's write authority, from the send time)
@@ -524,10 +529,23 @@ class Node:
         protocol it speaks (`?run_attempts=N`): only such a fetch is served a supervised (marked) run, so an older
         process polling under the same identity never receives one. Without it (every node with the key off and no
         run state) the request is main's, byte for byte."""
-        if self.run_sup is None:
+        if self.run_sup is None and not self.hub_marked:
+            self.hub_speaks = False
             return self._call("GET", "/api/nodes/assignments")
-        return self._call("GET", "/api/nodes/assignments",
-                          params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
+        # (Sol's review of fb13118, finding 3) also a node with no run supervision whose hub said marked runs wait for
+        # it (`marked_runs` in its hello's answer): it fetches them to refuse them before GO, typed
+        got = self._call("GET", "/api/nodes/assignments", params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
+        # (finding 2) the hub's affirmative word that it speaks the protocol: without it no marked run is started
+        self.hub_speaks = isinstance(got, dict) and got.get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
+        return got
+
+    def owns_no_run_state(self) -> bool:
+        """(Sol's review of fb13118, finding 3) A node with no run supervision (its key off, and no run state at its
+        start) that can PROVE no attempt of a run is started or owned here: its journal was restored whole at its one
+        location, with no run's record (else `run_sup` would be built), and no run outbox exists there now."""
+        from . import run_outbox
+        return (self.run_sup is None and self.journal_whole
+                and not os.path.lexists(os.path.join(self.state.root, run_outbox.OUTBOX_DIR)))
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:
         try:
@@ -574,6 +592,11 @@ class Node:
                             elif self.run_sup is not None and node_runs.hub_attempt_of(r) is not None:
                                 # (C3-2c-b-3, P0-2) not reported: said once, as `_start` says it
                                 self._say_journal_wait()
+                            elif (node_runs.hub_attempt_of(r) is not None and self.hub_speaks
+                                  and self.owns_no_run_state()):
+                                # (Sol's review of fb13118, finding 3) a key-off node with provably nothing of it
+                                attempt = node_runs.hub_attempt_of(r)
+                                node_runs.no_go(self, rid, attempt, "stopped before start")
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):
@@ -851,6 +874,24 @@ class Node:
         # attempt missing or malformed, or no seam) NEVER falls through to the ordinary spawn: refused, said once,
         # nothing started (no report: none could name a valid attempt, or no supervision here to stand behind it)
         hub_attempt = node_runs.hub_attempt_of(r)
+        if r.get("supervised") is not None and not self.hub_speaks:
+            # (Sol's review of fb13118, finding 2) a marked run on a listing whose hub did not affirm the run-attempt
+            # protocol (a hub that lists marks without enforcing it: the base build): nothing starts and nothing is
+            # refused; held, said once
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: a supervised assignment from a hub that did not affirm the run-attempt protocol: "
+                            "held, nothing started", rid)
+            return
+        if hub_attempt is not None and self.run_sup is None and self.owns_no_run_state():
+            # (Sol's review of fb13118, finding 3) its key off and no run state here, provably: no CLI of it started
+            # and nothing of it is owned here, so it is refused before GO, typed, for its exact attempt
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: a supervised assignment this node does not admit (%s): refused before start",
+                            rid, node_runs.REFUSED_KEY_OFF)
+            node_runs.refuse_before_go(self, rid, hub_attempt, node_runs.REFUSED_KEY_OFF)
+            return
         if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):
             # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass, said there; Sol's check
             # of 72ec6de: the journal not restored whole at this start, said once)

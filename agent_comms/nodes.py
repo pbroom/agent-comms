@@ -258,7 +258,13 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
                   (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400,
                    now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX))
     # Only a hub with account pools asks for usage (`report_usage`): without them the answer is what it always was.
-    return {"node": p.name, "hub_time": now, **info} | ({"report_usage": True} if pooled else {})
+    # (Sol's review of fb13118, finding 3) `marked_runs`: a supervised run is assigned to this node and not ended, so a
+    # node whose key is off now and that owns no run state still fetches them (stating the protocol) and refuses them
+    # before GO, typed, instead of never seeing them. Only then: with no marked run (every hub with its key off) the
+    # answer is as it was
+    marked = has_marked(board.conn, p.name)
+    return ({"node": p.name, "hub_time": now, **info} | ({"report_usage": True} if pooled else {})
+            | ({"marked_runs": True} if marked else {}))
 
 
 def _run_attempts(value: Any) -> dict | None:
@@ -530,19 +536,24 @@ def unready(board: Board, project: str, agent: str, runtime: str | None, allowed
     """(C3-2c-c part 2) The nodes that would take this run but for their readiness (room aside), each with why it is
     not ready (`readiness`): what the dispatch status says of a supervised run that waits for a ready node."""
     now = board.now()
+    # (Sol's review of fb13118, finding 4) a node unseen past NODE_STALE_SECONDS is kept HERE (never for publication:
+    # `node_for` drops it): a run whose one node went silent waits for it, said `readiness_stale`, instead of taking
+    # main's path (its preflight would block the request for want of a local directory)
     return {info["node"]: why for info in _candidates(board, project, agent, runtime, allowed,
                                                       headless_browser=headless_browser,
-                                                      browser_origins=browser_origins, now=now)
+                                                      browser_origins=browser_origins, now=now, live_only=False)
             if (why := readiness(info, now)) is not None}
 
 
 def _candidates(board: Board, project: str, agent: str, runtime: str | None, allowed: dict[str, dict] | None, *,
-                headless_browser: bool, browser_origins: list[str] | None, now: float, sessions: bool = False):
-    """`node_for`'s nodes before readiness and room, the most recently seen first (main's filters, in main's order)."""
+                headless_browser: bool, browser_origins: list[str] | None, now: float, sessions: bool = False,
+                live_only: bool = True):
+    """`node_for`'s nodes before readiness and room, the most recently seen first (main's filters, in main's order).
+    `live_only=False` (`unready`'s diagnostic alone) keeps the nodes unseen past NODE_STALE_SECONDS."""
     project = project.rstrip("/") or "/"
     keys = {agent} | ({runtime} if runtime else set())
     for info in sorted(nodes(board), key=lambda i: -float(i.get("last_seen") or 0)):
-        if now - float(info.get("last_seen") or 0) > NODE_STALE_SECONDS:
+        if live_only and now - float(info.get("last_seen") or 0) > NODE_STALE_SECONDS:
             continue
         grant = (allowed or {}).get(info["node"])
         if (not grant or not grant_covers(grant, project)
@@ -575,7 +586,9 @@ def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = No
     with db.write_tx(board.conn) as c:
         if _get(c, RUN_PREFIX + run["run_id"]) is not None:
             raise Conflict(f"run {run['run_id']} is already assigned")
-        if run_attempts.supervised(run) and (why := readiness(_get(c, NODE_PREFIX + node), now)) is not None:
+        # (Sol's review of fb13118, finding 5) judged at a time read INSIDE the transaction: a wait for the write lock
+        # that crosses the freshness deadline must not publish on the earlier time
+        if run_attempts.supervised(run) and (why := readiness(_get(c, NODE_PREFIX + node), board.now())) is not None:
             raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published")
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
         _put_also(c, also, now)
@@ -616,7 +629,23 @@ def assignments(board: Board, p: Principal, protocol: Any = None) -> dict:
                 # never runs it as an ordinary run); an ordinary run's entry is main's, byte for byte
                 item["supervised"] = {"attempt": r.get("attempt")}
             out.append(item)
-    return {"node": p.name, "runs": out}
+    # (Sol's review of fb13118, finding 2) the hub's AFFIRMATIVE word that it speaks the protocol, only to a fetch that
+    # stated it (every other answer is main's): a node lets a marked run go only on a listing that carries it, never on
+    # one from a hub that lists marks without enforcing the protocol (the base build, 666d960)
+    return {"node": p.name, "runs": out} | ({"run_attempts": RUN_ATTEMPTS_VERSION} if speaks else {})
+
+
+def has_marked(conn, node: str) -> bool:
+    """(Sol's review of fb13118, finding 3) The node has an unended supervised (marked) run assigned to it."""
+    for (value,) in conn.execute("SELECT value FROM board_state WHERE key >= ? AND key < ?",
+                                 (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1))):
+        try:
+            r = json.loads(value)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(r, dict) and r.get("node") == node and r.get("state") != "ended" and run_attempts.supervised(r):
+            return True
+    return False
 
 
 def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None, exit_code: Any = None,

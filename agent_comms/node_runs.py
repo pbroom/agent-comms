@@ -455,6 +455,11 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         except Exception:
             uncertain.append("the assignment could not be read")
             return False
+        if not isinstance(got, dict) or got.get("run_attempts") != RUN_ATTEMPTS_VERSION:
+            # (Sol's review of fb13118, finding 2) no affirmative word that the hub speaks the protocol (a hub that lists
+            # marks without enforcing it): no GO; uncertain, as a failed read
+            uncertain.append("the hub did not affirm the run-attempt protocol")
+            return False
         runs = got.get("runs") if isinstance(got, dict) else None
         if not isinstance(runs, list):
             uncertain.append("the hub's listing was not well-formed (its shape)")
@@ -845,6 +850,7 @@ def _view(node: Any, entries: list, problems: list, restored: list) -> dict:
                             "never started or reported here while it is there; a person may delete it", d.run_id,
                             d.hub_attempt)
     node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}
+    node.outbox_problems = len(problems)    # (Sol's review of fb13118, finding 6: readiness reads it)
     node.sup_done_attempts |= {d.hub_attempt for d in entries}
     owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
     node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}
@@ -876,7 +882,9 @@ def readiness(node: Any) -> dict:
         why = NOT_READY_JOURNAL
     else:
         _read(node)
-        why = None if node.outbox_read else NOT_READY_OUTBOX
+        # (Sol's review of fb13118, finding 6) also not ready while any entry is unreadable (its attempt stays fenced
+        # and its file kept, as before): only a whole read is ready
+        why = None if node.outbox_read and not node.outbox_problems else NOT_READY_OUTBOX
     return {"version": RUN_ATTEMPTS_VERSION, "ready": why is None} | ({"reason": why} if why else {})
 
 

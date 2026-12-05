@@ -115,11 +115,39 @@ class Run:
             out["claude-ok"] = ("claude-code", claude)
             out["claude-long"] = ("claude-code", claude + ["--allowedTools", "Bash(sleep:*)"])
         if self.args.codex_bin:
+            # (Sol's review of fb13118, finding 1) as scripts/session-host-e2e.py isolates it: plugins and apps off, and
+            # every MCP server the user's Codex configuration names disabled by a `-c` override for these processes
+            # only, checked BEFORE anything is launched (one of them may be the user's real board)
             codex = [self.args.codex_bin, "exec", "--cd", "{project}", "--sandbox", "read-only", "--skip-git-repo-check",
-                     "{prompt}"]
+                     "--disable", "plugins", "--disable", "apps", *self.codex_quiet(), "{prompt}"]
             out["codex-ok"] = ("codex-cli", codex)
             out["codex-long"] = ("codex-cli", codex)
         return out
+
+    def codex_quiet(self) -> list[str]:
+        """`-c` overrides that disable every MCP server the user's Codex configuration names, for this run's Codex
+        processes only (scripts/session-host-e2e.py's `codex_quiet`): the names come from `codex mcp list --json`, and
+        the list is asked again WITH the overrides; any server still enabled, or a name no override can carry, stops the
+        run before anything is launched."""
+        base = [self.args.codex_bin, "mcp", "list", "--json", "--disable", "plugins", "--disable", "apps"]
+
+        def listed(extra: list[str]) -> list[dict]:
+            r = subprocess.run(base + extra, cwd=str(self.tmp), capture_output=True, text=True, timeout=60,
+                               env=self.env)
+            if r.returncode != 0:
+                raise SystemExit(f"FAIL: `codex mcp list` failed:\n{r.stderr[-800:]}")
+            return [x for x in json.loads(r.stdout) if isinstance(x, dict)]
+
+        names = [x.get("name") for x in listed([]) if x.get("enabled") is not False]
+        odd = [n for n in names if not isinstance(n, str) or not n.replace("-", "").replace("_", "").isalnum()]
+        if odd:
+            raise SystemExit(f"FAIL: cannot disable these MCP servers with a -c override: {odd}")
+        quiet = [x for n in names for x in ("-c", f"mcp_servers.{n}.enabled=false")]
+        left = [x.get("name") for x in listed(quiet) if x.get("enabled") is not False]
+        if left:
+            raise SystemExit(f"FAIL: these MCP servers of the Codex configuration could not be disabled: {left}")
+        print(f"codex: {len(names)} configured MCP server(s) disabled for this run's processes by -c override")
+        return quiet
 
     def write_settings(self) -> None:
         agents_path = self.hub_home / "agents.toml"
