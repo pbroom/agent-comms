@@ -8,6 +8,7 @@ What a turn does is in its text:
 - `sleep N ...`: the turn takes N seconds.
 - `hold PATH ...`: the turn lasts until the file PATH exists (at most 120 seconds): a turn held open for as long as
   a test needs, released by creating the file.
+- `think-until PATH ...`: as `hold`, but with no tool (as `think`): a line queued meanwhile runs as its own next turn.
 - `wait-init PATH REST`: the turn's `init` waits until the file PATH exists (stdin is read meanwhile: a control
   request is answered, before the `init`); then the turn is REST.
 - `fail ...`: the result is an error; so is a turn whose text has the word `fail-own` anywhere (a steer, which the
@@ -92,8 +93,8 @@ result gate M8 recorded (C3-2b-6: Claude's third evidence shape). More words:
   With `take`, the lines queued until its end are folded into it (its result lists them); without, they run as their
   own turns after it. `think N bg ...`: the turn takes N seconds with no tool first (a line queued meanwhile is
   not folded into it), then as `bg ...`.
-A child's task comes framed by the hub (`<<<task T>>>` ... `<<<end task T>>>`): `sleep`, `think`, `hold` and `bg` are
-read at the start of the task inside that frame.
+A child's task comes framed by the hub (`<<<task T>>>` ... `<<<end task T>>>`): `sleep`, `think`, `hold`,
+`think-until` and `bg` are read at the start of the task inside that frame.
 - `notify-in` / `notify-error-in`: before the turn's result, a zero-turn task notification `result` (`num_turns` 0,
   `origin.kind` `task-notification`, no echo): a success, or an error. `notify-after`: one right after the result.
 - `reinit`: before the turn's result, a `compact_boundary` system line and a second `init` with no echo (as a
@@ -487,8 +488,8 @@ def main() -> None:
                           "tools": tools, "claude_code_version": version, "capabilities": caps,
                           **echo(turn, text, [message])}), flush=True)
         going, tool = True, False
-        # A child's task comes in the hub's frame (<<<task T>>> ... <<<end task T>>>): `sleep`, `think`, `hold` and
-        # `bg` are read at the start of the task itself (the reply still names the whole text).
+        # A child's task comes in the hub's frame (<<<task T>>> ... <<<end task T>>>): `sleep`, `think`, `hold`,
+        # `think-until` and `bg` are read at the start of the task itself (the reply still names the whole text).
         framed = re.search(r"<<<task [0-9a-f]+>>>\n(.*?)\n<<<end task [0-9a-f]+>>>", text, re.S)
         cmd = framed.group(1) if framed else text
         stubborn = re.search(r"\bstubborn-member (/\S+)", text)
@@ -514,10 +515,10 @@ def main() -> None:
         if pause:
             tool = pause.group(1) == "sleep"
             going = stdin.wait(float(pause.group(2)))
-        held = re.match(r"hold (/\S+)", cmd)
+        held = re.match(r"(hold|think-until) (/\S+)", cmd)
         if held:
-            tool = True
-            going = stdin.wait(120, until=lambda: os.path.exists(held.group(1)))
+            tool = held.group(1) == "hold"
+            going = stdin.wait(120, until=lambda: os.path.exists(held.group(2)))
         if not going:
             stdin.lifecycle(message, "cancelled")
             emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 1,

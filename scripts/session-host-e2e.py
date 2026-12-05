@@ -141,7 +141,8 @@ Z10. (stand-in, and the real CLI: gate M8 in a RESUMED process, ruling E) A sess
 Then, stand-in only (review round 1, ruling D), before Z4:
 Z5. A parent steers its Claude child with `board_session_send(mode=steer, wait=true)`, twice (two children): the
     wait takes N's result with `next_turn`, S's own reply in a block of its own after the hub's line; the second S
-    fails as its own turn, and its failure detail is kept (in the facts and in the text).
+    fails as its own turn, and its failure detail is kept (in the facts and in the text). Each child's text-only turn
+    (`think-until`) lasts until the parent's S is queued in it.
 Z6. The node restarts while N is held and S's own turn runs: N's native end, `next_turn` with S cut; the session
     goes on in a new process and S is never written again.
 Z8. The bound: with a turn timeout of 12 s (that node run only), S's own turn outlasts it: N's native end comes
@@ -1512,6 +1513,24 @@ claude_steer = false
             time.sleep(0.05)
         return 0, sent, out, line
 
+    def _z_steers(self, sid: str, what: str, seconds: float = 60) -> None:
+        """(C3-2c-c part 0) Until the hub's record of the session says its process steers (`modes` has `steer`): a
+        Claude process says so only from its first `init` (its node then reports it), and until then the hub refuses
+        a steer. `delivered` alone is earlier: the message is on the process's stdin, not yet read."""
+        self.wait_for(f"{what}: the hub's record of session {sid} to say its process steers (`steer` in its modes, "
+                      "reported by its node after the process's first init)", lambda: "steer" in self.hub_modes(sid),
+                      seconds)
+
+    def _z_queued(self, sid: str, text: str) -> bool:
+        """A line carrying `text` was written to the session's process and the process queued it inside the turn in
+        flight (its `command_lifecycle` "queued" for that line's uuid, in the session's transcript)."""
+        try:
+            mine = {x.get("uuid") for x in self._z_framed(text)} - {None}
+            return any(f.get("type") == "command_lifecycle" and f.get("state") == "queued"
+                       and f.get("command_uuid") in mine for f in self.transcript(sid))
+        except (OSError, ValueError):       # a line still being written
+            return False
+
     def _z_wait(self, sid: str, rid: str, text: str) -> tuple[int, dict, str]:
         rc, out, err = self.board_rc("session", "send", sid, text, "--mode", "steer", "--request-id", rid, "--wait",
                                      "--json")
@@ -1566,7 +1585,7 @@ claude_steer = false
         sid = self._claude_root(n_text, model)
         m = self.message(sid, 1, lambda m: m["state"] == "delivered", 90)
         self.check(m is not None, "message 1's turn is in flight")
-        time.sleep(1.0 if real else 0.3)
+        self._z_steers(sid, "Z2")
         _, _, _, line = self._z_steer(sid, "z2", s_text)
         n_line = self._z_line(n_text)
         if not real:
@@ -1792,18 +1811,27 @@ claude_steer = false
         self._running(rid, 2, False)
         kids = []
         for name, steer, ok in (("z5", "plum please z5", True), ("z5b", "fail-own z5b", False)):
+            # (C3-2c-c part 0) The child's turn has no tool (S then runs as its own next turn) and lasts until the
+            # parent's steer is queued in it, however late the parent's call arrives: `think-until` (the stand-in).
+            release = self.tmp / f"{name}-child"
             [made] = self.mcp_calls(SPAWN_AGENT, [["board_session_spawn", {
-                "task": f"think 6 {name}", "child_agent": STEER_AGENT, "access": "read-only"}]], rid)
+                "task": f"think-until {release} {name}", "child_agent": STEER_AGENT, "access": "read-only"}]], rid)
             if made["error"]:
                 raise SystemExit(f"FAIL: the Claude child was refused: {made['text'][:600]}")
             kid = json.loads(made["text"])["child"]["id"]
             kids.append(kid)
             self.message(kid, 1, lambda m: m["state"] == "delivered", 90)
-            time.sleep(0.5)
+            self._z_steers(kid, name)
             got: list = []
             th = threading.Thread(target=lambda: got.append(self.mcp_calls(SPAWN_AGENT, [["board_session_send", {
                 "child": kid, "message": steer, "mode": "steer", "wait": True}]], rid)))
             th.start()
+            try:
+                # (an answer before S is queued is a refusal: the checks below say it, with its text)
+                self.wait_for(f"{name}: the child's process to queue the parent's steer inside N's turn",
+                              lambda: self._z_queued(kid, steer) or not th.is_alive(), 120)
+            finally:
+                release.touch()
             th.join(120)
             [sent] = got[0] if got else [{"error": True, "text": "no answer"}]
             answer = json.loads(sent["text"]) if not sent["error"] else {}
@@ -1821,7 +1849,8 @@ claude_steer = false
                        + ("succeeded" if ok else "failed"))
             head, _, tail = text.partition("\nYour steer (sent while this turn ran) ran as a turn of its own after "
                                            "it; its reply follows.\n<<<child-output ")
-            self.check(f"THINK 6 {name.upper()}" in head and "<<<end child-output " in head and tail
+            self.check(f"THINK-UNTIL {str(release).upper()} {name.upper()}" in head and "<<<end child-output " in head
+                       and tail
                        and ("PLUM PLEASE Z5" in tail if ok else "FAIL-OWN Z5B" in tail),
                        f"{name}: N's reply in its block; the hub's line; S's own reply in a block of its own after it")
             if not ok:
