@@ -220,6 +220,7 @@ def test_c3_2c_c_2_an_old_process_polling_under_a_formerly_ready_identity_never_
     old.tick()
     old.tick()
     assert nenv.node_spawner.calls == [] and rid not in old.running
+    assert rid not in [r["run_id"] for r in old._call("GET", "/api/nodes/assignments")["runs"]], "not even listed"
     assert nodes.run(nenv.board, rid)["state"] == "assigned"
     assert [r["supervised"] for r in listed(nenv) if r["run_id"] == rid] == [{"attempt": a}]
     [view] = [r for r in runs(nenv) if r["run_id"] == rid]
@@ -327,6 +328,174 @@ def test_c3_2c_c_2_assign_rechecks_readiness_inside_its_transaction(hub):
     assert nodes.run(hub.board, "r1")["state"] == "assigned"
     assign(hub, "r2")                               # (ready: published)
     assert nodes.run(hub.board, "r2")["supervised"] is True
+
+
+@pytest.mark.parametrize("lost", ["key-off-hello", "not-ready-hello"])
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger(nenv, monkeypatch, lost):
+    """(The Codex review bot's finding on 312e9dc) `_ready_wait` and the preflight passed; the only node's hello then
+    states no readiness (its key off, or not ready) just before the launch reservation. The run is never taken for a
+    local one (this machine has no run directory for it): nothing is reserved or charged, no run record, the request
+    stays queued, the trigger stays pending with the typed reason; ready again, it is published once, marked."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nenv.board.reserve_dispatch_launch
+    lose = {"key-off-hello": None, "not-ready-hello": ready(ready=False, reason="journal_not_whole")}[lost]
+
+    def racing(*a, **k):
+        racing.calls += 1
+        if racing.calls == 1:
+            say(nenv, lose)
+        return real(*a, **k)
+    racing.calls = 0
+    monkeypatch.setattr(nenv.board, "reserve_dispatch_launch", racing)
+    post_ = queued_post(nenv)
+    left = nenv.board.active_dispatch_rules(nenv.p["human"])[0]["launches_left"]
+    nenv.d.tick()
+    assert runs(nenv) == [] and nenv.node_spawner.calls == []
+    assert request_state(nenv, post_) == "queued" and [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    assert nenv.board.active_dispatch_rules(nenv.p["human"])[0]["launches_left"] == left, "nothing charged"
+    nenv.d.tick()
+    [w] = dispatch.waiting_runs(nenv.board, nenv.p["human"])
+    assert w["post_id"] == post_["id"] and w["nodes"]["laptop"] == (nodes.NOT_ADVERTISED if lost == "key-off-hello"
+                                                                    else "journal_not_whole")
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    for _ in range(2):
+        nenv.d.tick()
+    [r] = runs(nenv)
+    assert r.get("supervised") is True and nodes.run(nenv.board, r["run_id"])["supervised"] is True
+    assert request_state(nenv, post_) == "queued" and pending(nenv) == []
+
+
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_the_preflight_never_fails_the_run(nenv, monkeypatch):
+    """(The bot's finding on 312e9dc, the same hole one step earlier) The node loses readiness between `_ready_wait`
+    and the preflight, whose node lookup then finds no ready node and this machine no run directory: not a preflight
+    failure. No record, the request queued, the trigger pending with its reason; ready again, published once."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nenv.d._preflight
+
+    def racing(*a, **k):
+        if not racing.done:
+            racing.done = True
+            say(nenv, None)
+        return real(*a, **k)
+    racing.done = False
+    monkeypatch.setattr(nenv.d, "_preflight", racing)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    assert runs(nenv) == [] and request_state(nenv, post_) == "queued"
+    assert [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    assert pending(nenv)[0]["ready_wait"] == {"laptop": nodes.NOT_ADVERTISED}
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r.get("supervised") is True and request_state(nenv, post_) == "queued" and pending(nenv) == []
+
+
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_routing_by_access_never_reroutes(nenv, tmp_path, monkeypatch):
+    """(The bot's finding on 312e9dc, routing by access) grok's sign-in is held on the laptop, codex holds it on the
+    hub. The laptop loses readiness after `_ready_wait`: the request is not handed to codex (no successor, no `routed`
+    record); it waits for the laptop, and is published there once, marked, when it is ready again."""
+    from test_access_routing import SIGNED_IN, hub_checkout, laptop, signed_in_request
+    from agent_comms import access
+    hub_checkout(nenv, tmp_path)
+    laptop(nenv, runner="grok")
+    nenv.d.config.runner_access = {"codex": [access.browser("https://tenant.example:443")]}
+
+    def hello(cap):
+        return nodes.hello(nenv.board, nenv.p["laptop"], [PROJECT], ["grok"], 2, access={"grok": SIGNED_IN},
+                           run_attempts=cap)
+    hello(ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["codex", "grok"])
+    real = nenv.d._browser_node_busy        # (the step just before routing by access)
+
+    def racing(*a, **k):
+        if not racing.done:
+            racing.done = True
+            hello(None)
+        return real(*a, **k)
+    racing.done = False
+    monkeypatch.setattr(nenv.d, "_browser_node_busy", racing)
+    post_ = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert [r for r in runs(nenv) if r["status"] == "routed"] == [] and runs(nenv) == []
+    assert request_state(nenv, post_) == "queued" and [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    hello(ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["agent"] == "grok" and r["node"] == "laptop" and r.get("supervised") is True and pending(nenv) == []
+
+
+def _reconcile_6d51950(self):
+    """`Dispatcher._reconcile_ended_requests` as at 6d51950 (the deployed build: `git show 6d51950:agent_comms/
+    dispatch.py`), verbatim but for the module names, run against this build's dispatcher."""
+    from agent_comms import requeue
+    for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
+        record = json.loads(value)
+        if record.get("status") in dispatch.ACTIVE:
+            continue
+        stopped = requeue.requeue_stop(record)
+        for post_id in record.get("request_ids", []):
+            if stopped and requeue.decided(record, post_id):
+                continue    # settled when the run ended; never rewrite an old run record on every tick
+            self._request_failure(post_id, record["agent"],
+                "Runner ended without explicit request completion: " + record.get("status", "unknown"),
+                record["run_id"], stopped=stopped)
+
+
+def _reconcile_1ec7bff(self):
+    """The same as at 1ec7bff (part 1's head, the floor's side of this PR): 6d51950's plus the supervised skips."""
+    from agent_comms import requeue
+    for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
+        record = json.loads(value)
+        if record.get("status") in dispatch.ACTIVE or self._unreleased(record):
+            continue
+        stopped = requeue.requeue_stop(record)
+        for post_id in record.get("request_ids", []):
+            if stopped and requeue.decided(record, post_id):
+                continue    # settled when the run ended; never rewrite an old run record on every tick
+            self._request_failure(post_id, record["agent"],
+                "Runner ended without explicit request completion: " + record.get("status", "unknown"),
+                record["run_id"], stopped=stopped)
+        if run_attempts.supervised(record) and record.get("requests_settled") != record.get("attempt"):
+            self._requests_settled(record["run_id"])    # (C3-2c-c part 1: the recovery marks it too)
+
+
+@pytest.mark.parametrize("older", [_reconcile_6d51950, _reconcile_1ec7bff], ids=["6d51950", "1ec7bff"])
+def test_c3_2c_c_2_an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle(nenv, monkeypatch, older):
+    """(The independent review of 312e9dc, blocker 1) The race leaves an `unpublished` record and the request queued;
+    rollback step 5 turns the dispatcher's key off; the request is published as an ordinary run, which runs; both drain
+    checks may say "yes" and the dispatcher is downgraded. The OLDER reconciliation then finds nothing to settle on the
+    `unpublished` record: the request stays queued for the run working on it, never blocked under it."""
+    from agent_comms import drain
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nodes.assign
+
+    def racing(board, node, run, also=None):
+        say(nenv, None)
+        return real(board, node, run, also=also)
+    monkeypatch.setattr(nodes, "assign", racing)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    monkeypatch.setattr(nodes, "assign", real)
+    first = f"s{post_['seq']}-grok"
+    d = nenv.d._get(nenv.d.RUN_PREFIX + first)
+    assert d["status"] == "unpublished" and d["unpublished_request_ids"] == [post_["id"]], d
+    nenv.d.supervised_runs = False      # (rollback step 5: the dispatcher's key off)
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [later] = [r for r in runs(nenv) if r["run_id"] != first]
+    nenv.node.tick()
+    assert nodes.run(nenv.board, later["run_id"])["state"] == "running" and request_state(nenv, post_) == "queued"
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+    older(nenv.d)
+    nenv.d._reconcile_ended_requests()
+    assert request_state(nenv, post_) == "queued", "never blocked under the run working on it"
 
 
 @pytest.mark.parametrize("way", ["unready-at-commit", "ready-at-commit"])

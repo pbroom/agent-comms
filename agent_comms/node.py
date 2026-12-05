@@ -537,7 +537,9 @@ class Node:
             self.hub_speaks = False
             return self._call("GET", "/api/nodes/assignments")
         # (Sol's review of fb13118, finding 3) also a node with no run supervision whose hub said marked runs wait for
-        # it (`marked_runs` in its hello's answer): it fetches them to refuse them before GO, typed
+        # it (`marked_runs` in its hello's answer): it fetches them stating the protocol, and HOLDS them (the structure
+        # ruling, N: no claim from the absence of state); only a node whose run supervision is still active can refuse
+        # one before GO, typed, once its journal and outbox establish that the attempt never started and is not owned
         got = self._call("GET", "/api/nodes/assignments", params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
         # (finding 2) the hub's affirmative word that it speaks the protocol: without it no marked run is started
         self.hub_speaks = self.affirms(got)
