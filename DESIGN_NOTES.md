@@ -27572,3 +27572,24 @@ N ...", each applied by hand, each caught (D: the drain pins; R: the release pin
 - **Production:** `nodes.report` returns `_for_node(new)`, the same object for every record without `person_release`
   (every production record). The rest is the release command, the drain command and drain.py, which a production hub,
   dispatcher and node run only when a person runs those commands.
+
+### Sol's review of 388f31c
+
+Both held. Rows "Sol 388f31c ...", each applied by hand, each caught.
+- **(blocker) Every stored pointer is validated.** The pointer was checked only when it named a root other than the
+  resolved ones, so with `AGENT_COMMS_SUPERVISOR_STATE` naming the same MISSING root (an unmounted volume, say),
+  `resolve` accepted it, the check was skipped, and the loaders read the missing directories as empty: "yes". Now
+  every stored pointer is validated BEFORE the roots are deduplicated:
+  - one whose root is not absolute (an unreadable or malformed pointer included) is "unknown";
+  - a root it names that is missing or cannot be listed is "unknown".
+  - Pin D `..._node_the_root_its_pointer_names_is_read_too[root-missing-with-the-variable-set-to-it|pointer-
+    relative]`. The relative case runs where a directory of that relative name exists and is empty, so only the check
+    refuses it.
+  - Rows: every pointer validated (the old skip back: [root-missing-with-the-variable-set-to-it] answers "yes"); a
+    relative root is malformed ([pointer-relative] answers "yes"). "the root the pointer names is read too" and "a
+    missing pointed root is unknown" re-applied: caught (4 and 2 cases).
+- **(should) The whole command is guarded.** `_drain_check` now wraps all of it (`_drain_answer`: the import, the
+  check, the formatting and the printing). Any exception is said as "unknown" if it still can be (the exception's
+  type only; JSON with `--json`) and exits 3. The fallback uses literals only, so a failed import cannot stop it.
+  - Pin D `..._a_failure_importing_formatting_or_printing_the_answer_exits_3[import|format|print-json]`.
+  - Rows: the guard (all 3 cases); "drain exit 0 only for yes" re-anchored (`if code:`) and re-applied (6 pins fail).
