@@ -564,6 +564,29 @@ ROWS = [
     ('DS13', "Sol e21d9c4 3 the route check asks the request's browser policy",     # (re-anchored: Sol 20980fe 1)
      '        if self._denied(d.agent, d.thread_id, d.post_id):\n            return BROWSER_DENIED',
      '        if False:\n            return BROWSER_DENIED'),
+    # The Codex review bot on #157: a blocker meeting a requirement the decision never saw defers
+    ('DS13', 'Bot 157 the browser blocker defers an origin the decision never saw',
+     "                        if decision is not None and req['origin'] not in decision.origin_routes:\n"
+     "                            # (The Codex review bot on #157)",
+     "                        if False:\n"
+     "                            # (The Codex review bot on #157)"),
+    ('DS13', 'Bot 157 the headless blocker defers an origin the decision never saw',
+     "                if decision is not None and req['origin'] not in decision.origin_routes:\n"
+     "                    return REQUIREMENTS_CHANGED",
+     "                if False:\n                    return REQUIREMENTS_CHANGED"),
+    ('DS13', "Bot 157 a blocker's drift defers the item in the pass",
+     '            if decision is not None and error == REQUIREMENTS_CHANGED:', '            if False:'),
+    ('DS13', "Bot 157 the launch's browser blocker drift is given back, never a failed start",
+     '                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:\n'
+     '                    # (The Codex review bot on #157)',
+     '                if False:\n                    # (The Codex review bot on #157)'),
+    ('DS13', "Bot 157 the launch's headless blocker drift is given back, never a failed start",
+     '                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:\n'
+     '                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same',
+     '                if False:\n                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same'),
+    ('DS13', "Bot 157 a launch-time deferral names the decision's node",
+     '        node = decision.node if decision is not None else None   # (the bot on #157',
+     '        node = None   # (the bot on #157'),
     # Sol's review of 20980fe
     ('DS13', 'Sol 20980fe 1 a denied request has no successor',
      '        if self._denied(d.agent, d.thread_id, d.post_id):\n            # (Sol\'s review of 20980fe, finding 1)',

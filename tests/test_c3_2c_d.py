@@ -798,6 +798,111 @@ def test_c3_2c_209_2_a_successor_whose_signed_in_browser_is_in_use_is_not_handed
     assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
 
 
+def laptop_signed_in(nenv):
+    """The laptop: grok's runner there holds the tenant's sign-in, ready; the hub grant lists that access."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+
+
+def bind_desktop(env, post) -> None:
+    """A signed-in (desktop) browser requirement FIRST bound to an existing request (none was bound before)."""
+    from test_access_routing import URL
+    br.bind_request(env.board, env.p["human"], env.sid["human"], post["id"], "grok", URL, execution_context="desktop")
+
+
+def drifted(nenv, post, charged, node="laptop") -> None:
+    """The item deferred for changed requirements: no failure, no block, no record but an `unpublished` one at most,
+    nothing charged net, said `requirements_changed` from this pass."""
+    held(nenv, post, charged)
+    assert not [r for r in runs(nenv) if r["status"] in ("preflight_failed", "spawn_failed")], runs(nenv)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, node)]
+
+
+@pytest.mark.parametrize("step", ["preflight", "launch"])
+def test_c3_2c_bot157_a_requirement_first_bound_before_the_browser_blocker_defers(nenv, monkeypatch, step):
+    """(The Codex review bot on #157) A desktop requirement is FIRST bound to grok's request after the pass's decision
+    (which saw none, so its signed-in routes name no origin) and before `_browser_blocker` reads it: in the preflight,
+    or in `_launch` (after its own requirements check). The blocker must not read the missing cached route as "no
+    machine holds it": the item defers (`requirements_changed`), and the next pass launches it on the laptop, which
+    holds that sign-in."""
+    laptop_signed_in(nenv)
+    post = human_post(nenv, ["grok"], body="Install the preview package")
+    charged = left(nenv)
+    real, calls = nenv.d._browser_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == (1 if step == "preflight" else 2):
+            bind_desktop(nenv, post)
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_browser_blocker", racing)
+    nenv.d.tick()
+    drifted(nenv, post, charged)
+    monkeypatch.setattr(nenv.d, "_browser_blocker", real)
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["browser_access"] == [ORIGIN]
+
+
+@pytest.mark.parametrize("step", ["preflight", "launch"])
+def test_c3_2c_bot157_an_origin_added_before_the_headless_blocker_defers(nenv, monkeypatch, step):
+    """(The Codex review bot on #157) A recovery wrapper's signed-in origins CHANGE after the decision (a second
+    source, another origin, linked) and before `_headless_blocker` reads them (`_browser_blocker` reads only the
+    wrapper's own rows, which carry none): in the preflight, or in `_launch`. The new origin is not in the decision's
+    cached routes: the item defers (`requirements_changed`), never a failure."""
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    wrapper = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, wrapper["id"], source["id"])
+    charged = left(nenv)
+
+    def another_origin():
+        other = human_post(nenv, ["grok"], body="Another", browser_requirement={
+            "recipient": "grok", "target_url": "https://other.example/x", "execution_context": "desktop"})
+        block(nenv, other)
+        nenv.board.conn.execute("INSERT INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)", (
+            __import__("agent_comms.recovery", fromlist=["PREFIX"]).PREFIX + f"{wrapper['id']}.2",
+            __import__("json").dumps({"sources": [{"post_id": other["id"], "recipient": "grok"}]}), "human",
+            nenv.board.now()))
+    real, calls = nenv.d._headless_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == (1 if step == "preflight" else 2):
+            another_origin()
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_headless_blocker", racing)
+    nenv.d.tick()
+    drifted(nenv, wrapper, charged)
+    # (the next pass decides for both origins: no machine holds the second one, so ONE genuine failure, as now)
+    monkeypatch.setattr(nenv.d, "_headless_blocker", real)
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    failed = [r for r in runs(nenv) if r["status"] == "preflight_failed"]
+    assert len(failed) == 1 and "signed-in desktop browser" in failed[0]["error"], runs(nenv)
+    assert request_state(nenv, wrapper) == "blocked" and assigned(nenv) == []
+
+
+def test_c3_2c_bot157_an_unchanged_requirement_with_no_route_still_fails_as_now(nenv):
+    """The control: a signed-in requirement bound from the start, unchanged, that no machine holds (and no other agent
+    either) fails its preflight exactly as before, blocked with the blocker's sentence; nothing is deferred."""
+    nenv.d.config.nodes = {"laptop": GRANT}
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["status"] == "preflight_failed" and "signed-in desktop browser" in r["error"], r
+    assert request_state(nenv, post) == "blocked" and deferred(nenv) == []
+
+
 def test_c3_2c_e21_5_requirements_changed_after_the_reservation_are_said_that_pass(nenv, monkeypatch):
     """(Sol's review of e21d9c4, finding 5) A browser requirement bound after the reservation and before `_launch`'s
     first check: the launch refunded, the trigger kept, and `requirements_changed` said from that pass."""

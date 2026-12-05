@@ -2808,6 +2808,12 @@ class Dispatcher:
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
                     error = 'Configured runner directory differs from the verified fallback environment'
                 item['delivery'] = delivery
+            if decision is not None and error == REQUIREMENTS_CHANGED:
+                # (The Codex review bot on #157) a blocker met a requirement the decision never saw: no failure, no
+                # block; the trigger stays, nothing charged, said from this pass; the next pass decides afresh
+                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": decision.node}
+                changed = True
+                continue
             if error and decision is not None:
                 # (C3-2c-d) a GENUINE preflight failure: every routing answer it used was this pass's decision (the
                 # bot's finding on 312e9dc and window 3 closed: no later read of readiness can make it, or unmake it)
@@ -3495,6 +3501,10 @@ class Dispatcher:
                 if req:
                     if req['execution_context'] == 'desktop':
                         project = self.board._thread_row(post['thread_id'])['project']
+                        if decision is not None and req['origin'] not in decision.origin_routes:
+                            # (The Codex review bot on #157) an origin the decision never saw (bound since): its cached
+                            # routes cannot answer for it, so it is no "no route" failure: the item defers
+                            return REQUIREMENTS_CHANGED
                         if (decision.origin_routes.get(req['origin']) if decision is not None else
                                 self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
                             continue   # a runner here or on a node holds a signed-in browser for it
@@ -3522,6 +3532,8 @@ class Dispatcher:
                 return blocker
             if req['execution_context'] == 'desktop':
                 project = self.board._thread_row(thread_id)['project']
+                if decision is not None and req['origin'] not in decision.origin_routes:
+                    return REQUIREMENTS_CHANGED     # (the bot on #157: an origin the decision never saw; it defers)
                 if (decision.origin_routes.get(req['origin']) if decision is not None else
                         self._signed_in_route(agent, project, [req['origin']], room=False)) is None:
                     return (f'Browser work needs a signed-in desktop browser for {req["origin"]}; no runner for '
@@ -3746,13 +3758,20 @@ class Dispatcher:
         else:
             self._record(record)  # registration may happen immediately after the child is spawned
         attempt, published = None, False    # (C3-2c-b-3) set only by the supervised seam, at its publication
+        node = decision.node if decision is not None else None   # (the bot on #157: a blocker's deferral names it)
         try:
             if item.get('post_id') and not inbox:
                 browser_blocker = self._browser_blocker(item['post_id'], agent, **_given(decision))
+                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:
+                    # (The Codex review bot on #157) a requirement bound since this launch's own check: given back
+                    # and deferred as at publication (`RouteChanged`), never a failed start
+                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)
                 if browser_blocker:
                     raise Conflict(browser_blocker)
             if not inbox:
                 browser_blocker = self._headless_blocker(agent, thread_id, record['request_ids'], **_given(decision))
+                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:
+                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same, the bot on #157)
                 if browser_blocker:
                     raise Conflict(browser_blocker)
             # Where it runs was decided in the launch transaction, which checked and claimed that node's checkout
