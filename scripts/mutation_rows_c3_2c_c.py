@@ -20,7 +20,9 @@ ROWS = [
     ('HN11', 'C3-2c-c a release needs both statements',
      '    if old_node_fenced is not True or workload_safe is not True:', '    if False:'),     # (re-anchored: Sol 3)
     ('HN11', 'C3-2c-c a release needs a reason text',
-     '    if not _text(reason, run_attempts.REASON_LIMIT):', '    if not reason:'),
+     '    if not _text(reason, run_attempts.REASON_LIMIT) or not reason.strip():', '    if not reason:'),  # (re-anchored)
+    ('HN11', 'Review 46d9e19 3a a reason of only whitespace is refused',
+     '_text(reason, run_attempts.REASON_LIMIT) or not reason.strip():', '_text(reason, run_attempts.REASON_LIMIT):'),
     ('HN11', 'C3-2c-c a stale confirmation is refused',
      '        if seen != _seen_code(run_id, r, info, d):', '        if False:'),     # (re-anchored: Sol 630d2fc 4)
     ('HN11', "C3-2c-c the confirmation's facts include the node's hello",     # (re-anchored: Sol 630d2fc 4)
@@ -66,7 +68,28 @@ ROWS = [
      '("--i-confirm-its-workload-is-safe-to-release", a.workload_safe)) if not given and False]'),
     # Sol's review of 630d2fc
     ('HN11', 'Sol 630d2fc 4 the confirmation binds the dispatch record',
-     '             [d.get(k) for k in ("supervised", "attempt", "status", "request_ids", "stop_mode")]]', '             []]'),
+     '             [d.get(k) for k in ("supervised", "attempt", "status", "request_ids", "stop_mode")],',     # (re-anchored)
+     '             [],'),
+    ('HN11', "Review 46d9e19 3b the code binds the node's held launches",
+     '             _held_by_node(info, run_id)]', '             []]'),
+    ('HN11', 'Review 46d9e19 3b a run its node holds needs the recent-contact statement',
+     '        if held and despite_recent_contact is not True:', '        if False:'),
+    ('HN11', 'Review 46d9e19 3b the stored release says its node held it',
+     '"held_by_node": bool(held)}', '"held_by_node": False}'),
+    ('HN11', "Review 46d9e19 3b the view names the node's held launches",
+     '            "held_by_node": _held_by_node(info, run_id),', '            "held_by_node": [],'),
+    ('CL11', 'Review 46d9e19 3b the command shows a held run on its own line',
+     '"and holding it then"] if v["held_by_node"] else []),', '"and holding it then"] if False else []),'),
+    ('HN11', "Review 46d9e19 4 a node is answered without the person's words",
+     '            return _for_node(new)', '            return new'),
+    ('DR11', 'Review 46d9e19 1 drain the root the pointer names is read too',
+     '        roots.append(pointed)', '        pass'),
+    ('DR11', 'Review 46d9e19 1 drain a missing pointed root is unknown',
+     '            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")',
+     '            pass'),
+    ('CL11', 'Review 46d9e19 7a a drain check that cannot run exits 3',
+     '    except Exception as e:\n        # (The independent review of 46d9e19, nit 7a)',
+     '    except ZeroDivisionError as e:\n        # (The independent review of 46d9e19, nit 7a)'),
     ('HN11', 'Sol 630d2fc 4 the dispatch record is read inside the write transaction',
      '    now = board.now()\n    with db.write_tx(board.conn) as c:\n        r = _get(c, RUN_PREFIX + run_id)\n'
      '        if not isinstance(r, dict):\n            raise NotFound(f"run {run_id} is not on the hub")\n'
@@ -165,7 +188,7 @@ ROWS = [
     ('DR11', 'C3-2c-c drain a state with no single location answers unknown',
      '    if state.refusal is not None:', '    if False:'),
     ('DR11', 'C3-2c-c drain the node is read where it reads its state',
-     '    for root in dict.fromkeys((state.root, state.data_dir)):', '    for root in (state.data_dir,):'),
+     '    roots = [state.root, state.data_dir]', '    roots = [state.data_dir]'),     # (re-anchored: review 46d9e19)
     ('DR11', 'C3-2c-c drain a check never sweeps or promotes the outbox',
      '            entries, problems = outbox.load()', '            entries, problems = outbox.reconcile(journal)'),
     ('CL11', 'C3-2c-c drain exit 0 only for yes',

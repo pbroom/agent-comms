@@ -7,6 +7,7 @@ the same state: "no" while the attempt is held, "yes" once all of it is gone. DE
 part 1"."""
 from __future__ import annotations
 
+import json
 import sys
 
 import pytest
@@ -69,11 +70,12 @@ def test_c3_2c_c_e2e_a_persons_release_stands_when_the_old_node_comes_back(e2e, 
         assert w.tick_until(sealed), "it stopped its attempt (not listed), proved it gone and kept its release"
         w.node.run_owner.end(5)                             # (the node dies; a new one starts on the same state)
         w.node = w.make_node()
-    answers = []
+    answers, everything = [], []
     node_call = w.node._call
 
     def heard(method, path, **kw):
         got = node_call(method, path, **kw)
+        everything.append(json.dumps(got))      # (every answer this node gets: hello, listing, reports)
         if method == "POST" and kw.get("json", {}).get("state") == "ended":
             answers.append((kw["json"]["attempt"], kw["json"]["released_by"], got))
         return got
@@ -83,7 +85,10 @@ def test_c3_2c_c_e2e_a_persons_release_stands_when_the_old_node_comes_back(e2e, 
     assert w.tick_until(lambda: sr.state == node_runs.RELEASED and rid not in w.node.sup_unreported
                         and w.node.outbox.load() == ([], [])), "taken, never sent for ever"
     assert sr.launch.handle.shim_poll() is not None and rid not in w.node.running
-    assert answers == [(a, "proof", committed)], "sent once, answered with the person's committed record"
+    # (The independent review of 46d9e19, nit 4) answered with the committed disposition, never the person's words
+    to_node = {k: v for k, v in committed.items() if k != "person_release"}
+    assert answers == [(a, "proof", to_node)], "sent once, answered with the person's committed release"
+    assert everything and not [x for x in everything if "the laptop is gone" in x or '"human"' in x]
     assert w.hub_run(rid) == committed and w.drec(rid) == rec and len(settled) == 1
     for _ in range(2):
         w.node.tick()

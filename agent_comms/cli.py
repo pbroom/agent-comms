@@ -136,8 +136,10 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("drain-check", help="before a DOWNGRADE: whether this hub's database (hub) or this machine's "
                                            "node state (node) still holds a supervised run's attempt that older code "
                                            "cannot own. Exit 0 only for 'drained: yes'; 1 for no (the runs and "
-                                           "attempts are listed); 3 when something cannot be read (unknown). Reads "
-                                           "only: nothing is changed")
+                                           "attempts are listed); 3 when something cannot be read, or the check cannot "
+                                           "run (unknown). Reads only: no state is changed, and the hub's database and "
+                                           "its -wal are never written; SQLite may create or update the -shm (its "
+                                           "shared-memory index) beside them")
     s.add_argument("side", choices=("hub", "node"))
     s.add_argument("--db", help="(hub) the hub's database (default: this installation's)")
     s.add_argument("--data-dir", help="(node) the node's data directory (default: this installation's node logs)")
@@ -312,7 +314,8 @@ def main(argv: list[str] | None = None) -> None:
                         "requests may be settled and, where their policy says so, retried elsewhere. Stopping the "
                         "node process alone does not show this. A statement: the hub cannot check it")
     d.add_argument("--despite-recent-contact", action="store_true",
-                   help="the hub heard from that node within the last few minutes and you fenced it all the same")
+                   help="the hub heard from that node within the last few minutes, or its latest hello says it holds "
+                        "this run, and you fenced it all the same")
 
     s = sub.add_parser("session", help="hosted sessions: a long-lived agent conversation on a node that takes your "
                                        "messages as turns (needs `board serve` running; human only)")
@@ -726,10 +729,16 @@ def _drain_check(a, out) -> None:
     """(C3-2c-c part 1) `board drain-check hub|node`: drain.py's read-only answer, its exit code 0 only for "yes". No
     token: it reads files this user can read anyway, and changes nothing (no `Board` is opened: that would migrate)."""
     from . import drain, node_release
-    if a.side == "hub":
-        r = drain.hub(a.db if a.db else Settings.load().db_path)
-    else:
-        r = drain.node(a.data_dir if a.data_dir else node_release.log_dir())
+    try:
+        if a.side == "hub":
+            r = drain.hub(a.db if a.db else Settings.load().db_path)
+        else:
+            r = drain.node(a.data_dir if a.data_dir else node_release.log_dir())
+    except Exception as e:
+        # (The independent review of 46d9e19, nit 7a) a check that could not run (settings that cannot be loaded, or
+        # anything else, inside drain.* or not) is "unknown", exit 3: never "no", never "yes". The type only
+        r = {"drained": drain.UNKNOWN, "pending": [], "unknown": [f"the check could not run ({type(e).__name__})"],
+             "floor": drain.FLOOR}
     lines = [f"drained: {r['drained']}"]
     lines += [f"  run {x.get('run_id')} attempt {x.get('attempt')}"
               + (f" launch {x['launch']}" if x.get("launch") else "") + f": {x['why']}" for x in r["pending"]]
@@ -898,6 +907,8 @@ def _release_attempt(a, out, board: Board, p) -> None:
         f"  attempt: {v['state']}, stop {v['stop']}, disposition "
         + (v["disposition"].get("state") if v["disposition"] else "none")
         + (f" (held: {v['hold_reason']})" if v["hold_reason"] else ""),
+        *([f"  its node's latest hello says it HOLDS this run (launch {', '.join(v['held_by_node'])}): it was alive "
+           "and holding it then"] if v["held_by_node"] else []),
         f"  dispatch record: {v['dispatch_status']}, requests {v['request_ids']}, stop mode {v['stop_mode']}",
         f"  code: {v['seen']}"])
     pr = v["released_by_person"]

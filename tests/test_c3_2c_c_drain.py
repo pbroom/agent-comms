@@ -154,10 +154,20 @@ def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nen
     assert got["drained"] == "unknown" and got["unknown"] and all(rid in u for u in got["unknown"])
 
 
-@pytest.mark.parametrize("status", drain.ORDINARY_STATUSES)
+# (Sol's approval of 46d9e19) The expected set, written out HERE apart from drain.ORDINARY_STATUSES (whose comment
+# names each one's writer), so a status dropped there fails its own case, and one added there fails the set pin below
+EXPECTED_ORDINARY_STATUSES = ("starting", "running", "orphaned", "exited", "timeout", "stopped", "gone", "spawn_failed",
+                              "preflight_failed", "routed")
+
+
+def test_c3_2c_c_drain_the_ordinary_statuses_are_exactly_the_expected_ones():
+    assert sorted(drain.ORDINARY_STATUSES) == sorted(EXPECTED_ORDINARY_STATUSES)
+
+
+@pytest.mark.parametrize("status", EXPECTED_ORDINARY_STATUSES)
 def test_c3_2c_c_drain_hub_every_status_an_ordinary_dispatch_record_can_carry_answers_yes(tmp_path, status):
     """(Sol's approval of 07e569d) Each status this build, main and the deployed build write for an ordinary run
-    (drain.ORDINARY_STATUSES, sourced there from the code) leaves an ordinary record ordinary: "yes"."""
+    (an independent list: Sol's approval of 46d9e19) leaves an ordinary record ordinary: "yes"."""
     shutil.copyfile(MAIN_DB, tmp_path / "main.sqlite3")
     conn = sqlite3.connect(tmp_path / "main.sqlite3")
     with conn:
@@ -280,6 +290,55 @@ def test_c3_2c_c_drain_hub_exit_codes(nenv, monkeypatch, capsys, tmp_path):
     assert e.value.code == 3 and "drained: unknown" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("side", ["hub-settings", "hub-check", "node-location", "node-check"])
+def test_c3_2c_c_drain_a_check_that_cannot_run_exits_3_unknown(monkeypatch, capsys, side):
+    """(The independent review of 46d9e19, nit 7a) An exception anywhere in either command, outside drain.* (settings
+    that cannot be loaded, the node's default location) or inside it, is "unknown" and exit 3: never 1, never 0. Its
+    type is said, never its message."""
+    def boom(*a, **k):
+        raise ValueError("SECRET-BOOM-TEXT")
+    if side == "hub-settings":
+        monkeypatch.setattr(cli, "Settings", type("S", (), {"load": staticmethod(boom)}))
+    elif side == "hub-check":
+        monkeypatch.setattr(drain, "hub", boom)
+    elif side == "node-location":
+        from agent_comms import node_release
+        monkeypatch.setattr(node_release, "log_dir", boom)
+    else:
+        monkeypatch.setattr(drain, "node", boom)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["drain-check", side.split("-")[0]])
+    out = capsys.readouterr().out
+    assert e.value.code == 3 and "drained: unknown" in out and "ValueError" in out and "SECRET-BOOM-TEXT" not in out
+
+
+def test_c3_2c_c_drain_hub_a_wal_without_its_shm_changes_only_the_shm(tmp_path):
+    """(The independent review of 46d9e19, nit 2) A `-wal` left without its `-shm` (a hub that crashed, a copied
+    database): the check reads the WAL (the unreleased attempt only it holds answers "no"), and the database and the
+    `-wal` are byte for byte as they were. SQLite may create the `-shm`: that file, and only it, may change."""
+    src = tmp_path / "live"
+    src.mkdir()
+    live = sqlite3.connect(src / "board.db", isolation_level=None)
+    live.execute("PRAGMA journal_mode=WAL")
+    live.execute("PRAGMA wal_autocheckpoint=0")
+    live.execute("CREATE TABLE board_state(key TEXT PRIMARY KEY, value TEXT, updated_by TEXT, updated_at REAL)")
+    live.execute("INSERT INTO board_state VALUES (?, ?, 't', 0)",
+                 ("node.run.r1", json.dumps({"run_id": "r1", "node": "laptop", "state": "running",
+                                             "supervised": True, "attempt": A1})))
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    shutil.copyfile(src / "board.db", copy / "board.db")
+    shutil.copyfile(src / "board.db-wal", copy / "board.db-wal")         # (the -shm is not copied)
+    live.close()
+    before = {k: v for k, v in tree(copy).items()}
+    assert set(before) == {"board.db", "board.db-wal"}
+    got = drain.hub(copy / "board.db")
+    assert got["pending"] == [{"run_id": "r1", "attempt": A1, "why": "not released (running)"}], "the WAL was read"
+    after = tree(copy)
+    assert {k: after[k] for k in before} == before
+    assert set(after) - set(before) <= {"board.db-shm"}
+
+
 # ---------------------------------------------------------------- the node
 
 
@@ -382,6 +441,41 @@ def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_
         environ = {supervisor_state.ENV: str(tmp_path / "elsewhere")}
     got = drain.node(data, environ=environ)
     assert got["drained"] == "unknown" and "no single location" in got["unknown"][0]
+
+
+@pytest.mark.parametrize("case", ["outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable",
+                                  "pointer-not-json", "pointer-root-not-text"])
+def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, case):
+    """(The independent review of 46d9e19, should 1; the orchestrator's ruling) A node last ran with an external root X
+    (its data directory's pointer names X), and the check runs WITHOUT the variable: X is read too and said.
+    - X holds a run outbox entry and no journal record (the reviewer's case): "no".
+    - X there and empty: "yes" (a node that never ran supervised there).
+    - X missing or unreadable, or the pointer unreadable or malformed: "unknown" (X cannot be shown empty)."""
+    data, ext = tmp_path / "node-logs", tmp_path / "ext"
+    data.mkdir()
+    pointer = data / supervisor_state.POINTER_FILE
+    pointer.write_text(json.dumps({"root": str(ext)}))
+    if case == "outbox-entry-only-there":
+        outbox(ext).prepare(dispo())
+    elif case in ("root-there-and-empty", "root-unreadable"):
+        ext.mkdir()
+    elif case == "pointer-not-json":
+        pointer.write_text("{not json")
+    elif case == "pointer-root-not-text":
+        pointer.write_text(json.dumps({"root": 5}))
+    if case == "root-unreadable":
+        os.chmod(ext, 0o000)
+    try:
+        got = drain.node(data, environ={})
+    finally:
+        if ext.exists():
+            os.chmod(ext, 0o700)
+    want = {"outbox-entry-only-there": "no", "root-there-and-empty": "yes"}.get(case, "unknown")
+    assert got["drained"] == want, got
+    if case in ("outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable"):
+        assert got["read"] == [os.path.realpath(data), os.path.realpath(ext)]
+    if case == "outbox-entry-only-there":
+        assert [p["attempt"] for p in got["pending"]] == [A1] and got["unknown"] == []
 
 
 def test_c3_2c_c_drain_node_an_external_root_is_read_where_the_node_reads_it(tmp_path):

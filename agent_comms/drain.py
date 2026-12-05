@@ -10,14 +10,19 @@ exit 3).
 
 - `hub(db_path)`: every attempt in the hub's `node.run.*` and `dispatch.run.*` records released AND settled (the
   dispatch record of that very attempt in a settled status, carrying it as `released_attempt` and `requests_settled`);
-  nothing held, stopping, unreleased or unsettled; contradictory or malformed settlement evidence is "unknown". The database is opened READ-ONLY (`mode=ro`) and read in ONE read transaction (SQLite's shared read
-  lock, held for two SELECTs); nothing is migrated, written or repaired.
-- `node(data_dir)`: the node's supervision state at the location `supervisor_state.resolve` decides (and its data
-  directory's own, when they differ): no launch journal record an older build cannot read (version 3 or more) or that
-  names a run or a hub attempt, and no run outbox entry in any phase (a temporary file included). Files only: it can
-  run while the node is stopped. It locks nothing but the instant's shared flock `node_release.node_running` takes to
-  say whether a node runs there; it never writes, sweeps or repairs (the node's own start sweeps outbox temporaries;
-  this never does).
+  nothing held, stopping, unreleased or unsettled; contradictory or malformed settlement evidence is "unknown". The
+  database is opened READ-ONLY (`mode=ro`) and read in ONE read transaction (SQLite's shared read lock, held for two
+  SELECTs); nothing is migrated or repaired, and the database and its `-wal` are never written. (The independent
+  review of 46d9e19, nit 2) SQLite itself may CREATE or update the `-shm` (the WAL's shared-memory index) beside them,
+  when a `-wal` is there without one (after a hub crash, or a copied database): that file only.
+- `node(data_dir)`: the node's supervision state at every place a node of this installation may have left it: the
+  root `supervisor_state.resolve` decides, the data directory's own, and (the independent review of 46d9e19, should 1)
+  the root the data directory's pointer names when it is another. That last root must be there and readable, else
+  "unknown"; an unreadable or malformed pointer is "unknown" too. There: no launch journal record an older build
+  cannot read (version 3 or more) or that names a run or a hub attempt, and no run outbox entry in any phase (a
+  temporary file included). Files only: it can run while the node is stopped. It locks nothing but the instant's
+  shared flock `node_release.node_running` takes to say whether a node runs there; it never writes, sweeps or repairs
+  (the node's own start sweeps outbox temporaries; this never does).
 
 Read only, both: they change no state, mint, release or prune nothing. No logging.
 """
@@ -45,8 +50,10 @@ SETTLED = ("exited", "timeout", "stopped", "gone")
 # (6a8e7cc: the same dispatch.py statuses) and of the deployed build (6d51950, read with `git show`): `_launch` starting,
 # running, spawn_failed; `check_orphans` orphaned, gone, stopped (its stop mode or `ended_as`), timeout (`_reap_orphans`'
 # `ended_as`); `_finish` exited, timeout (`_reap`, `_ended_status`), stopped (`stop_children`); `_launch_due`
-# preflight_failed; `_route_by_access` routed. No other module writes a dispatch record's status. Any other value
-# (empty, unrecognized) is no ordinary run's: "unknown"
+# preflight_failed; `_route_by_access` routed. (The independent review of 46d9e19, nit 5) Two other writers store
+# dispatch records, and neither adds a status: `workstreams.reserve_delivery` stores the record `_launch` built (status
+# starting), and `workstreams.reset_delivery` only adds `reset_by_human` to an ended one, so the set is still every
+# status. Any other value (empty, unrecognized) is no ordinary run's: "unknown"
 ORDINARY_STATUSES = ("starting", "running", "orphaned") + SETTLED + ("spawn_failed", "preflight_failed", "routed")
 _TMP = re.compile(r"[0-9a-f]{32}\.json\.[0-9a-f]{16}\.tmp")
 
@@ -169,12 +176,26 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
     state = supervisor_state.resolve(data_dir, environ)
     running = node_release.node_running(state.data_dir)
     # where it read (an installation other than the node's reads another, possibly empty, place: said, never guessed)
-    read = list(dict.fromkeys((state.root, state.data_dir)))
-    if state.refusal is not None:
-        return _answer([], [f"the node's supervision state has no single location: {state.refusal}"],
-                       node_running=running, read=read)
+    roots = [state.root, state.data_dir]
     pending, unknown = [], []
-    for root in dict.fromkeys((state.root, state.data_dir)):
+    # (The independent review of 46d9e19, should 1) the root the pointer names, when it is another: a node of this
+    # installation may have left an outbox entry there with no journal record (which `resolve` alone would not see).
+    # An unreadable or malformed pointer, and a pointed root that cannot be listed, `resolve` already refuses (below);
+    # a pointed root that is MISSING it does not, so it is refused here
+    pointed = supervisor_state._pointer(state.data_dir)
+    if pointed and not any(os.path.realpath(pointed) == os.path.realpath(r) for r in roots):
+        pointed = os.path.realpath(pointed)
+        roots.append(pointed)
+        try:
+            os.lstat(pointed)
+            os.listdir(pointed)
+        except OSError as e:
+            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")
+    read = list(dict.fromkeys(roots))
+    if state.refusal is not None:
+        return _answer([], [f"the node's supervision state has no single location: {state.refusal}"] + unknown,
+                       node_running=running, read=read)
+    for root in read:
         journal = shimjournal.journal_for(root)
         try:
             records = journal.load()

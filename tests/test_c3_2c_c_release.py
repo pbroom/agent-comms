@@ -99,7 +99,7 @@ def test_c3_2c_c_a_person_releases_a_gone_nodes_attempt_and_the_dispatcher_settl
     assert r["disposition"] == {"state": "released", "reason": None, "exit_code": None, "go": None, "by": "person"}
     assert r["node_reported_at"] == reported_at, "the node's last report is the node's, never the person's"
     audit = {"by": "human", "at": nenv.clock.t, "reason": REASON, "node_last_contact": v["node_last_contact"],
-             "despite_recent_contact": False, "attempt": a}
+             "despite_recent_contact": False, "held_by_node": False, "attempt": a}
     assert r["person_release"] == audit and drec(nenv, rid)["released_by_person"] == audit
     assert listed(nenv) == []
     for _ in range(3):
@@ -304,15 +304,58 @@ def test_c3_2c_c_recent_contact_is_refused_unless_the_person_says_they_fenced_it
     assert got["person_release"]["despite_recent_contact"] is True and run_attempts.by_person(got)
 
 
+HELD = [{"launch": "c" * 32, "run": "r1", "attempt": A}]
+
+
+def test_c3_2c_c_a_run_its_nodes_latest_hello_holds_needs_the_recent_contact_statement_whatever_its_age(
+        hub, monkeypatch, capsys):
+    """(The independent review of 46d9e19, nit 3b) The node's latest hello lists THIS run in `held_runs`: it was alive and
+    holding it. However old that hello, the view says so on a line of its own and the release is refused (409) unless the
+    person gives the recent-contact statement; given, the stored release says the node held it."""
+    owned(hub)
+    nodes.hello(hub.board, hub.p["laptop"], [], ["grok"], 1, held_runs=HELD)
+    hub.clock.advance(nodes.NODE_LOST_SECONDS + 3600)
+    v = view(hub, "r1")
+    assert v["held_by_node"] == ["c" * 32] and v["contact_recent"] is False and v["refused"] is None
+    with pytest.raises(Conflict) as e:
+        let_go(hub, "r1", seen=v["seen"])
+    assert "holds this run" in str(e.value) and "person_release" not in nodes.run(hub.board, "r1")
+    monkeypatch.setattr(cli, "Settings", type("S", (), {"load": staticmethod(lambda: hub.settings)}))
+    monkeypatch.setattr(cli, "Board", lambda settings: hub.board)
+    monkeypatch.setenv("BOARD_TOKEN", hub.tokens["human"])
+    with pytest.raises(SystemExit):
+        cli.main(["dispatch", "release-attempt", "r1", A])
+    assert f"its node's latest hello says it HOLDS this run (launch {'c' * 32})" in capsys.readouterr().out
+    got = let_go(hub, "r1", seen=v["seen"], despite=True)["record"]["person_release"]
+    assert (got["held_by_node"], got["despite_recent_contact"]) == (True, True)
+
+
+def test_c3_2c_c_the_code_binds_the_nodes_held_runs_even_at_the_same_hello_time(hub):
+    """(Nit 3b) A hello that adds THIS run to `held_runs` after the view is a stale confirmation, even should it carry
+    the very `last_seen` the view showed: the held launches are in the code themselves."""
+    owned(hub)
+    t0 = hub.clock.t
+    nodes.hello(hub.board, hub.p["laptop"], [], ["grok"], 1)
+    hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+    code = view(hub, "r1")["seen"]
+    now, hub.clock.t = hub.clock.t, t0
+    nodes.hello(hub.board, hub.p["laptop"], [], ["grok"], 1, held_runs=HELD)    # (the same last_seen as before)
+    hub.clock.t = now
+    with pytest.raises(Conflict) as e:
+        let_go(hub, "r1", seen=code, despite=True)
+    assert "has changed since" in str(e.value) and "person_release" not in nodes.run(hub.board, "r1")
+
+
 @pytest.mark.parametrize("missing", ["fence-statement", "workload-statement", "reason", "reason-with-a-newline",
-                                     "reason-too-long", "seen-code"])
+                                     "reason-too-long", "seen-code", "reason-empty", "reason-only-whitespace"])
 def test_c3_2c_c_both_statements_a_reason_and_the_code_are_required(hub, missing):
     owned(hub)
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     before = nodes.run(hub.board, "r1")
     kw = {"fence-statement": {"fenced": False}, "workload-statement": {"given_up": False}, "reason": {"reason": None},
           "reason-with-a-newline": {"reason": "two\nlines"}, "reason-too-long": {"reason": "x" * 301},
-          "seen-code": {"seen": ""}}[missing]
+          "seen-code": {"seen": ""}, "reason-empty": {"reason": ""},
+          "reason-only-whitespace": {"reason": " \t  "}}[missing]
     with pytest.raises(Invalid):
         let_go(hub, "r1", **kw)
     assert nodes.run(hub.board, "r1") == before
@@ -349,7 +392,12 @@ def test_c3_2c_c_a_late_report_of_the_old_node_never_unreleases_or_settles_again
         assert e.value.response.status_code == 409
     else:
         answer = nenv.node._call("POST", f"/api/nodes/runs/{rid}", json=body)
-        assert answer == committed and answer["state"] == "ended" and answer["disposition"]["state"] == "released"
+        # (The independent review of 46d9e19, nit 4) the committed disposition, never who released it or why
+        assert answer == {k: v for k, v in committed.items() if k != "person_release"}
+        assert answer["state"] == "ended" and answer["disposition"]["state"] == "released"
+        assert answer["disposition"]["by"] == "person" and REASON not in json.dumps(answer)
+        assert '"human"' not in json.dumps(answer)
+    assert REASON not in json.dumps(nodes.assignments(nenv.board, nenv.p["laptop"]))
     for _ in range(2):
         nenv.d.tick()
     assert nodes.run(nenv.board, rid) == committed and drec(nenv, rid) == settled and len(calls) == 1
