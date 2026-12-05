@@ -455,7 +455,7 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
         except Exception:
             uncertain.append("the assignment could not be read")
             return False
-        if not isinstance(got, dict) or got.get("run_attempts") != RUN_ATTEMPTS_VERSION:
+        if not node.affirms(got):
             # (Sol's review of fb13118, finding 2) no affirmative word that the hub speaks the protocol (a hub that lists
             # marks without enforcing it): no GO; uncertain, as a failed read
             uncertain.append("the hub did not affirm the run-attempt protocol")

@@ -27910,9 +27910,7 @@ older drain check answers "unknown" for an `unpublished` record, never "yes").
 
 - Real CLIs: the end-to-end script's `--claude-bin`/`--codex-bin` modes were not run here (the orchestrator runs them).
 - "Key off" cannot be told from "older build" (above).
-- A node with its key off and NO run state does not state the protocol, so a marked run assigned to it while it was
-  ready, and never fetched before its restart, stays assigned (shown with `not_advertised`) until its key is on again
-  (it then runs it) or a person releases it (`board dispatch release-attempt`, with the recent-contact statement).
+- (Superseded by Sol's review of fb13118, finding 3, below: such a node is no longer stranded.)
 - The read-to-GO window (above) is bounded by the node's next look, not closed.
 - The race pins stand in for the hello landing between the choice and the commit with a hook, not a real interleaving.
 - Power loss; Linux (the supervisor is macOS-only).
@@ -27971,3 +27969,46 @@ then restored. All 46 caught.
 
 The older rows' anchors were kept intact by the layout (the optional-field list, the sessions key's text, the listing
 loop), not re-anchored.
+
+### Sol's review of fb13118
+
+All six held against the code. Pins in tests/test_c3_2c_c_2.py ("P") and tests/test_dispatch_supervised_e2e.py; rows
+"Sol fb13118 N ..." (14), each applied by hand, each caught; three earlier rows re-anchored and re-applied (caught).
+- **1 (blocker) The script's real Codex runner was not isolated.** Now as scripts/session-host-e2e.py: `--disable
+  plugins --disable apps` and one `-c mcp_servers.<name>.enabled=false` per server `codex mcp list --json` names,
+  listed again WITH the overrides; any still enabled (or a name no override can carry) stops the run before the hub or
+  anything else starts. Pin `test_the_real_codex_runner_disables_every_configured_mcp_server_before_anything_runs
+  [disabled|one-stays-enabled]` (a fake `codex` that only answers `mcp list`). A script, not agent_comms/: no row.
+- **2 (blocker) GO on a hub that lists a mark without the protocol.** The base build (666d960) lists marked rows to
+  any fetch and ignores `?run_attempts=`. Now the hub AFFIRMS the protocol in its answer to a stating fetch
+  (`run_attempts: 1`; every other answer is main's). The node starts no marked run on a listing without it (held, said
+  once: never started, never refused), and the GO read without it is no word (uncertain: no GO). Pins P `..._sol_
+  fb13118_2_a_hub_that_lists_a_mark_without_affirming_the_protocol_starts_nothing` (`[Launch(...)] == []`), `..._2_the_go
+  _read_needs_the_hubs_affirmative_word` (`'started' == 'withdrawn'`). The fake hub (the contract) affirms likewise.
+- **3 (blocker) A fresh node turned off before its first launch was stranded.** The hub's hello answer now carries
+  `marked_runs: true` while an unended marked run is assigned to that node (only then: with the key off nowhere is
+  there one, so every answer is main's). A node without run supervision then fetches stating the protocol and, when it
+  can PROVE nothing of the run is here (`Node.owns_no_run_state`: its journal restored whole, no run's record, no run
+  outbox now), refuses it before GO, typed `refused_key_off`, or no-GOs it "stopped before start" when stopped; else it
+  holds. Pins P `..._3_a_fresh_node_turned_off_before_its_first_launch_refuses_the_run` (settled once as a failed start;
+  its hello answer main's again after), `..._3_a_stop_before_start_reaches_a_fresh_key_off_node_too`, `..._3_a_run_outbox
+  _appearing_after_the_start_is_no_proof_of_nothing` (held). Restated: `test_c3_2c_b_2_a_supervised_assignment_on_a_node
+  _without_the_seam_fails_closed` (held on the missing word first; with the word, refused typed).
+- **4 (blocker) The wait dropped stale nodes.** `unready` keeps nodes unseen past NODE_STALE_SECONDS (`_candidates
+  (live_only=False)`, the diagnostic alone; publication never uses them): a run whose one node went silent waits, said
+  `readiness_stale`, and is published once it is ready. Pin P `..._4_a_run_whose_node_went_silent_waits_and_launches_
+  when_it_is_ready`. Restated: `test_c3_2c_b_3_e2e_dispatcher_death_before_settlement_...`: the requeued supervised run
+  now WAITS for its silent node (queued, one record) where the ordinary one fails its preflight (blocked, two), and is
+  published once the node says ready.
+- **5 (should) Readiness timed outside the transaction.** `assign` judges readiness at `board.now()` read inside it. Pin
+  P `..._5_readiness_expiring_while_the_publication_waits_for_its_lock` (`DID NOT RAISE NotReady`).
+- **6 (should) A partly unreadable outbox was ready.** `_view` counts the read's unreadable entries
+  (`outbox_problems`); `readiness` is not ready (`outbox_unreadable`) while there is one; the fence and the file are as
+  before. Pin P `..._6_an_unreadable_outbox_entry_makes_the_node_not_ready`.
+- Re-anchored (re-applied, caught): "a marked assignment is published only while its node is ready", "a node with run
+  supervision states the protocol on its fetches", "not ready while the outbox cannot be read".
+- **Production with the key off:** the hub's listing answer changes only for a stating fetch and its hello answer only
+  with a marked run (neither exists); the node's new checks need a mark or `hub_marked`; `outbox_problems` is read only
+  by `readiness` (key on).
+- **Not proved:** the base-build hub is stood in for by a fake answer (no old build was run); the script's real Codex
+  isolation by a fake `codex`, not the real CLI.

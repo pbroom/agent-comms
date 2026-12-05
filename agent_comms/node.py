@@ -536,8 +536,13 @@ class Node:
         # it (`marked_runs` in its hello's answer): it fetches them to refuse them before GO, typed
         got = self._call("GET", "/api/nodes/assignments", params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
         # (finding 2) the hub's affirmative word that it speaks the protocol: without it no marked run is started
-        self.hub_speaks = isinstance(got, dict) and got.get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
+        self.hub_speaks = self.affirms(got)
         return got
+
+    @staticmethod
+    def affirms(got: Any) -> bool:
+        """(Sol's review of fb13118, finding 2) The hub's answer to a stating fetch affirms the run-attempt protocol."""
+        return isinstance(got, dict) and got.get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
 
     def owns_no_run_state(self) -> bool:
         """(Sol's review of fb13118, finding 3) A node with no run supervision (its key off, and no run state at its
