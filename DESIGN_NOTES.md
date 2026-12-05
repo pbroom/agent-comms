@@ -27593,3 +27593,14 @@ Both held. Rows "Sol 388f31c ...", each applied by hand, each caught.
   type only; JSON with `--json`) and exits 3. The fallback uses literals only, so a failed import cannot stop it.
   - Pin D `..._a_failure_importing_formatting_or_printing_the_answer_exits_3[import|format|print-json]`.
   - Rows: the guard (all 3 cases); "drain exit 0 only for yes" re-anchored (`if code:`) and re-applied (6 pins fail).
+
+### Sol's review of 403c370
+
+- **(blocker) A dangling pointer link is no absence.** Held. `supervisor_state._pointer` opens the pointer and reads
+  `FileNotFoundError` as "no pointer", which a dangling symlink raises, so the check took it as absent and could
+  answer "yes" from the other roots.
+  - Now the node check looks at the pointer's NAME itself (`lstat`). Only nothing there is absence; any other failure
+    to look counts as "there". A name that is there with no pointer read from it is malformed: "unknown".
+  - In drain.py only: `_pointer`, which the node's own `resolve` uses, is unchanged.
+  - Pin D `..._node_the_root_its_pointer_names_is_read_too[pointer-a-dangling-link]`.
+  - Row "Sol 403c370 drain a pointer name that is there but unread is no absence": that case answers "yes".
