@@ -479,6 +479,29 @@ def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_
     assert got["drained"] == "unknown" and "no single location" in got["unknown"][0]
 
 
+@pytest.mark.parametrize("reader_says", ["absent-but-the-name-is-there", "a-relative-root"])
+def test_c3_2c_c_drain_node_keeps_its_own_pointer_checks_whatever_the_reader_says(tmp_path, monkeypatch, reader_says):
+    """(Defense in depth, kept after C3-2c-c part 2's f13b081 made `supervisor_state._pointer` answer "" for a link and
+    for a relative root, which left the drain check's own two pointer guards unreachable through the real reader) The
+    drain check judges what the reader gives it: a reader that says "no pointer" while something is at the pointer's
+    name (Sol's review of 403c370), or one that returns a relative root (Sol's review of 388f31c), is "unknown", never
+    "yes"; each guard decides it, stubbed reader or not."""
+    data = tmp_path / "node-logs"
+    data.mkdir()
+    pointer = data / supervisor_state.POINTER_FILE
+    if reader_says == "absent-but-the-name-is-there":
+        pointer.write_text("{}")
+        monkeypatch.setattr(supervisor_state, "_pointer", lambda d: None)
+    else:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "rel" / "x").mkdir(parents=True)        # (there and empty: only the absolute-path rule refuses it)
+        pointer.write_text(json.dumps({"root": "rel/x"}))
+        monkeypatch.setattr(supervisor_state, "_pointer", lambda d: "rel/x")
+    got = drain.node(data, environ={})
+    assert got["drained"] == "unknown", got
+    assert any("unreadable, malformed or not absolute" in u for u in got["unknown"]), got
+
+
 @pytest.mark.parametrize("case", ["outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable",
                                   "pointer-not-json", "pointer-root-not-text",
                                   "root-missing-with-the-variable-set-to-it", "pointer-relative",

@@ -352,12 +352,16 @@ supervisor = {"true" if key else "false"}
             and (self.member.with_suffix(".pid").exists() if not self.real else True), 90)
         if self.real:
             time.sleep(15)      # (its turn under way: the real CLI is given time to start its long `sleep`)
+            if not self.turn_holds(rid, "after the 15 s wait"):
+                return
         member = int(self.member.with_suffix(".pid").read_text()) if not self.real else None
         a = self.run(rid)["attempt"]
         for which in ("hub", "node"):
             code, out = self.drain(which)
             self.check(code == 1 and out.get("drained") == "no",
                        f"while it runs: board drain-check {which} answers no (exit {code})")
+        if self.real and not self.turn_holds(rid, "after the drain checks, before the stop"):
+            return
         self.board("dispatch", "stop")
         loop = self.procs.pop("dispatcher", None)
         if loop is not None:
@@ -379,10 +383,33 @@ supervisor = {"true" if key else "false"}
         if not self.real:
             self.hold.touch()
 
+    def turn_holds(self, rid: str, when: str) -> bool:
+        """(A real CLI) P2 stops the run WHILE its turn runs: a turn that already ended (the CLI exited, or its attempt
+        is released) leaves nothing to stop, and P2 FAILS, saying so, with the tail of the CLI's own output (what it did
+        instead), never a pass or a skip."""
+        r = self.run(rid)
+        disp = (r.get("supervised_attempt") or {}).get("disposition")
+        if r.get("status") == "running" and disp is None:
+            return True
+        self.fail(f"{rid}: the real CLI's turn ended early, {when} (status {r.get('status')}, disposition "
+                  f"{(disp or {}).get('state')}): nothing left to stop live")
+        log = self.tmp / "node" / "data" / "node-logs" / f"{rid}.log"
+        try:
+            tail = log.read_text(errors="replace")[-1500:]
+        except OSError:
+            tail = "(no run log)"
+        print(f"  its run log, last lines:\n{tail}", flush=True)
+        return False
+
     def hub_released(self, rid: str) -> bool:
-        """The hub's record of the run's attempt says released (the dispatch status view shows it while unsettled)."""
-        disp = (self.run(rid).get("supervised_attempt") or {}).get("disposition") or {}
-        return disp.get("state") == "released"
+        """The hub's record of the run's attempt says released (the dispatch status view shows it while unsettled), or
+        the dispatch record has already taken that release (`released_attempt`: a stopping dispatcher settles a run
+        whose node released it within its grace, as a real CLI that ends on TERM is; the view then no longer carries
+        the attempt's disposition)."""
+        r = self.run(rid)
+        disp = (r.get("supervised_attempt") or {}).get("disposition") or {}
+        return disp.get("state") == "released" or (r.get("attempt") is not None
+                                                   and r.get("released_attempt") == r.get("attempt"))
 
     def p3_refused(self) -> None:
         print("\n[P3] a supervised run refused before GO (its node's key turned off after the assignment)", flush=True)
@@ -411,8 +438,12 @@ supervisor = {"true" if key else "false"}
                         str(self.project))
         self.thread = p["thread_id"]
         self.board("dispatch", "allow", "--thread", str(self.thread), "--agents", ",".join(self.roster),
-                   "--purpose", "End-to-end check: answer in one line. If you have a shell tool and this is a "
-                   "long-agent run, first run `sleep 120`.", "--max-launches", "50")
+                   # (a real CLI's long turn: short sleeps, one call each, as scripts/session-host-e2e.py's real long
+                   # turns run `sleep 12`; unconditional and first, so it never depends on what else the run can do)
+                   "--purpose", "End-to-end check. If this request names a -long agent, FIRST, before anything else "
+                   "and whatever else you can or cannot do: run the shell command `sleep 12` with your shell tool, "
+                   "ten times, as ten separate tool calls one after another (never combined into one command, never "
+                   "in the background). Then answer in one line.", "--max-launches", "50")
 
     def main(self) -> None:
         print(f"temp directory: {self.tmp}\nagent: " + ("stand-in (tests/stand_in_run.py)" if not self.real else
