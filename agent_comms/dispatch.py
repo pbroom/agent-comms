@@ -1251,8 +1251,11 @@ class RunsConfig:
       and marks the assignment), and goes only to a node whose hello says it is ready for supervised runs; with none,
       the run waits. Runs the dispatcher starts on its own machine, and hosted sessions, are untouched by it;
     - on a node: it ADMITS new supervised attempts and says it is ready in its hello (when supervision works here and
-      its launch journal and run outbox read). Off, it admits none (a marked assignment is refused before GO), but an
-      attempt it already owns is still recovered, stopped, released and replayed."""
+      its launch journal and run outbox read). Off, it admits none, but an attempt it already owns is still recovered,
+      stopped, released and replayed. A marked assignment sent to it then: a node whose run supervision is still active
+      can refuse it before GO, typed, once its journal and outbox establish that it never started and is not owned; a
+      node with no run supervision HOLDS it (`board dispatch list`: not_advertised) until its key is on again or a
+      person runs `board dispatch release-attempt`."""
 
     supervisor: bool = field(default=False)
 
@@ -3541,6 +3544,10 @@ class Dispatcher:
                 record |= {"status": "unpublished", "ended_at": now,
                            "note": "its node was no longer ready for supervised runs when it was to be published; "
                                    "it waits for a ready node"}
+                # (The independent review of 312e9dc, blocker 1) its requests under another name: an OLDER dispatcher
+                # (6d51950, 1ec7bff) settles every `request_ids` of a record that is not active, and would block a
+                # request a later run is working on
+                record["unpublished_request_ids"] = record.pop("request_ids", [])
                 self._record(record)
                 item["requeue"] = True
                 log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
@@ -3636,8 +3643,6 @@ class Dispatcher:
             record = json.loads(value)
             if record.get("status") in ACTIVE or self._unreleased(record):
                 continue
-            if record.get("status") == "unpublished":
-                continue    # (C3-2c-c part 2) nothing ran and nothing failed: its request waits, pending, for a ready node
             stopped = _requeues(record)
             for post_id in record.get("request_ids", []):
                 if stopped and requeue.decided(record, post_id):

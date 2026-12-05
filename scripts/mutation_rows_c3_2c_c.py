@@ -313,8 +313,9 @@ ROWS = [
     ('DS12', 'C3-2c-c-2 a node no longer ready at publication: nothing failed, the trigger waits',
      '            if isinstance(e, nodes.NotReady):', '            if False:'),
     ('DS12', 'C3-2c-c-2 an unpublished record settles nothing',
-     '            if record.get("status") == "unpublished":\n                continue',
-     '            if False:\n                continue'),
+     # (re-anchored: the independent review of 312e9dc, blocker 1: no `request_ids` on it, for this build and older ones)
+     '                record["unpublished_request_ids"] = record.pop("request_ids", [])',
+     '                record["unpublished_request_ids"] = record.get("request_ids", [])'),
     ('DS12', "C3-2c-c-2 a typed refusal is kept on the dispatch record",
      '            rec |= refusal_fields(nodes.run(self.board, run.run_id))', '            pass'),
     ('DS12', "C3-2c-c-2 an orphan's typed refusal is kept on its record",

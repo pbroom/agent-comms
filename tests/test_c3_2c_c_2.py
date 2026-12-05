@@ -220,6 +220,7 @@ def test_c3_2c_c_2_an_old_process_polling_under_a_formerly_ready_identity_never_
     old.tick()
     old.tick()
     assert nenv.node_spawner.calls == [] and rid not in old.running
+    assert rid not in [r["run_id"] for r in old._call("GET", "/api/nodes/assignments")["runs"]], "not even listed"
     assert nodes.run(nenv.board, rid)["state"] == "assigned"
     assert [r["supervised"] for r in listed(nenv) if r["run_id"] == rid] == [{"attempt": a}]
     [view] = [r for r in runs(nenv) if r["run_id"] == rid]
@@ -427,6 +428,74 @@ def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_routing_by_access_never_rer
     nenv.d.tick()
     [r] = runs(nenv)
     assert r["agent"] == "grok" and r["node"] == "laptop" and r.get("supervised") is True and pending(nenv) == []
+
+
+def _reconcile_6d51950(self):
+    """`Dispatcher._reconcile_ended_requests` as at 6d51950 (the deployed build: `git show 6d51950:agent_comms/
+    dispatch.py`), verbatim but for the module names, run against this build's dispatcher."""
+    from agent_comms import requeue
+    for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
+        record = json.loads(value)
+        if record.get("status") in dispatch.ACTIVE:
+            continue
+        stopped = requeue.requeue_stop(record)
+        for post_id in record.get("request_ids", []):
+            if stopped and requeue.decided(record, post_id):
+                continue    # settled when the run ended; never rewrite an old run record on every tick
+            self._request_failure(post_id, record["agent"],
+                "Runner ended without explicit request completion: " + record.get("status", "unknown"),
+                record["run_id"], stopped=stopped)
+
+
+def _reconcile_1ec7bff(self):
+    """The same as at 1ec7bff (part 1's head, the floor's side of this PR): 6d51950's plus the supervised skips."""
+    from agent_comms import requeue
+    for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
+        record = json.loads(value)
+        if record.get("status") in dispatch.ACTIVE or self._unreleased(record):
+            continue
+        stopped = requeue.requeue_stop(record)
+        for post_id in record.get("request_ids", []):
+            if stopped and requeue.decided(record, post_id):
+                continue    # settled when the run ended; never rewrite an old run record on every tick
+            self._request_failure(post_id, record["agent"],
+                "Runner ended without explicit request completion: " + record.get("status", "unknown"),
+                record["run_id"], stopped=stopped)
+        if run_attempts.supervised(record) and record.get("requests_settled") != record.get("attempt"):
+            self._requests_settled(record["run_id"])    # (C3-2c-c part 1: the recovery marks it too)
+
+
+@pytest.mark.parametrize("older", [_reconcile_6d51950, _reconcile_1ec7bff], ids=["6d51950", "1ec7bff"])
+def test_c3_2c_c_2_an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle(nenv, monkeypatch, older):
+    """(The independent review of 312e9dc, blocker 1) The race leaves an `unpublished` record and the request queued;
+    rollback step 5 turns the dispatcher's key off; the request is published as an ordinary run, which runs; both drain
+    checks may say "yes" and the dispatcher is downgraded. The OLDER reconciliation then finds nothing to settle on the
+    `unpublished` record: the request stays queued for the run working on it, never blocked under it."""
+    from agent_comms import drain
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nodes.assign
+
+    def racing(board, node, run, also=None):
+        say(nenv, None)
+        return real(board, node, run, also=also)
+    monkeypatch.setattr(nodes, "assign", racing)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    monkeypatch.setattr(nodes, "assign", real)
+    first = f"s{post_['seq']}-grok"
+    d = nenv.d._get(nenv.d.RUN_PREFIX + first)
+    assert d["status"] == "unpublished" and d["unpublished_request_ids"] == [post_["id"]], d
+    nenv.d.supervised_runs = False      # (rollback step 5: the dispatcher's key off)
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [later] = [r for r in runs(nenv) if r["run_id"] != first]
+    nenv.node.tick()
+    assert nodes.run(nenv.board, later["run_id"])["state"] == "running" and request_state(nenv, post_) == "queued"
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+    older(nenv.d)
+    nenv.d._reconcile_ended_requests()
+    assert request_state(nenv, post_) == "queued", "never blocked under the run working on it"
 
 
 @pytest.mark.parametrize("way", ["unready-at-commit", "ready-at-commit"])

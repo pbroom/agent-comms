@@ -27786,8 +27786,10 @@ Read when each process starts; a change needs a restart.
 - **The race, both ways** (P `..._readiness_changing_between_the_choice_and_the_commit[unready-at-commit|ready-at-
   commit]`): ready at both, published marked. Lost between the choice (the launch transaction) and the commit: nothing
   published, nothing failed; the launch is given back, the trigger requeued (it waits for a ready node, as when its
-  routing inputs change), and the record ends `unpublished`, unmarked (a status drain.py's `ORDINARY_STATUSES` names;
-  reconciliation settles nothing for it). Ready again, it is published marked on a later pass.
+  routing inputs change), and the record ends `unpublished`, unmarked (a status drain.py's `ORDINARY_STATUSES` names).
+  Its request ids are kept as `unpublished_request_ids`, NOT `request_ids`, so no reconciliation, this build's or an
+  older dispatcher's, has anything to settle on it (the independent review of 312e9dc, below). Ready again, it is
+  published marked on a later pass.
 - **No ready node: the run gets NO assignment.** `Dispatcher._ready_wait` (key on, a run that would go to a node):
   while no node it could go to is ready, the trigger stays pending with `ready_wait` (node -> typed reason); no
   unmarked remote run, no other route (it runs before `_route_by_access` and the preflight), no failure.
@@ -27899,17 +27901,38 @@ Read when each process starts; a change needs a restart.
    refuses the table ("unknown setting [dispatch] runs") and does not start. Setting the key false stops minting on
    THIS build only.
 
-The floor (`drain.FLOOR`) does not move: this PR adds no record version; its new fields (`run_attempts` in node.info,
-`disposition.reason`, `refused_before_go`, the `unpublished` status on an UNMARKED record) are additive, and the floor's
-code takes them as before (an older dispatcher settles a refused run as an ordinary end: requeued, not blocked; an
-older drain check answers "unknown" for an `unpublished` record, never "yes").
+The floor (`drain.FLOOR`) does not move: this PR adds no record version. What an OLDER build does with each record this
+build can leave (checked in the code of 1ec7bff, part 1's head, and 6d51950, the deployed build, with `git show`; the
+independent review of 312e9dc corrected an earlier sentence here that called them all "additive"):
+- **An `unpublished` dispatch record** (unmarked; status `unpublished`, `ended_at`, `pid` None, a `note`, its request
+  ids as `unpublished_request_ids`, its `request_recipients`, `node`, `cwd` and browser fields): both older
+  dispatchers' reconciliation skips only ACTIVE statuses and settles `record.get("request_ids", [])`: nothing here, so
+  nothing (P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle[6d51950|1ec7bff]`, their function
+  bodies verbatim). Their orphan check, busy directories, pickup-overdue check and remote orphans read ACTIVE records
+  only; `_attempted` and the preflight requeue need `request_ids` (and a managed delivery, or `preflight_failed`); their
+  `board dispatch list` shows it with its status. 1ec7bff's `_unreleased` and `_requests_settled` look at supervised
+  records only. 1ec7bff's drain check (no `unpublished` in its statuses) answers "unknown" while one exists, never
+  "yes"; 6d51950 has none. There is no hub record for it (nothing was published).
+- **A refused run's dispatch record** (`refused_before_go`; status `exited`; its release taken and `requests_settled`;
+  this build settled its requests as a failed start: blocked): an older dispatcher's reconciliation takes it as an
+  ended run (`exited`: requeue-able) whose requests are not recorded decided. On its first pass a request this build
+  left blocked is untouched (`_request_failure` skips blocked and finished rows) and is recorded decided. A request a
+  PERSON requeued in between (queued, no session of that run) is settled as a stopped run's: requeued within the daily
+  retry budget (the run's launch refunded to its rule once), else blocked (`requeue.USED`). Rollback: do not requeue a
+  refused run's blocked request between the drain checks' "yes" and the older dispatcher's first pass. Its hub record
+  (`disposition.reason`) is kept and ignored by an older hub; an older dispatcher that found it UNSETTLED would settle
+  it as an ordinary end (requeued, not blocked), which the drain checks rule out before any downgrade below the floor.
+- **`run_attempts` in node.info:** an older hub's hello rewrites the node's record whole, without it.
+- The drain checks of THIS build answer "yes" with an `unpublished` record present (it holds nothing), so step 5's
+  "both drain checks before any downgrade below the floor" is unchanged.
 
 ### What a production hub, dispatcher and node run with the key off (nothing new)
 
 - **Dispatcher:** `supervised_runs` is False; every `node_for` call passes `ready=False`, so `_candidates` then the room
   check are main's filters in main's order; `_ready_wait` is not called; `nodes.assign` asks readiness only for a
   marked run (none); `_launch`'s `NotReady` branch needs one; `refusal_fields` finds no typed refusal on an unmarked
-  record ({}), so `_requeues` is `requeue_stop`; reconciliation's `unpublished` skip matches no record main writes;
+  record ({}), so `_requeues` is `requeue_stop`; reconciliation is main's (its former `unpublished` skip is gone: such a
+  record carries no `request_ids`);
   `list_runs` adds `node_readiness` only to a supervised record; `waiting_runs` and `stated_readiness` are empty (no
   node states the capability), so `board dispatch list` prints and returns exactly what it did (each JSON key only
   when there is one).
@@ -27957,7 +27980,7 @@ then restored. All 46 caught.
 | HN12 a node that says it is not ready is not ready | `None == 'journal_not_whole'`; two waits published |
 | HN12 with the key on only a ready node is a candidate | 8 pins (published while not ready; `'laptop' is None`) |
 | HN12 a marked assignment is published only while its node is ready | `DID NOT RAISE NotReady`; the race published |
-| HN12 a marked run is listed only to a fetch stating the protocol | `['r0', 'r1'] == ['r0']` |
+| HN12 a marked run is listed only to a fetch stating the protocol | `['r0', 'r1'] == ['r0']` (P `..._the_api_takes_the_capability_and_the_fetchs_protocol`); and, since the independent review of 312e9dc, P `..._an_old_process_polling_under_a_formerly_ready_identity_never_gets_marked_work` (`not even listed`: `'s1-grok' not in ['s1-grok']`) |
 | HN12 the fetch must state exactly this hub's protocol | the API pin ([V+1] listed it) |
 | HA12 the route passes the fetch protocol | the API pin; the key-off restart e2e |
 | HA12 the route passes the capability | `KeyError: 'run_attempts'`; the key-off restart e2e |
@@ -27980,7 +28003,7 @@ then restored. All 46 caught.
 | DS12 with no ready node the run waits | 6 pins (preflight failed, request blocked) |
 | DS12 a run for a node waits when no node it could go to is ready | the same 6 |
 | DS12 a node no longer ready at publication: nothing failed, the trigger waits | `'spawn_failed' == 'unpublished'` |
-| DS12 an unpublished record settles nothing | the race pin (its request blocked by reconciliation) |
+| DS12 an unpublished record settles nothing | re-anchored (the independent review of 312e9dc) on its ids kept as `unpublished_request_ids`: both cases of P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle` and the race pin (`ValueError: not enough values to unpack`: the request blocked by reconciliation, so no later run) |
 | DS12 a typed refusal is kept on the dispatch record | `KeyError: 'refused_before_go'` |
 | DS12 an orphan's typed refusal is kept on its record | `KeyError: 'refused_before_go'` (the next dispatcher's) |
 | DS12 a typed refusal is a failed start: never requeued | the refusal pin (requeued, relaunched, failed preflight) |
@@ -28433,3 +28456,27 @@ for it: a readiness-only snapshot is not enough (candidate selection also reads 
 liveness and capacity, which change too, and comparing two readiness reads misses a flip away and back); and the
 handoff must revalidate BOTH routes (the original's and the successor's) inside the handoff's own write transaction,
 since `access.route_successor` commits before `nodes.assign` can intervene.
+
+### The independent review of 312e9dc (one blocker, two nits)
+
+- **Blocker 1 held: after the rollback, an older dispatcher blocked a request a live run was working on.** Reproduced
+  first: P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle[6d51950|1ec7bff]` runs each older
+  `_reconcile_ended_requests` body (verbatim, from `git show`) against this build's state: the race leaves an
+  `unpublished` record and the request queued; the dispatcher's key goes off (rollback step 5); the request is
+  published as an ordinary run, which runs; this build's hub drain check says "yes"; the older body then blocked the
+  request ("Runner ended without explicit request completion: unpublished", `'blocked' == 'queued'`, both bodies).
+  Fixed the first way (the orchestrator's preference): the `unpublished` record keeps its ids as
+  `unpublished_request_ids`, not `request_ids`, so every reconciliation, older or this build's, has nothing to settle
+  on it; this build's own `unpublished` skip in `_reconcile_ended_requests` is removed (it now matched nothing). This
+  build's handling stays true: the trigger is requeued from the pending item, not from the record; `board dispatch
+  list` shows the record with its status; the drain checks' shape rule needs a run id and a status only; restart
+  recovery reads ACTIVE records only. What older builds do with every record this build can leave: "The rollout
+  order", after its steps.
+- Row (DS12): "C3-2c-c-2 an unpublished record settles nothing", re-anchored on the rename (`.pop` made `.get`: both
+  older-dispatcher cases and the race pin fail, `ValueError: not enough values to unpack (expected 1, got 0)`: the
+  request blocked by this build's own reconciliation, so no later run).
+- **Nit 2:** node.py's fetch comment and the `RunsConfig` docstring now say ruling N: a node with no run supervision
+  HOLDS a marked attempt; only one whose run supervision is still active can refuse it before GO.
+- **The weak spot under J:** the HN12 row "a marked run is listed only to a fetch stating the protocol" was caught by
+  the API pin alone; the old-process pin now also requires that the old process's own fetch does not list the run (one
+  line; the row fails it: `'s1-grok' not in ['s1-grok']`).
