@@ -28617,11 +28617,10 @@ blockers with main's signatures).
 
 - The snapshot's isolation against a hello from another process is stood in for in-process (the tests' hooks write
   between steps, never inside the snapshot); WAL's read isolation itself is SQLite's.
-- `_headless_blocker`'s decision answers are not caught on their own: `_browser_blocker` asks the same thing first, so
-  no row there; the capacity waits of `_decide` (`browser_node_full`, `signed_in_*`) are main's waits moved, pinned by
+- (Superseded by Sol's review of fc91a63, below: `_headless_blocker`'s signed-in routes and the handoff's origins and
+  approval checks now have pins and rows.) `_headless_blocker`'s `on_node` and "local" answers still have no row of
+  their own; the capacity waits of `_decide` (`browser_node_full`, `signed_in_*`) are main's waits moved, pinned by
   main's key-off tests only.
-- The handoff's origins and approval drift checks have no pin of their own (the request, original and successor
-  checks do).
 - Real CLIs and the end-to-end script's real modes (the orchestrator runs them); power loss; Linux.
 
 ### Rows (scripts/mutation_rows_c3_2c_c.py)
@@ -28666,3 +28665,68 @@ race pin no longer catches it alone, the new check refusing too), "Sol fb13118 5
 the new reservation check could also produce, DS12 "the dispatcher's / headless check's / signed-in route's node
 choice asks readiness" (the static pin; the dispatcher's also the two-node pin, the signed-in route's also W4
 successor) and "a run for a node waits when no node it could go to is ready" (13).
+
+### Sol's review of fc91a63 (four blockers, one should)
+
+Sol found the claim above that the four windows were closed to be premature. Each finding was checked against the code.
+Pins in tests/test_c3_2c_d.py ("D"); rows DS13 and CL13 "Sol fc91a63 ...", each applied by hand, each caught.
+- **1 (held) `_run_dir_for` read the signed-in route live** for the output check and the reservation. With a decision
+  it takes the decision's route (`decision.where_any`), so a hello between the decision and the output check cannot
+  turn a node run's checkout into this machine's. Pin D `..._sol_1_the_output_check_takes_the_decisions_checkout` (an
+  output the hub's checkout cannot hold; the laptop loses readiness after the preflight: no `preflight_failed`, deferred,
+  then launched there). Row: `[{'run_id': 's1-grok', ...}]` (a `preflight_failed` record).
+- **2 (held) The requirements were compared outside the publication transaction.** `_route_check` now first compares
+  the request's current bound browser requirements (`_route_inputs`) with the decision's, so in the reservation's and
+  in the publication's transaction, before either marked record is written: else `requirements_changed`. Pin D
+  `..._sol_2_a_requirement_bound_before_the_publication_lock_publishes_nothing` (a headless requirement bound in the
+  `nodes.assign` hook: nothing published; next pass, published with its browser). Row: published (`[] == [1]`).
+- **3 (held in part) Other handoff exceptions advanced to the next holder.** `route_successor`'s own pre-write checks
+  are moved unchanged into `access._eligible` (main's order); `access.handoff_refusal` runs them, read-only, when the
+  key-on dispatcher SELECTS a successor: a refusal there is genuine and the holder is passed over, as main passes it
+  over. The selected successor having passed them, any refusal inside the handoff's transaction is drift: nothing
+  written, the item deferred (`handoff_refused`), no other holder that pass; the next pass passes over one still
+  refused. Pin D `..._sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_pass` (claude refused from just
+  before the transaction: no handoff that pass; codex the next). Rows: the in-transaction refusal (a successor in that
+  pass, `[<Row>] == []`); the selection's precheck (`[] == ['codex']` on the next pass). **Not changed: `room=False` in
+  the successor check.** Selection is room aside by main's rule (`_access_agents`, `_holders`), so a full successor at
+  the commit is exactly the route the decision chose; its own launch then waits for room under its own decision. Room
+  in the commit check alone would refuse a successor the selection itself accepts, and change which agent gets the work.
+- **4 (held) The snapshot froze rows, not time.** `_snapshot` now also fixes the board's clock to one instant for the
+  decision (restored after; the dispatcher's process has no other thread on its board). Pin D `..._sol_4_a_node_
+  crossing_its_freshness_deadline_within_the_decision_is_judged_once` (the clock moves past the laptop's freshness
+  between `_ready_wait` and the next lookup: the decision stays the laptop, never the desk; the reservation then
+  defers, `route_gone`). Row: `assert not [{... 'desk' ...}]` (a run on the generic node, failed).
+- **5 (held) Only a readiness refusal at the reservation was said at once.** Every deferral now keeps its typed reason
+  from its own pass: a readiness one as `ready_wait` (the reservation's and, now, the publication's, `NotReady.why`);
+  any other as `deferred` = {reason, node} (route gone, node full, requirements changed at the reservation or the
+  publication; the handoff's words), shown by `dispatch.deferred_runs` and `board dispatch list` ("deferred at the
+  dispatcher's last pass: ...", JSON `deferred_last_pass`, only when there is one). Pins: D `..._a_route_gone_..._is_no_
+  readiness_wait` (the reason and the CLI line), `..._a_node_full_...`, W2 (each case), the W4 pins (each its word),
+  sol 2, 3, 4. Rows: the reservation's (`[] == [(1, 'route_gone', 'laptop')]`), the publication's
+  (`... 'requirements_changed' ...`), its readiness one (`IndexError`: no waiting run), the handoff's (each W4 word), its
+  save (`changed`), the CLI line. Not a row: the pop at the next decision (defense only: the scan rebuilds every queued
+  request's trigger each pass, `_generic_pickups`, which drops it first, so no pin can see it).
+- **The remarks.** The handoff's origins and approval checks: pins D `..._w4_the_originals_origins_changed_...`
+  (`origins_changed`) and `..._w4_the_successors_approval_withdrawn_...` (`successor_not_approved`); rows (each:
+  another word, or a successor written). `_headless_blocker` where `_browser_blocker` sees nothing: D `..._sol_the_
+  headless_blocker_takes_the_decisions_routes_where_the_browser_blocker_sees_nothing` (a recovery wrapper inheriting a
+  signed-in requirement; the laptop drops it after the reservation: deferred, never failed); row (`'blocked' ==
+  'queued'`).
+- **Re-anchored:** "a route gone or full defers, not a readiness wait" (onto the set that now holds
+  `requirements_changed`) and "a deferred handoff ends the item's pass" (onto `changed`): both re-applied, caught.
+- **Re-applied for this round's changes, all caught, none re-pinned:** DS13 "the route check asks what the route
+  needs", "the publication checks the decision's route", "the key-on handoff is revalidated in its transaction", "a
+  handoff deferral is caught as one" (now caught by the typed words: the new in-transaction branch defers too),
+  "a refused reservation is said from that pass", "the preflight retry decides with the key on"; AC13; DS12 "a node no
+  longer ready at publication", "an unpublished record settles nothing", the five re-anchored rows; HN12 "a marked
+  assignment is published only while its node is ready, read in its transaction", "Sol fb13118 5 ..."; CL12 "board
+  dispatch list says what waits for a ready node", "... each stating node's readiness"; DS10 "C3-2c-b-3 d the seam
+  publishes marked", "... a failure after publication keeps the reservation", "... a launch never published is
+  recorded unmarked".
+- **Key off:** `_given` passes no decision, so `_run_dir_for`, the handoff loop (no precheck, main's `except`),
+  `_route_check` (never called) and the `_launch` branch are main's; `route_successor` runs `_eligible`, main's checks
+  in main's order, moved; `_snapshot` (and its clock) runs only inside `_decide`; `NotReady(why)` is raised only for a
+  marked run; `deferred_runs` is empty (only a decision writes `deferred`), so `board dispatch list` prints as before.
+- **Not proved:** a refusal inside the handoff that persists while the selection's precheck passes (a failure of the
+  write itself, every pass) keeps the item deferred, said each pass, never failed; the clock fix assumes no other thread
+  on the dispatcher's board (true of its process today).

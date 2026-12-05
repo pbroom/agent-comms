@@ -2754,7 +2754,9 @@ class Dispatcher:
                 # (C3-2c-d) ONE decision for this item this pass, from one read; every later step takes it
                 decision = self._decide(agent, rule['project'], thread_id, item)
                 if item.pop("deferred", None) is not None:
-                    changed = True      # (the last pass's deferral: this pass decides afresh, and says its own)
+                    # (the last pass's deferral: this pass decides afresh, and says its own. Defense only: the scan
+                    # rebuilds every queued request's trigger each pass, `_generic_pickups`, which drops it already)
+                    changed = True
                 if decision.kind == WAIT:
                     if decision.waits is not None and item.get("ready_wait") != decision.waits:
                         item["ready_wait"] = decision.waits

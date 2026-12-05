@@ -451,15 +451,14 @@ def test_c3_2c_d_sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_p
     grok(ready(), held=False)
     hi(nenv, "desk", ["codex", "claude"], cap=ready(), access={"codex": SIGNED_IN, "claude": SIGNED_IN})
     post = signed_in_request(nenv, "grok")
-    real, seen = access._eligible, {"claude": 0}
+    real, withdrawn = access._eligible, []
 
     def eligible(board, human, sid, post_id, recipient, to_agent):
-        if to_agent == "claude":
-            seen["claude"] += 1
-            if seen["claude"] >= 2:     # (passed at its selection; withdrawn from then on)
-                raise Conflict("withdrawn")
+        if to_agent == "claude" and withdrawn:      # (withdrawn just before the handoff's transaction, and since)
+            raise Conflict("withdrawn")
         return real(board, human, sid, post_id, recipient, to_agent)
     monkeypatch.setattr(access, "_eligible", eligible)
+    before(monkeypatch, access, "route_successor", lambda: withdrawn.append(True))
     nenv.d.tick()
     assert routed(nenv) == [] and request_state(nenv, post) == "queued"
     assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_REFUSED, None)]

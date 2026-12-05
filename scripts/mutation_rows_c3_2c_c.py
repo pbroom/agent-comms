@@ -538,8 +538,6 @@ ROWS = [
      '                item["deferred"] = {"reason": e.why, "node": None}', '                pass'),
     ('DS13', 'Sol fc91a63 5 a deferred handoff is saved in its pass',
      '                changed = True  # (its typed reason, `deferred`, kept from this pass on)', '                pass'),
-    ('DS13', 'Sol fc91a63 5 a new decision replaces the last pass\'s deferral',
-     '                if item.pop("deferred", None) is not None:', '                if item.get("deferred") is None:'),
     ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",
      '            if list(self._signed_in_origins(agent, thread_id, [post_id])) != list(origins):', '            if False:'),
     ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
