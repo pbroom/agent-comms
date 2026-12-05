@@ -181,12 +181,13 @@ def test_c3_2c_c_the_confirmation_is_checked_inside_the_write_transaction(hub, m
 # ---------------------------------------------------------------- refused outright
 
 
-@pytest.mark.parametrize("case", ["wrong-attempt", "ordinary-run", "released-by-its-node", "ended-unreleased",
-                                  "no-such-run", "malformed-attempt"])
+@pytest.mark.parametrize("case", ["wrong-attempt", "wrong-attempt-after-a-persons-release", "ordinary-run",
+                                  "released-by-its-node", "ended-unreleased", "no-such-run", "malformed-attempt"])
 def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
-    """Another attempt than the record's; an ordinary (unmarked) run; an attempt its node released already (its word
-    stands); a record ended without its release (damaged); no such run; a marked record whose attempt is unusable.
-    Each refused, its view says why, nothing changes."""
+    """Another attempt than the record's (before or after a person released the record's own: identity comes before
+    the duplicate's answer); an ordinary (unmarked) run; an attempt its node released already (its word stands); a
+    record ended without its release (damaged); no such run; a marked record whose attempt is unusable. Each refused,
+    its view says why, nothing changes."""
     attempt = A
     if case == "ordinary-run":
         assign(hub, "r1", attempt=None)
@@ -197,6 +198,10 @@ def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
         assign(hub, "r1")
     if case == "wrong-attempt":
         attempt = B
+    elif case == "wrong-attempt-after-a-persons-release":
+        hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+        let_go(hub, "r1")
+        attempt = B
     elif case == "released-by-its-node":
         nodes.report(hub.board, hub.p["laptop"], "r1", "ended", attempt=A, disposition="released", go=True,
                      released_by="proof", exit_code=0)
@@ -206,7 +211,8 @@ def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     before = nodes.run(hub.board, "r1")
     v = view(hub, "r1", attempt)
-    said = {"wrong-attempt": "not the one named", "ordinary-run": "ordinary run",
+    said = {"wrong-attempt": "not the one named", "wrong-attempt-after-a-persons-release": "not the one named",
+            "ordinary-run": "ordinary run",
             "released-by-its-node": "its node has already released", "ended-unreleased": "unusable",
             "no-such-run": "no such run", "malformed-attempt": "unusable"}[case]
     assert said in v["refused"] and v["released_by_person"] is None

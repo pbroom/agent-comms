@@ -742,7 +742,7 @@ def release_view(board: Board, p: Principal, run_id: str, attempt: Any) -> dict:
             "contact_recent": contact is not None and now - contact <= NODE_LOST_SECONDS,
             "dispatch_status": d.get("status") if isinstance(d, dict) else None,
             "request_ids": d.get("request_ids") if isinstance(d, dict) else None,
-            "released_by_person": r.get("person_release") if run_attempts.by_person(r) else None,
+            "released_by_person": r.get("person_release") if why is None and run_attempts.by_person(r) else None,
             "refused": why, "seen": _seen_code(run_id, r, info)}
 
 
