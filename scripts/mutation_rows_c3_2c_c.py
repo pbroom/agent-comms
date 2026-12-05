@@ -192,7 +192,15 @@ ROWS = [
     ('DR11', 'C3-2c-c drain a check never sweeps or promotes the outbox',
      '            entries, problems = outbox.load()', '            entries, problems = outbox.reconcile(journal)'),
     ('CL11', 'C3-2c-c drain exit 0 only for yes',
-     '    if r["drained"] != drain.YES:\n        raise SystemExit(', '    if False:\n        raise SystemExit('),
+     '    if code:\n        raise SystemExit(code)', '    if False:\n        raise SystemExit(code)'),  # (re-anchored: Sol 388f31c)
+    ('CL11', 'Sol 388f31c a drain check that cannot import, format or print its answer exits 3',
+     '    except Exception as e:\n        why = f"the check could not run ({type(e).__name__})"',
+     '    except ZeroDivisionError as e:\n        why = f"the check could not run ({type(e).__name__})"'),
+    ('DR11', 'Sol 388f31c drain every stored pointer is validated, also for the resolved root',
+     '    if pointed is not None:',
+     '    if pointed is not None and not any(os.path.realpath(pointed) == os.path.realpath(r) for r in roots):'),
+    ('DR11', 'Sol 388f31c drain a pointer whose root is relative is malformed',
+     '        if not os.path.isabs(pointed):', '        if not pointed:'),
     ('DR11', 'C3-2c-c drain unknown exits apart from no',
      'EXIT = {YES: 0, NO: 1, UNKNOWN: 3}', 'EXIT = {YES: 0, NO: 1, UNKNOWN: 1}'),
 ]

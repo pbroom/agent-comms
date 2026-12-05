@@ -727,7 +727,26 @@ def _report_held(a, data_dir=None) -> None:
 
 def _drain_check(a, out) -> None:
     """(C3-2c-c part 1) `board drain-check hub|node`: drain.py's read-only answer, its exit code 0 only for "yes". No
-    token: it reads files this user can read anyway, and changes nothing (no `Board` is opened: that would migrate)."""
+    token: it reads files this user can read anyway, and changes nothing (no `Board` is opened: that would migrate).
+    (Sol's review of 388f31c) Whatever fails, from the import to the printing of the answer, is "unknown", exit 3:
+    said if it still can be (the exception's type only), never "yes" or "no" by accident. Only literals here, so a
+    failed import cannot stop it."""
+    try:
+        code = _drain_answer(a, out)
+    except Exception as e:
+        why = f"the check could not run ({type(e).__name__})"
+        try:
+            print(json.dumps({"drained": "unknown", "pending": [], "unknown": [why]}) if getattr(a, "json", False)
+                  else f"drained: unknown\n  cannot tell: {why}")
+        except Exception:
+            pass
+        raise SystemExit(3)
+    if code:
+        raise SystemExit(code)
+
+
+def _drain_answer(a, out) -> int:
+    """`_drain_check`'s answer, printed; returns its exit code (0 only for "yes")."""
     from . import drain, node_release
     try:
         if a.side == "hub":
@@ -752,8 +771,7 @@ def _drain_check(a, out) -> None:
         lines.append(f"keep the installed version at or after {r['floor'][:12]} (the floor) until both checks say "
                      "yes: older code cannot own a supervised attempt")
     out(r, "\n".join(lines))
-    if r["drained"] != drain.YES:
-        raise SystemExit(drain.EXIT[r["drained"]])
+    return drain.EXIT[r["drained"]]
 
 
 def _brief(a, out) -> None:

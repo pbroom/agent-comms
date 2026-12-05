@@ -312,6 +312,32 @@ def test_c3_2c_c_drain_a_check_that_cannot_run_exits_3_unknown(monkeypatch, caps
     assert e.value.code == 3 and "drained: unknown" in out and "ValueError" in out and "SECRET-BOOM-TEXT" not in out
 
 
+@pytest.mark.parametrize("where", ["import", "format", "print-json"])
+def test_c3_2c_c_drain_a_failure_importing_formatting_or_printing_the_answer_exits_3(monkeypatch, capsys, where):
+    """(Sol's review of 388f31c) A failure outside the check itself: drain.py that cannot be imported, an answer that
+    cannot be formatted, or one that cannot be printed as JSON. Each is "unknown", exit 3, said if it still can be
+    (the exception's type only); never "yes" or "no"."""
+    import sys
+    import agent_comms
+    args = ["drain-check", "hub", "--db", "/nonexistent/board.db"]
+    if where == "import":
+        monkeypatch.delattr(agent_comms, "drain")
+        monkeypatch.setitem(sys.modules, "agent_comms.drain", None)
+    elif where == "format":
+        monkeypatch.setattr(drain, "hub", lambda path: {"drained": "no", "pending": [{"run_id": "r1"}], "unknown": [],
+                                                        "floor": drain.FLOOR})
+    else:
+        monkeypatch.setattr(drain, "hub", lambda path: {"drained": "no", "pending": [], "unknown": [],
+                                                        "floor": drain.FLOOR, "odd": {1, 2}})
+        args.append("--json")
+    with pytest.raises(SystemExit) as e:
+        cli.main(args)
+    out = capsys.readouterr().out
+    assert e.value.code == 3, out
+    said = json.loads(out)["drained"] if where == "print-json" else out.split("\n")[0]
+    assert said in ("unknown", "drained: unknown"), out
+
+
 def test_c3_2c_c_drain_hub_a_wal_without_its_shm_changes_only_the_shm(tmp_path):
     """(The independent review of 46d9e19, nit 2) A `-wal` left without its `-shm` (a hub that crashed, a copied
     database): the check reads the WAL (the unreleased attempt only it holds answers "no"), and the database and the
@@ -444,17 +470,28 @@ def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_
 
 
 @pytest.mark.parametrize("case", ["outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable",
-                                  "pointer-not-json", "pointer-root-not-text"])
-def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, case):
+                                  "pointer-not-json", "pointer-root-not-text",
+                                  "root-missing-with-the-variable-set-to-it", "pointer-relative"])
+def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, monkeypatch, case):
     """(The independent review of 46d9e19, should 1; the orchestrator's ruling) A node last ran with an external root X
     (its data directory's pointer names X), and the check runs WITHOUT the variable: X is read too and said.
     - X holds a run outbox entry and no journal record (the reviewer's case): "no".
     - X there and empty: "yes" (a node that never ran supervised there).
-    - X missing or unreadable, or the pointer unreadable or malformed: "unknown" (X cannot be shown empty)."""
+    - X missing or unreadable, or the pointer unreadable or malformed: "unknown" (X cannot be shown empty).
+    (Sol's review of 388f31c) Every pointer is validated, also when the variable names the same root: X missing then
+    (an unmounted volume) is "unknown"; and a pointer whose root is relative is malformed, "unknown", even where a
+    directory of that relative name exists and is empty."""
     data, ext = tmp_path / "node-logs", tmp_path / "ext"
     data.mkdir()
     pointer = data / supervisor_state.POINTER_FILE
     pointer.write_text(json.dumps({"root": str(ext)}))
+    environ = {}
+    if case == "root-missing-with-the-variable-set-to-it":
+        environ = {supervisor_state.ENV: str(ext)}
+    elif case == "pointer-relative":
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "rel" / "x").mkdir(parents=True)
+        pointer.write_text(json.dumps({"root": "rel/x"}))
     if case == "outbox-entry-only-there":
         outbox(ext).prepare(dispo())
     elif case in ("root-there-and-empty", "root-unreadable"):
@@ -466,7 +503,7 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, cas
     if case == "root-unreadable":
         os.chmod(ext, 0o000)
     try:
-        got = drain.node(data, environ={})
+        got = drain.node(data, environ=environ)
     finally:
         if ext.exists():
             os.chmod(ext, 0o700)
@@ -474,6 +511,8 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, cas
     assert got["drained"] == want, got
     if case in ("outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable"):
         assert got["read"] == [os.path.realpath(data), os.path.realpath(ext)]
+    if case == "root-missing-with-the-variable-set-to-it":
+        assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 1
     if case == "outbox-entry-only-there":
         assert [p["attempt"] for p in got["pending"]] == [A1] and got["unknown"] == []
 

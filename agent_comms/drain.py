@@ -178,19 +178,23 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
     # where it read (an installation other than the node's reads another, possibly empty, place: said, never guessed)
     roots = [state.root, state.data_dir]
     pending, unknown = [], []
-    # (The independent review of 46d9e19, should 1) the root the pointer names, when it is another: a node of this
-    # installation may have left an outbox entry there with no journal record (which `resolve` alone would not see).
-    # An unreadable or malformed pointer, and a pointed root that cannot be listed, `resolve` already refuses (below);
-    # a pointed root that is MISSING it does not, so it is refused here
+    # (The independent review of 46d9e19, should 1) the root the pointer names: a node of this installation used it
+    # last, and may have left an outbox entry there with no journal record (which `resolve` alone would not see).
+    # (Sol's review of 388f31c) EVERY stored pointer is validated, before the roots are deduplicated, whether or not it
+    # names the root resolved now: one that is unreadable, malformed or not absolute, or a root it names that is missing
+    # or cannot be listed (an unmounted volume, say), is "unknown": that root's state cannot be shown empty
     pointed = supervisor_state._pointer(state.data_dir)
-    if pointed and not any(os.path.realpath(pointed) == os.path.realpath(r) for r in roots):
-        pointed = os.path.realpath(pointed)
-        roots.append(pointed)
-        try:
-            os.lstat(pointed)
-            os.listdir(pointed)
-        except OSError as e:
-            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")
+    if pointed is not None:
+        if not os.path.isabs(pointed):
+            unknown.append(f"the state root pointer in {state.data_dir!r} is unreadable, malformed or not absolute")
+        else:
+            pointed = os.path.realpath(pointed)
+            roots.append(pointed)
+            try:
+                os.lstat(pointed)
+                os.listdir(pointed)
+            except OSError as e:
+                unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")
     read = list(dict.fromkeys(roots))
     if state.refusal is not None:
         return _answer([], [f"the node's supervision state has no single location: {state.refusal}"] + unknown,
