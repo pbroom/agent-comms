@@ -1253,7 +1253,7 @@ class RunsConfig:
       its launch journal and run outbox read). Off, it admits none (a marked assignment is refused before GO), but an
       attempt it already owns is still recovered, stopped, released and replayed."""
 
-    supervisor: bool = False
+    supervisor: bool = field(default=False)
 
     @classmethod
     def from_dict(cls, d: Any) -> "RunsConfig":

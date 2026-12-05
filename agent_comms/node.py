@@ -441,9 +441,10 @@ class Node:
         # with the key off sends exactly main's body (the hub then counts on it for no supervised run)
         if self.run_admit and self.run_sup is not None and not self._run_attempts_refused:
             body["run_attempts"] = node_runs.readiness(self)
-        optional = [k for k in ("run_attempts", "held_runs", "supervisor", "held_checkouts_cut", "admission_closed",
-                                "held_checkouts", "held_launches", "usage", "homes")
-                    if k in body]   # newest first: an older hub's 422
+        optional = [k for k in ("held_runs", "supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
+                                "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
+        if "run_attempts" in body:
+            optional.insert(0, "run_attempts")      # (C3-2c-c part 2: the newest of all)
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through

@@ -604,13 +604,13 @@ def assignments(board: Board, p: Principal, protocol: Any = None) -> dict:
         except (TypeError, ValueError):
             continue
         if isinstance(r, dict) and r.get("node") == p.name and r.get("state") != "ended":
-            if run_attempts.supervised(r) and not speaks:
-                continue        # (C3-2c-c part 2) never to a fetch that does not state the protocol
             item = {k: r.get(k) for k in ("run_id", "agent", "runtime", "thread_id", "project", "prompt",
                                           "timeout_seconds", "kill_grace_seconds", "headless_browser", "state",
                                           "stop")}
             if r.get("browser_access"):   # only then, so a node older than this field sees nothing new
                 item["browser_access"] = r["browser_access"]
+            if run_attempts.supervised(r) and not speaks:
+                continue        # (C3-2c-c part 2) never to a fetch that does not state the protocol
             if run_attempts.supervised(r):
                 # (C3-2c-b-3) only a marked run, its attempt as kept (a malformed one too: the node then fails closed,
                 # never runs it as an ordinary run); an ordinary run's entry is main's, byte for byte
