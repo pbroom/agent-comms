@@ -62,7 +62,10 @@ def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():
             # (C3-2c-b-2, P0-8) widened: a module named by text (importlib), a launch given `**` keywords (which may
             # carry a hub attempt), and version 4 named outside the two modules that define and write it
             if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.split(".")[-1] in (
-                    "run_outbox", "run_attempts"):
+                    "run_outbox", "run_attempts") and not (
+                    # (C3-2c-c part 2) "run_attempts" is also the WIRE name of the run-attempt capability and of the
+                    # fetch's protocol: the node sends it (node.py), the hub keeps it (nodes.py); exactly that text
+                    n.value == "run_attempts" and path.name in ("node.py", "nodes.py")):
                 found.append((path.name, n.lineno, "by text"))
             if (isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "launch"
                     and any(k.arg is None for k in n.keywords)):

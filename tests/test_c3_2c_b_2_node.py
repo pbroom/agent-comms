@@ -85,12 +85,22 @@ def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_clos
     caplog.set_level(logging.WARNING, logger="agent_comms")
     spawned = []
     u = worlds(sup=False, name="plain", spawner=lambda *a, **k: spawned.append(a))
+    u.log_dir.mkdir(parents=True, exist_ok=True)        # (its state root exists, as `take` makes it in production)
     u.hub.assign("r1", "out x", supervised=True)
     for _ in range(3):
         u.node.tick()
     assert spawned == [] and u.hub.tried == [] and u.node.running == {}
     said = [r.getMessage() for r in caplog.records if "r1" in r.getMessage()]
-    assert len(said) == 1 and "cannot run supervised" in said[0] and "no supervision here" in said[0], said
+    # (Restated by Sol's review of fb13118, finding 2) such a node states no protocol on its fetch (no run state, no
+    # `marked_runs` from its hub), so a mark on its listing comes from a hub that did not affirm the protocol: held on
+    # that, first; the same outcome (nothing started, nothing sent, said once)
+    assert len(said) == 1 and "did not affirm the run-attempt protocol: held, nothing started" in said[0], said
+    # (Restated by the structure ruling, N) with the hub's word too, a node with no run supervision claims nothing from
+    # the absence of state: held, nothing sent, nothing started
+    u.node.hub_speaks = True
+    for _ in range(2):
+        u.node._start(u.hub.runs["r1"])
+    assert spawned == [] and u.hub.tried == [] and u.node.running == {}
 
 
 def test_c3_2c_b_2_a_supervised_assignment_failing_before_its_launch_is_a_no_go_release(w):
@@ -402,20 +412,41 @@ def test_c3_2c_b_2_a_restored_attempt_says_stopping_then_is_released_through_the
 
 
 def test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kept_and_held(worlds, tmp_path):
-    """(Sol's review of 7dc7ffd, finding 2) A node WITHOUT the seam (no outbox) restores a version-4 run record and its
-    supervisor then proves its group gone: the record is NOT removed (it is the only durable link to the hub's
-    attempt, whose release could not be recorded here): kept, its checkout fenced, a person's, nothing reported."""
+    """(Sol's review of 7dc7ffd, finding 2) A version-4 run record is never removed without an outbox to record its
+    release (it is the only durable link to the hub's attempt). (Restated by C3-2c-c part 2) A node whose
+    `[dispatch.runs] supervisor` is OFF now and that restores such a record builds its run supervision all the same
+    (it owns run state): the attempt it admitted earlier is finished under supervision, its release prepared, the
+    record removed, then sent, and the node admits nothing new. tests/test_c3_2c_c_2.py pins the rest."""
     w = worlds()
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    a = w.hub.attempts["r1"]
     w.node.run_owner.end(5)
     u = worlds(sup=False, name="node")
     u.hub.runs, u.hub.attempts = w.hub.runs, w.hub.attempts
-    assert u.node.outbox is None and u.node.restored is not None
+    assert u.node.run_admit is False and u.node.run_sup is not None and u.node.outbox is not None
     sr.launch.handle.close_commands()
-    assert u.tick_until(lambda: sr.attempt in u.node.restored.final)
-    assert u.node.restored.final[sr.attempt] == shimrestore.NO_OUTBOX
-    assert [r.launch_id for r in shimjournal.journal_for(u.node.state.root).load()] == [sr.attempt]
-    assert u.node.groups.blocked(u.work) and u.hub.tried == []
+    assert u.tick_until(lambda: u.hub.ended("r1"))
+    assert shimjournal.journal_for(u.node.state.root).load() == [] and not u.node.groups.blocked(u.work)
+    body = [b for r, b in u.hub.reports if r == "r1" and b["state"] == "ended"][0]
+    assert body["attempt"] == a and body["released_by"] == "proof" and body["exit_code"] is None   # (B9: restored)
+
+
+def test_c3_2c_b_2_a_version_4_record_is_never_removed_where_its_release_cannot_be_recorded(tmp_path):
+    """(Sol's review of 7dc7ffd, finding 2; restored after C3-2c-c part 2's a8b94e6 restated the pin above, whose node
+    now has an outbox) A restore watch with NO outbox (a node whose state root it does not own builds no run
+    supervision, so no outbox: 874c511, finding 4): a proved version-4 record is NOT removed, it is the only durable
+    link to the hub's attempt; it stays, void, a person's (`NO_OUTBOX`)."""
+    from agent_comms.node_groups import Groups
+    j = shimjournal.Journal(tmp_path / "shim-journal")
+    rec = shimjournal.Record(launch_id="d" * 32, checkout_key=(1, 2), cwd=str(tmp_path / "checkout"),
+                             boot="b" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                             marker=str(tmp_path / "m"), shim_pid=None, shim_start=None, session=None, run="r1",
+                             hub_attempt=A, version=shimjournal.HUB_RECORD_VERSION)
+    j.commit(rec)
+    watch = shimrestore.Restored(Groups(), j, [rec], None, time.monotonic, 1.0)
+    assert watch.outbox is None
+    assert watch._remove(rec, False) == (shimrestore._VOID, shimrestore.NO_OUTBOX)
+    assert [r.launch_id for r in j.load()] == [rec.launch_id], "kept"
 
 
 def test_c3_2c_b_2_a_restored_record_whose_cwd_no_entry_can_hold_is_still_released(tmp_path):
@@ -802,7 +833,8 @@ def test_c3_2c_b_2_the_hello_names_a_held_run_apart_and_a_refusing_hub_is_not_se
     def request(method, path, json=None, **kw):
         if path == "/api/nodes/hello":
             sent.append(dict(json))
-            if "held_runs" in json:
+            # (an older hub: it refuses C3-2c-c part 2's `run_attempts` too, newer still, dropped first)
+            if "held_runs" in json or "run_attempts" in json:
                 return Resp({"detail": "extra"}, 422)
         return real(method, path, json=json, **kw)
     w2.hub.request = request
@@ -810,7 +842,9 @@ def test_c3_2c_b_2_the_hello_names_a_held_run_apart_and_a_refusing_hub_is_not_se
     w2.node.hello()
     assert [set(h) for h in sent[0]["held_launches"]] == [{"launch", "checkout", "session", "reason", "final"}]
     assert sent[0]["held_runs"] == [{"launch": sr.attempt, "run": "r1", "attempt": w.hub.attempts["r1"]}]
-    assert "held_runs" not in sent[1] and "held_runs" not in sent[2] and sent[2]["held_launches"]
+    assert "run_attempts" not in sent[1] and sent[1]["held_runs"]
+    assert "held_runs" not in sent[2] and "held_runs" not in sent[3] and sent[3]["held_launches"]
+    assert len(sent) == 4
     sr.launch.handle.close_commands()
 
 

@@ -27160,7 +27160,7 @@ Each was applied by hand on its key's files and caught:
 
 | Row (`C3-2c-c-0 ...`) | Failing assertion |
 |---|---|
-| HN10 the child's kill is bound to its attempt | `[child-terminate-and-kill]` `'terminate' == 'kill'`; the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
+| HN10 the child's kill is bound to its attempt | `[child-terminate-and-kill]` `'terminate' == 'kill'`; `[dispatcher-timeout]` `('assigned', 'terminate') == ('assigned', 'kill')`; the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` (corrected by C3-2c-c part 2, Part 0 b: three fail, re-applied by hand; this said two) |
 | DS10 the dispatcher's own timeout stops through its bound child | `[dispatcher-timeout]` `('assigned', None) == ('assigned', 'terminate')` |
 | DS10 a stopping dispatcher's kill escalation goes through its bound child | the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
 | DS10 the dispatcher's own kill after the grace goes through its bound child | `[dispatcher-timeout]` `('assigned', 'terminate') == ('assigned', 'kill')` |
@@ -27354,7 +27354,10 @@ statement is what rules that out.
   should 1) It also reads the root the data directory's pointer (`supervisor-state.json`) names, when that is
   another: a node that last ran with an external root X can have left a run outbox entry at X and no journal record,
   which `resolve` alone never looks at. A pointed root that is missing is "unknown" here. An unreadable or malformed
-  pointer, and a pointed root that cannot be listed, `resolve` itself refuses: "unknown" too.
+  pointer, and a pointed root that cannot be listed, are "unknown" too: `resolve` refuses some of them itself, but not
+  a pointer whose name is a dangling link, which it reads as no pointer (corrected by C3-2c-c part 2, Part 0 c; this
+  said `resolve` itself refuses them all). The check looks at the pointer's name itself for that (Sol's review of
+  403c370, below).
   - "no": a journal record an older build cannot read (version 3 or more; the deployed 6d51950 reads 1 and 2) or that
     names a run or a hub attempt; a run outbox entry in any phase (prepared, sendable, sealed, refused, voided); or a
     temporary outbox file (a write in flight or left by a crash: only a node's start sweeps one).
@@ -27385,6 +27388,12 @@ statement is what rules that out.
 3. **Run both checks.** Stop each node and run `board drain-check node` on its machine, with the node's own
    AGENT_COMMS_HOME and AGENT_COMMS_SUPERVISOR_STATE (the answer says where it read). With the dispatcher stopped, run
    `board drain-check hub` on the hub.
+   (C3-2c-c part 2, Part 0 c) A node check that stays "unknown" because the data directory's pointer
+   (`supervisor-state.json`) names a root that cannot be read, or cannot itself be read (a dangling link), says so and
+   what clears it. Check first that the root is not merely unmounted, moved or unreadable to the user running the
+   check (mount it, or run the check as the node's user), and run the check again. Only if that root is gone for good
+   and held nothing, remove the pointer file by hand; the next check then reads the other roots. The check itself
+   never writes, so nothing clears it but that.
 4. **Only then downgrade.** While any check is not "yes", the installed version stays pinned at or after the floor.
 
 A node gone for good (the reason for a person's release) cannot run its check (the independent review of 46d9e19,
@@ -27656,3 +27665,848 @@ Both held. Rows "Sol 388f31c ...", each applied by hand, each caught.
   - In drain.py only: `_pointer`, which the node's own `resolve` uses, is unchanged.
   - Pin D `..._node_the_root_its_pointer_names_is_read_too[pointer-a-dangling-link]`.
   - Row "Sol 403c370 drain a pointer name that is there but unread is no absence": that case answers "yes".
+
+## Ownership C3-2c-c part 2: the default-off key, the capability handshake, routing readiness and the typed refusal
+
+From part 1's head (666d960; #155 open). The first PR after which a production hub CAN publish a supervised
+assignment: only with `[dispatch.runs] supervisor = true`, which nothing in this PR turns on (board.toml documents it,
+commented out). Sol's checks of the plan are the owner's rulings, folded in below. Pins: tests/test_c3_2c_c_2.py ("P"),
+tests/test_c3_2c_c_2_part0.py, the restated older pins named below, and scripts/dispatch-supervised-e2e.py (run with the
+stand-in by tests/test_dispatch_supervised_e2e.py). Rows: scripts/mutation_rows_c3_2c_c.py, keys ending in 12 (and
+DR11); each applied by hand, each caught; the table at the end.
+
+### What is true
+
+- The two test seams are gone as ways in. The dispatcher takes `supervised_runs` from the key at its start
+  (`Dispatcher.__init__` has no such keyword); the node's admission is the key alone (`Node.run_admit`), and
+  `Node(supervised_runs=...)` is only a test hook for its parts (journal, markers, timings). The ONE production
+  construction point (`_run`'s `Node(client, config, log_dir, state=state)`) is unchanged: the key comes in its config.
+- With the key off on both sides, the hub, the dispatcher and the node speak and store exactly what they did before
+  (below, "What a production hub, dispatcher and node run with the key off").
+- With the dispatcher's key on, a run for a node is supervised and goes only to a node whose latest hello says it is
+  ready for supervised runs, judged again inside the publication transaction; with none it waits, and says why. Not
+  to be turned on until the follow-up PR "one readiness decision per pass" ships ("Known limits of the key-on
+  dispatcher").
+- With a node's key on, it says whether it is ready, admits marked runs, and finishes them as 2c-a to 2c-b-3 built.
+  Turned off, it admits none, and still recovers, stops, releases and replays the attempts it already owns. If its run
+  supervision is still active, it CAN refuse a new marked attempt, typed, before any launch, once its journal and
+  outbox establish that the attempt never started and is not owned. With no run supervision it holds the attempt
+  without reporting a refusal or release; `board dispatch list` shows `not_advertised`; it waits for the node's restart
+  with the key on or a person's `board dispatch release-attempt` (the structure ruling, N).
+- The state root's storage must be the same at every start and for the node's life (H). Until storage binding (a
+  later PR) ships, the key is enabled only where the state root and the data directory are on the same filesystem
+  device (S). See "The structure ruling" at the end of this section.
+
+### Part 0
+
+- **(a) The steer refusal is true in both states.** Decided from the code, no new field: a Claude process reports NO
+  mode before its turn's first `init` (`steers`, `restarts` and `holds` all come from it), while a Codex process (from
+  its start) and a Claude process past its `init` report at least `restart` (`providers.modes`). So `hosted_steer.target`
+  gives main's sentence (`REFUSED["cli"]`, "its node says so") only for a non-empty list without `steer`, and for an
+  empty one `REFUSED["cli_unsaid"]`: the process has not yet said whether it can steer, try again shortly, and if it is
+  still refused then, its CLI cannot. The one case the hub cannot tell apart, a Claude CLI that says nothing even at its
+  `init` (no interrupt receipt), gets the second sentence, whose last clause holds for it. Pin
+  `test_c3_2c_c_2_p0_a_a_steer_before_the_process_said_is_refused_as_not_yet_said_then_as_cannot` (delivered, no init:
+  the new sentence; after its init with `restart` alone: main's). The six files that pin `REFUSED["cli"]` pass
+  unchanged (1400). Row HS12.
+- **(b) `think-until` is pinned to its file.** tests/test_stand_in_think_until.py: after S is queued, one second with
+  no `result` (a turn that ignored its file ends within milliseconds), and N's result read after the release. Applied
+  by hand with the stand-in's wait made 0 s: both cases fail ("a result came while N's file does not exist yet"); a
+  timestamp check alone first survived that mutation (S was queued, and the result followed, within the same
+  millisecond). scripts/session-host-e2e.py Z2 with the stand-in now runs `think-until <tmp>/z2-release z2`, released
+  once `_z_queued` sees S (or in a `finally`). `_z_queued`'s docstring now says what it shows (the process received the
+  line while a turn ran) and not what it does not (which turn it will run in). The part 0 table's HN10 row: three
+  failing pins, re-applied by hand (`[child-terminate-and-kill]`, `[dispatcher-timeout]`, the dispatcher-restart pin).
+- **(c) A stale pointer says what clears it.** `board drain-check node`'s two "unknown" answers about the data
+  directory's pointer (a pointed root that cannot be read; a pointer that cannot be read, a dangling link included) now
+  say to check first that the root is not merely unmounted, moved or unreadable to the user running the check, and
+  that removing that pointer file (named) clears it; the check still writes nothing. The rollback procedure (part 1)
+  says the same, and part 1's sentence that `resolve` itself refuses a malformed pointer is corrected (not a dangling
+  link). Pin `test_c3_2c_c_2_p0_c_a_stale_pointer_says_what_clears_it_and_removing_it_does[root-deleted|pointer-a-
+  dangling-link]` (the text; the tree unchanged; "yes" once the pointer is removed). Rows DR11 "C3-2c-c-2 P0c ..." (2);
+  "Review 46d9e19 1 drain a missing pointed root is unknown" re-anchored and re-applied (3 cases fail).
+
+### Part 1: the key (settings reference)
+
+`[dispatch.runs] supervisor`, a boolean, default false, validated as `[dispatch.sessions]`' booleans (a non-boolean,
+an unknown key or a non-table is refused at load: P `..._the_key_is_off_by_default_and_validated_as_its_neighbours`).
+Read when each process starts; a change needs a restart.
+- **On the dispatcher (the hub's machine):** true makes every run it assigns to a NODE supervised: the attempt minted,
+  both records marked, published in one transaction (C3-2c-b-3), and never one unmarked while it is on. Runs it starts
+  on its own machine are untouched (P `..._a_run_on_the_dispatchers_own_machine_is_untouched_by_the_key`: spawned
+  here, its record unmarked, never waiting for a node), as are hosted sessions (P `..._hosted_sessions_route_without_
+  readiness`: their routing never passes `ready`).
+- **On a node:** true makes it ADMIT new supervised attempts and say so in its hello. Its run supervision is built with
+  the key on, or when it already owns run state (a run's launch record restored at its start, or a run outbox
+  directory left by an earlier process), so an attempt admitted under the key is restored, stopped, released and
+  replayed whatever the key says later (P `..._e2e_a_node_restarted_with_its_key_off_finishes_what_it_admitted_and_
+  admits_nothing`; restated pin below). With the key off and no such state, nothing of it is built.
+- board.toml documents the key commented out: an older build refuses an unknown `[dispatch.runs]` table, so it is set
+  in board.local.toml on a build that has it.
+- **The contract (H) and the prerequisite (S), also in board.toml:** the supervision state's storage, named by its
+  path, must be the same at every start and for the node's life (an unmount, remount, exposed mount point or replaced
+  directory there is unsupported; the worst case is in "The structure ruling"). Until storage binding (a later PR)
+  ships, enable the key only if the state root and the data directory are on the same filesystem device.
+
+### Part 2: the capability handshake
+
+- **The hello.** A node with its key on sends `run_attempts: {version: 1, ready: true}` or `{version: 1, ready: false,
+  reason}` (`node_runs.readiness`): ready only with supervision working on this machine (`resolve`'s refusal: the same
+  checks a supervised session's start makes), the launch journal restored whole at this start, and the run outbox
+  read now (one read, as each pass's). Reasons, typed: `supervision_not_working`, `journal_not_whole`,
+  `outbox_unreadable`. It is the newest optional field: an older hub's 422 drops it first, and it is not sent again to
+  that process's hub (P `..._this_node_with_its_key_on_and_a_hub_that_answers_as_mains`).
+- **The hub** keeps it with that hello's time (`node.info.<name>.run_attempts`, `at`). A hello without it (an older
+  build, or a node whose key is off now), or with a malformed one, CLEARS it: the record is the hello's, whole (P
+  `..._a_hello_keeps_readiness_with_its_time_and_one_without_it_clears_it`). `nodes.readiness(info, now)` is None
+  (ready) or the typed reason: `not_advertised`, `other_protocol` (another version), `readiness_stale`, the node's
+  reason, or `not_ready`.
+- **Decided: "key off" and "older build" are ONE reason, `not_advertised`.** A node with its key off sends exactly
+  main's hello (the parity rule), so the hub cannot tell it from an older build.
+- **Stale readiness, decided:** counted only while its hello is no older than NODE_STALE_SECONDS (60 s), the rule by
+  which a node is offered no new work at all (`node_for`). The time is the hello's own, never a later write's (P
+  `..._readiness_is_stale_past_the_nodes_liveness_rule`: exactly 60 s ready; 61 s stale; a later rewrite of the
+  record does not freshen it).
+- **Fetches carry the protocol.** A node with run supervision states `?run_attempts=1` on every assignment fetch,
+  its GO read included (`Node.fetch_assignments`). The hub lists a marked run ONLY to a fetch stating exactly its
+  version, whatever the stored readiness (P `..._the_api_takes_the_capability_and_the_fetchs_protocol`: none, 2 and
+  "x" (422) list no marked run). So an older process polling under the same identity (same token, the new process's
+  fresh hello beside it) gets main's listing WITHOUT the run: never marked work, never the run unmarked; the run stays
+  assigned on the hub, shown in `board dispatch list` with its node's readiness, for the process that states the
+  protocol (P `..._an_old_process_polling_under_a_formerly_ready_identity_never_gets_marked_work`).
+
+### Part 3: routing and the publication gate
+
+- `nodes.node_for(..., ready=)`: with it, only a ready node is a candidate. Every dispatcher call passes it (the key):
+  ordinary routing, the headless-browser check and signed-in routing (P `..._every_node_choice_the_dispatcher_makes_
+  asks_readiness`, static; `..._among_several_nodes_only_a_ready_one_is_chosen`; `..._browser_aware_routing_counts_only
+  _a_ready_node`).
+- `nodes.assign` re-checks readiness INSIDE its write transaction for a marked run (`NotReady`, nothing written); an
+  ordinary one is main's (P `..._assign_rechecks_readiness_inside_its_transaction`).
+- **The race, both ways** (P `..._readiness_changing_between_the_choice_and_the_commit[unready-at-commit|ready-at-
+  commit]`): ready at both, published marked. Lost between the choice (the launch transaction) and the commit: nothing
+  published, nothing failed; the launch is given back, the trigger requeued (it waits for a ready node, as when its
+  routing inputs change), and the record ends `unpublished`, unmarked (a status drain.py's `ORDINARY_STATUSES` names).
+  Its request ids are kept as `unpublished_request_ids`, NOT `request_ids`, so no reconciliation, this build's or an
+  older dispatcher's, has anything to settle on it (the independent review of 312e9dc, below). Ready again, it is
+  published marked on a later pass.
+- **No ready node: the run gets NO assignment.** `Dispatcher._ready_wait` (key on, a run that would go to a node):
+  while no node it could go to is ready, the trigger stays pending with `ready_wait` (node -> typed reason); no
+  unmarked remote run, no other route (it runs before `_route_by_access` and the preflight), no failure.
+  `dispatch.waiting_runs` and `board dispatch list` (text: "waiting for a node ready for supervised runs", each node
+  and its reason; JSON: `waiting_for_ready_node`, only when there is one) say why (P `..._with_no_ready_node_the_run_gets
+  _no_assignment_and_the_status_says_why[not-advertised|stale|supervision_not_working|outbox_unreadable]`, `..._revoked
+  _readiness_...`, `..._this_hub_with_a_node_that_speaks_as_mains`). A node unseen past NODE_STALE_SECONDS is no
+  candidate at all (main's rule), so a run whose only node is gone takes main's path (its preflight).
+- A supervised run's status (`supervised_attempt`) gains `node_readiness`, and `board dispatch list` names each node
+  whose hello states the capability with its readiness (`dispatch.stated_readiness`).
+
+### Part 4: GO and the typed refusal
+
+- `Node._start` stays mark-driven: a marked assignment runs supervised, an unmarked one as before; the key decides only
+  ADMISSION.
+- **GO needs the hub's current, affirmative answer for the exact attempt** (`proceed`, 2c-b-2): the GO read states the
+  protocol, and only a well-formed listing naming this run assigned, unstopped and marked with exactly this attempt
+  lets GO go. A legacy answer (no mark), a missing mark, another attempt or none: a withdrawal; an outage or an
+  unreadable answer: uncertain, GO kept closed, the attempt released unreported and started again. The read and the
+  node's local GO write still race: a stop committed after the read and before GO is not seen at GO. What bounds it: the
+  CLI then runs only until the node's next look, the `running` report's answer (it carries the committed stop, asked
+  of the owner at once) or, failing that, the next pass's listing (`poll_seconds`); then the supervisor's TERM, and KILL
+  after the grace. Kept: `test_c3_2c_b_2_a_stop_after_the_final_go_read_is_seen_at_the_running_answer`, and through the
+  key, the real hub and a real supervisor, tests/test_c3_2c_b_3_e2e.py's stop before and after the final read.
+- **The typed refusal.** A marked assignment the node cannot admit (its key off now: `refused_key_off`; supervision not
+  working here: `refused_supervision_not_working`) is refused BEFORE any launch step, for its exact attempt, through
+  `node_runs.no_go` with the reason (`refuse_before_go`), ONLY after the checks before it hold: this pass's outbox read
+  and the journal restored whole (`knows_all`), the attempt not fenced, the run not owned here. Not durable, as every
+  no-GO: said again on each pass while the hub lists it. P `..._a_node_with_its_key_off_refuses_a_marked_assignment_
+  before_go_typed` (the body exactly; nothing launched, no run log), `..._a_node_whose_supervision_does_not_work_refuses
+  _typed` (its own text: before any launch step). A node with no run supervision never sends it (the structure ruling,
+  N: held instead).
+- **The hub keeps the reason** on the release (`disposition.reason`, only a typed one, only with `go: false`; any other
+  reason text is dropped: P `..._an_untyped_reason_on_a_release_is_not_kept`).
+- **Settled once, as a failed start; it cannot spin.** The dispatcher (`_finish`, or `_supervised_orphan` for a run
+  found by the next dispatcher) writes `refused_before_go` and a fixed error on the dispatch record; its requests are
+  settled as requeue.py settles a start that failed: BLOCKED, never requeued (`_requeues`), with the reason. Its node,
+  not ready (its hello says so), is routed nothing new. So: one run, one settlement, no relaunch, no re-dispatch loop
+  (P `..._a_typed_refusal_fails_once_settles_once_and_cannot_spin` with automatic retries ON, `..._a_typed_refusal_found_
+  by_the_next_dispatcher_is_a_failed_start_too`). The control: a no-GO release without a typed reason ("stopped before
+  start") is requeued as before (P `..._a_no_go_without_a_typed_reason_is_settled_as_before`).
+- **An unreadable journal or outbox holds, never refuses.** Without `knows_all` the node neither starts, refuses nor
+  reports the attempt: it stays assigned on the hub, and the node's hello says it is not ready (`journal_not_whole`,
+  `outbox_unreadable`), which `board dispatch list` shows (P `..._an_unreadable_journal_or_outbox_holds_the_attempt_
+  never_refused[outbox-unreadable|journal-not-whole]`).
+
+### Sol's gate, test by test
+
+1. Key off both sides: P `..._key_off_the_node_sends_mains_requests_and_the_hub_keeps_mains_records`; the forward
+   database and both pairings (tests/test_c3_2c_b_3_forward_db.py, unchanged, main's bytes); dispatcher-local and hosted
+   sessions above.
+2. Mixed versions: this hub with a node that speaks as main's (P `..._this_hub_with_a_node_that_speaks_as_mains`; and
+   main's node's recorded requests against this hub, the forward file); this node with a hub that answers as main's (P
+   `..._this_node_with_its_key_on_and_a_hub_that_answers_as_mains`: 422 on the field, the param ignored).
+3. Stale, revoked, an old client polling: above.
+4. The refusal versus the hold: above.
+5. A stop on both sides of the final read: above (kept pins, now through the key).
+6. Restart and replay: with the key on, tests/test_c3_2c_b_3_e2e.py (now through the key on both sides: the node's
+   config and the hub's); with the key turned off after admission, P `..._e2e_a_node_restarted_with_its_key_off_...`
+   and the restated `test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kept_and_held`.
+7. The person's release and both drain checks against KEY-made state: tests/test_c3_2c_c_e2e.py and tests/test_c3_2c_c
+   _release.py now publish through the key (their fixtures are tests/test_c3_2c_b_3_e2e.py's and the hub's, both
+   through it): "no" while an attempt is open, "yes" once settled; and the end-to-end script's P2 and P4.
+8. scripts/dispatch-supervised-e2e.py: its own hub, dispatcher and node, keys on, in a temp directory. P0 both drain
+   checks "yes"; P1 a run that succeeds, settled once, exit 0; P2 a live `board dispatch stop`: the whole group gone (a
+   member that ignores SIGTERM is gone: the supervisor's KILL), released, settled once "stopped" (halt), both drain
+   checks "no" meanwhile; P3 a refusal before GO (the node restarted with its key off after the assignment), settled
+   once with `refused_before_go`; P4 both drain checks "yes". With the stand-in only through
+   tests/test_dispatch_supervised_e2e.py here. Commands: `uv run python scripts/dispatch-supervised-e2e.py` (stand-in);
+   `uv run python scripts/dispatch-supervised-e2e.py --claude-bin "$(command -v claude)" --codex-bin "$(command -v
+   codex)"` (P1 and P2 for each CLI given, either flag alone too). On one machine the thread's project is a path that
+   does not exist (the hub would otherwise find the checkout and run locally, which the key rightly leaves alone); the
+   node maps it to its checkout. Its hub turns automatic retries off (a stand-in run never completes its request).
+
+### Restated older pins
+
+- `test_c3_2c_a_no_production_construction_point_sets_the_seam`: one construction point, one key (`RunSupervision` built
+  only by node_runs.py and `Node.__init__`'s default parts; `run_admit` from the key).
+- `test_c3_2c_b_3_no_production_construction_point_sets_the_hub_seam`: no keyword; the attribute set from the key only.
+- `test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kept_and_held`: such a node (its key off)
+  now finishes the attempt under supervision (its release through the outbox), as Part 1 requires; NO_OUTBOX is
+  unreachable from a node that restored a run's record.
+- `test_c3_2c_b_2_the_hello_names_a_held_run_apart_...`: an older hub refuses the newer capability too, dropped first.
+- `test_c3_2c_b_3_node_silence_...`: the status says `node_readiness` (stale) too.
+- tests/test_c3_2c_b_foundations.py's inertness pin: "run_attempts" is also the wire name (node.py, nodes.py).
+- tests/test_c3_2c_c_drain.py's expected statuses gain `unpublished`.
+- Harnesses: tests/test_supervised_runs.py `World`, tests/test_c3_2c_b_3_e2e.py and tests/test_c3_2c_b_3_hub.py
+  (`make_ready`, `listed` with the protocol) set what the key sets.
+
+### The rollout order
+
+1. Deploy the ownership-aware hub and dispatcher (this build or later) with BOTH keys off. Nothing changes.
+2. Upgrade every node that will take supervised work to this build, keys still off, and verify the negotiation stays
+   quiet: `board dispatch list` shows nothing waiting and every run ordinary; the node's hello sends no capability.
+3. On the owner's separate yes: ONE canary node's key on (`[dispatch.runs] supervisor = true` in its
+   board.local.toml), node restarted. Verify readiness in the status view: `board dispatch list` says "node <name>:
+   supervised runs ready" (or the typed reason it is not; JSON `supervised_run_readiness`), shown for every node whose
+   key is on, whatever the dispatcher's key (P `..._board_dispatch_list_shows_a_canary_nodes_readiness_before_the_
+   dispatchers_key`). The canary proceeds with the DISPATCHER's key off.
+4. NOT with this build: the dispatcher's key stays off until the follow-up PR "one readiness decision per pass" ships
+   ("Known limits of the key-on dispatcher" below). Then, on the owner's separate yes: the dispatcher's key on,
+   dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said.
+5. Rollback: part 1's procedure, where "stop minting" now means the DISPATCHER's key off (and the dispatcher
+   restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
+   owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
+   admitted); then both drain checks before any downgrade below the floor.
+6. Before starting any build that predates this PR (hub, dispatcher or node), REMOVE the `[dispatch.runs]` table from
+   that machine's board.toml and board.local.toml, even with `supervisor = false`: an older build's `[dispatch]` parser
+   refuses the table ("unknown setting [dispatch] runs") and does not start. Setting the key false stops minting on
+   THIS build only.
+
+The floor (`drain.FLOOR`) does not move: this PR adds no record version. What an OLDER build does with each record this
+build can leave (checked in the code of 1ec7bff, part 1's head, and 6d51950, the deployed build, with `git show`; the
+independent review of 312e9dc corrected an earlier sentence here that called them all "additive"):
+- **An `unpublished` dispatch record** (unmarked; status `unpublished`, `ended_at`, `pid` None, a `note`, its request
+  ids as `unpublished_request_ids`, its `request_recipients`, `node`, `cwd` and browser fields): both older
+  dispatchers' reconciliation skips only ACTIVE statuses and settles `record.get("request_ids", [])`: nothing here, so
+  nothing (P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle[6d51950|1ec7bff]`, their function
+  bodies verbatim). Their orphan check, busy directories, pickup-overdue check and remote orphans read ACTIVE records
+  only; `_attempted` and the preflight requeue need `request_ids` (and a managed delivery, or `preflight_failed`); their
+  `board dispatch list` shows it with its status. 1ec7bff's `_unreleased` and `_requests_settled` look at supervised
+  records only. 1ec7bff's drain check (no `unpublished` in its statuses) answers "unknown" while one exists, never
+  "yes"; 6d51950 has none. There is no hub record for it (nothing was published).
+- **A refused run's dispatch record** (`refused_before_go`; status `exited`; its release taken and `requests_settled`;
+  this build settled its requests as a failed start: blocked): an older dispatcher's reconciliation takes it as an
+  ended run (`exited`: requeue-able) whose requests are not recorded decided. On its first pass a request this build
+  left blocked is untouched (`_request_failure` skips blocked and finished rows) and is recorded decided. A request a
+  PERSON requeued in between (queued, no session of that run) is settled as a stopped run's: requeued within the daily
+  retry budget (the run's launch refunded to its rule once), else blocked (`requeue.USED`). Rollback: From the start of
+  rollback, leave requests blocked by a typed refusal in that state. Before starting the older dispatcher, check that
+  none has already been requeued. Wait for the older dispatcher to complete its first reconciliation pass before
+  manually requeuing them. Its hub record
+  (`disposition.reason`) is kept and ignored by an older hub; an older dispatcher that found it UNSETTLED would settle
+  it as an ordinary end (requeued, not blocked), which the drain checks rule out before any downgrade below the floor.
+- **`run_attempts` in node.info:** an older hub's hello rewrites the node's record whole, without it.
+- The drain checks of THIS build answer "yes" with an `unpublished` record present (it holds nothing), so step 5's
+  "both drain checks before any downgrade below the floor" is unchanged.
+
+### What a production hub, dispatcher and node run with the key off (nothing new)
+
+- **Dispatcher:** `supervised_runs` is False; every `node_for` call passes `ready=False`, so `_candidates` then the room
+  check are main's filters in main's order; `_ready_wait` is not called; `nodes.assign` asks readiness only for a
+  marked run (none); `_launch`'s `NotReady` branch needs one; `refusal_fields` finds no typed refusal on an unmarked
+  record ({}), so `_requeues` is `requeue_stop`; reconciliation is main's (its former `unpublished` skip is gone: such a
+  record carries no `request_ids`);
+  `list_runs` adds `node_readiness` only to a supervised record; `waiting_runs` and `stated_readiness` are empty (no
+  node states the capability), so `board dispatch list` prints and returns exactly what it did (each JSON key only
+  when there is one).
+- **Hub:** `hello` stores `run_attempts` only when sent (never, by a key-off or older node), so the record and answer
+  are main's; `assignments` filters only marked runs (none); `apply`'s reason is kept only for a typed refusal with
+  `go: false` (none: every production record is ordinary, main's path); the API's new optional field and query
+  parameter default to None.
+- **Node:** `run_admit` False and, with no run state, `run_sup` None: `fetch_assignments` is main's call exactly (no
+  params), the hello carries no capability (and the optional-field order is main's, the capability prepended only when
+  present), `_start`'s admission check needs a mark; `no_go`'s body adds `reason` only when given.
+- **hosted_steer (Part 0 a):** a session whose node reported no modes gets the new sentence in place of main's: a
+  refusal's text only.
+- **The state-root resolver and `take`:** NOT nothing new. Its refusals close a node's admission for every start, a
+  hosted session's included, in layouts main admitted (an external root not mounted, a pointer that is a link, and the
+  rest): the complete list is the table under "The structure ruling" below. With no external root ever set (no
+  pointer) none of them can be met.
+- **drain.py:** the hint text, and one more ordinary status.
+
+### Not proved
+
+- Real CLIs: the end-to-end script's `--claude-bin`/`--codex-bin` modes were not run here (the orchestrator runs them).
+- "Key off" cannot be told from "older build" (above).
+- A node with its key off and no run state holds a marked run sent to it (the structure ruling, N): visible, never
+  refused; the key back on or a person's release ends the hold.
+- H (the storage at the state root's path the same at every start and for the node's life) is a contract, not
+  checked; storage binding is S, a later PR.
+- The read-to-GO window (above) is bounded by the node's next look, not closed.
+- The race pins stand in for the hello landing between the choice and the commit with a hook, not a real interleaving.
+- Power loss; Linux (the supervisor is macOS-only).
+
+### Rows (scripts/mutation_rows_c3_2c_c.py)
+
+Each applied by hand on its key's files (first tests/test_c3_2c_c_2.py; the key's other files where it survived there),
+then restored. All 46 caught.
+
+| Row (`C3-2c-c-2 ...`) | Failing assertion |
+|---|---|
+| HS12 P0a a steer refused before the process said is said as not yet said | the Part 0 pin: main's sentence in place of the new one |
+| DR11 P0c drain a pointed root that cannot be read says what clears it | `'first check that root ...' in "... cannot be read (errno 2)"` |
+| DR11 P0c drain a pointer that cannot be read says what clears it | the same, both cases |
+| HN12 a hello keeps the capability with its own time | `'readiness_stale' is None` and 5 more |
+| HN12 a ready capability carries no reason | malformed case kept: `'run_attempts' not in {...}` |
+| HN12 readiness needs this hub's protocol version | `None == 'other_protocol'` |
+| HN12 readiness is not counted on past the liveness rule | `None == 'readiness_stale'`; [stale] published |
+| HN12 a node that says it is not ready is not ready | `None == 'journal_not_whole'`; two waits published |
+| HN12 with the key on only a ready node is a candidate | 8 pins (published while not ready; `'laptop' is None`) |
+| HN12 a marked assignment is published only while its node is ready | `DID NOT RAISE NotReady`; the race published |
+| HN12 a marked run is listed only to a fetch stating the protocol | `['r0', 'r1'] == ['r0']` (P `..._the_api_takes_the_capability_and_the_fetchs_protocol`); and, since the independent review of 312e9dc, P `..._an_old_process_polling_under_a_formerly_ready_identity_never_gets_marked_work` (`not even listed`: `'s1-grok' not in ['s1-grok']`) |
+| HN12 the fetch must state exactly this hub's protocol | the API pin ([V+1] listed it) |
+| HA12 the route passes the fetch protocol | the API pin; the key-off restart e2e |
+| HA12 the route passes the capability | `KeyError: 'run_attempts'`; the key-off restart e2e |
+| N12 the node admits new attempts only with its key | 6 pins (key-off nodes admitted; supervisors started) |
+| N12 a node owning run state builds its run supervision whatever its key | 3 pins (`None is not None`) |
+| N12 a node with run supervision states the protocol on its fetches | the key-off restart e2e |
+| N12 the capability is said only with the key on | the key-off restart e2e (`'run_attempts' not in ...`) |
+| N12 an older hub's 422 drops the capability first | first SURVIVED tests/test_c3_2c_c_2.py (no other optional field there); caught by the held-runs hello pin |
+| N12 a capability the hub refused is not sent again | the main-hub pin (sent again) |
+| N12 a marked assignment the node does not admit is refused before any launch | key-off pin (it ran); supervision pin (its text) |
+| NR12 not ready while supervision does not work | `{'version': 1, 'ready': True} == {...}` |
+| NR12 not ready while the journal was not restored whole | [journal-not-whole] `True is False` |
+| NR12 not ready while the outbox cannot be read | [outbox-unreadable] `True is False` |
+| NR12 the key off admits nothing new | the key-off pin (it ran) |
+| NR12 supervision not working admits nothing new | the supervision pin's text (the second line's) |
+| NR12 a refusal carries its typed reason | both refusal pins (`KeyError: 'reason'`) |
+| NR12 the GO read states the protocol | 3 pins of tests/test_c3_2c_b_3_e2e.py (withdrawn at GO) |
+| DS12 the dispatcher reads the key | the key-off restart e2e (`False is True`) |
+| DS12 the dispatcher's / headless check's / signed-in route's node choice asks readiness (3) | the static pin (each its line); the dispatcher's also the two-node pin |
+| DS12 with no ready node the run waits | since 5fae418 the later rechecks (`_node_wait`) reach the same wait, so its own decision is that the wait comes FIRST: the 4 cases of P `..._with_no_ready_node_the_run_gets_no_assignment_and_the_status_says_why` (`['_route_by_access', '_preflight', ...] == []`: neither asked for a run that waits) |
+| DS12 a run for a node waits when no node it could go to is ready | the same 6 |
+| DS12 a node no longer ready at publication: nothing failed, the trigger waits | `'spawn_failed' == 'unpublished'` |
+| DS12 an unpublished record settles nothing | re-anchored (the independent review of 312e9dc) on its ids kept as `unpublished_request_ids`: both cases of P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle` and the race pin (`ValueError: not enough values to unpack`: the request blocked by reconciliation, so no later run) |
+| DS12 a typed refusal is kept on the dispatch record | `KeyError: 'refused_before_go'` |
+| DS12 an orphan's typed refusal is kept on its record | `KeyError: 'refused_before_go'` (the next dispatcher's) |
+| DS12 a typed refusal is a failed start: never requeued | the refusal pin (requeued, relaunched, failed preflight) |
+| DS12 the status says the node's readiness for a supervised run | the node-silence pin of tests/test_c3_2c_b_3_hub.py |
+| RA12 a release keeps its typed refusal | the refusal pin's disposition; the orphan pin |
+| RA12 a release keeps only a typed refusal | `'anything else' is None` |
+| CL12 board dispatch list says what waits for a ready node | the four wait cases (`'node laptop ...' in ...`) |
+| CL12 board dispatch list says each stating node's readiness | `'node laptop: supervised runs ready' in ...` |
+| DS12 only a node stating the capability is listed with its readiness | `'supervised_run_readiness' not in {...}` (key off) |
+| DR11 drain an unpublished ordinary record is ordinary | `'unknown' == 'yes'`; the expected-statuses pin |
+
+The older rows' anchors were kept intact by the layout (the optional-field list, the sessions key's text, the listing
+loop), not re-anchored.
+
+### Sol's review of fb13118
+
+All six held against the code. Pins in tests/test_c3_2c_c_2.py ("P") and tests/test_dispatch_supervised_e2e.py; rows
+"Sol fb13118 N ..." (14), each applied by hand, each caught; three earlier rows re-anchored and re-applied (caught).
+- **1 (blocker) The script's real Codex runner was not isolated.** Now as scripts/session-host-e2e.py: `--disable
+  plugins --disable apps` and one `-c mcp_servers.<name>.enabled=false` per server `codex mcp list --json` names,
+  listed again WITH the overrides; any still enabled (or a name no override can carry) stops the run before the hub or
+  anything else starts. Pin `test_the_real_codex_runner_disables_every_configured_mcp_server_before_anything_runs
+  [disabled|one-stays-enabled]` (a fake `codex` that only answers `mcp list`). A script, not agent_comms/: no row.
+- **2 (blocker) GO on a hub that lists a mark without the protocol.** The base build (666d960) lists marked rows to
+  any fetch and ignores `?run_attempts=`. Now the hub AFFIRMS the protocol in its answer to a stating fetch
+  (`run_attempts: 1`; every other answer is main's). The node starts no marked run on a listing without it (held, said
+  once: never started, never refused), and the GO read without it is no word (uncertain: no GO). Pins P `..._sol_
+  fb13118_2_a_hub_that_lists_a_mark_without_affirming_the_protocol_starts_nothing` (`[Launch(...)] == []`), `..._2_the_go
+  _read_needs_the_hubs_affirmative_word` (`'started' == 'withdrawn'`). The fake hub (the contract) affirms likewise.
+- **3 (blocker) A fresh node turned off before its first launch was stranded.** The hub's hello answer now carries
+  `marked_runs: true` while an unended marked run is assigned to that node (only then: with the key off nowhere is
+  there one, so every answer is main's). A node without run supervision then fetches stating the protocol. What it then
+  did (a proof of nothing, `owns_no_run_state`, then a typed refusal or a no-GO) was removed in the structure ruling
+  (N: held, visibly), with its three pins.
+- **4 (blocker) The wait dropped stale nodes.** `unready` keeps nodes unseen past NODE_STALE_SECONDS (`_candidates
+  (live_only=False)`, the diagnostic alone; publication never uses them): a run whose one node went silent waits, said
+  `readiness_stale`, and is published once it is ready. Pin P `..._4_a_run_whose_node_went_silent_waits_and_launches_
+  when_it_is_ready`. Restated: `test_c3_2c_b_3_e2e_dispatcher_death_before_settlement_...`: the requeued supervised run
+  now WAITS for its silent node (queued, one record) where the ordinary one fails its preflight (blocked, two), and is
+  published once the node says ready.
+- **5 (should) Readiness timed outside the transaction.** `assign` judges readiness at `board.now()` read inside it. Pin
+  P `..._5_readiness_expiring_while_the_publication_waits_for_its_lock` (`DID NOT RAISE NotReady`).
+- **6 (should) A partly unreadable outbox was ready.** `_view` counts the read's unreadable entries
+  (`outbox_problems`); `readiness` is not ready (`outbox_unreadable`) while there is one; the fence and the file are as
+  before. Pin P `..._6_an_unreadable_outbox_entry_makes_the_node_not_ready`.
+- Re-anchored (re-applied, caught): "a marked assignment is published only while its node is ready", "a node with run
+  supervision states the protocol on its fetches", "not ready while the outbox cannot be read".
+- **Production with the key off:** the hub's listing answer changes only for a stating fetch and its hello answer only
+  with a marked run (neither exists); the node's new checks need a mark or `hub_marked`; `outbox_problems` is read only
+  by `readiness` (key on).
+- **Not proved:** the base-build hub is stood in for by a fake answer (no old build was run); the script's real Codex
+  isolation by a fake `codex`, not the real CLI.
+
+### Sol's review of dcfe0d0
+
+All four held against the code. Rows "Sol dcfe0d0 N ..." (3), each applied by hand, each caught; three re-anchored and
+re-applied (caught).
+- **1 (blocker) The Codex check read another configuration.** `codex mcp list` ran with the script's environment,
+  while `dispatch.child_env` (which the node gives a dispatched run) keeps only its allowlist: an inherited CODEX_HOME
+  reached the check and not the run. Now the check runs in `child_env` over the node process's environment, in the
+  run's checkout. Pin `test_the_codex_check_reads_the_configuration_the_dispatched_child_loads` (a fake `codex` whose
+  CODEX_HOME configuration names no server and whose default one names the board; applied by hand with the old
+  environment: `'mcp_servers.agent-comms.enabled=false' in [...]` failed). A script: no row.
+- **2 (blocker) A stopped-before-start release on an unaffirmed listing.** Tick's stop branch now holds a marked run
+  whose listing's hub did not affirm the protocol (`_say_unaffirmed`, shared with `_start`), before either release
+  path. Pin P `..._sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_never_released` (its key-off case
+  removed in the structure ruling). Row: `[('r1', {...})] == []`.
+- **3 (blocker) `lexists` read a failed lookup as absence:** removed in the structure ruling with `owns_no_run_state`,
+  its pin and its row.
+- **4 (should) `true` and `1.0` taken as version 1.** `Node.affirms` requires an exact int. Pin P `..._sol_dcfe0d0_4_
+  only_the_exact_integer_version_is_the_hubs_word[True|1.0|"1"|None]`. Row: `True is False` ([True], [1.0]).
+- Re-anchored: "the hub's word is its affirmation" (5 pins), "a run outbox takes the proof of nothing away"
+  (`'ended' == 'assigned'`), "a stop before start reaches a key-off node" (2 pins).
+- Production with the key off: unchanged (each new check needs a mark).
+
+### Sol's review of 39ea92c
+
+- **(blocker) A move of the state root could leave a release behind.** Held. `supervisor_state.resolve` refused a move
+  only for journal records; a run's release left in the old root's run outbox (its launch record already removed) was
+  not looked at, the move was accepted and the pointer replaced, and a key-off node at the new, empty root could then
+  "prove" nothing of the run and send `refused_key_off` for an attempt that RAN (a key-on node would equally have
+  lost that attempt's fence). Now the ONE resolver also refuses while a run outbox holds anything, at the data
+  directory (the variable newly set) and at the root the pointer names (the variable changed or unset): admission
+  closed with a reason naming the outbox, the journal not "whole", the pointer not replaced (`take` writes it only
+  without a refusal). An empty run outbox (left by any node that once ran supervised) is no state. The node, the
+  restore and `board drain-check node` all take the location from here. The resolver keeps its own `OUTBOX_DIR` (it
+  stays apart from run_outbox), pinned equal.
+- Pins P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[data-directory-then-the-variable|pointed-root-then-
+  unset]` (refused; the pointer unchanged; an empty outbox no refusal), `..._sol_39ea92c_a_key_off_node_moved_away_from_a
+  _release_never_says_no_go` (the node restarted key-off with its root moved: no `refused_key_off`, no "stopped before
+  start"; the release kept, untouched, `go: true`).
+- Rows (new key SS12, agent_comms/supervisor_state.py), each applied by hand: the data directory's release refuses a move
+  (`None is not None`: 2 pins); the pointer's root's (`None is not None`); the outbox's own name (`'run-outbox-elsewhere'
+  == 'run-outbox'`, and both move cases).
+- Restated: part 1's `..._node_the_root_its_pointer_names_is_read_too[outbox-entry-only-there]` (the independent review
+  of 46d9e19's case) now answers "unknown" naming that run outbox (the resolver's refusal), as a journal record left
+  there always did, where it answered "no"; never "yes". Its row ("the root the pointer names is read too") re-applied:
+  still caught (4 cases).
+- Production with the key off: a node that never ran a supervised run has no run outbox, so `resolve` decides as before.
+
+### Sol's review of e245485
+
+- **(blocker) A missing last-used root was read as an empty one.** Held: `_has_records` and `_left_releases` take
+  FileNotFoundError as "nothing there", so with the pointer naming a root that is gone (an unmounted volume) the move
+  was taken and the pointer replaced, and a key-off node could no-GO an attempt whose release is on that volume. Now
+  the root the pointer names must itself be listable (`_listable`: any OSError, a missing directory included, is not)
+  before the move is judged on what it holds: else the move is refused, naming the pointer file to remove once that
+  root is gone for good and held nothing, and the pointer is kept. An UNREADABLE root was already refused (the journal
+  check's conservative answer). Pin P `..._sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_refused[missing|
+  unreadable][the-variable-set-elsewhere|the-variable-unset]` (refused; the pointer kept; the root back and empty: the
+  move taken). Row SS12 "Sol e245485 ...": `the move is refused, None is not None` ([missing], both).
+- Restated: Part 0 c's drain pin `[root-deleted]`: that case is now also the resolver's refusal (a second "unknown"
+  line, naming the same pointer file); the check's own line, with what to check first, is still there. Its two rows
+  (P0c) still catch it (they look for that line's text).
+- Production: a node whose pointer names a root that exists (or that has no pointer) decides as before.
+
+### Sol's review of 9861f0a, and the family closed (the orchestrator's rulings 1 to 4)
+
+**The finding held.** The check of the last-used root ran only when the configured root differed from it, so with the
+variable still naming a root that is gone, `resolve` admitted, and `take` recreated it EMPTY (`_lock`'s `makedirs`):
+a key-off node there could no-GO an attempt whose release is on the unmounted volume. Now (agent_comms/
+supervisor_state.py, 13 lines in, 9 out): the root the pointer names must be listable whatever the configured root
+(`_listable(last)` runs before the "moved?" checks), and a REFUSED start makes no directory (`take` locks, and so
+makes, an external root only when it is accepted or already there).
+
+**The decision table.** `resolve` (then `take`), in this order; the first that applies decides. "Admitted": supervision
+admitted (no refusal); a refused node admits no work at all, and its journal is not "whole", so it sends no no-GO (and
+since the structure ruling a node with no run supervision sends none anywhere). "Pointer": kept or replaced (it is written only by an accepted
+start to an external root). "Made": a directory created besides the data directory (always made and locked first).
+
+| # | Pointer | Root it names | Configured root | Admitted | Pointer | Made | Pin |
+|---|---|---|---|---|---|---|---|
+| 1 | any | — | variable empty or relative | no | kept | none | `test_r3_an_unusable_value_closes_admission_...` |
+| 2 | any | — | external, and the data directory's journal has records | no | kept | none if the root is not there | `test_r3_records_at_the_data_directory_are_not_abandoned_...`; P `..._sol_9861f0a_a_refused_first_move_makes_no_root_...` |
+| 3 | any | — | external, and the data directory's run outbox has an entry | no | kept | as 2 | P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[data-directory-then-the-variable]` |
+| 4 | unreadable pointer file | — | any | no | kept | none if not there | P `..._sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept` |
+| 5 | names a root (any spelling, or the configured one itself) | missing or not listable | any | no | kept | none (never recreated) | P `..._sol_9861f0a_a_restart_over_the_same_root_that_is_gone_...[missing\|unreadable]`, `..._sol_e245485_a_move_away_...[missing\|unreadable][set-elsewhere\|unset]`, `test_sol_89c_an_old_root_that_cannot_be_read_keeps_admission_closed` |
+| 6 | names ANOTHER root | listable, journal records | any | no | kept | as 2 | `test_r3_records_at_an_external_root_are_not_abandoned_...`, `test_sol_89c_differently_spelled_roots_are_one_only_by_identity` |
+| 7 | names another root | listable, only a run outbox entry | any | no | kept | as 2 | P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[pointed-root-then-unset]`, `..._sol_39ea92c_a_key_off_node_moved_away_...` |
+| 8 | names another root | listable, empty (an empty run outbox counts as empty) | the data directory | yes | kept (not rewritten; it names the old root) | none | `test_r3_records_at_an_external_root_...` ("nothing journalled there") |
+| 9 | names another root | listable, empty | external | yes | replaced (the new root) | the root, then the pointer | the same; P `..._sol_e245485_...` (the root back and empty: taken) |
+| 10 | names the configured root (same string or another spelling of it) | listable (records or not: they are this node's own) | external | yes | rewritten, the same | none new | `test_sol_87a_another_spelling_of_the_data_directory_is_todays_location`; `test_r3_records_at_an_external_root_...` (last line) |
+| 11 | absent | — | the data directory | yes | none | none | `test_r3_unset_is_todays_location_...` |
+| 12 | absent | — | external, present or not | yes | written | the root (first use), then the pointer | P `..._sol_9861f0a_..._an_accepted_one_makes_it_before_the_pointer` |
+
+Row 8's pointer: a node back at its data directory leaves the pointer naming the old (empty) root; every later start
+re-checks that root (rows 5 to 7), so a root that later goes missing refuses that node until the pointer is removed.
+Stated, not changed (removing the pointer would be a write the resolver does not make).
+(The lock-file and storage-id amendments of Sol's reviews of ccc9624 and 80d67ae: removed in the structure ruling. A
+listable root is taken by its path: H.)
+
+**The order in `take` (ruling 2).** 1. the data directory's lock (made); 2. `resolve`; 3. an external root's lock
+ONLY when accepted or already present (`_lock` makes it: `makedirs`, then the lock file); 4. accepted and external: the
+pointer written to a temporary name, synced, renamed over the pointer, the data directory synced. So the root exists
+before any pointer names it, and a crash between any two steps leaves the old pointer (or none) naming a root that was
+there. Pin P `..._sol_9861f0a_..._an_accepted_one_makes_it_before_the_pointer` (the root is a directory when the
+pointer is renamed into place).
+
+**What changes with both keys off (ruling 3): live, deliberate differences of this PR's resolver.**
+- Rows 3 and 7 (a run outbox entry left behind): reachable only by a node that once ran supervised runs (only then
+  does a run outbox exist), so never with both keys always off.
+- Row 5 (the last-used root missing or not listable) and the "makes no directory" rule: reachable with both keys off,
+  by ANY node whose state root is or was EXTERNAL (`AGENT_COMMS_SUPERVISOR_STATE` set, as the LaunchAgent sets it: the
+  pointer is written for every accepted external root, whatever the keys). Before this PR such a node, its volume not
+  mounted, recreated the root empty and admitted work (or took a move away from it); now it starts with admission
+  closed, reason in its log, its hello (`admission_closed`) and `board node-held`, until the volume is back or a person
+  removes the pointer. A node that never had an external root has no pointer: unchanged.
+- A hosted session start on a node in that state: refused like every start, through the node's one registry
+  (`Groups.start` answers `(False, None)` while admission is closed; the session waits, and the hub says why
+  (`waiting_on_node`: "its node admits no work: ...")). Pins: P `..._sol_9861f0a_a_restart_over_the_same_root_...`
+  (a session's start refused there, the hello's `admission_closed`), `test_an_unreadable_journal_closes_admission_for_
+  the_whole_node_...` ("every start is refused"), `test_r5_s1_a_closed_admission_is_in_the_hello_the_held_view_and_
+  node_held`.
+- The refusal texts carry paths and fixed words only, never an exception's message (`_listable` and `_has_records`
+  catch OSError and say nothing of it; the only error words, ruling S2's, are the type and errno name).
+
+**Sol's review of 874c511 (five findings, all held; the table above amended by them).**
+- **1 Row 4 widened.** The pointer is read with `O_NOFOLLOW | O_NONBLOCK`: a link (dangling or not) is ELOOP, a FIFO
+  opens without waiting and reads empty, a directory cannot be read: all "unreadable" (row 4), never "no pointer"
+  (only nothing at its name is). A relative root is unreadable too, never resolved against the working directory.
+  Pin P `..._sol_874c511_1_a_pointer_that_is_no_regular_file_with_an_absolute_root_refuses[dangling-link|relative-
+  root|fifo]` (through `take`, in a thread joined within 10 s; refused with the variable set and unset; no root made;
+  the name left; a node there proves nothing). Rows: never through a link (`None is not None` [dangling-link]); never
+  waited on (`the start never waits on the pointer` [fifo]); a relative root (`None is not None` [relative-root], run
+  where that relative directory exists and is empty).
+- **2 Rows 3 and 7: the outbox entry itself.** `_left_releases` `lstat`s the run outbox's name first: nothing there is
+  no outbox; a link (dangling or to an empty directory) or a non-directory cannot be shown empty: refused. Pin P
+  `..._2_a_run_outbox_that_is_no_plain_directory_refuses_a_move[dangling-link|link-to-an-empty-directory|a-file]`. Row
+  (`None is not None` [both links]).
+- **3 No root made between the look and the lock.** `State.recorded` (the pointer names this root); `take` locks an
+  external root with `create` only for an ACCEPTED FIRST use: a recorded root and every refused start are locked
+  without `makedirs`, so one gone since `resolve` listed it fails the lock (unusable, not owned) and is never recreated.
+  Pin P `..._3_a_root_gone_between_the_look_and_the_lock_is_never_recreated[a-recorded-root|a-refused-start]`. Rows:
+  a recorded root locked without being made (`never recreated / assert not True`); the pointer's own root recorded (the
+  same); "Sol 9861f0a a refused start makes no directory" re-anchored onto the create flag (4 pins, re-applied);
+  C3-2b-5 review fixes' "R5 S3 an external root is locked too" re-anchored onto the same call (6 pins of
+  tests/test_review_fixes_storage.py, re-applied).
+- **4 No outbox work on a root the node does not own.** `Node.__init__` builds no run supervision when `root_owned` is
+  False: no outbox reconcile, start-up sweep, send or take there; its records are restored and held as before. Pin P
+  `..._4_no_run_outbox_work_on_a_root_the_node_does_not_own` (a read-only root, key ON: `run_sup` and `outbox` None, the
+  outbox's files, a temporary included, unchanged after ticks, the run still assigned). Row (`RunSupervision(...) is
+  None`).
+- **5 The key-off proof needs the same root:** removed in the structure ruling with `owns_no_run_state` and the node's
+  root baseline, its pin and its row.
+- Both keys off: findings 1 and 3 change refused starts only (a pointer that is a link, a FIFO or relative now refuses
+  instead of being read as absent or resolved; a recorded root that vanished is no longer recreated); 4 needs run
+  supervision. A node with a valid layout and no run state is unchanged.
+- **Not proved:** a crash inside `_lock` between opening and locking (unchanged); power loss.
+
+**Sol's review of c6eea71 (three findings, all held).**
+- **1 One directory judged and locked.** `resolve` records the root's identity (`State.root_identity`, device and
+  inode, not through a link). `_lock` opens the directory ONCE (`O_DIRECTORY | O_NOFOLLOW`), checks its identity
+  against that (another directory in its place: `OSError ESTALE`, so `LockUnusable`: refused, not owned), and opens the
+  lock file through that descriptor (`dir_fd`). Pin P `..._sol_c6eea71_1_a_root_replaced_between_the_look_and_the_
+  lock_is_never_taken` (refused, ESTALE, no lock file made in the replacement). Rows: the identity check (`None is not
+  None`), `take` passes what `resolve` saw (the same). The node's baseline (the identity handed back to the state and
+  taken by `Node`), its pin and its two rows: removed in the structure ruling.
+- **2 The outbox looked up in the root itself:** removed in the structure ruling with `owns_no_run_state`, its three
+  pins and its three rows.
+- **3 The pointer: what was opened must be a regular file** (`fstat` of the descriptor, before parsing). Pin P `..._3_a_
+  fifo_pointer_with_data_is_not_read` (a writer puts valid JSON naming an absolute, empty root into the FIFO once the
+  reader has opened it, then closes: "" and refused). Row (`'/…/x' == ''`).
+- Re-anchored and re-applied (each caught): "Sol 9861f0a a refused start makes no directory" (6 pins), "Sol 874c511 3 a
+  recorded root is locked without being made" (`[a-recorded-root]`), and C3-2b-5 review fixes' "R5 S3 an external root
+  is locked too" (6 pins of tests/test_review_fixes_storage.py). (Three more re-anchored then were removed in the
+  structure ruling.)
+- Both keys off: the lock's identity check refuses only a root replaced between `resolve` and `take` (a refused start,
+  as above). A stable layout is unchanged.
+
+**Rows** (SS12, each applied by hand, each caught): "Sol e245485 ..." re-anchored onto the moved check (4 pins: both
+[missing] cases of e245485, both cases of the same-path pin); "Sol 9861f0a a refused start makes no directory"
+(`a refused start makes no external root / assert not True`, the same-path [missing] and the first-move pins).
+**Restated:** part 1's drain case `[root-missing-with-the-variable-set-to-it]`: two "unknown" lines now (the
+resolver's refusal and the check's own), as `[root-deleted]` last round.
+
+**Sol's review of c4a2f05 (five findings: 4 and 5 and the note on `_lock` held and fixed; 1 to 3 raised as a
+decision).**
+- **4 An unreadable entry naming no attempt fenced nothing, yet absence decisions went on.** The outbox read notes
+  whether any unreadable entry gives no attempt (`node.outbox_unattributed`); `knows_all` is False while one is there,
+  so no no-GO for a run listed stopped and no marked start. An unreadable entry with an attempt's name still fences
+  only that attempt. Pin P `..._sol_c4a2f05_4_an_unreadable_entry_naming_no_attempt_closes_absence_decisions`. Rows
+  (NR12): `knows_all` reads the flag, and `_view` sets it (each `assert (True and not True)`).
+- **5 A pointer root with a NUL** was absolute and a string, so it reached `os` calls as a `ValueError` outside the
+  pointer's own guard. It is now malformed (`""`): refused, the pointer kept as it was, with or without the variable.
+  Pin P `..._5_a_pointer_with_a_nul_is_malformed_and_kept`. Row (SS12, `'/abs/with\x00nul' == ''`); "Sol 874c511 1 a
+  relative root is an unreadable pointer" re-anchored (still caught, `[relative-root]`).
+- **The note on `_lock`:** opening the directory `O_RDONLY` refused a data directory this user may write and search
+  but not read (mode 0300), which locked before this PR. On `PermissionError` the lock file is opened by path, as
+  before (the identity check then uses `lstat`). Pin P `..._a_data_directory_writable_and_searchable_but_not_readable_
+  still_starts`. Row (SS12, `NodeLocked`, `PermissionError`).
+- **1 to 3 not changed:** a same-user process renaming or replacing the node's own state directories while `resolve`
+  and `take` run (1), while the data directory's lock and the pointer are used by path (2), or while a key-off node
+  with restored records runs (3). Stated (the trust boundary); under the structure ruling, also H (unsupported).
+- **Restated:** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`: its stand-in reports no mode at
+  all, so since Part 0 (a) the hub's up-front refusal is `cli_unsaid` (whose second half is this case), not `cli`.
+- Both keys off: 4 needs an outbox; 5 turns an unhandled `ValueError` into a refused start; the `_lock` fallback is
+  main's behaviour.
+
+### The structure ruling: H (the storage contract), N (no claim from absence), S (storage binding later)
+
+The orchestrator's ruling after round 12, agreed with Sol in a structure consult. It replaces the round-8 "stated
+limit" subsection where they differ. The code cutoff for the storage work is 1ce65c0: what the commits after it
+(80d67ae, d1ba875, 20e2b57, 974204e) added under agent_comms/, tests/ and scripts/ for the lock-file evidence, its
+`O_CREAT` change, the storage ids and the binding file is taken back with its pins and rows. Kept from them: the notes
+corrections that stay true, rollout step 6 (remove `[dispatch.runs]` before an older build starts) and the steering
+test fix (tests/test_supervised_facts.py `test_q5_...` waits for the reported modes).
+
+**H, the operational contract.** The state root is identified by its PATH: the variable
+`AGENT_COMMS_SUPERVISOR_STATE`, else the data directory (the pointer names a path too). The storage at that path must
+be the same at every start and for the node's whole life. A volume unmounted, remounted or exposed under that path,
+and a directory replaced there, are UNSUPPORTED. The resolver's checks (a last-used root missing or unreadable, the
+pointer's file type, the lock's identity check) refuse what they see; they do not establish that the storage is the
+same, and nothing in this PR does. The node holds the lock file in its root open for its life (`take`'s
+`Ownership.fds`), so macOS refuses an ordinary unmount of that volume while the node runs; a forced unmount, or an
+unmount while the node is stopped, is the unsupported case.
+
+**The worst case if H is broken** (Sol's words): "a false stopped-before-start report can release a timed-out attempt,
+making it eligible for automatic retry in the same checkout while the first CLI is unwatched." Since N only a node WITH
+run supervision says "stopped before start", from its journal and outbox; with the storage swapped under the path, it
+sees neither. The dispatcher's own timeout (`_reap`) asks the stop; the node's no-GO releases the attempt; the record
+ends "timeout", which `requeue.requeue_stop` requeues, and the run's agent and directory are freed. A second launch
+still needs the ordinary routing and request policy (an approval that covers it, the launch limits, a node to route
+it to). The first CLI started under supervision and is now unwatched. A hosted session under a broken H: its journal
+and markers are at the path, so the node restores no supervised launch; their supervisors and CLIs run on unwatched;
+the hub fails the turn in flight as lost and never retries it (main's handling).
+
+**N, no claim from absence.** `Node.owns_no_run_state()` is removed with both its uses: `_start`'s stateless typed
+refusal and the stop branch's stateless "stopped before start". With it go the node's root baseline (`_dir_identity`,
+`Node._root_identity`) and `take`'s hand-off of the locked identity to the state (`_lock`'s `seen`), which only it
+read. A node with NO run supervision (its key off, no run state) given a marked assignment, or a stop of one, with its
+hub's word: nothing started, nothing reported (no typed refusal, no release), nothing requeued; the run stays assigned,
+said once (`_say_no_run_supervision`). `board dispatch list` shows the typed reason (`not_advertised`: its hello states
+no run-attempt support) and the hub's drain check answers "no". It waits for the key back on (the same node then takes
+it the ordinary way, from its journal and outbox: started under supervision, or, a stop asked first, released with no
+GO) or for a person's `board dispatch release-attempt` (settled once). A node whose run supervision is still active
+CAN refuse a new marked attempt before start, typed, for its exact attempt, once its journal and outbox establish that
+the attempt never started and is not owned (`knows_all`, not fenced, not owned), unchanged.
+- Pins P `..._n_a_node_with_no_run_supervision_holds_a_marked_attempt_visibly[assigned|stop-requested]`, `..._n_the_
+  key_back_on_the_same_node_takes_the_held_attempt[assigned|stop-requested]`, `..._n_a_persons_release_settles_the_
+  held_attempt_once`. Restated: `test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_closed` (with
+  the hub's word: held, nothing sent), `..._sol_dcfe0d0_2_...` (the key-on case only).
+- Rows (N12, each applied by hand, each caught): "N a marked assignment on a node with no run supervision is held, not
+  refused" (`'ended' == 'assigned'` in the 39ea92c key-off pin; `(with its hub's word) False is True` and `held` in the
+  [assigned] N pins; the C3-2c-b-2 pin; the 874c511 4 pin); "N a stop of it on a node with no run supervision is held,
+  not released" (`no stopped-before-start either`; the [stop-requested] N pins).
+- Removed pins: `..._sol_fb13118_3_a_fresh_node_turned_off_before_its_first_launch_refuses_the_run`, `..._3_a_stop_
+  before_start_reaches_a_fresh_key_off_node_too`, `..._3_a_run_outbox_appearing_after_the_start_is_no_proof_of_nothing`,
+  `..._sol_874c511_5_a_root_lost_after_the_start_proves_nothing[4]`, `..._sol_c6eea71_1_the_nodes_baseline_is_the_root_
+  take_locked`, the three `..._sol_c6eea71_2_...` pins, `..._sol_dcfe0d0_3_a_failed_lookup_of_the_outbox_proves_
+  nothing[2]`, `..._sol_dcfe0d0_2_...[key-off-stateless]`; the `owns_no_run_state` clause of four kept pins.
+- Removed rows: "Sol fb13118 3 a key-off node with provably nothing of a run refuses it before GO", "... a run outbox
+  takes the proof of nothing away", "... a stop before start reaches a key-off node with provably nothing of it", "Sol
+  874c511 5 the root must still be the one the node opened", "Sol c6eea71 1 the node's baseline is the root take
+  locked", "Sol c6eea71 1 the locked directory is the node's baseline" (SS12), the three "Sol c6eea71 2 ..." rows, "Sol
+  dcfe0d0 3 only a lookup answering no such file is absence". Re-anchored and re-applied: "Sol c6eea71 1 take expects
+  the identity resolve saw" (`None is not None`, the replaced-root pin), C3-2b-5's "R5 S3 an external root is locked
+  too" (6 pins of tests/test_review_fixes_storage.py).
+
+**S, storage binding: a later PR.** Binding the state root to its storage gets its own plan check and PR. Until it
+ships, enable `[dispatch.runs] supervisor` only if the node's state root and its data directory are on the same
+filesystem device. That is the enablement rule a person follows, not a check the code makes, and no substitute for
+the binding: a same-device comparison sees only the directories visible now, and an exposed mount point can pass it.
+
+**For the binding PR**, two pins to carry (Sol):
+- A restart over an exposed mount point at the state root's path, including one that holds an old lock file (the
+  mount point once used as a root itself): no claim about the attempt whose evidence is on the hidden volume.
+- Root selection A to B to A: the node moves its state root from A to B and back to A; each start takes the storage
+  it used, never another directory that now answers at that path.
+
+**Part 1's row CL11 "Review 46d9e19 7a a drain check that cannot run exits 3"** survived the full mutation run (the
+outer handler of Sol's 388f31c answers the same "unknown", exit 3): its pin now also requires what only the inner
+handler prints, the floor (the text's "keep the installed version at or after ... (the floor)" line and the JSON
+`floor`), and the row is caught in all four cases; the outer row is still caught.
+
+**What changes with both keys off, at this head** (the resolver and `take`, against main; these reach hosted sessions:
+every refusal is a refused start, admission closed for every start, a hosted session's included, with the reason in
+the log, the hello (`admission_closed`) and `board node-held`; a hosted session waits, `waiting_on_node`). With no
+external root ever set (no pointer, the variable unset) none of them can be met except the `PermissionError` row,
+which behaves as main.
+
+| Difference | Main | This PR | Real layouts that meet it | Pin |
+|---|---|---|---|---|
+| Pointer not a regular file | a link followed; a dangling link read as no pointer; a FIFO blocks the start | refused, pointer kept | a pointer replaced by a link (a sync or restore tool); a FIFO: none known | `..._sol_874c511_1_...`, `..._sol_c6eea71_3_...` |
+| Pointer root relative, or with a NUL | relative: read from the cwd; NUL: an unhandled `ValueError` ends the start | refused, pointer kept | a hand-edited pointer only (the node writes absolute, resolved roots) | `..._sol_874c511_1_...[relative-root]`, `..._sol_c4a2f05_5_...` |
+| Last-used root missing or not listable (row 5) | the variable naming it: recreated empty and admitted; a missing one moved away from: the move taken | refused, nothing made | an external root on an unmounted volume, deleted, or without read permission (mode 0300 included) | `..._sol_9861f0a_a_restart_over_the_same_root_...`, `..._sol_e245485_...` |
+| A run outbox entry left by a move (rows 3, 7) | taken | refused | only where run supervision was built: the key on, or the test-only `supervised_runs` hook (tests and the end-to-end scripts, each on its own temporary data directory) | `..._sol_39ea92c_...` |
+| Non-creating lock | the root made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory (its refusal unchanged) | a volume unmounted at the instant of the start | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...` |
+| Identity check in `_lock` | none | a root replaced since `resolve`: refused (ESTALE) | a same-user replacement; a volume mounted at the root's path at that instant | `..._sol_c6eea71_1_a_root_replaced_...` |
+| `PermissionError` fallback in `_lock` | the lock file opened by path | the same, for a directory this user may not read (other directories: through a descriptor, the same result) | a 0300 data directory or root | `..._sol_c4a2f05_a_data_directory_writable_...` |
+
+An exposed mount point that is listable (an unmount while the node was stopped) is NOT refused: H, unsupported.
+
+**Not covered.**
+- H broken: the storage under the state root's path unmounted, remounted, exposed or replaced (unsupported; S).
+- The state directories replaced or renamed by a same-user process while the node resolves, locks or runs (the
+  round-8 stated limit, the trust boundary).
+- Readiness changing inside one dispatch pass with the dispatcher's key on: four windows, activation blockers for that
+  key ("Known limits of the key-on dispatcher" below; the follow-up PR "one readiness decision per pass").
+
+### Sol's review of ccc9624 (four findings, all held)
+
+- **1 An empty mount point at the recorded path:** the lock-file check and its `O_CREAT` change, with their pins and
+  rows, were removed in the structure ruling (H: unsupported; S).
+- **2 The notes** on the stopped-node unmount and the worst case: rewritten in the structure ruling (H).
+- **3 The key-off summary** no longer calls the steering text the only change; it points to the table.
+- **4 The rollback** gains step 6: remove the `[dispatch.runs]` table before starting an older build (main's parser
+  refuses it: `unknown setting [dispatch] runs`, checked in main's `DispatchConfig.from_dict`). Kept.
+
+### Sol's review of 80d67ae
+
+- **1 The storage id:** removed in the structure ruling (S), with its pins and rows.
+- **2 The notes:** rewritten in the structure ruling (H).
+- **Kept: the steering test fix.** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`: its c4a2f05
+  restatement (`reported == []`, `cli_unsaid`) raced the stand-in's `init` (alone it read `['restart']`). It waits
+  until the node reports modes, then expects main's `cli` sentence; `cli_unsaid` stays pinned in
+  tests/test_c3_2c_c_2_part0.py.
+
+### Sol's review of 20e2b57
+
+Removed in the structure ruling: the binding file (`supervisor-root-ids.json`), its whole read, the unwritable-root
+handling of the id write, their pins and their seven rows (S).
+
+### The Codex review bot's finding on 312e9dc
+
+**Held** (P2, dispatch.py's `_remote_node` with `ready=` the key). With the key on, a node lookup after `_ready_wait`
+read "no READY node" as "no node": readiness lost in between (another process's hello) made the run local, failed it,
+or handed it to another agent. Pin first: P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger
+[key-off-hello|not-ready-hello]` failed on that code (a run record made; the request blocked as a failed local start).
+Now `_node_wait` (the key on, a run for a node: `_ready_wait` asked again; else None, main's path byte for byte) is
+asked at each place that would act on that reading:
+- **the reservation** (`_launch_check`, inside its transaction, where `_destination` chose no node): refused with
+  `NODE_NOT_READY` before anything is charged; the trigger stays pending and waits;
+- **a failed preflight** (its node lookup found no ready node, this machine no run directory): not a failure; it waits;
+- **routing by access** (`_route_by_access`): If `_route_by_access()` sees the original agent's node as unready at
+  its guard, it declines the handoff. Changes after that guard can still result in a successor being committed, as
+  described below.
+Checked, unchanged: `_launch` starts where the reservation's route says (its destination is not chosen again), but
+its browser blockers (`_browser_blocker`, `_headless_blocker`) still ask CURRENT routing before it publishes: one of
+the windows below. `_browser_node_busy` already waits; the signed-in capacity gate falls through to the guards above;
+a dispatcher restart re-runs `_ready_wait` over the persisted triggers. If the launch reaches `nodes.assign()` after
+readiness is lost, `NotReady` prevents publication, refunds the launch and keeps the trigger (P `..._readiness_
+changing_between_the_choice_and_the_commit[unready-at-commit]`). Browser checks can fail earlier, as described
+below. Not every window is closed: Sol's delta review of 5fae418 found four
+more, carried as activation blockers for the dispatcher's key (next subsection).
+- Pins P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger[2]` (nothing charged, no record,
+  queued, pending, the typed reason in `waiting_runs`; ready again: published once, marked), `..._before_the_
+  preflight_never_fails_the_run`, `..._before_routing_by_access_never_reroutes` (grok's sign-in on the laptop, codex's
+  on the hub: no `routed` record; ready again: grok on the laptop, once).
+- Rows (DS12, each applied by hand, each caught): "Bot 312e9dc the reservation never takes no ready node for a local
+  run" (`[{'run_id': ...}] == []`, both cases); "... a failed preflight is no failure while the node is not ready" (the
+  preflight and routing pins, `[{'run_id': ...}] == []`); "... routing by access never reroutes while the node is not
+  ready" (a `routed` record); "... the recheck is the key on only" (key off: tests/test_c3_2c_b_3_e2e.py's dispatcher-
+  death pin, `('gone', None, 'queued', 1) == ('gone', None, 'blocked', 2)`; and tests/test_nodes.py
+  `test_browser_bound_work_is_refused_when_no_node_can_attach_a_browser`).
+
+### Known limits of the key-on dispatcher: readiness changing inside one pass (activation blockers for the dispatcher's key)
+
+The orchestrator's ruling on Sol's delta review of 5fae418 (option L, agreed in a structure consult). One dispatch
+pass reads readiness at several moments; a hello landing between two of them makes the pass disagree with itself.
+The bot's three guards above stay, with their pins and rows; the rest of the family is carried, not fixed here.
+
+**(a) The rule.** The DISPATCHER's `[dispatch.runs] supervisor` stays OFF everywhere until a follow-up PR, "one
+readiness decision per pass", ships. The node key's canary does not need it: with the dispatcher's key off nothing is
+minted or marked, and a node with its key on only says its readiness (rollout step 3).
+
+**(b) No window launches a remote run unsupervised.** With the dispatcher's key on, the remote branch of `_launch`
+publishes only a marked attempt through `nodes.assign`, which re-checks the node's readiness inside its own write
+transaction (`NotReady`: nothing published, the launch refunded, `unpublished`). The windows decide whether work
+waits, fails or is rerouted, never whether a remote run is supervised.
+
+**(c) The four windows** (Sol's delta review of 5fae418):
+1. **The generic-node fallback for headless work.** The browser-capable node loses readiness before the reservation
+   while a generic node stays ready: `_destination` falls back to the generic node (not None, so the reservation's
+   guard passes), and `_launch` fails because that node cannot attach the required browser. The request can be
+   blocked.
+2. **A browser blocker failing after the reservation.** For signed-in (or browser-bound) work, a hello without
+   readiness after the reservation makes `_browser_blocker` / `_headless_blocker` raise in `_launch` before
+   `nodes.assign` could answer `NotReady`: the launch is refunded, but the record is `spawn_failed` and the request is
+   blocked.
+3. **A stale preflight error after readiness recovers.** The node is not ready at the preflight (it errors) and ready
+   again by the guard's recheck (`_node_wait` answers None): the stale error is recorded, `preflight_failed`, and the
+   request is blocked.
+4. **The access handoff after its guard.** The guard in `_route_by_access` reads readiness, then the handoff
+   (`access.route_successor`) commits: if the original's node becomes ready again, or the successor's route changes,
+   after that read, the handoff still commits a successor for the other agent, blocks the original and removes its
+   pending trigger, even when the successor's own launch then waits (or, the successor able to run on the hub, runs
+   there).
+
+**(d) What the follow-up PR must cover:** the wait gate, the preflight, access routing, the destination and the
+reservation, `_launch`'s browser checks, and publication, with a pin for each of the four windows. Sol's design notes
+for it: a readiness-only snapshot is not enough (candidate selection also reads browser capabilities, access,
+liveness and capacity, which change too, and comparing two readiness reads misses a flip away and back); and the
+handoff must revalidate BOTH routes (the original's and the successor's) inside the handoff's own write transaction,
+since `access.route_successor` commits before `nodes.assign` can intervene.
+
+### The independent review of 312e9dc (one blocker, two nits)
+
+- **Blocker 1 held: after the rollback, an older dispatcher blocked a request a live run was working on.** Reproduced
+  first: P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle[6d51950|1ec7bff]` runs each older
+  `_reconcile_ended_requests` body (verbatim, from `git show`) against this build's state: the race leaves an
+  `unpublished` record and the request queued; the dispatcher's key goes off (rollback step 5); the request is
+  published as an ordinary run, which runs; this build's hub drain check says "yes"; the older body then blocked the
+  request ("Runner ended without explicit request completion: unpublished", `'blocked' == 'queued'`, both bodies).
+  Fixed the first way (the orchestrator's preference): the `unpublished` record keeps its ids as
+  `unpublished_request_ids`, not `request_ids`, so every reconciliation, older or this build's, has nothing to settle
+  on it; this build's own `unpublished` skip in `_reconcile_ended_requests` is removed (it now matched nothing). This
+  build's handling stays true: the trigger is requeued from the pending item, not from the record; `board dispatch
+  list` shows the record with its status; the drain checks' shape rule needs a run id and a status only; restart
+  recovery reads ACTIVE records only. What older builds do with every record this build can leave: "The rollout
+  order", after its steps.
+- Row (DS12): "C3-2c-c-2 an unpublished record settles nothing", re-anchored on the rename (`.pop` made `.get`: both
+  older-dispatcher cases and the race pin fail, `ValueError: not enough values to unpack (expected 1, got 0)`: the
+  request blocked by this build's own reconciliation, so no later run).
+- **Nit 2:** node.py's fetch comment and the `RunsConfig` docstring now say ruling N: a node with no run supervision
+  HOLDS a marked attempt; only one whose run supervision is still active can refuse it before GO.
+- **The weak spot under J:** the HN12 row "a marked run is listed only to a fetch stating the protocol" was caught by
+  the API pin alone; the old-process pin now also requires that the old process's own fetch does not list the run (one
+  line; the row fails it: `'s1-grok' not in ['s1-grok']`).
+
+### Seven older rows the full mutation run missed on 47563c0
+
+Each was caught on part 1's head; a part 2 change made it miss. Tests only; each re-applied by hand, each caught.
+- **NR7, the three "only a well-formed listing is the hub's word" rows** (`node_runs.start`'s `proceed`): since dcfe0d0
+  `proceed` first requires the hub's affirmation (`Node.affirms`), and the pin's malformed bodies carried none, so the
+  affirmation check answered first, with the same outcome. The pin `test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_
+  withdrawal` now gives each dict body `run_attempts: 1` (and a `runs-a-number` case), so each listing check decides on
+  its own again (`sr.retry` False under each row: `[listed-twice|state-not-text]`, `[no-runs|runs-a-number]`,
+  `[entry-without-run-id|entry-not-an-object|run-id-not-text]`).
+- **SR9 "a version-4 record is kept where its release cannot be recorded"** (`shimrestore._remove`): a8b94e6 restated
+  its only pin for the key (that node now has an outbox), so nothing reached `NO_OUTBOX` any more, though it is live
+  (a node whose state root it does not own builds no outbox). Restored as P `test_c3_2c_b_2_a_version_4_record_is_never_
+  removed_where_its_release_cannot_be_recorded` (`('removed', None) == ('void', ...)` under the row).
+- **DR11 "a pointer name that is there but unread is no absence" and "a pointer whose root is relative is
+  malformed"** (`drain.node`): since f13b081 `supervisor_state._pointer` answers "" for a link (dangling included) and
+  for a relative root, so through the real reader the first guard is reachable only by a race and the second is
+  exactly equivalent to its mutant. Kept as defense in depth (the drain check judges what any reader gives it), each
+  pinned with the reader stubbed: P `test_c3_2c_c_drain_node_keeps_its_own_pointer_checks_whatever_the_reader_says
+  [absent-but-the-name-is-there|a-relative-root]` (`'yes' == 'unknown'` under each row). Removing the two guards (or
+  folding them into the reader) is a later PR's choice, not this one's.
+- **DS12 "with no ready node the run waits"** (`_launch_due`'s first `_ready_wait`): since 5fae418 the preflight error
+  path's `_node_wait` reaches the same wait later in the pass. Its own decision, documented in Part 3, is that the
+  wait comes FIRST: routing by access and the preflight are not asked for a run that waits. The pin `..._with_no_ready_
+  node_the_run_gets_no_assignment_and_the_status_says_why` now spies on both (`['_route_by_access', '_preflight', ...]
+  == []` under the row, 4 cases).

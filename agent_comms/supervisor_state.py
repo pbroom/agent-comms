@@ -29,6 +29,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -54,6 +55,10 @@ class State:
     external: bool
     refusal: str | None = None
     root_owned: bool = True
+    recorded: bool = False      # (Sol's review of 874c511, finding 3) the pointer names this root: it was made before
+    # (Sol's review of c6eea71, finding 1) the root's identity (device, inode) as `resolve` saw it: `take` locks that
+    # directory or refuses the start
+    root_identity: tuple | None = None
 
 
 def _has_records(journal_dir: str) -> bool:
@@ -65,6 +70,47 @@ def _has_records(journal_dir: str) -> bool:
     except OSError:
         return True         # cannot look: the conservative answer
     return any(n != shimjournal.FINDER_FILE for n in names)
+
+
+# (Sol's review of 39ea92c) the run outbox's directory under a root (run_outbox.OUTBOX_DIR; its own constant here, as
+# this module stays apart from run_outbox: tests/test_c3_2c_c_2.py pins that the two agree)
+OUTBOX_DIR = "run-outbox"
+
+
+def _left_releases(root: str) -> bool:
+    """(Sol's review of 39ea92c) Whether a run outbox at `root` holds anything (a release prepared or owed, a refused or
+    voided one, an unreadable one, a write in flight): state a move must not leave behind, as a journal record. Its
+    launch record may be gone already (removed after the disposition was prepared), so the journal alone cannot say."""
+    # (Sol's review of 874c511, finding 2) the entry itself first: only nothing at its name is "no outbox"; a link
+    # (dangling or not) or anything but a directory cannot be shown empty
+    path = os.path.join(root, OUTBOX_DIR)
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return _has_records(path)
+
+
+def _ident(path: str) -> tuple | None:
+    """A directory's identity (device, inode), not through a link; None when it is not there or not a directory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
+def _listable(root: str) -> bool:
+    """(Sol's review of e245485) The root itself can be listed: missing (FileNotFoundError included) or unreadable is
+    not, so its absence is never taken for an empty location."""
+    try:
+        os.listdir(root)
+    except OSError:
+        return False
+    return True
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -81,14 +127,24 @@ def _same_dir(a: str, b: str) -> bool:
 
 
 def _pointer(data_dir: str) -> str | None:
+    """The root the pointer names; None only when NOTHING is at its name; "" when it cannot be read as a regular file
+    holding an absolute root (judged as a root that may hold records). (Sol's review of 874c511, finding 1) A link (a
+    dangling one included), a FIFO or any other non-regular file, and a relative root, are unreadable: never opened
+    through a link, never waited on."""
+    path = os.path.join(data_dir, POINTER_FILE)
     try:
-        with open(os.path.join(data_dir, POINTER_FILE), encoding="utf-8") as f:
+        # (a link, dangling or not: ELOOP; a FIFO: opened without waiting, read empty; a directory: unreadable)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return ""       # (Sol's review of c6eea71, finding 3: what was opened, a FIFO with data included)
             root = json.load(f).get("root")
     except FileNotFoundError:
         return None
     except (OSError, ValueError, AttributeError):
         return ""           # unreadable: judged as a root that may hold records
-    return root if isinstance(root, str) else ""
+    # (Sol's review of c4a2f05, finding 5) a NUL in it names no path: malformed, as a relative one
+    return root if isinstance(root, str) and os.path.isabs(root) and "\x00" not in root else ""
 
 
 def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
@@ -114,15 +170,33 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             refusal = (f"supervised launches are journalled at {here!r}, but {ENV} places the journal at "
                        f"{shimjournal.journal_for(root).directory!r}: move the records there (no CLI of theirs "
                        f"running) or unset the variable")
+        elif external and _left_releases(data):
+            # (Sol's review of 39ea92c) a run's release left in the data directory's run outbox, its record gone
+            refusal = (f"run releases are kept at {os.path.join(data, OUTBOX_DIR)!r}, but {ENV} places this node's "
+                       f"state at {root!r}: move them there (with the journal) or unset the variable")
         last = _pointer(data)
+        if refusal is None and last and not _listable(last):
+            # (Sol's reviews of e245485 and 9861f0a) the location this node last used cannot be looked at (an unmounted
+            # volume, a deleted or unreadable directory), WHETHER OR NOT the variable still names it: what it holds
+            # cannot be shown empty, so nothing is taken there or elsewhere and the pointer is kept (and `take` makes
+            # no directory for a refused start); a person mounts it, or removes the pointer once it is gone for good
+            refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
+                       f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
+                       f"good and held nothing, remove the pointer file {os.path.join(data, POINTER_FILE)!r}")
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
             if not last or _has_records(old):
                 refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "
                            f"this node's journal is at {shimjournal.journal_for(root).directory!r}: move the records "
                            f"here (no CLI of theirs running) or set {ENV} back")
+            elif _left_releases(last):
+                # (Sol's review of 39ea92c) the same for a release left in the run outbox the pointer's root holds
+                refusal = (f"run releases are kept at {os.path.join(last, OUTBOX_DIR)!r} (the location this node "
+                           f"last used), but this node's state is at {root!r}: move them here or set {ENV} back")
+    recorded = refusal is None and bool(last) and (last == root or _same_dir(last, root))
     return State(data_dir=data, root=root, journal=shimjournal.journal_for(root).directory,
-                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal)
+                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal, recorded=recorded,
+                 root_identity=_ident(root))
 
 
 class NodeLocked(RuntimeError):
@@ -148,10 +222,27 @@ CONTENDED_RETRY_SECONDS = 0.5
 CONTENDED_STEP_SECONDS = 0.01
 
 
-def _lock(directory: str, what: str) -> int:
+def _lock(directory: str, what: str, create: bool = True, expect: tuple | None = None) -> int:
+    """(Sol's review of c6eea71, finding 1) The directory is opened ONCE: its identity checked against `expect` (what
+    `resolve` looked at; another directory in its place since is unusable), and the lock file opened through that
+    descriptor, so what was judged and what is locked are one."""
     try:
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd = os.open(os.path.join(directory, LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        if create:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except PermissionError:
+            dfd = None      # (Sol's review of c4a2f05) a directory this user may write and search, not read: as before
+        try:
+            st = os.fstat(dfd) if dfd is not None else os.lstat(directory)
+            if expect is not None and (st.st_dev, st.st_ino) != expect:
+                raise OSError(errno.ESTALE, "replaced since it was looked at")
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = (os.open(LOCK_FILE, flags, 0o600, dir_fd=dfd) if dfd is not None
+                  else os.open(os.path.join(directory, LOCK_FILE), flags, 0o600))
+        finally:
+            if dfd is not None:
+                os.close(dfd)
     except OSError as e:
         raise LockUnusable(_facts(e)) from None
     try:
@@ -215,8 +306,13 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
     try:
         state = resolve(data_dir, environ)
         if state.external:
+            # (Sol's reviews of 9861f0a and 874c511, finding 3) only an ACCEPTED first use makes the root: a root the
+            # pointer already names, and every refused start, is locked without making it, so one that is not there
+            # (a volume not mounted, or gone since `resolve` looked) is never recreated empty: unusable, not owned
+            # (Sol's review of c6eea71, finding 1) the directory locked is the one `resolve` saw (when it saw one)
             try:
-                fds.append(_lock(state.root, "supervisor state directory"))
+                fds.append(_lock(state.root, "supervisor state directory",
+                                 create=state.refusal is None and not state.recorded, expect=state.root_identity))
             except LockUnusable as e:
                 # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
                 # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno

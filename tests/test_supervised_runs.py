@@ -97,7 +97,10 @@ class Hub:
             if self.gate is not None:
                 self.in_call.set()
                 self.gate.wait(60)
-            return Resp({"runs": [dict(r) for r in self.runs.values()]})
+            # (C3-2c-c part 2; Sol's review of fb13118, finding 2) the real hub's affirmative word, to a stating fetch
+            stated = (kw.get("params") or {}).get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
+            return Resp({"runs": [dict(r) for r in self.runs.values()]}
+                        | ({"run_attempts": node_runs.RUN_ATTEMPTS_VERSION} if stated else {}))
         if path == "/api/nodes/hello":
             return Resp({"node": "laptop", "projects": [PROJECT], "runners": ["runner"]})
         if path.startswith("/api/nodes/runs/"):
@@ -171,6 +174,8 @@ class World:
         self.at: dict = {}
         self.signals: list = []
         seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause, **(seam_kw or {})) if sup else None
+        # (C3-2c-c part 2) a supervised node is one whose `[dispatch.runs] supervisor` is on (the seam gives its parts)
+        self.config.runs.supervisor = sup
         node_kw.setdefault("signal_group", lambda pid, sig: self.signals.append((pid, sig)))
         self.node = Node(self.hub, self.config, self.log_dir, supervised_runs=seam, **node_kw)
         self.node.last_hello = float("inf")      # (no hello: this hub's answer is fixed)
@@ -271,8 +276,10 @@ def started(w: World, rid: str, prompt: str, **over) -> object:
 
 
 def test_c3_2c_a_no_production_construction_point_sets_the_seam():
-    """The ONE way in is `Node(supervised_runs=...)`: no code under agent_comms/ passes it or builds a
-    `RunSupervision`, and `_run` builds its node without it (pinned on its call, as #146 and #147 pinned theirs)."""
+    """(Restated by C3-2c-c part 2: one construction point, one key) The ONE way in is `[dispatch.runs] supervisor`,
+    read by `Node.__init__` from its config: no code under agent_comms/ passes `supervised_runs=` (the test-only hook
+    for the parts), and `RunSupervision` is built only in node_runs.py and at the ONE place in node.py that builds the
+    node's own (`Node.__init__`'s default parts); `_run` builds its node from its config alone, as before."""
     found = []
     for path in (ROOT / "agent_comms").rglob("*.py"):
         tree = ast.parse(path.read_text())
@@ -281,9 +288,12 @@ def test_c3_2c_a_no_production_construction_point_sets_the_seam():
                 if any(k.arg == "supervised_runs" for k in n.keywords):
                     found.append((path.name, n.lineno, "supervised_runs="))
                 if ast.unparse(n.func).endswith("RunSupervision") and path.name != "node_runs.py":
-                    found.append((path.name, n.lineno, "RunSupervision"))
-    assert found == [], found
-    assert "node = Node(client, config, log_dir, state=state)\n" in (ROOT / "agent_comms" / "node.py").read_text()
+                    found.append((path.name, "RunSupervision"))
+    assert found == [("node.py", "RunSupervision")], found
+    text = (ROOT / "agent_comms" / "node.py").read_text()
+    assert "node = Node(client, config, log_dir, state=state)\n" in text
+    assert text.count("self.run_admit = config.runs.supervisor is True\n") == 1
+    assert "supervised_runs or node_runs.RunSupervision()" in text
 
 
 def test_c3_2c_a_with_the_seam_unset_a_run_is_mains_spawn_exactly(worlds):
@@ -1046,16 +1056,20 @@ def test_sol_6120165_2_a_run_owner_that_cannot_start_lets_no_cli_run_and_the_run
     assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
 
 
-@pytest.mark.parametrize("body", [{}, {"runs": "r1"}, "the listing",
-                                  {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
-                                  {"runs": [{"run_id": "r1", "state": 7}]}, {"runs": [{}]}, {"runs": ["r1"]},
-                                  {"runs": [{"run_id": 7, "state": "assigned"}]}],
-                         ids=["no-runs", "runs-not-a-list", "not-an-object", "listed-twice", "state-not-text",
-                              "entry-without-run-id", "entry-not-an-object", "run-id-not-text"])
+_AFFIRMED = {"run_attempts": 1}     # (the hub's word that it speaks the protocol: C3-2c-c part 2's `Node.affirms`)
+
+
+@pytest.mark.parametrize("body", [_AFFIRMED, _AFFIRMED | {"runs": "r1"}, _AFFIRMED | {"runs": 7}, "the listing",
+                                  _AFFIRMED | {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
+                                  _AFFIRMED | {"runs": [{"run_id": "r1", "state": 7}]}, _AFFIRMED | {"runs": [{}]},
+                                  _AFFIRMED | {"runs": ["r1"]}, _AFFIRMED | {"runs": [{"run_id": 7, "state": "assigned"}]}],
+                         ids=["no-runs", "runs-not-a-list", "runs-a-number", "not-an-object", "listed-twice",
+                              "state-not-text", "entry-without-run-id", "entry-not-an-object", "run-id-not-text"])
 def test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal(w, monkeypatch, body):
     """(Sol's review of b61c43c, finding 2) The GO boundary's read answers with a listing that is not well-formed: it is
     not the hub's word. GO stays closed, the attempt is released on its proof unreported, and the run starts again on a
-    well-formed listing and completes."""
+    well-formed listing and completes. (Restated after C3-2c-c part 2's dcfe0d0: each dict body carries the hub's
+    affirmation of the protocol, so the listing's own checks decide, not the missing affirmation before them.)"""
     real = w.node._call
     sent = []
 

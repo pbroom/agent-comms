@@ -37,6 +37,18 @@ NOT_SUPERVISED = "not_supervised"   # a report naming an attempt for a run that 
 MISSING = "missing_attempt"     # a supervised run's report that names no attempt
 INVALID = "invalid_record"      # a supervised run's record whose own identity is malformed: owned, nothing applied
 MALFORMED = "malformed_report"  # (C3-2c-b-2, P0-4) a report whose own fields do not fit: refused, nothing applied
+# (C3-2c-c part 2) A node's typed refusal of a marked assignment before GO (node_runs.REFUSALS, the node's words for
+# them): such a release is settled ONCE as a failed start (`refused_before_go`)
+REFUSALS = ("refused_key_off", "refused_supervision_not_working")
+
+
+def refused_before_go(r: Any) -> str | None:
+    """(C3-2c-c part 2) The typed refusal a supervised run's release carries (released with no GO, its node refused it
+    before any launch: a missing prerequisite there), else None."""
+    d = r.get("disposition") if isinstance(r, dict) else None
+    if not (identity_ok(r) and released(r) and d.get("go") is False and d.get("reason") in REFUSALS):
+        return None
+    return d["reason"]
 
 
 def new_attempt() -> str:
@@ -153,8 +165,10 @@ def apply(r: dict, state: str, now: float, *, attempt: Any = None, disposition: 
     # ended: the attempt's release (its proof, or a person's), with its observed exit code or none (unknown)
     out |= {"state": "ended", "exit_code": exit_code,
             "error": error if error is not None else ("stopped before start" if go is False else None),
-            "disposition": {"state": RELEASED, "reason": None, "exit_code": exit_code, "go": go,
-                            "by": released_by}}
+            # (C3-2c-c part 2) a no-GO release's typed refusal kept as its reason (`refused_before_go`); every other
+            # release carries none, as before
+            "disposition": {"state": RELEASED, "reason": reason if go is False and reason in REFUSALS else None,
+                            "exit_code": exit_code, "go": go, "by": released_by}}
     if checkout is not None:
         out["checkout"] = checkout
     return out, None

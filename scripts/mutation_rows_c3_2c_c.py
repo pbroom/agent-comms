@@ -9,6 +9,23 @@ FILES = {"HN11": "agent_comms/nodes.py", "RA11": "agent_comms/run_attempts.py", 
          "DR11": "agent_comms/drain.py", "DS11": "agent_comms/dispatch.py"}
 ONLY = {"HN11": _RELEASE, "RA11": _RELEASE, "CL11": _RELEASE + _DRAIN, "DR11": _DRAIN, "DS11": _DRAIN}
 
+# (C3-2c-c part 2) Part 0's hub steer refusal
+FILES |= {"HS12": "agent_comms/hosted_steer.py"}
+ONLY |= {"HS12": ["tests/test_c3_2c_c_2_part0.py"]}
+
+# (C3-2c-c part 2) the key, the handshake, routing readiness, the publication gate, the typed refusal
+_PART2 = ["tests/test_c3_2c_c_2.py"]
+_P2_HUB = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
+_P2_NODE = _PART2 + ["tests/test_c3_2c_b_2_node.py", "tests/test_c3_2c_b_3_e2e.py"]
+_P2_DISPATCH = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_c3_2c_b_3_e2e.py"]
+FILES |= {"HN12": "agent_comms/nodes.py", "N12": "agent_comms/node.py", "NR12": "agent_comms/node_runs.py",
+          "DS12": "agent_comms/dispatch.py", "RA12": "agent_comms/run_attempts.py", "HA12": "agent_comms/api.py",
+          "CL12": "agent_comms/cli.py"}
+ONLY |= {"HN12": _P2_HUB, "N12": _P2_NODE, "NR12": _P2_NODE, "DS12": _P2_DISPATCH, "RA12": _PART2,
+         "HA12": _PART2, "CL12": _PART2}
+FILES |= {"SS12": "agent_comms/supervisor_state.py"}     # (Sol's review of 39ea92c)
+ONLY |= {"SS12": _PART2 + ["tests/test_supervisor_layout.py"]}
+
 ROWS = [
     # Part 1: a person's release of a supervised attempt whose node is gone
     ('HN11', 'C3-2c-c only the human may view an attempt for release',
@@ -84,8 +101,9 @@ ROWS = [
      '            return _for_node(new)', '            return new'),
     ('DR11', 'Review 46d9e19 1 drain the root the pointer names is read too',
      '        roots.append(pointed)', '        pass'),
-    ('DR11', 'Review 46d9e19 1 drain a missing pointed root is unknown',
-     '            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")',
+    ('DR11', 'Review 46d9e19 1 drain a missing pointed root is unknown',     # (re-anchored: C3-2c-c part 2, Part 0 c)
+     '            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})"\n'
+     '                               + clears)',
      '            pass'),
     ('CL11', 'Review 46d9e19 7a a drain check that cannot run exits 3',
      '    except Exception as e:\n        # (The independent review of 46d9e19, nit 7a)',
@@ -205,4 +223,232 @@ ROWS = [
      '        if not os.path.isabs(pointed):', '        if not pointed:'),
     ('DR11', 'C3-2c-c drain unknown exits apart from no',
      'EXIT = {YES: 0, NO: 1, UNKNOWN: 3}', 'EXIT = {YES: 0, NO: 1, UNKNOWN: 1}'),
+    # C3-2c-c part 2, Part 0 a: a steer refused before the process said what it can is no "cannot"
+    ('HS12', 'C3-2c-c-2 P0a a steer refused before the process said is said as not yet said',
+     '        return None, REFUSED["cli"] if r.get("modes") else REFUSED["cli_unsaid"]',
+     '        return None, REFUSED["cli"]'),
+    # C3-2c-c part 2, Part 2: the handshake and readiness (the hub)
+    ('HN12', 'C3-2c-c-2 a hello keeps the capability with its own time',
+     '        info["run_attempts"] = capability | {"at": now}', '        info["run_attempts"] = capability | {"at": 0}'),
+    ('HN12', 'C3-2c-c-2 a ready capability carries no reason',
+     '    if reason is not None and (ready or not isinstance(reason, str)',
+     '    if reason is not None and (not isinstance(reason, str)'),
+    ('HN12', "C3-2c-c-2 readiness needs this hub's protocol version",
+     '    if cap.get("version") != RUN_ATTEMPTS_VERSION:', '    if False:'),
+    ('HN12', 'C3-2c-c-2 readiness is not counted on past the liveness rule',
+     ' or now - float(at) > NODE_STALE_SECONDS:', ':'),
+    ('HN12', 'C3-2c-c-2 a node that says it is not ready is not ready',
+     '    if cap.get("ready") is not True:', '    if False:'),
+    ('HN12', 'C3-2c-c-2 with the key on only a ready node is a candidate',
+     '        if ready and readiness(info, now) is not None:', '        if False:'),
+    ('HN12', 'C3-2c-c-2 a marked assignment is published only while its node is ready, read in its transaction',
+     # (re-anchored: Sol's review of fb13118, finding 5)
+     '        if run_attempts.supervised(run) and (why := readiness(_get(c, NODE_PREFIX + node), board.now())) is not None:',
+     '        if False and (why := None):'),
+    ('HN12', 'C3-2c-c-2 a marked run is listed only to a fetch stating the protocol',
+     '            if run_attempts.supervised(r) and not speaks:', '            if False:'),
+    ('HN12', "C3-2c-c-2 the fetch must state exactly this hub's protocol",
+     '    speaks = type(protocol) is int and protocol == RUN_ATTEMPTS_VERSION', '    speaks = protocol is not None'),
+    ('HA12', 'C3-2c-c-2 the route passes the fetch protocol',
+     '        return nodes.assignments(board, p, protocol=run_attempts)', '        return nodes.assignments(board, p)'),
+    ('HA12', 'C3-2c-c-2 the route passes the capability',
+     'held_runs=body.held_runs, run_attempts=body.run_attempts)', 'held_runs=body.held_runs)'),
+    # Part 1 and 2: the node
+    ('N12', 'C3-2c-c-2 the node admits new attempts only with its key',
+     '        self.run_admit = config.runs.supervisor is True', '        self.run_admit = True'),
+    ('N12', 'C3-2c-c-2 a node owning run state builds its run supervision whatever its key',
+     '        owns_runs = (any(getattr(r, "run", None) is not None for r in restored)\n'
+     '                     or os.path.lexists(os.path.join(self.state.root, _run_outbox.OUTBOX_DIR)))',
+     '        owns_runs = False'),
+    ('N12', 'C3-2c-c-2 a node with run supervision states the protocol on its fetches',
+     # (re-anchored: Sol's review of fb13118, finding 3)
+     '        if self.run_sup is None and not self.hub_marked:\n            self.hub_speaks = False\n'
+     '            return self._call("GET", "/api/nodes/assignments")',
+     '        if True:\n            self.hub_speaks = False\n            return self._call("GET", "/api/nodes/assignments")'),
+    ('N12', 'C3-2c-c-2 the capability is said only with the key on',
+     '        if self.run_admit and self.run_sup is not None and not self._run_attempts_refused:',
+     '        if self.run_sup is not None and not self._run_attempts_refused:'),
+    ('N12', "C3-2c-c-2 an older hub's 422 drops the capability first",
+     '            optional.insert(0, "run_attempts")', '            optional.append("run_attempts")'),
+    ('N12', 'C3-2c-c-2 a capability the hub refused is not sent again',
+     '                self._run_attempts_refused = True', '                pass'),
+    ('N12', 'C3-2c-c-2 a marked assignment the node does not admit is refused before any launch',
+     '        if refusal is not None:\n            # (C3-2c-c part 2) `_start` stays mark-driven',
+     '        if False:\n            # (C3-2c-c part 2) `_start` stays mark-driven'),
+    ('NR12', 'C3-2c-c-2 not ready while supervision does not work',
+     '    if node.run_sup.refusal is not None:\n        why = NOT_READY_SUPERVISION',
+     '    if False:\n        why = NOT_READY_SUPERVISION'),
+    ('NR12', 'C3-2c-c-2 not ready while the journal was not restored whole',
+     '    elif not node.journal_whole:\n        why = NOT_READY_JOURNAL', '    elif False:\n        why = NOT_READY_JOURNAL'),
+    ('NR12', 'C3-2c-c-2 not ready while the outbox cannot be read',
+     # (re-anchored: Sol's review of fb13118, finding 6)
+     '        why = None if node.outbox_read and not node.outbox_problems else NOT_READY_OUTBOX', '        why = None'),
+    ('NR12', 'C3-2c-c-2 the key off admits nothing new',
+     '    if not node.run_admit:\n        return REFUSED_KEY_OFF', '    if False:\n        return REFUSED_KEY_OFF'),
+    ('NR12', 'C3-2c-c-2 supervision not working admits nothing new',
+     '    if node.run_sup.refusal is not None:\n        return REFUSED_SUPERVISION',
+     '    if False:\n        return REFUSED_SUPERVISION'),
+    ('NR12', 'C3-2c-c-2 a refusal carries its typed reason',
+     '                 | ({"reason": reason} if reason is not None else {}))', '                 )'),
+    ('NR12', 'C3-2c-c-2 the GO read states the protocol',
+     '            got = node.fetch_assignments()', '            got = node._call("GET", "/api/nodes/assignments")'),
+    # Part 3 and 4: the dispatcher, the hub's record of a refusal
+    ('DS12', 'C3-2c-c-2 the dispatcher reads the key',
+     '        self.supervised_runs = config.runs.supervisor is True', '        self.supervised_runs = False'),
+    ('DS12', "C3-2c-c-2 the dispatcher's node choice asks readiness",
+     '                              headless_browser=headless_browser, ready=self.supervised_runs)',
+     '                              headless_browser=headless_browser)'),
+    ('DS12', "C3-2c-c-2 the headless check's node choice asks readiness",
+     '                                           room=False, ready=self.supervised_runs, **kw)',
+     '                                           room=False, **kw)'),
+    ('DS12', "C3-2c-c-2 the signed-in route's node choice asks readiness",
+     '                              browser_origins=origins, room=room, ready=self.supervised_runs)',
+     '                              browser_origins=origins, room=room)'),
+    ('DS12', 'C3-2c-c-2 with no ready node the run waits',
+     '                waits = self._ready_wait(agent, rule[\'project\'], thread_id, item)', '                waits = None'),
+    ('DS12', 'C3-2c-c-2 a run for a node waits when no node it could go to is ready',
+     '        if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:\n'
+     '            return nodes.unready(self.board, project, agent, rt, allowed) or None',
+     '        if False:\n            return nodes.unready(self.board, project, agent, rt, allowed) or None'),
+    ('DS12', 'C3-2c-c-2 a node no longer ready at publication: nothing failed, the trigger waits',
+     '            if isinstance(e, nodes.NotReady):', '            if False:'),
+    ('DS12', 'C3-2c-c-2 an unpublished record settles nothing',
+     # (re-anchored: the independent review of 312e9dc, blocker 1: no `request_ids` on it, for this build and older ones)
+     '                record["unpublished_request_ids"] = record.pop("request_ids", [])',
+     '                record["unpublished_request_ids"] = record.get("request_ids", [])'),
+    ('DS12', "C3-2c-c-2 a typed refusal is kept on the dispatch record",
+     '            rec |= refusal_fields(nodes.run(self.board, run.run_id))', '            pass'),
+    ('DS12', "C3-2c-c-2 an orphan's typed refusal is kept on its record",
+     '    ended |= refusal_fields(nodes._get(c, nodes.RUN_PREFIX + rid))', '    pass'),
+    ('DS12', 'C3-2c-c-2 a typed refusal is a failed start: never requeued',
+     '    return requeue.requeue_stop(rec) and not rec.get("refused_before_go")',
+     '    return requeue.requeue_stop(rec)'),
+    ('DS12', "C3-2c-c-2 the status says the node's readiness for a supervised run",
+     '                    "node_readiness": nodes.readiness(', '                    "node_readiness": None and ('),
+    ('RA12', 'C3-2c-c-2 a release keeps its typed refusal',
+     '"reason": reason if go is False and reason in REFUSALS else None,', '"reason": None,'),
+    ('RA12', 'C3-2c-c-2 a release keeps only a typed refusal',
+     '"reason": reason if go is False and reason in REFUSALS else None,', '"reason": reason,'),
+    ('CL12', "C3-2c-c-2 board dispatch list says each stating node's readiness",
+     '                      + [f"node {n}: supervised runs {why}" for n, why in sorted(stated.items())]',
+     '                      + []'),
+    ('DS12', 'C3-2c-c-2 only a node stating the capability is listed with its readiness',
+     '            if (why := nodes.readiness(i, now)) != nodes.NOT_ADVERTISED}',
+     '            if (why := nodes.readiness(i, now)) or True}'),
+    ('CL12', 'C3-2c-c-2 board dispatch list says what waits for a ready node',
+     '                         if waiting else [])', '                         if False else [])'),
+    ('DR11', 'C3-2c-c-2 drain an unpublished ordinary record is ordinary',
+     '"routed",\n                                                                     "unpublished")', '"routed")'),
+    # Sol's review of fb13118
+    ('HN12', 'Sol fb13118 2 the hub affirms the protocol to a stating fetch',
+     '    return {"node": p.name, "runs": out} | ({"run_attempts": RUN_ATTEMPTS_VERSION} if speaks else {})',
+     '    return {"node": p.name, "runs": out}'),
+    ('N12', 'Sol fb13118 2 no marked run starts on a listing without the hub\'s word',
+     '        if r.get("supervised") is not None and not self.hub_speaks:', '        if False:'),
+    ('N12', "Sol fb13118 2 the hub's word is its affirmation, not any answer",     # (re-anchored: Sol dcfe0d0 4)
+     '        v = got.get("run_attempts") if isinstance(got, dict) else None',
+     '        v = node_runs.RUN_ATTEMPTS_VERSION'),
+    ('NR12', "Sol fb13118 2 GO needs the hub's affirmation of the protocol",
+     '        if not node.affirms(got):', '        if False:'),
+    ('HN12', 'Sol fb13118 3 the hello answer says marked runs wait for the node',
+     '            | ({"marked_runs": True} if marked else {}))', '            )'),
+    ('N12', "Sol fb13118 3 the node takes its hub's word that marked runs wait for it",
+     'self.hub_marked = isinstance(out, dict) and out.get("marked_runs") is True', 'self.hub_marked = False'),
+    ('N12', 'Sol fb13118 3 a node told of marked runs states the protocol',
+     '        if self.run_sup is None and not self.hub_marked:', '        if self.run_sup is None:'),
+    # (the structure ruling, N: the three fb13118 3 rows on `owns_no_run_state` removed with it; these replace them)
+    ('N12', 'N a marked assignment on a node with no run supervision is held, not refused',
+     '                # (the structure ruling, N) no run supervision here: no refusal, no start\n'
+     '                self._say_no_run_supervision(rid)',
+     '                # (the structure ruling, N) no run supervision here: no refusal, no start\n'
+     '                node_runs.refuse_before_go(self, rid, hub_attempt, node_runs.REFUSED_KEY_OFF)'),
+    ('N12', 'N a stop of it on a node with no run supervision is held, not released',
+     '                                # (the structure ruling, N) no run supervision here: no "stopped before start"\n'
+     '                                self._say_no_run_supervision(rid)',
+     '                                # (the structure ruling, N) no run supervision here: no "stopped before start"\n'
+     '                                node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")'),
+    # Sol's review of 39ea92c
+    ('SS12', 'Sol 39ea92c a release left in the data directory refuses a move',
+     '        elif external and _left_releases(data):', '        elif False:'),
+    ('SS12', "Sol 39ea92c a release left at the pointer's root refuses a move",
+     '            elif _left_releases(last):', '            elif False:'),
+    ('SS12', 'Sol 39ea92c the run outbox is looked for under its own name',
+     'OUTBOX_DIR = "run-outbox"', 'OUTBOX_DIR = "run-outbox-elsewhere"'),
+    ('SS12', 'Sol e245485 a move away from a last-used root that cannot be read is refused',
+     # (re-anchored: Sol 9861f0a, the check moved before the move's own, so the same path is judged too)
+     '        if refusal is None and last and not _listable(last):', '        if False:'),
+    ('SS12', 'Sol 9861f0a a refused start makes no directory',     # (re-anchored: Sol 874c511 3; Sol c6eea71 1)
+     'create=state.refusal is None and not state.recorded, expect', 'create=not state.recorded, expect'),
+    # Sol's review of 874c511
+    ('SS12', 'Sol 874c511 1 a pointer is never opened through a link',
+     'os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC', 'os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC'),
+    ('SS12', 'Sol 874c511 1 a pointer is never waited on',
+     'os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC', 'os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC'),
+    ('SS12', 'Sol 874c511 1 a relative root is an unreadable pointer',
+     # (re-anchored: Sol c4a2f05 5)
+     '    return root if isinstance(root, str) and os.path.isabs(root) and "\\x00" not in root else ""',
+     '    return root if isinstance(root, str) and "\\x00" not in root else ""'),
+    ('SS12', 'Sol 874c511 2 the run outbox entry itself is looked at first',
+     '        if not stat.S_ISDIR(os.lstat(path).st_mode):\n            return True', '        if False:\n            return True'),
+    ('SS12', 'Sol 874c511 3 a recorded root is locked without being made',     # (re-anchored: Sol c6eea71 1)
+     'create=state.refusal is None and not state.recorded, expect', 'create=state.refusal is None, expect'),
+    ('SS12', "Sol 874c511 3 the pointer's own root is recorded",
+     '    recorded = refusal is None and bool(last) and (last == root or _same_dir(last, root))',
+     '    recorded = False'),
+    ('N12', 'Sol 874c511 4 no run supervision on a root the node does not own',
+     '            or not self.state.root_owned else node_runs.resolve(', '            or False else node_runs.resolve('),
+    # Sol's review of c4a2f05
+    ('NR12', 'Sol c4a2f05 4 an unreadable entry naming no attempt closes absence decisions',
+     ' and node.journal_whole and not node.outbox_unattributed', ' and node.journal_whole'),
+    ('NR12', 'Sol c4a2f05 4 the read notes an unreadable entry naming no attempt',
+     '    node.outbox_unattributed = any(getattr(p, "attempt", None) is None for p in problems)',
+     '    node.outbox_unattributed = False'),
+    ('SS12', 'Sol c4a2f05 5 a pointer root with a NUL is malformed',
+     'and os.path.isabs(root) and "\\x00" not in root else ""', 'and os.path.isabs(root) else ""'),
+    ('SS12', 'Sol c4a2f05 a write-and-search-only directory is locked as before',
+     '        except PermissionError:\n            dfd = None', '        except PermissionError:\n            raise'),
+    # Sol's review of c6eea71
+    ('SS12', 'Sol c6eea71 1 the directory locked is the one resolve looked at',
+     '            if expect is not None and (st.st_dev, st.st_ino) != expect:', '            if False:'),
+    ('SS12', 'Sol c6eea71 1 take expects the identity resolve saw',     # (re-anchored: the structure ruling, N)
+     'not state.recorded, expect=state.root_identity)', 'not state.recorded, expect=None)'),
+    # ("Sol c6eea71 1 the locked directory is the node's baseline": removed with the node's baseline, ruling N)
+    ('SS12', 'Sol c6eea71 3 the opened pointer must be a regular file',
+     '            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):\n                return ""',
+     '            if False:\n                return ""'),
+    # Sol's review of dcfe0d0
+    ('N12', 'Sol dcfe0d0 2 no release of a marked run on a listing whose hub did not affirm the protocol',
+     "                            elif not self.hub_speaks:\n                                # (Sol's review of dcfe0d0",
+     "                            elif False:\n                                # (Sol's review of dcfe0d0"),
+    ('N12', 'Sol dcfe0d0 4 the version is an exact integer',
+     '        return type(v) is int and v == node_runs.RUN_ATTEMPTS_VERSION',
+     '        return v == node_runs.RUN_ATTEMPTS_VERSION'),
+    ('HN12', "Sol fb13118 4 the wait's diagnostic keeps a node gone silent",
+     'browser_origins=browser_origins, now=now, live_only=False)', 'browser_origins=browser_origins, now=now)'),
+    ('HN12', 'Sol fb13118 5 readiness is judged at a time read inside the publication transaction',
+     'readiness(_get(c, NODE_PREFIX + node), board.now())', 'readiness(_get(c, NODE_PREFIX + node), now)'),
+    ('NR12', 'Sol fb13118 6 an unreadable outbox entry makes the node not ready',
+     'why = None if node.outbox_read and not node.outbox_problems else NOT_READY_OUTBOX',
+     'why = None if node.outbox_read else NOT_READY_OUTBOX'),
+    ('NR12', "Sol fb13118 6 the read counts its unreadable entries",
+     '    node.outbox_problems = len(problems)', '    node.outbox_problems = 0'),
+    # C3-2c-c part 2, Part 0 c: a stale pointer says what clears it
+    ('DR11', 'C3-2c-c-2 P0c drain a pointed root that cannot be read says what clears it',
+     'cannot be read (errno {e.errno})"\n                               + clears)',
+     'cannot be read (errno {e.errno})")'),
+    ('DR11', 'C3-2c-c-2 P0c drain a pointer that cannot be read says what clears it',
+     'is unreadable, malformed or not absolute"\n                           + clears)',
+     'is unreadable, malformed or not absolute")'),
+    # The Codex review bot's finding on 312e9dc: "no ready node" never read as "no node"
+    ('DS12', 'Bot 312e9dc the reservation never takes no ready node for a local run',
+     '            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:',
+     '            if False:'),
+    ('DS12', 'Bot 312e9dc a failed preflight is no failure while the node is not ready',
+     "            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:",
+     '            if False:'),
+    ('DS12', 'Bot 312e9dc routing by access never reroutes while the node is not ready',
+     "        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:", '        if False:'),
+    ('DS12', 'Bot 312e9dc the recheck is the key on only',
+     '        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):',
+     '        if inbox or item.get("managed") or not isinstance(project, str):'),
 ]

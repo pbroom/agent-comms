@@ -65,6 +65,11 @@ REFUSED = {
     "protocol": ("its node {node} speaks session protocol {tree}; steering needs {need} (update the node: `board node` "
                  "from this version)"),
     "cli": "this session's agent CLI cannot steer into a running turn (its node says so)",
+    # (C3-2c-c part 2, Part 0 a) the node has not yet said what this process can do with a turn in flight: a Claude
+    # process says it only from its turn's first `init`, so the same steer sent again shortly may be taken
+    "cli_unsaid": ("this session's process has not yet said whether it can steer into a running turn (a Claude process "
+                   "says so once its turn has begun): try again shortly; if it is still refused then, its agent CLI "
+                   "cannot steer"),
     "foreign_human": ("the turn in flight (message {n}) was started by the session's parent; only a turn's own sender "
                       "may steer into it"),
     "data": "this turn was asked for data; restart it or queue instead",
@@ -210,7 +215,12 @@ def target(board: Board, c, r: dict, by_parent: bool, text: str, *, schema: bool
     if tree < STEER_PROTOCOL:
         return None, REFUSED["protocol"].format(node=r["node"], tree=tree, need=STEER_PROTOCOL)
     if "steer" not in (r.get("modes") or []):
-        return None, REFUSED["cli"]
+        # (C3-2c-c part 2, Part 0 a) said by the node, or not yet: no mode is reported for a Claude process before its
+        # turn's first `init` (`steers`, `restarts` and `holds` all come from it), while a Codex process and a Claude
+        # process past that `init` report at least `restart` (providers.modes). So a non-empty list without `steer` is
+        # the node's word that this CLI cannot; an empty one may be "not yet said" (or a Claude CLI that said nothing
+        # at its `init` either: then the second half of that sentence holds)
+        return None, REFUSED["cli"] if r.get("modes") else REFUSED["cli_unsaid"]
     n = r.get("in_flight")
     m = _get(c, hosted._msg_key(r["session_id"], n)) if type(n) is int else None
     if not isinstance(m, dict) or m.get("state") != "delivered":
