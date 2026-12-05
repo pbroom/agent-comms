@@ -1062,6 +1062,7 @@ class Decision:
     runner: list[str] | None            # this machine's runner template (a node checks its own)
     signed_in: list[str]                # bound origins needing a signed-in browser
     headless: list[str]                 # bound origins a headless browser serves
+    requirements: tuple = ()            # every execution requirement it was built for (`requirement_keys`)
     base: str | None = None             # the node for ordinary routing, with room (`_remote_node`)
     where: str | None = None            # the signed-in route with room: "local", a node or None
     where_any: str | None = None        # ... room aside
@@ -1091,6 +1092,13 @@ class Decision:
         """What the chosen node must still offer (`nodes.fits`): the signed-in access, or a headless browser."""
         return {"browser_origins": list(self.signed_in) if self.signed_in and self.node == self.where else None,
                 "headless_browser": self.capable is not None and self.node == self.capable}
+
+
+def requirement_keys(reqs: list[dict]) -> tuple:
+    """(C3-2c-d; the orchestrator's ruling on the review of 8627491) An execution-requirement set as compared WHOLE:
+    each requirement's request, recipient, target, origin and execution context, desktop and not, bound and lineage."""
+    return tuple(sorted((r.get('post_id'), r.get('recipient'), r.get('target_url'), r.get('origin'),
+                         r.get('execution_context')) for r in reqs))
 
 
 def _given(decision: Decision | None) -> dict:
@@ -3042,6 +3050,8 @@ class Dispatcher:
                          run_dir=cwd, runtime=self._runtime(agent), runner=self._runner(agent),
                          signed_in=list(self._signed_in_origins(agent, thread_id, ids)),
                          headless=list(self._headless_origins(agent, thread_id, ids)))
+            d.requirements = requirement_keys(self._execution_browser_requirements(agent, thread_id, ids,
+                                                                                   include_thread_fallback=False))
             d.waits = self._ready_wait(agent, project, thread_id, item)
             if d.waits is not None:
                 d.kind, d.wait = WAIT, "node_not_ready"
@@ -3481,59 +3491,91 @@ class Dispatcher:
                         "write; fix its permissions or retarget the output")
         return None
 
+    def _validated(self, agent: str, thread_id: int, request_ids: list[int], decision: Decision) -> list[dict] | None:
+        """(C3-2c-d; the orchestrator's ruling on the review of 8627491) A blocker's ONE read of the request's current
+        execution requirements, compared WHOLE with the set the decision was built for (`requirement_keys`). The read,
+        when equal: the only requirements the blocker then uses. None when they differ in any way (the blocker answers
+        `requirements_changed` before it uses any of the decision's answers)."""
+        reqs = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
+        return reqs if requirement_keys(reqs) == decision.requirements else None
+
     def _browser_blocker(self, post_id: int, agent: str, decision: Decision | None = None) -> str | None:
         """(C3-2c-d) With a decision (the key on), whether a node can attach a browser and where each signed-in origin
-        is held are the decision's answers; the request's own gates (a denial, its bound target) are read as before."""
+        is held are the decision's answers, used only for requirements validated against it: the requirements are read
+        ONCE and compared whole (`_validated`); any difference answers `requirements_changed` before any of the
+        decision's answers is used, and only that validated read is used after (the orchestrator's ruling on the review
+        of 8627491). Each origin's policy (a denial) is still read live, as before."""
         from . import browser_readiness
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
         if post is None:
             return 'request is unavailable'
+        validated = None
+        if decision is not None:
+            validated = self._validated(agent, post['thread_id'], [post_id], decision)
+            if validated is None:
+                return REQUIREMENTS_CHANGED
         on_node = (decision.on_node if decision is not None
                    else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))
         headless = self.config.headless_browser_for(agent, self._runtime(agent)) if on_node is None else on_node
-        for row in requests.for_post(self.board, post):
-            if row['assigned_agent'] == agent:
-                # The sticky policy-denied gate first, always: a denial is never routed around, headless or not.
-                reason = browser_readiness.request_blocker(self.board, post_id, row['recipient'])
-                if reason:
-                    return reason
-                req = browser_readiness.requirement(self.board, post_id, row['recipient'])
-                if req:
-                    if req['execution_context'] == 'desktop':
-                        project = self.board._thread_row(post['thread_id'])['project']
-                        if decision is not None and req['origin'] not in decision.origin_routes:
-                            # (The Codex review bot on #157) an origin the decision never saw (bound since): its cached
-                            # routes cannot answer for it, so it is no "no route" failure: the item defers
-                            return REQUIREMENTS_CHANGED
-                        if (decision.origin_routes.get(req['origin']) if decision is not None else
-                                self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
-                            continue   # a runner here or on a node holds a signed-in browser for it
-                        return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
-                                f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
-                                'runner that holds that sign-in, or hand it to a signed-in desktop session.')
-                    if not headless:
-                        return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
-                                'inherit its probe (a Codex runner can be given a scoped headless browser with '
-                                '[dispatch.headless_browser])')
-                    if not browser_readiness.is_plain_origin(req['origin']):
-                        return 'bound browser target is not a plain http(s) origin; bind a new request'
+
+        def gated():
+            """(reason, requirement) per requirement of this request: with a decision, its validated read (the policy
+            of each origin from it); else main's reads, in main's order."""
+            if validated is not None:
+                project_ = self.board._thread_row(post['thread_id'])['project']
+                for r in validated:
+                    if r['post_id'] == post_id:
+                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r
+                return
+            for row in requests.for_post(self.board, post):
+                if row['assigned_agent'] == agent:
+                    # The sticky policy-denied gate first, always: a denial is never routed around, headless or not.
+                    reason = browser_readiness.request_blocker(self.board, post_id, row['recipient'])
+                    yield reason, (None if reason else browser_readiness.requirement(self.board, post_id,
+                                                                                     row['recipient']))
+        for reason, req in gated():
+            if reason:
+                return reason
+            if req:
+                if req['execution_context'] == 'desktop':
+                    project = self.board._thread_row(post['thread_id'])['project']
+                    if (decision.origin_routes.get(req['origin']) if decision is not None else
+                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
+                        continue   # a runner here or on a node holds a signed-in browser for it
+                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
+                            f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
+                            'runner that holds that sign-in, or hand it to a signed-in desktop session.')
+                if not headless:
+                    return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
+                            'inherit its probe (a Codex runner can be given a scoped headless browser with '
+                            '[dispatch.headless_browser])')
+                if not browser_readiness.is_plain_origin(req['origin']):
+                    return 'bound browser target is not a plain http(s) origin; bind a new request'
         return None
 
     def _headless_blocker(self, agent: str, thread_id: int, request_ids: list[int],
                           decision: Decision | None = None) -> str | None:
         """Before reserving a launch: a run that will get the browser server needs its command on the run's PATH.
-        (C3-2c-d) With a decision (the key on), the routing answers are the decision's, as in `_browser_blocker`."""
+        (C3-2c-d) With a decision (the key on), the routing answers are the decision's, as in `_browser_blocker`: the
+        requirements read ONCE and compared whole first (`_validated`: `requirements_changed` on any difference), then
+        only that read, each origin's policy from it, and the decision's headless origins for the command check (no
+        second read; the orchestrator's ruling on the review of 8627491)."""
         from . import browser_readiness
-        # Recovery/Unstick wrappers inherit the source's execution requirement, not just its origin.
-        required = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
+        if decision is not None:
+            required = self._validated(agent, thread_id, request_ids, decision)
+            if required is None:
+                return REQUIREMENTS_CHANGED
+        else:
+            # Recovery/Unstick wrappers inherit the source's execution requirement, not just its origin.
+            required = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
         for req in required:
-            blocker = browser_readiness.request_blocker(self.board, req['post_id'], req['recipient'])
+            blocker = (browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']) if decision is None
+                       else browser_readiness.origin_blocker(self.board, self.board._thread_row(thread_id)['project'],
+                                                             req['origin']))
             if blocker:
                 return blocker
             if req['execution_context'] == 'desktop':
                 project = self.board._thread_row(thread_id)['project']
-                if decision is not None and req['origin'] not in decision.origin_routes:
-                    return REQUIREMENTS_CHANGED     # (the bot on #157: an origin the decision never saw; it defers)
                 if (decision.origin_routes.get(req['origin']) if decision is not None else
                         self._signed_in_route(agent, project, [req['origin']], room=False)) is None:
                     return (f'Browser work needs a signed-in desktop browser for {req["origin"]}; no runner for '
@@ -3556,7 +3598,8 @@ class Dispatcher:
                 return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
                         'inherit its probe. Route to a capable authorized session.')
             return None
-        if on_node or not self._headless_origins(agent, thread_id, request_ids):
+        if on_node or not (decision.headless if decision is not None
+                           else self._headless_origins(agent, thread_id, request_ids)):
             return None   # no browser server will be attached here (a node checks its own command and config)
         env = child_env(agent, self.config, runtime=self._runtime(agent))
         if shutil.which(self.config.headless_browser.command, path=env.get("PATH")) is None:

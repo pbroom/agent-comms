@@ -480,9 +480,11 @@ ROWS = [
      "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))",
      "        on_node = (decision.on_node if False\n"
      "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))"),
-    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s signed-in routes',
-     "                        if (decision.origin_routes.get(req['origin']) if decision is not None else",
-     "                        if (decision.origin_routes.get(req['origin']) if False else"),
+    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s signed-in routes',     # (re-anchored: dedented)
+     "                    if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
+     "                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:",
+     "                    if (decision.origin_routes.get(req['origin']) if False else\n"
+     "                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:"),
     ('DS13', 'C3-2c-d the publication checks the decision\'s route',
      '**({} if decision is None else {"check": lambda: self._route_check(decision)})', '**({})'),
     ('DS13', 'C3-2c-d the key-on handoff is revalidated in its transaction',     # (re-anchored: Sol e21d9c4 1)
@@ -565,15 +567,34 @@ ROWS = [
      '        if self._denied(d.agent, d.thread_id, d.post_id):\n            return BROWSER_DENIED',
      '        if False:\n            return BROWSER_DENIED'),
     # The Codex review bot on #157: a blocker meeting a requirement the decision never saw defers
+    # (re-anchored: the orchestrator's ruling on Sol's review of 8627491, the whole set validated once per blocker)
     ('DS13', 'Bot 157 the browser blocker defers an origin the decision never saw',
-     "                        if decision is not None and req['origin'] not in decision.origin_routes:\n"
-     "                            # (The Codex review bot on #157)",
-     "                        if False:\n"
-     "                            # (The Codex review bot on #157)"),
+     "            if validated is None:\n                return REQUIREMENTS_CHANGED",
+     "            if validated is None:\n"
+     "                validated = self._execution_browser_requirements(agent, post['thread_id'], [post_id],\n"
+     "                                                                 include_thread_fallback=False)"),
     ('DS13', 'Bot 157 the headless blocker defers an origin the decision never saw',
-     "                if decision is not None and req['origin'] not in decision.origin_routes:\n"
-     "                    return REQUIREMENTS_CHANGED",
-     "                if False:\n                    return REQUIREMENTS_CHANGED"),
+     "            if required is None:\n                return REQUIREMENTS_CHANGED",
+     "            if required is None:\n"
+     "                required = self._execution_browser_requirements(agent, thread_id, request_ids,\n"
+     "                                                                include_thread_fallback=False)"),
+    ('DS13', 'Sol 8627491 the whole requirement set is compared',
+     '        return reqs if requirement_keys(reqs) == decision.requirements else None',
+     "        return reqs if sorted({r['origin'] for r in reqs if r['execution_context'] == 'desktop'}) == list(\n"
+     "            decision.signed_in) else None"),
+    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',
+     '            d.requirements = requirement_keys(self._execution_browser_requirements(',
+     '            d.requirements = list(self._execution_browser_requirements('),
+    ('DS13', "Sol 8627491 the browser blocker's policy read is the validated origin's",
+     "                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r",
+     "                        yield browser_readiness.request_blocker(self.board, r['post_id'], r['recipient']), r"),
+    ('DS13', "Sol 8627491 the headless blocker's policy read is the validated origin's",
+     "                       else browser_readiness.origin_blocker(self.board, self.board._thread_row(thread_id)['project'],\n"
+     "                                                             req['origin']))",
+     "                       else browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']))"),
+    ('DS13', "Sol 8627491 the headless command check uses the decision's headless origins",
+     '        if on_node or not (decision.headless if decision is not None',
+     '        if on_node or not (self._headless_origins(agent, thread_id, request_ids) if decision is not None'),
     ('DS13', "Bot 157 a blocker's drift defers the item in the pass",
      '            if decision is not None and error == REQUIREMENTS_CHANGED:', '            if False:'),
     ('DS13', "Bot 157 the launch's browser blocker drift is given back, never a failed start",

@@ -889,6 +889,119 @@ def test_c3_2c_bot157_an_origin_added_before_the_headless_blocker_defers(nenv, m
     assert request_state(nenv, wrapper) == "blocked" and assigned(nenv) == []
 
 
+def test_c3_2c_862_1_a_non_desktop_requirement_bound_after_a_generic_choice_defers_then_launches_on_a_capable_node(
+        nenv, monkeypatch):
+    """(Sol's review of 8627491, finding 1) A plain request; the decision chooses the generic desk (no node could
+    attach a browser then: `on_node` False). Just after the decision a headless requirement is bound and the laptop
+    says it can attach one. Neither blocker reaches the decision's capability answer with that unseen requirement: the
+    item defers (`requirements_changed`); the next pass launches it once on the laptop, with its browser."""
+    node(nenv, "desk")
+    nenv.d.config.nodes = {"laptop": GRANT, "desk": GRANT}
+    hi(nenv, "laptop", cap=ready())
+    hi(nenv, "desk", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = human_post(nenv, ["grok"], body="Browser audit of the About dialog")
+    charged = left(nenv)
+    from test_dispatch_headless_browser import URL as HEADLESS
+    real = nenv.d._decide
+
+    def deciding(*a, **k):
+        out = real(*a, **k)
+        if not deciding.done:
+            deciding.done = True
+            assert out.node == "desk" and out.on_node is False, (out.node, out.on_node)
+            br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"], post["id"], "grok", HEADLESS)
+            hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+        return out
+    deciding.done = False
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    drifted(nenv, post, charged, node="desk")
+    nenv.clock.advance(1)
+    hi(nenv, "desk", cap=ready())
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["headless_browser"] and nodes.run(nenv.board, r["run_id"])["headless_browser"]
+
+
+def test_c3_2c_862_2_a_requirement_set_that_changes_while_every_origin_is_known_defers(nenv, monkeypatch):
+    """(The orchestrator's ruling on the review of 8627491) A recovery wrapper inherits a signed-in requirement on the
+    tenant's origin; after the decision a SECOND source on the same origin is linked: every origin is still one the
+    decision knew, but the set is not the one it was built for: the item defers (`requirements_changed`); next pass,
+    launched once on the laptop."""
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    wrapper = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, wrapper["id"], source["id"])
+    charged = left(nenv)
+    real = nenv.d._decide
+
+    def deciding(*a, **k):
+        out = real(*a, **k)
+        if not deciding.done:
+            deciding.done = True
+            second = signed_in_request(nenv, "grok")
+            block(nenv, second)
+            nenv.board.conn.execute("INSERT INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)", (
+                __import__("agent_comms.recovery", fromlist=["PREFIX"]).PREFIX + f"{wrapper['id']}.2",
+                __import__("json").dumps({"sources": [{"post_id": second["id"], "recipient": "grok"}]}), "human",
+                nenv.board.now()))
+        return out
+    deciding.done = False
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    drifted(nenv, wrapper, charged)
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["browser_access"] == [ORIGIN]
+
+
+def test_c3_2c_862_3_each_blocker_reads_the_requirements_once_and_uses_only_that_read(nenv, tmp_path, monkeypatch):
+    """(Sol's review of 8627491, finding 2) With a decision, each blocker reads the request's execution requirements
+    exactly once (`_validated`) and never again: no `requirement`, `request_blocker` or `_headless_origins` read inside
+    it, the headless command check included (a local run that would attach the browser server here)."""
+    from agent_comms import browser_readiness
+    from test_access_routing import hub_checkout
+    from test_dispatch_headless_browser import URL as HEADLESS
+    hub_checkout(nenv, tmp_path)
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = human_post(nenv, ["grok"], body="Browser audit of the About dialog")
+    br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"], post["id"], "grok", HEADLESS)
+    d = nenv.d._decide("grok", PROJECT, nenv.tid, {"post_id": post["id"], "thread_id": nenv.tid})
+    assert d.kind == dispatch.LOCAL and d.on_node is None and d.headless, d
+    monkeypatch.setattr(nenv.d.config, "headless_browser_for", lambda agent, runtime: True)
+    monkeypatch.setattr(dispatch, "codex_config_conflict", lambda env: None)
+    seen: list[str] = []
+    inside: list[int] = []      # (the reads that make up the one read are not counted again)
+
+    def spy(owner, name):
+        real = getattr(owner, name)
+
+        def call(*a, **k):
+            if not inside:
+                seen.append(name)
+            inside.append(1)
+            try:
+                return real(*a, **k)
+            finally:
+                inside.pop()
+        monkeypatch.setattr(owner, name, call)
+    for owner, name in ((nenv.d, "_execution_browser_requirements"), (nenv.d, "_headless_origins"),
+                        (browser_readiness, "requirement"), (browser_readiness, "request_blocker")):
+        spy(owner, name)
+    assert nenv.d._browser_blocker(post["id"], "grok", decision=d) is None
+    assert seen == ["_execution_browser_requirements"], seen
+    seen.clear()
+    assert nenv.d._headless_blocker("grok", nenv.tid, [post["id"]], decision=d) is None
+    assert seen == ["_execution_browser_requirements"], seen
+
+
 def test_c3_2c_bot157_an_unchanged_requirement_with_no_route_still_fails_as_now(nenv):
     """The control: a signed-in requirement bound from the start, unchanged, that no machine holds (and no other agent
     either) fails its preflight exactly as before, blocked with the blocker's sentence; nothing is deferred."""
