@@ -431,6 +431,24 @@ def test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kep
     assert body["attempt"] == a and body["released_by"] == "proof" and body["exit_code"] is None   # (B9: restored)
 
 
+def test_c3_2c_b_2_a_version_4_record_is_never_removed_where_its_release_cannot_be_recorded(tmp_path):
+    """(Sol's review of 7dc7ffd, finding 2; restored after C3-2c-c part 2's a8b94e6 restated the pin above, whose node
+    now has an outbox) A restore watch with NO outbox (a node whose state root it does not own builds no run
+    supervision, so no outbox: 874c511, finding 4): a proved version-4 record is NOT removed, it is the only durable
+    link to the hub's attempt; it stays, void, a person's (`NO_OUTBOX`)."""
+    from agent_comms.node_groups import Groups
+    j = shimjournal.Journal(tmp_path / "shim-journal")
+    rec = shimjournal.Record(launch_id="d" * 32, checkout_key=(1, 2), cwd=str(tmp_path / "checkout"),
+                             boot="b" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                             marker=str(tmp_path / "m"), shim_pid=None, shim_start=None, session=None, run="r1",
+                             hub_attempt=A, version=shimjournal.HUB_RECORD_VERSION)
+    j.commit(rec)
+    watch = shimrestore.Restored(Groups(), j, [rec], None, time.monotonic, 1.0)
+    assert watch.outbox is None
+    assert watch._remove(rec, False) == (shimrestore._VOID, shimrestore.NO_OUTBOX)
+    assert [r.launch_id for r in j.load()] == [rec.launch_id], "kept"
+
+
 def test_c3_2c_b_2_a_restored_record_whose_cwd_no_entry_can_hold_is_still_released(tmp_path):
     """(The PR bot's finding on 06af4bf) A restored version-4 record whose checkout path is past the outbox's bound:
     its disposition names no checkout and is prepared, the record removed, then sendable; never held for good because

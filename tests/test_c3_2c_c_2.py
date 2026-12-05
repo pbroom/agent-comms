@@ -265,8 +265,15 @@ def test_c3_2c_c_2_with_no_ready_node_the_run_gets_no_assignment_and_the_status_
         nenv.board.conn.execute("UPDATE board_state SET value = json_set(value, '$.last_seen', ?) WHERE key = ?",
                                 (nenv.board.now(), nodes.NODE_PREFIX + "laptop"))
     post_ = queued_post(nenv)
+    # (the wait comes FIRST: before routing by access and the preflight, neither is asked for a run that waits; the
+    # later rechecks of the bot's finding on 312e9dc reach the same wait only after them)
+    asked = []
+    for name in ("_route_by_access", "_preflight"):
+        real = getattr(nenv.d, name)
+        monkeypatch.setattr(nenv.d, name, lambda *a, _n=name, _r=real, **k: (asked.append(_n), _r(*a, **k))[1])
     for _ in range(3):
         nenv.d.tick()
+    assert asked == [], asked
     want = {"not-advertised": nodes.NOT_ADVERTISED, "stale": nodes.STALE}.get(why, why)
     assert nodes.run(nenv.board, f"s{post_['seq']}-grok") is None and runs(nenv) == []
     assert request_state(nenv, post_) == "queued" and nenv.spawner.calls == []

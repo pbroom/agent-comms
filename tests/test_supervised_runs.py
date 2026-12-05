@@ -1056,16 +1056,20 @@ def test_sol_6120165_2_a_run_owner_that_cannot_start_lets_no_cli_run_and_the_run
     assert w.hub.ended("r1") == [{"state": "ended", "exit_code": 3, "checkout": node_mod.checkout_state(w.work)}]
 
 
-@pytest.mark.parametrize("body", [{}, {"runs": "r1"}, "the listing",
-                                  {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
-                                  {"runs": [{"run_id": "r1", "state": 7}]}, {"runs": [{}]}, {"runs": ["r1"]},
-                                  {"runs": [{"run_id": 7, "state": "assigned"}]}],
-                         ids=["no-runs", "runs-not-a-list", "not-an-object", "listed-twice", "state-not-text",
-                              "entry-without-run-id", "entry-not-an-object", "run-id-not-text"])
+_AFFIRMED = {"run_attempts": 1}     # (the hub's word that it speaks the protocol: C3-2c-c part 2's `Node.affirms`)
+
+
+@pytest.mark.parametrize("body", [_AFFIRMED, _AFFIRMED | {"runs": "r1"}, _AFFIRMED | {"runs": 7}, "the listing",
+                                  _AFFIRMED | {"runs": [{"run_id": "r1", "state": "assigned"}] * 2},
+                                  _AFFIRMED | {"runs": [{"run_id": "r1", "state": 7}]}, _AFFIRMED | {"runs": [{}]},
+                                  _AFFIRMED | {"runs": ["r1"]}, _AFFIRMED | {"runs": [{"run_id": 7, "state": "assigned"}]}],
+                         ids=["no-runs", "runs-not-a-list", "runs-a-number", "not-an-object", "listed-twice",
+                              "state-not-text", "entry-without-run-id", "entry-not-an-object", "run-id-not-text"])
 def test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_withdrawal(w, monkeypatch, body):
     """(Sol's review of b61c43c, finding 2) The GO boundary's read answers with a listing that is not well-formed: it is
     not the hub's word. GO stays closed, the attempt is released on its proof unreported, and the run starts again on a
-    well-formed listing and completes."""
+    well-formed listing and completes. (Restated after C3-2c-c part 2's dcfe0d0: each dict body carries the hub's
+    affirmation of the protocol, so the listing's own checks decide, not the missing affirmation before them.)"""
     real = w.node._call
     sent = []
 

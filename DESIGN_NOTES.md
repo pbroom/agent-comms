@@ -28002,7 +28002,7 @@ then restored. All 46 caught.
 | NR12 the GO read states the protocol | 3 pins of tests/test_c3_2c_b_3_e2e.py (withdrawn at GO) |
 | DS12 the dispatcher reads the key | the key-off restart e2e (`False is True`) |
 | DS12 the dispatcher's / headless check's / signed-in route's node choice asks readiness (3) | the static pin (each its line); the dispatcher's also the two-node pin |
-| DS12 with no ready node the run waits | 6 pins (preflight failed, request blocked) |
+| DS12 with no ready node the run waits | since 5fae418 the later rechecks (`_node_wait`) reach the same wait, so its own decision is that the wait comes FIRST: the 4 cases of P `..._with_no_ready_node_the_run_gets_no_assignment_and_the_status_says_why` (`['_route_by_access', '_preflight', ...] == []`: neither asked for a run that waits) |
 | DS12 a run for a node waits when no node it could go to is ready | the same 6 |
 | DS12 a node no longer ready at publication: nothing failed, the trigger waits | `'spawn_failed' == 'unpublished'` |
 | DS12 an unpublished record settles nothing | re-anchored (the independent review of 312e9dc) on its ids kept as `unpublished_request_ids`: both cases of P `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle` and the race pin (`ValueError: not enough values to unpack`: the request blocked by reconciliation, so no later run) |
@@ -28484,3 +28484,29 @@ since `access.route_successor` commits before `nodes.assign` can intervene.
 - **The weak spot under J:** the HN12 row "a marked run is listed only to a fetch stating the protocol" was caught by
   the API pin alone; the old-process pin now also requires that the old process's own fetch does not list the run (one
   line; the row fails it: `'s1-grok' not in ['s1-grok']`).
+
+### Seven older rows the full mutation run missed on 47563c0
+
+Each was caught on part 1's head; a part 2 change made it miss. Tests only; each re-applied by hand, each caught.
+- **NR7, the three "only a well-formed listing is the hub's word" rows** (`node_runs.start`'s `proceed`): since dcfe0d0
+  `proceed` first requires the hub's affirmation (`Node.affirms`), and the pin's malformed bodies carried none, so the
+  affirmation check answered first, with the same outcome. The pin `test_sol_b61c43c_2_a_malformed_listing_at_go_is_no_
+  withdrawal` now gives each dict body `run_attempts: 1` (and a `runs-a-number` case), so each listing check decides on
+  its own again (`sr.retry` False under each row: `[listed-twice|state-not-text]`, `[no-runs|runs-a-number]`,
+  `[entry-without-run-id|entry-not-an-object|run-id-not-text]`).
+- **SR9 "a version-4 record is kept where its release cannot be recorded"** (`shimrestore._remove`): a8b94e6 restated
+  its only pin for the key (that node now has an outbox), so nothing reached `NO_OUTBOX` any more, though it is live
+  (a node whose state root it does not own builds no outbox). Restored as P `test_c3_2c_b_2_a_version_4_record_is_never_
+  removed_where_its_release_cannot_be_recorded` (`('removed', None) == ('void', ...)` under the row).
+- **DR11 "a pointer name that is there but unread is no absence" and "a pointer whose root is relative is
+  malformed"** (`drain.node`): since f13b081 `supervisor_state._pointer` answers "" for a link (dangling included) and
+  for a relative root, so through the real reader the first guard is reachable only by a race and the second is
+  exactly equivalent to its mutant. Kept as defense in depth (the drain check judges what any reader gives it), each
+  pinned with the reader stubbed: P `test_c3_2c_c_drain_node_keeps_its_own_pointer_checks_whatever_the_reader_says
+  [absent-but-the-name-is-there|a-relative-root]` (`'yes' == 'unknown'` under each row). Removing the two guards (or
+  folding them into the reader) is a later PR's choice, not this one's.
+- **DS12 "with no ready node the run waits"** (`_launch_due`'s first `_ready_wait`): since 5fae418 the preflight error
+  path's `_node_wait` reaches the same wait later in the pass. Its own decision, documented in Part 3, is that the
+  wait comes FIRST: routing by access and the preflight are not asked for a run that waits. The pin `..._with_no_ready_
+  node_the_run_gets_no_assignment_and_the_status_says_why` now spies on both (`['_route_by_access', '_preflight', ...]
+  == []` under the row, 4 cases).
