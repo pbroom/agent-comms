@@ -27185,6 +27185,11 @@ and DS10 files plus tests/test_c3_2c_b_3_e2e.py, 201). The `[dispatcher-timeout]
   then can only be a refusal. "The hub recorded the steer" would be too early: the record is made at accept, before
   the node is offered the steer and writes it. Every check is kept; only N's expected text changed, to
   `THINK-UNTIL <PATH> <NAME>`. tests/test_stand_in_think_until.py pins the new form against `hold` and both helpers.
+  (Sol's review of 7dce88c, blocker) Its pipe test read stdout inline, so a missing frame hung it: the stand-in keeps
+  stdout open while it waits for stdin. Now a thread reads the lines, and each frame wait has a deadline (20 s) that
+  names the frame (pin `test_a_frame_that_never_comes_fails_its_wait_by_its_deadline_naming_it`). By hand, with the
+  stand-in's `queued` word removed, both parameters failed in 20 s with "no command_lifecycle queued for S from the
+  stand-in within 20 s".
 - Not changed: Z10's fixed 1.5 s before its steer into a resumed process. After the node restarts, the hub's record
   may still hold the old process's `modes` until the new process is reported, so the same wait would not prove
   anything there.
