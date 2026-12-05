@@ -281,6 +281,7 @@ def test_c3_2c_c_drain_node_writes_nothing_and_says_when_a_node_runs(tmp_path):
     (Path(box.directory) / f"{A1}.json.{'1' * 16}.tmp").write_text("partial")
     before = tree(tmp_path)
     assert drain.node(data, environ={})["drained"] == "no"
+    assert tree(tmp_path) == before
     (Path(box.directory) / f"{'e' * 32}.json").write_text("bad\n")
     before = tree(tmp_path)
     got = drain.node(data, environ={})
