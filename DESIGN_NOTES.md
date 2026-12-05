@@ -28135,6 +28135,42 @@ pointer is renamed into place).
 - The refusal texts carry paths and fixed words only, never an exception's message (`_listable` and `_has_records`
   catch OSError and say nothing of it; the only error words, ruling S2's, are the type and errno name).
 
+**Sol's review of 874c511 (five findings, all held; the table above amended by them).**
+- **1 Row 4 widened.** The pointer is read with `O_NOFOLLOW | O_NONBLOCK`: a link (dangling or not) is ELOOP, a FIFO
+  opens without waiting and reads empty, a directory cannot be read: all "unreadable" (row 4), never "no pointer"
+  (only nothing at its name is). A relative root is unreadable too, never resolved against the working directory.
+  Pin P `..._sol_874c511_1_a_pointer_that_is_no_regular_file_with_an_absolute_root_refuses[dangling-link|relative-
+  root|fifo]` (through `take`, in a thread joined within 10 s; refused with the variable set and unset; no root made;
+  the name left; a node there proves nothing). Rows: never through a link (`None is not None` [dangling-link]); never
+  waited on (`the start never waits on the pointer` [fifo]); a relative root (`None is not None` [relative-root], run
+  where that relative directory exists and is empty).
+- **2 Rows 3 and 7: the outbox entry itself.** `_left_releases` `lstat`s the run outbox's name first: nothing there is
+  no outbox; a link (dangling or to an empty directory) or a non-directory cannot be shown empty: refused. Pin P
+  `..._2_a_run_outbox_that_is_no_plain_directory_refuses_a_move[dangling-link|link-to-an-empty-directory|a-file]`. Row
+  (`None is not None` [both links]).
+- **3 No root made between the look and the lock.** `State.recorded` (the pointer names this root); `take` locks an
+  external root with `create` only for an ACCEPTED FIRST use: a recorded root and every refused start are locked
+  without `makedirs`, so one gone since `resolve` listed it fails the lock (unusable, not owned) and is never recreated.
+  Pin P `..._3_a_root_gone_between_the_look_and_the_lock_is_never_recreated[a-recorded-root|a-refused-start]`. Rows:
+  a recorded root locked without being made (`never recreated / assert not True`); the pointer's own root recorded (the
+  same); "Sol 9861f0a a refused start makes no directory" re-anchored onto the create flag (4 pins, re-applied);
+  C3-2b-5 review fixes' "R5 S3 an external root is locked too" re-anchored onto the same call (6 pins of
+  tests/test_review_fixes_storage.py, re-applied).
+- **4 No outbox work on a root the node does not own.** `Node.__init__` builds no run supervision when `root_owned` is
+  False: no outbox reconcile, start-up sweep, send or take there; its records are restored and held as before. Pin P
+  `..._4_no_run_outbox_work_on_a_root_the_node_does_not_own` (a read-only root, key ON: `run_sup` and `outbox` None, the
+  outbox's files, a temporary included, unchanged after ticks, the run still assigned). Row (`RunSupervision(...) is
+  None`).
+- **5 The key-off proof needs the same root.** `Node` keeps its state root's identity (device, inode; taken at its
+  start, or at the first look when it was not there yet, as only a test's node is: `take` makes it in production);
+  `owns_no_run_state` is False while the root is gone or another directory. Pin P `..._5_a_root_lost_after_the_start_
+  proves_nothing[gone|replaced][refused-before-go|stopped-before-start]` (no disposition on the hub). Row (`True is
+  False`, 4 cases). Four earlier tests make their node's root first, as `take` does.
+- Both keys off: findings 1 and 3 change refused starts only (a pointer that is a link, a FIFO or relative now refuses
+  instead of being read as absent or resolved; a recorded root that vanished is no longer recreated); 4 and 5 need run
+  supervision or a marked run. A node with a valid layout and no run state is unchanged.
+- **Not proved:** a crash inside `_lock` between opening and locking (unchanged); power loss.
+
 **Rows** (SS12, each applied by hand, each caught): "Sol e245485 ..." re-anchored onto the moved check (4 pins: both
 [missing] cases of e245485, both cases of the same-path pin); "Sol 9861f0a a refused start makes no directory"
 (`a refused start makes no external root / assert not True`, the same-path [missing] and the first-move pins).
