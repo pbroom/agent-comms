@@ -39,8 +39,13 @@ class Frames:
     def until(self, what: str, stop, seconds: float = FRAME_SECONDS) -> dict:
         deadline = time.monotonic() + seconds
         while True:
+            # (Sol's approval of 004a233) the time left is checked before EVERY read: `get(timeout=0)` would still
+            # hand over buffered frames, so a stream of other frames could carry the wait past its deadline
+            left = deadline - time.monotonic()
             try:
-                raw = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                if left <= 0:
+                    raise queue.Empty
+                raw = self.lines.get(timeout=left)
             except queue.Empty:
                 raise AssertionError(f"no {what} from the stand-in within {seconds} s") from None
             if raw is None:
@@ -101,6 +106,21 @@ def test_a_frame_that_never_comes_fails_its_wait_by_its_deadline_naming_it(tmp_p
         proc.wait()
     with pytest.raises(AssertionError, match=r"the stand-in exited before its init of N's turn"):
         frames.until("init of N's turn", lambda ev: ev.get("subtype") == "init", seconds=10)
+
+
+def test_buffered_frames_never_carry_a_wait_past_its_deadline():
+    """(Sol's approval of 004a233) Frames already buffered when the deadline is reached are not read: 1000 other
+    frames and then the matching one, all buffered, with no time left, fail the wait; a match is never taken late."""
+    from types import SimpleNamespace
+    other, match = b'{"type": "other"}\n', b'{"type": "result"}\n'
+    frames = Frames(SimpleNamespace(stdout=[other] * 1000 + [match]))
+    deadline = time.monotonic() + 10
+    while frames.lines.qsize() < 1002 and time.monotonic() < deadline:     # every line and the end, buffered
+        time.sleep(0.01)
+    assert frames.lines.qsize() == 1002
+    with pytest.raises(AssertionError, match=r"no result from the stand-in within 0 s"):
+        frames.until("result", lambda ev: ev.get("type") == "result", seconds=0)
+    assert frames.lines.qsize() == 1002, "nothing was read once no time was left"
 
 
 def bare_run():
