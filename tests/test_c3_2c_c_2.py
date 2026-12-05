@@ -972,10 +972,13 @@ def test_c3_2c_c_2_sol_80d67ae_a_mount_point_once_a_root_itself_is_not_the_volum
     os.rename(x, hidden)
     x.mkdir()                                       # (the volume mounted over X)
     assert _take(data, {ss.ENV: str(x)}).refusal is None
-    assert json.loads((data / ss.POINTER_FILE).read_text())["root_id"] == ss._root_id(str(x))
+    assert ss._root_id(str(x)) and ss._bindings(str(data))[os.path.realpath(x)] == ss._root_id(str(x))
+    assert json.loads((data / ss.POINTER_FILE).read_text()) == {"root": os.path.realpath(x)}, "main's pointer"
     os.rename(x, volume)
     os.rename(hidden, x)                            # (unmounted, the node stopped: X's lock file seen again)
     assert (x / ss.LOCK_FILE).exists()
+    # (Sol's review of 20e2b57) an older build run in between rewrites the pointer as main does: the binding is kept
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": os.path.realpath(x)}))
     before = (data / ss.POINTER_FILE).read_text()
     for env in ({ss.ENV: str(x)}, {}):
         state = _take(data, env)
@@ -996,8 +999,8 @@ def test_c3_2c_c_2_sol_80d67ae_a_mount_point_once_a_root_itself_is_not_the_volum
 
 
 def test_c3_2c_c_2_sol_80d67ae_a_pointer_an_older_build_wrote_is_bound_at_the_first_start(tmp_path):
-    """A pointer with no recorded id (an older build's) is trusted by path once, as there: the start writes the root's
-    id (or keeps the one it holds) and records it in the pointer. A recorded id that is malformed names no storage."""
+    """A root no build of this PR took (no binding) is trusted by path once, as there: the start writes the root's id
+    (or keeps the one it holds) and binds it."""
     from agent_comms import supervisor_state as ss
     data, x = tmp_path / "data", tmp_path / "x"
     data.mkdir()
@@ -1006,10 +1009,86 @@ def test_c3_2c_c_2_sol_80d67ae_a_pointer_an_older_build_wrote_is_bound_at_the_fi
     (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
     assert _take(data, {ss.ENV: str(x)}).refusal is None
     rid = ss._root_id(str(x))
-    assert rid and json.loads((data / ss.POINTER_FILE).read_text())["root_id"] == rid
+    assert rid and ss._bindings(str(data)) == {os.path.realpath(x): rid}
     assert _take(data, {ss.ENV: str(x)}).refusal is None and ss._root_id(str(x)) == rid, "kept"
-    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x), "root_id": "not-an-id"}))
+
+
+@pytest.mark.parametrize("record", ["a-null-id", "not-json", "a-list", "truncated", "a-link"])
+def test_c3_2c_c_2_sol_20e2b57_a_binding_that_cannot_be_read_whole_refuses(tmp_path, record):
+    """(Sol's review of 20e2b57, finding 2) The binding is read whole, once: a present id that is null, a document that
+    is not JSON or not a map, one cut short, or a link, shows no storage: refused, nothing rewritten."""
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    data.mkdir()
+    x.mkdir()
+    (x / ss.LOCK_FILE).write_text("")
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
+    binding = data / ss.BINDING_FILE
+    if record == "a-link":
+        (tmp_path / "elsewhere.json").write_text(json.dumps({str(x): "a" * 32}))
+        binding.symlink_to(tmp_path / "elsewhere.json")
+    else:
+        binding.write_text({"a-null-id": json.dumps({str(x): None}), "not-json": "{nope", "a-list": "[]",
+                            "truncated": json.dumps({str(x): "a" * 32})[:-3]}[record])
+    before = os.readlink(binding) if record == "a-link" else binding.read_text()
+    state = _take(data, {ss.ENV: str(x)})
+    assert state.refusal is not None and ss.BINDING_FILE in state.refusal, state.refusal
+    assert (os.readlink(binding) if record == "a-link" else binding.read_text()) == before
+    assert not (x / ss.ROOT_ID_FILE).exists()
+
+
+def test_c3_2c_c_2_sol_20e2b57_a_binding_longer_than_any_fixed_read_is_read_whole(tmp_path):
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    data.mkdir()
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    rid = ss._root_id(str(x))
+    many = {f"/elsewhere/{i:04d}" + "/x" * 20: "b" * 32 for i in range(200)} | {os.path.realpath(x): rid}
+    (data / ss.BINDING_FILE).write_text(json.dumps(many))
+    assert len((data / ss.BINDING_FILE).read_text()) > 16384
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    (x / ss.ROOT_ID_FILE).write_text("c" * 32)          # (another storage at X now)
     assert _take(data, {ss.ENV: str(x)}).refusal is not None
+
+
+def test_c3_2c_c_2_sol_20e2b57_a_first_upgrade_over_a_mount_point_with_an_old_lock_file(nenv, tmp_path):
+    """(Sol's review of 20e2b57, finding 1: the one layout left open, pinned) A node whose pointer an older build wrote
+    and that no build of this PR started (no binding), its volume absent at this build's first start, the mount point
+    holding an old lock file: taken by path, as main takes it, and bound to the mount point. Nothing of a marked run can
+    be on the hidden volume (a marked attempt needs this PR's build, whose every start writes the binding first). Once
+    the volume is mounted again it is not the bound storage: refused (closed, not silently rebound)."""
+    from agent_comms import supervisor_state as ss
+    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
+    hidden = tmp_path / "volume"
+    hidden.mkdir()
+    (hidden / ss.LOCK_FILE).write_text("")          # (the volume: an older build's root, no id)
+    x.mkdir(parents=True)
+    (x / ss.LOCK_FILE).write_text("")               # (the mount point, once a root itself)
+    os.makedirs(data, exist_ok=True)
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": os.path.realpath(x)}))
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    assert ss._bindings(str(data)) == {os.path.realpath(x): ss._root_id(str(x))}
+    os.rename(x, tmp_path / "mount-point-away")
+    os.rename(hidden, x)                            # (the volume mounted again)
+    state = _take(data, {ss.ENV: str(x)})
+    assert state.refusal is not None and ss.ROOT_ID_FILE in state.refusal, state.refusal
+
+
+def test_c3_2c_c_2_sol_20e2b57_a_root_that_can_be_locked_but_not_written_still_starts_unbound(tmp_path):
+    """(Sol's review of 20e2b57, finding 3) An external root whose lock file exists and opens, but in which no entry
+    can be made (mode 0500): it started before this PR, and it still does, with no id and no binding (as before)."""
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    data.mkdir()
+    x.mkdir()
+    (x / ss.LOCK_FILE).write_text("")
+    os.chmod(x, 0o500)
+    try:
+        state = _take(data, {ss.ENV: str(x)})
+        assert state.refusal is None and not (x / ss.ROOT_ID_FILE).exists()
+        assert ss._bindings(str(data)) == {} and (data / ss.POINTER_FILE).exists()
+    finally:
+        os.chmod(x, 0o700)
 
 
 def test_c3_2c_c_2_sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept(tmp_path):

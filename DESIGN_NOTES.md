@@ -28276,14 +28276,19 @@ node's identity checks catch that where they look (`..._sol_c6eea71_2_...`: a re
 An unmount WHILE THE NODE IS STOPPED holds no descriptor at all. That is not the limit (no concurrent change), and it
 leaves one of three layouts at the recorded path:
 - an EMPTY mount point: refused since Sol's review of ccc9624 (no lock file);
-- a mount point that was once a state root ITSELF (its old lock file seen again): refused since Sol's review of
-  80d67ae, where the pointer records which storage it named (the id in the root's `supervisor-root-id`) and the
-  mount point holds another id or none;
-- either of them while the pointer was written by an OLDER build (no id recorded), before this build's first start
-  over it: NOT closed. That first start trusts the root by path, as main does, and then records its id.
+- a mount point that was once a state root ITSELF (its old lock file seen again): refused since Sol's reviews of
+  80d67ae and 20e2b57. The data directory's binding (`supervisor-root-ids.json`, a file no older build writes, so a
+  downgrade in between loses nothing) records which storage each root was (the id in the root's
+  `supervisor-root-id`), and the mount point holds another id or none;
+- that same mount point (an old lock file) for a root NO build of this PR has taken (no binding entry), with the
+  volume absent at this build's first start: NOT closed. That start takes the root by path, as main does, and binds
+  the mount point; once the volume is mounted again it is not the bound storage, so the start is refused (closed, not
+  rebound). Nothing of a marked run can be on that volume: a marked attempt needs this PR's build, and its every
+  accepted external start writes the binding before the pointer. An empty mount point is refused there too (no lock
+  file). Pin P `..._sol_20e2b57_a_first_upgrade_over_a_mount_point_with_an_old_lock_file`.
 
-**(d) The worst case when the limit is crossed** (or in (c)'s one open layout: an older build's pointer over a
-mount point, at this build's first start, which reaches the same state without a concurrent change).
+**(d) The worst case when the limit is crossed.** (c)'s open layout cannot reach it for a dispatched run (no marked
+attempt on that volume); for a hosted session it is main's behaviour (the volume's journal not restored).
 - A dispatched run: a key-off node with no run supervision takes its run state as absent while an attempt of a marked
   run DID start (by an earlier node process, UNDER SUPERVISION; its CLI may still run, now unwatched).
   - Asked to start it: the typed refusal `refused_key_off`. The hub releases the attempt (`go` False, the reason
@@ -28313,8 +28318,10 @@ start waits (`waiting_on_node`), as above.
 | Pointer root relative, or with a NUL | relative: read from the cwd; NUL: an unhandled `ValueError` ends the start | refused, pointer kept | a hand-edited pointer only (the node writes absolute, resolved roots) | `..._sol_874c511_1_...[relative-root]`, `..._sol_c4a2f05_5_...` |
 | Last-used root missing or not listable (row 5) | the variable naming it: recreated empty and admitted; a missing one moved away from: the move taken | refused, nothing made | an external root on an unmounted volume, deleted, or without read permission (mode 0300 included) | `..._sol_9861f0a_a_restart_over_the_same_root_...`, `..._sol_e245485_...` |
 | Last-used root listable but without its lock file | admitted (the empty directory taken as the root, or a move away from it taken) | refused, pointer kept, nothing made there | an external volume unmounted while the node was stopped, its empty mount point left; a lock file removed by hand | `..._sol_ccc9624_...`; drain `[root-an-empty-mount-point]` |
-| Last-used root not the storage the pointer recorded | admitted (main records no storage) | refused, pointer kept | a volume unmounted while the node was stopped over a mount point that was once a root itself; a recorded id that is malformed | `..._sol_80d67ae_a_mount_point_once_a_root_itself_...`, `..._sol_80d67ae_a_pointer_an_older_build_wrote_...` |
-| The storage id written | the pointer `{"root"}` only | an accepted external start writes `supervisor-root-id` in the root (once, synced, before the pointer) and `root_id` in the pointer; an older build ignores both (its reader takes `root` only) | every node with an external root (the LaunchAgent sets the variable) | `..._sol_80d67ae_a_pointer_an_older_build_wrote_...`; `test_sol_f2_...` (restated: the root synced, then the data directory) |
+| Last-used root not the storage the binding recorded | admitted (main records no storage) | refused, pointer kept | a volume unmounted while the node was stopped over a mount point that was once a root itself | `..._sol_80d67ae_a_mount_point_once_a_root_itself_...`, `..._sol_20e2b57_a_first_upgrade_...` (the volume back) |
+| The binding cannot be read whole (with a pointer) | (no binding) | refused, nothing rewritten | a hand-edited or damaged `supervisor-root-ids.json` (a null id, not JSON, not a map, cut short, a link) | `..._sol_20e2b57_a_binding_that_cannot_be_read_whole_refuses[...]` |
+| The storage id written | nothing | an accepted external start writes `supervisor-root-id` in the root (once, synced) and the root's entry in the data directory's binding (synced), both before the pointer; the pointer stays main's, byte for byte; an older build ignores both files | every node with an external root (the LaunchAgent sets the variable) | `..._sol_80d67ae_a_pointer_an_older_build_wrote_...`, `..._sol_20e2b57_a_binding_longer_...`; `test_sol_f2_...` (restated: the root, the binding, the pointer synced in that order) |
+| A root that can be locked but not written in | started | started, unbound (no id, no binding entry; a write that fails is not an error), as before | an external root of mode 0500 whose lock file exists | `..._sol_20e2b57_a_root_that_can_be_locked_but_not_written_still_starts_unbound` |
 | A run outbox entry left by a move (rows 3, 7) | taken | refused | only where run supervision was built: the key on, or the test-only `supervised_runs` hook (tests and the end-to-end scripts, each on its own temporary data directory); no production path of an earlier build builds it | `..._sol_39ea92c_...` |
 | Non-creating lock | the root and its lock file made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory and no lock file (its refusal unchanged; a root without one is then not owned, as an unusable one) | a volume unmounted at the instant of the start; any refused start over an external root | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...`, `..._sol_ccc9624_...` |
 | Identity check in `_lock` | none | a root replaced since `resolve`: refused (ESTALE) | a same-user replacement (the limit above); a volume mounted at the root's path at that instant | `..._sol_c6eea71_1_...` |
@@ -28354,6 +28361,9 @@ start waits (`waiting_on_node`), as above.
 
 ### Sol's review of 80d67ae (two findings, both held)
 
+(Superseded in part by Sol's review of 20e2b57 below: the id is recorded in the data directory's binding, not in the
+pointer, and its four rows are replaced.)
+
 - **1 A lock file proves only that SOME node used the directory.** A mount point once used as a state root keeps its
   lock file; the volume unmounted while the node is stopped, that file passed `_was_locked`. Now the pointer is bound
   to the storage: an accepted external start keeps the id in the root's `supervisor-root-id` (writing a new one,
@@ -28381,3 +28391,35 @@ start waits (`waiting_on_node`), as above.
 - **Restated again:** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`. Its c4a2f05 restatement
   (`reported == []`, `cli_unsaid`) raced the stand-in's `init` (alone it read `['restart']`). It now waits until the
   node reports modes, then expects main's `cli` sentence; `cli_unsaid` stays pinned in tests/test_c3_2c_c_2_part0.py.
+
+### Sol's review of 20e2b57 (three findings, all held; 1 closed in part, the rest stated)
+
+- **1 A legacy pointer bound the wrong storage.** Two cases. (i) A node this PR's build ran, then an older build in
+  between (which rewrites the pointer without an id), then the unmount: the id lived in the pointer and was lost. Now
+  CLOSED: the ids live in the data directory's binding, `supervisor-root-ids.json` (root -> id), which no older build
+  writes; the pointer is main's again, byte for byte. (ii) A root no build of this PR ever took, its volume absent
+  at the first start of this build, an old lock file at the mount point: NOT closed, and no explicit check is
+  possible there (nothing records which storage it was). Refusing every unbound pointer instead would close admission
+  on every upgraded node with an external root. Stated in (c) above: taken by path as main takes it, bound, and
+  refused once the volume is back; no marked run's evidence can be on that volume. Pin P `..._sol_20e2b57_a_first_
+  upgrade_over_a_mount_point_with_an_old_lock_file` (taken, bound to the mount point; the volume back: refused).
+- **2 One whole read.** The binding is read whole (`_regular_text` has no fixed size now) and parsed once; a present
+  id that is null or malformed, a document that is not a map, cut short or a link makes the binding unreadable:
+  refused while a pointer names a root, nothing rewritten. Pins P `..._sol_20e2b57_a_binding_that_cannot_be_read_
+  whole_refuses[a-null-id|not-json|a-list|truncated|a-link]`, `..._a_binding_longer_than_any_fixed_read_is_read_
+  whole` (over 16 KB; then another id at the root: refused).
+- **3 The notes and an unwritable root.** (c) no longer puts the empty mount point under the open case (it is refused
+  by the lock-file check). An external root whose lock file opens but in which no entry can be made started before
+  this PR and raised at the id write since 80d67ae: now a failed id write is not an error, the root is left unbound
+  (no id, no binding entry), and the start goes on as before. Pin P `..._a_root_that_can_be_locked_but_not_written_
+  still_starts_unbound`. The both-keys-off table: rows for the binding, the unreadable binding and that root.
+- **Rows** (SS12, each applied by hand, each caught; they replace the four 80d67ae rows, whose anchors are gone):
+  "the pointer root must be the storage the binding recorded" (`assert None is not None`: the long-binding pin, the
+  mount-point pin `[used-by-an-older-build]`, the first-upgrade pin); "a binding that cannot be read whole shows no
+  storage" (5 cases of the binding pin); "a binding is valid only with a valid id for every root" (`[a-null-id]`);
+  "a file is read whole" (the long-binding pin: refused); "a root first used gets its storage id" (5 pins); "the
+  binding records the root" (`{} == {...}`, `KeyError`: 4 pins); "a root that cannot be written in starts unbound"
+  (`PermissionError` at the id's temporary file).
+- **Restated:** `test_sol_f2_...`: three syncs now (the root's id, the binding, the pointer). The 80d67ae pins read
+  the id from the binding, and the mount-point pin rewrites the pointer as an older build would before the restart.
+- Both keys off: the pointer is main's; the two new files are ignored by an older build.

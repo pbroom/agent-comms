@@ -42,6 +42,7 @@ MARKER_DIR = "supervisor-markers"
 LOCK_FILE = "node.lock"
 POINTER_FILE = "supervisor-state.json"   # in the data directory, only while the root is external
 ROOT_ID_FILE = "supervisor-root-id"     # (Sol's review of 80d67ae) in an external root: WHICH storage it is
+BINDING_FILE = "supervisor-root-ids.json"   # (Sol's review of 20e2b57) in the data directory: root -> its storage id
 
 
 @dataclass(frozen=True)
@@ -121,11 +122,11 @@ def _was_locked(root: str) -> bool:
 
 
 def _regular_text(path: str) -> str | None:
-    """A small regular file's text, never through a link and never waited on; None when it cannot be read so."""
+    """A regular file's whole text, never through a link and never waited on; None when it cannot be read so."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)   # (as `_pointer`'s)
         with os.fdopen(fd, encoding="utf-8") as f:
-            return f.read(4096) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+            return f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
     except (OSError, ValueError):
         return None
 
@@ -140,15 +141,20 @@ def _root_id(root: str) -> str | None:
     return got.strip() if got is not None and _is_id(got.strip()) else None
 
 
-def _pointed_id(data_dir: str) -> str | None:
-    """The storage id the pointer records: None when it records none (a pointer an older build wrote: its root is
-    trusted by path once, as there), "" when the one recorded is malformed (no storage has it)."""
-    text = _regular_text(os.path.join(data_dir, POINTER_FILE))
+def _bindings(data_dir: str) -> dict | None:
+    """(Sol's review of 20e2b57) Each external root this data directory's node took -> the storage id it found or wrote
+    there, in a file no older build writes (the pointer stays main's, so a downgrade that rewrites it loses nothing).
+    {} when there is no such file; None when it cannot be read whole or is malformed (an id that is null included)."""
+    path = os.path.join(data_dir, BINDING_FILE)
+    if not os.path.lexists(path):
+        return {}
+    text = _regular_text(path)
     try:
-        got = json.loads(text).get("root_id") if text is not None else None
-    except (ValueError, AttributeError):
-        return None     # (the pointer itself unreadable: `_pointer` refuses it)
-    return None if got is None else (got if _is_id(got) else "")
+        got = json.loads(text) if text is not None else None
+    except ValueError:
+        got = None
+    ok = isinstance(got, dict) and all(isinstance(k, str) and _is_id(v) for k, v in got.items())
+    return got if ok else None
 
 
 def _write_synced(directory: str, name: str, text: str) -> None:
@@ -242,10 +248,15 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                        f"node used keeps, so it is not that location (a volume not mounted over it?): mount it, or set "
                        f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
                        f"{os.path.join(data, POINTER_FILE)!r}")
-        elif refusal is None and last and (want := _pointed_id(data)) is not None and _root_id(last) != want:
-            # (Sol's review of 80d67ae) a lock file proves only that SOME node used the directory: the pointer records
-            # which storage (the id `take` wrote in it at its first use), and a directory without that id (a mount
-            # point once used as a root itself, its volume not mounted now) is not that storage
+        elif refusal is None and last and (bound := _bindings(data)) is None:
+            # (Sol's review of 20e2b57) the record of which storage each root was cannot be read whole: none is shown
+            refusal = (f"the record of the storage this node used, {os.path.join(data, BINDING_FILE)!r}, cannot be "
+                       f"read: restore it, or remove it and the pointer file {os.path.join(data, POINTER_FILE)!r} if "
+                       f"{last!r} is the location this node used")
+        elif refusal is None and last and last in bound and _root_id(last) != bound[last]:
+            # (Sol's reviews of 80d67ae and 20e2b57) a lock file proves only that SOME node used the directory: the
+            # binding records which storage (the id `take` found or wrote in it), and a directory without that id (a
+            # mount point once used as a root itself, its volume not mounted now) is not that storage
             refusal = (f"the location this node last used, {last!r}, is not the storage it used there (its "
                        f"{ROOT_ID_FILE!r} is missing or another: a volume not mounted over it?): mount it, or set "
                        f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
@@ -400,15 +411,22 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
                     f"instead)"))
         if state.external and state.refusal is None:
             tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
-            # (Sol's review of 80d67ae) the root's storage id: the one it holds (checked against the pointer's by
-            # `resolve` when it recorded one), else a new one written there, synced, BEFORE the pointer names it
+            # (Sol's reviews of 80d67ae and 20e2b57) the root's storage id: the one it holds (checked against the
+            # binding by `resolve`), else a new one written there; then the binding; both synced BEFORE the pointer
+            # names the root. A root this node may lock but not write in gets none: unbound, as before this PR
             rid = _root_id(state.root)
             if rid is None:
-                rid = secrets.token_hex(16)
-                _write_synced(state.root, ROOT_ID_FILE, rid)
+                try:
+                    _write_synced(state.root, ROOT_ID_FILE, new_id := secrets.token_hex(16))
+                    rid = new_id
+                except OSError:
+                    pass
+            if rid is not None:
+                _write_synced(state.data_dir, BINDING_FILE,
+                              json.dumps((_bindings(state.data_dir) or {}) | {state.root: rid}))
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                os.write(fd, json.dumps({"root": state.root, "root_id": rid}).encode("utf-8"))
+                os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
