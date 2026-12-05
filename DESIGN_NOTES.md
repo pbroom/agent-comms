@@ -27149,6 +27149,58 @@ key's files. All were caught:
   running report's answer is asked at once", "a release is taken only on its exact acknowledgment".
 - RA8: "a stop naming another attempt is stale".
 
+## C3-2c-c part 0 (tests only)
+
+From main 6a8e7cc. No file under agent_comms/ changes.
+
+**Rows for the stop calls that had a pin and no row** (the independent review of #153). A marked run refuses a stop
+that names no attempt, so each mutant's stop is lost. `_reap` and `stop_children` reach the attempt through the tracked
+child (`RemoteChild`), so their mutants send that one stop past the child, unbound; a local child keeps main's call.
+Each was applied by hand on its key's files and caught:
+
+| Row (`C3-2c-c-0 ...`) | Failing assertion |
+|---|---|
+| HN10 the child's kill is bound to its attempt | `[child-terminate-and-kill]` `'terminate' == 'kill'`; the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
+| DS10 the dispatcher's own timeout stops through its bound child | `[dispatcher-timeout]` `('assigned', None) == ('assigned', 'terminate')` |
+| DS10 a stopping dispatcher's kill escalation goes through its bound child | the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
+| DS10 the dispatcher's own kill after the grace goes through its bound child | `[dispatcher-timeout]` `('assigned', 'terminate') == ('assigned', 'kill')` |
+
+The fourth was found while adding the three: with `_reap`'s kill after the grace sent unbound, every test passed (HN10
+and DS10 files plus tests/test_c3_2c_b_3_e2e.py, 201). The `[dispatcher-timeout]` pin now also ticks past
+`kill_grace_seconds` and asserts the kill reached the run's own attempt.
+
+**Two harness waits in scripts/session-host-e2e.py** (gate 73 on 8411061: each failed under load and passed alone).
+- **Z2.** It slept 1 s (stand-in 0.3 s) after message 1 read `delivered`, then steered. `delivered` means only that
+  the line is on the process's stdin. `hosted_steer.target` refuses a steer while `steer` is not in the session
+  record's `modes`. A Claude process gets `steer` only at its first `init` (`ClaudeSession.steers`: verified, and a
+  version in STEER_MODES, both set from that `init`), and its node then reports it. Z2 now waits for `steer` in the
+  hub's record (`_z_steers`, 60 s, failing with "timed out waiting for Z2: the hub's record of session … to say its
+  process steers …"). Z5 makes the same wait for each child.
+- **Z5.** The child's turn was `think 6`, and the parent's `board_session_send(mode=steer, wait=true)` had to arrive
+  inside those 6 s. The brief's `hold PATH` does not fit. In the stand-in it is a tool call, which takes a queued line
+  into its turn (`in_turn`), and Z5 asserts `next_turn`. So the stand-in has a new form, `think-until PATH`: no tool
+  (as `think`), lasting until the file exists (as `hold`). Each child runs `think-until <tmp>/<name>-child <name>`.
+  The parent's call starts; the file is made once the child's process has QUEUED the steer inside N's turn (its
+  `command_lifecycle` "queued" for the written line's uuid, `_z_queued`), or once the call has answered, which before
+  then can only be a refusal. "The hub recorded the steer" would be too early: the record is made at accept, before
+  the node is offered the steer and writes it. Every check is kept; only N's expected text changed, to
+  `THINK-UNTIL <PATH> <NAME>`. tests/test_stand_in_think_until.py pins the new form against `hold` and both helpers.
+  (Sol's review of 7dce88c, blocker) Its pipe test read stdout inline, so a missing frame hung it: the stand-in keeps
+  stdout open while it waits for stdin. Now a thread reads the lines, and each frame wait has a deadline (20 s) that
+  names the frame (pin `test_a_frame_that_never_comes_fails_its_wait_by_its_deadline_naming_it`). By hand, with the
+  stand-in's `queued` word removed, both parameters failed in 20 s with "no command_lifecycle queued for S from the
+  stand-in within 20 s".
+- Not changed: Z10's fixed 1.5 s before its steer into a resumed process. After the node restarts, the hub's record
+  may still hold the old process's `modes` until the new process is reported, so the same wait would not prove
+  anything there.
+
+**Finding (no change): the Z2 refusal's wording is misleading in that window.** `hosted_steer.target`
+(agent_comms/hosted_steer.py:212) answers `REFUSED["cli"]`, "this session's agent CLI cannot steer into a running turn
+(its node says so)", whenever `steer` is missing from the record's `modes`. It cannot tell "the node said this process
+does not steer" from "the node has not yet said": before a Claude process's first `init`, `ClaudeSession.steers` is
+False only because verification is still pending (agent_comms/providers/claude.py:439). In that window the CLI is not
+known to be unable, and a later steer into the same turn can succeed. The sentence is false as worded.
+
 ## Ownership C3-2c-c part 1: a person's release of a supervised attempt whose node is gone, and a fail-closed drain check (dark)
 
 From main 6a8e7cc (#153 merged). The two things an operator needs before the next PR's default-off key
