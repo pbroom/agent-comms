@@ -180,10 +180,10 @@ def person_release(r: dict, attempt: Any, now: float, audit: dict) -> tuple[dict
     node's, never the person's (`apply` stamps it; it is put back)."""
     if not supervised(r):
         return r, NOT_SUPERVISED
-    if not identity_ok(r):
-        return r, INVALID
-    if attempt != r["attempt"]:
-        return r, STALE
+    # (identity before the duplicate's answer: another attempt is never answered as this one's release)
+    why = INVALID if not identity_ok(r) else STALE if attempt != r["attempt"] else None
+    if why is not None:
+        return r, why
     if released(r):
         return r, (None if by_person(r) else BY_NODE)
     # (ended WITHOUT its release, a damaged record: `apply`'s own P0-3 refusal, INVALID)

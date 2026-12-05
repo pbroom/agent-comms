@@ -47,13 +47,11 @@ ROWS = [
     ('RA11', 'C3-2c-c an attempt its node released is refused',
      '        return r, (None if by_person(r) else BY_NODE)', '        return r, None'),
     ('RA11', "C3-2c-c a person's release names the record's own attempt",
-     '    if attempt != r["attempt"]:\n        return r, STALE\n    if released(r):\n        return r, (None',
-     '    if released(r):\n        return r, (None'),
+     '    why = INVALID if not identity_ok(r) else STALE if attempt != r["attempt"] else None',
+     '    why = INVALID if not identity_ok(r) else None'),
     ('RA11', "C3-2c-c a person's release refuses an ordinary run as one",
-     '    if not supervised(r):\n        return r, NOT_SUPERVISED\n    if not identity_ok(r):\n        return r, INVALID\n'
-     '    if attempt != r["attempt"]:\n        return r, STALE\n    if released(r):\n        return r, (None',
-     '    if not identity_ok(r):\n        return r, INVALID\n'
-     '    if attempt != r["attempt"]:\n        return r, STALE\n    if released(r):\n        return r, (None'),
+     '    if not supervised(r):\n        return r, NOT_SUPERVISED\n    # (identity before the duplicate',
+     '    # (identity before the duplicate'),
     ('RA11', "C3-2c-c the node's last report is never the person's",
      '    out.pop("node_reported_at")\n    if "node_reported_at" in r:\n        out["node_reported_at"] = r["node_reported_at"]',
      '    pass'),
