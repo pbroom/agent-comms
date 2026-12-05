@@ -671,46 +671,86 @@ def test_c3_2c_c_2_sol_fb13118_2_the_go_read_needs_the_hubs_affirmative_word(wor
     assert [b["state"] for r, b in w.hub.reports if r == "r1"] == ["running", "ended"]
 
 
-def test_c3_2c_c_2_sol_fb13118_3_a_fresh_node_turned_off_before_its_first_launch_refuses_the_run(nenv):
-    """(Finding 3) The node was ready and the run published to it; it is restarted with its key OFF before any launch,
-    with no run state at all (no journal record, no run outbox): its hub's hello answer says marked runs wait for it,
-    so it fetches them stating the protocol and refuses the run before GO, typed; the dispatcher settles it once as a
-    failed start. Never stranded."""
+@pytest.mark.parametrize("stopped", [False, True], ids=["assigned", "stop-requested"])
+def test_c3_2c_c_2_n_a_node_with_no_run_supervision_holds_a_marked_attempt_visibly(nenv, caplog, stopped):
+    """(The structure ruling, N) A node with NO run supervision (its key off, no run state) claims nothing about a marked
+    attempt from the absence of state, even with its hub's word: the assignment, or a stop of it, is HELD. No spawn, no
+    report of any kind (no typed refusal, no "stopped before start"), nothing requeued, the run still assigned; `board
+    dispatch list` shows the typed reason (`not_advertised`), the hub's drain check answers "no"; said once."""
+    import logging
+    from agent_comms import cli, drain
+    caplog.set_level(logging.WARNING, logger="agent_comms")
     rid, a, post_ = published(nenv)
-    node = nenv.node            # (key off, no run state: as restarted)
-    assert node.run_sup is None and node.owns_no_run_state()
-    node.last_hello = float("-inf")
-    node.tick()
-    assert node.hub_marked is True and node.hub_speaks is True
+    if stopped:
+        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    before = request_state(nenv, post_)
+    node = nenv.node
+    assert node.run_sup is None and node.run_admit is False
+    for _ in range(3):
+        node.last_hello = float("-inf")
+        node.tick()
+        nenv.d.tick()
+    assert node.hub_marked is True and node.hub_speaks is True, "(with its hub's word)"
     r = nodes.run(nenv.board, rid)
-    assert r["disposition"]["reason"] == node_runs.REFUSED_KEY_OFF and r["disposition"]["go"] is False
-    assert nenv.node_spawner.calls == []
-    nenv.d.tick()
+    assert r["state"] == "assigned" and r.get("disposition") is None and r["attempt"] == a
+    assert nenv.node_spawner.calls == [] and request_state(nenv, post_) == before
+    assert nenv.d._get(nenv.d.RUN_PREFIX + rid)["status"] in dispatch.ACTIVE
+    [d] = [x for x in dispatch.list_runs(nenv.board, nenv.p["human"]) if x["run_id"] == rid]
+    assert d["supervised_attempt"]["node_readiness"] == nodes.NOT_ADVERTISED
+    assert "its node is not ready for supervised runs now: not_advertised" in cli._fmt_run(d)
+    assert drain.hub(nenv.settings.db_path)["drained"] == "no"
+    assert sum("no run supervision: held" in x.getMessage() for x in caplog.records) == 1
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["assigned", "stop-requested"])
+def test_c3_2c_c_2_n_the_key_back_on_the_same_node_takes_the_held_attempt(worlds, stopped):
+    """(N, the way out) Held on the node with no run supervision; its key turned on again (the same node, restarted):
+    it takes that very attempt the ordinary way, from its journal and outbox: started and ended under supervision, or,
+    a stop asked first, released with no GO ("stopped before start")."""
+    from test_supervised_runs import WAIT
+    w = worlds(sup=False)
+    assert w.node.run_sup is None
+    a = w.hub.assign("r1", "out ran exit 0", supervised=True, **({"stop": "terminate"} if stopped else {}))
+    w.node.hub_marked = True                    # (as its hub's hello answer says: a marked run waits for it)
+    for _ in range(3):
+        w.node.tick()
+    assert w.node.hub_speaks and w.hub.tried == [] and w.seen == [], "held"
+    w.config.runs.supervisor = True
+    w.node = Node(w.hub, w.config, w.log_dir, signal_group=lambda pid, sig: w.signals.append((pid, sig)),
+                  supervised_runs=node_runs.RunSupervision(go_timeout=WAIT, pause=w._pause))
+    w.node.last_hello = float("inf")
+    assert w.tick_until(lambda: w.hub.ended("r1"))
+    bodies = [b for r, b in w.hub.tried if r == "r1"]
+    assert all(b.get("attempt") == a for b in bodies), bodies
+    if stopped:
+        assert w.seen == [] and bodies[-1]["go"] is False and bodies[-1]["error"] == "stopped before start"
+        assert "reason" not in bodies[-1]
+    else:
+        assert len(w.seen) == 1 and [b["state"] for b in bodies] == ["running", "ended"]
+
+
+def test_c3_2c_c_2_n_a_persons_release_settles_the_held_attempt_once(nenv, monkeypatch):
+    """(N, the way out) Held on the node with no run supervision; a person runs `board dispatch release-attempt` (both
+    statements, the recent-contact one too: the node is alive): the dispatcher settles the run ONCE; the node starts
+    nothing and reports nothing, before or after."""
+    rid, a, post_ = published(nenv)
+    node = nenv.node
+    for _ in range(2):
+        node.last_hello = float("-inf")
+        node.tick()
+    calls, real = [], nenv.d._request_failure
+    monkeypatch.setattr(nenv.d, "_request_failure", lambda *x, **k: (calls.append(x), real(*x, **k))[1])
+    seen = nodes.release_view(nenv.board, nenv.p["human"], rid, a)["seen"]
+    out = nodes.release_attempt(nenv.board, nenv.p["human"], rid, a, seen=seen, reason="the key stays off there",
+                                old_node_fenced=True, workload_safe=True, despite_recent_contact=True)
+    assert out["outcome"] == "released"
+    for _ in range(3):
+        nenv.d.tick()
+        node.last_hello = float("-inf")
+        node.tick()
     d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
-    assert d["refused_before_go"] == node_runs.REFUSED_KEY_OFF and request_state(nenv, post_) == "blocked"
-    node.last_hello = float("-inf")
-    node.tick()
-    assert node.hub_marked is False, "no marked run left: its hello answer is main's again"
-
-
-def test_c3_2c_c_2_sol_fb13118_3_a_stop_before_start_reaches_a_fresh_key_off_node_too(nenv):
-    rid, a, post_ = published(nenv)
-    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    nenv.node.last_hello = float("-inf")
-    nenv.node.tick()
-    r = nodes.run(nenv.board, rid)
-    assert r["state"] == "ended" and r["disposition"]["go"] is False and r["error"] == "stopped before start"
-
-
-def test_c3_2c_c_2_sol_fb13118_3_a_run_outbox_appearing_after_the_start_is_no_proof_of_nothing(nenv):
-    """Without run supervision the node refuses only while it can prove nothing of a run is here: a run outbox that
-    appears at its state root (another hand) takes that proof away: held, never refused."""
-    rid, a, _ = published(nenv)
-    from agent_comms import run_outbox
-    os.makedirs(os.path.join(nenv.node.state.root, run_outbox.OUTBOX_DIR), mode=0o700)
-    nenv.node.last_hello = float("-inf")
-    nenv.node.tick()
-    assert nodes.run(nenv.board, rid)["state"] == "assigned" and nenv.node_spawner.calls == []
+    assert d["released_attempt"] == a and d["status"] not in dispatch.ACTIVE and len(calls) == 1
+    assert nenv.node_spawner.calls == [] and nodes.run(nenv.board, rid)["disposition"]["by"] == "person"
 
 
 def test_c3_2c_c_2_sol_fb13118_4_a_run_whose_node_went_silent_waits_and_launches_when_it_is_ready(nenv):
@@ -794,7 +834,6 @@ def test_c3_2c_c_2_sol_39ea92c_a_move_never_leaves_a_release_behind(tmp_path, wh
         env = {ss.ENV: str(ext)}
     else:
         (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(ext)}))
-        (ext / ss.LOCK_FILE).write_text("")    # (the root a node used, as `take` leaves it: Sol's review of ccc9624)
         _release_at(ext, "r1", "a" * 32)
         env = {}
     before = (data / ss.POINTER_FILE).read_text() if (data / ss.POINTER_FILE).exists() else None
@@ -827,7 +866,7 @@ def test_c3_2c_c_2_sol_39ea92c_a_key_off_node_moved_away_from_a_release_never_sa
     from test_nodes import Clock, fake_os
     node = Node(nenv.node.client, nenv.node.config, log_dir, state=state, spawner=nenv.node_spawner,
                 clock=Clock(nenv), **fake_os(nenv.node_procs))
-    assert node.run_sup is None and node.journal_whole is False and node.owns_no_run_state() is False
+    assert node.run_sup is None and node.journal_whole is False
     for _ in range(2):
         node.last_hello = float("-inf")
         node.tick()
@@ -873,10 +912,6 @@ def test_c3_2c_c_2_sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_re
             os.chmod(x, 0o700)
     if old == "missing":
         x.mkdir()
-    # (Sol's review of ccc9624) the volume back holds what a node used leaves there, its lock file: an empty directory
-    # alone at that path (a mount point) is refused
-    assert ss.resolve(data, env).refusal is not None
-    (x / ss.LOCK_FILE).write_text("")
     assert ss.resolve(data, env).refusal is None, "(back, and empty: the move is taken)"
 
 
@@ -911,184 +946,13 @@ def test_c3_2c_c_2_sol_9861f0a_a_restart_over_the_same_root_that_is_gone_is_refu
         assert x.exists() == (gone == "unreadable"), "never recreated empty"
         from test_shim_restore import fresh_node
         node = fresh_node(nenv, state=state)
-        assert node.groups.closed == state.refusal and node.journal_whole is False and not node.owns_no_run_state()
+        assert node.groups.closed == state.refusal and node.journal_whole is False
         assert node.groups.start(nenv.node_dir, ("session", "s1"), lambda: object()) == (False, None)
         node.hello()
         assert nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["admission_closed"] == state.refusal
     finally:
         if x.exists():
             os.chmod(x, 0o700)
-
-
-@pytest.mark.parametrize("env_names", ["the-variable-naming-it", "the-variable-unset"])
-def test_c3_2c_c_2_sol_ccc9624_a_restart_over_an_empty_mount_point_is_refused_and_proves_nothing(nenv, tmp_path,
-                                                                                                env_names):
-    """(Sol's review of ccc9624) The node used X; while it was stopped X's volume was unmounted, leaving an EMPTY
-    directory at X's path (a mount point): listable, but not the location used. Refused (positive evidence missing:
-    no lock file), the pointer kept, nothing made in the mount point (a second restart is refused the same), and a
-    key-off node there proves nothing: no `refused_key_off`, no "stopped before start". The volume back: taken."""
-    from agent_comms import supervisor_state as ss
-    from test_shim_restore import fresh_node
-    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
-    assert _take(data, {ss.ENV: str(x)}).refusal is None and (x / ss.LOCK_FILE).is_file()
-    before = (data / ss.POINTER_FILE).read_text()
-    os.rename(tmp_path / "mnt", tmp_path / "volume-away")        # (the unmount, the node stopped)
-    x.mkdir(parents=True)                                       # (the mount point left behind)
-    env = {ss.ENV: str(x)} if env_names == "the-variable-naming-it" else {}
-    for _ in range(2):
-        state = _take(data, env)
-        assert state.refusal is not None and ss.LOCK_FILE in state.refusal, state.refusal
-        assert (data / ss.POINTER_FILE).read_text() == before and os.listdir(x) == [], "nothing made there"
-    rid, a, _ = published(nenv)
-    node = fresh_node(nenv, state=state)
-    assert node.run_sup is None and not node.owns_no_run_state()
-    for _ in range(2):
-        node.last_hello = float("-inf")
-        node.tick()
-    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    node.tick()
-    assert nodes.run(nenv.board, rid).get("disposition") is None and nenv.node_spawner.calls == []
-    os.rmdir(x)
-    os.rename(tmp_path / "volume-away", tmp_path / "mnt")       # (mounted again)
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-
-
-@pytest.mark.parametrize("under", ["used-by-an-older-build", "used-by-this-build"])
-def test_c3_2c_c_2_sol_80d67ae_a_mount_point_once_a_root_itself_is_not_the_volume_it_hid(nenv, tmp_path, under):
-    """(Sol's review of 80d67ae) The mount point X was a state root itself (its lock file left there), then a volume
-    was mounted over it and used as the root; the volume is unmounted while the node is stopped, and X's old lock file
-    is seen again. The pointer records WHICH storage it named (the volume's id): X is refused, with or without the
-    variable, the pointer kept, and a key-off node there proves nothing. Mounted again: taken."""
-    from agent_comms import supervisor_state as ss
-    from test_shim_restore import fresh_node
-    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
-    hidden, volume = tmp_path / "hidden", tmp_path / "volume"
-    if under == "used-by-an-older-build":
-        x.mkdir(parents=True)
-        (x / ss.LOCK_FILE).write_text("")
-    else:
-        assert _take(data, {ss.ENV: str(x)}).refusal is None and ss._root_id(str(x))
-        (data / ss.POINTER_FILE).unlink()          # (a person moved the node off it)
-    os.rename(x, hidden)
-    x.mkdir()                                       # (the volume mounted over X)
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-    assert ss._root_id(str(x)) and ss._bindings(str(data))[os.path.realpath(x)] == ss._root_id(str(x))
-    assert json.loads((data / ss.POINTER_FILE).read_text()) == {"root": os.path.realpath(x)}, "main's pointer"
-    os.rename(x, volume)
-    os.rename(hidden, x)                            # (unmounted, the node stopped: X's lock file seen again)
-    assert (x / ss.LOCK_FILE).exists()
-    # (Sol's review of 20e2b57) an older build run in between rewrites the pointer as main does: the binding is kept
-    (data / ss.POINTER_FILE).write_text(json.dumps({"root": os.path.realpath(x)}))
-    before = (data / ss.POINTER_FILE).read_text()
-    for env in ({ss.ENV: str(x)}, {}):
-        state = _take(data, env)
-        assert state.refusal is not None and ss.ROOT_ID_FILE in state.refusal, state.refusal
-        assert (data / ss.POINTER_FILE).read_text() == before
-    rid, a, _ = published(nenv)
-    node = fresh_node(nenv, state=state)
-    assert node.run_sup is None and not node.owns_no_run_state()
-    for _ in range(2):
-        node.last_hello = float("-inf")
-        node.tick()
-    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    node.tick()
-    assert nodes.run(nenv.board, rid).get("disposition") is None and nenv.node_spawner.calls == []
-    os.rename(x, hidden)
-    os.rename(volume, x)                            # (mounted again)
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-
-
-def test_c3_2c_c_2_sol_80d67ae_a_pointer_an_older_build_wrote_is_bound_at_the_first_start(tmp_path):
-    """A root no build of this PR took (no binding) is trusted by path once, as there: the start writes the root's id
-    (or keeps the one it holds) and binds it."""
-    from agent_comms import supervisor_state as ss
-    data, x = tmp_path / "data", tmp_path / "x"
-    data.mkdir()
-    x.mkdir()
-    (x / ss.LOCK_FILE).write_text("")
-    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-    rid = ss._root_id(str(x))
-    assert rid and ss._bindings(str(data)) == {os.path.realpath(x): rid}
-    assert _take(data, {ss.ENV: str(x)}).refusal is None and ss._root_id(str(x)) == rid, "kept"
-
-
-@pytest.mark.parametrize("record", ["a-null-id", "not-json", "a-list", "truncated", "a-link"])
-def test_c3_2c_c_2_sol_20e2b57_a_binding_that_cannot_be_read_whole_refuses(tmp_path, record):
-    """(Sol's review of 20e2b57, finding 2) The binding is read whole, once: a present id that is null, a document that
-    is not JSON or not a map, one cut short, or a link, shows no storage: refused, nothing rewritten."""
-    from agent_comms import supervisor_state as ss
-    data, x = tmp_path / "data", tmp_path / "x"
-    data.mkdir()
-    x.mkdir()
-    (x / ss.LOCK_FILE).write_text("")
-    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
-    binding = data / ss.BINDING_FILE
-    if record == "a-link":
-        (tmp_path / "elsewhere.json").write_text(json.dumps({str(x): "a" * 32}))
-        binding.symlink_to(tmp_path / "elsewhere.json")
-    else:
-        binding.write_text({"a-null-id": json.dumps({str(x): None}), "not-json": "{nope", "a-list": "[]",
-                            "truncated": json.dumps({str(x): "a" * 32})[:-3]}[record])
-    before = os.readlink(binding) if record == "a-link" else binding.read_text()
-    state = _take(data, {ss.ENV: str(x)})
-    assert state.refusal is not None and ss.BINDING_FILE in state.refusal, state.refusal
-    assert (os.readlink(binding) if record == "a-link" else binding.read_text()) == before
-    assert not (x / ss.ROOT_ID_FILE).exists()
-
-
-def test_c3_2c_c_2_sol_20e2b57_a_binding_longer_than_any_fixed_read_is_read_whole(tmp_path):
-    from agent_comms import supervisor_state as ss
-    data, x = tmp_path / "data", tmp_path / "x"
-    data.mkdir()
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-    rid = ss._root_id(str(x))
-    many = {f"/elsewhere/{i:04d}" + "/x" * 20: "b" * 32 for i in range(200)} | {os.path.realpath(x): rid}
-    (data / ss.BINDING_FILE).write_text(json.dumps(many))
-    assert len((data / ss.BINDING_FILE).read_text()) > 16384
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-    (x / ss.ROOT_ID_FILE).write_text("c" * 32)          # (another storage at X now)
-    assert _take(data, {ss.ENV: str(x)}).refusal is not None
-
-
-def test_c3_2c_c_2_sol_20e2b57_a_first_upgrade_over_a_mount_point_with_an_old_lock_file(nenv, tmp_path):
-    """(Sol's review of 20e2b57, finding 1: the one layout left open, pinned) A node whose pointer an older build wrote
-    and that no build of this PR started (no binding), its volume absent at this build's first start, the mount point
-    holding an old lock file: taken by path, as main takes it, and bound to the mount point. Nothing of a marked run can
-    be on the hidden volume (a marked attempt needs this PR's build, whose every start writes the binding first). Once
-    the volume is mounted again it is not the bound storage: refused (closed, not silently rebound)."""
-    from agent_comms import supervisor_state as ss
-    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
-    hidden = tmp_path / "volume"
-    hidden.mkdir()
-    (hidden / ss.LOCK_FILE).write_text("")          # (the volume: an older build's root, no id)
-    x.mkdir(parents=True)
-    (x / ss.LOCK_FILE).write_text("")               # (the mount point, once a root itself)
-    os.makedirs(data, exist_ok=True)
-    (data / ss.POINTER_FILE).write_text(json.dumps({"root": os.path.realpath(x)}))
-    assert _take(data, {ss.ENV: str(x)}).refusal is None
-    assert ss._bindings(str(data)) == {os.path.realpath(x): ss._root_id(str(x))}
-    os.rename(x, tmp_path / "mount-point-away")
-    os.rename(hidden, x)                            # (the volume mounted again)
-    state = _take(data, {ss.ENV: str(x)})
-    assert state.refusal is not None and ss.ROOT_ID_FILE in state.refusal, state.refusal
-
-
-def test_c3_2c_c_2_sol_20e2b57_a_root_that_can_be_locked_but_not_written_still_starts_unbound(tmp_path):
-    """(Sol's review of 20e2b57, finding 3) An external root whose lock file exists and opens, but in which no entry
-    can be made (mode 0500): it started before this PR, and it still does, with no id and no binding (as before)."""
-    from agent_comms import supervisor_state as ss
-    data, x = tmp_path / "data", tmp_path / "x"
-    data.mkdir()
-    x.mkdir()
-    (x / ss.LOCK_FILE).write_text("")
-    os.chmod(x, 0o500)
-    try:
-        state = _take(data, {ss.ENV: str(x)})
-        assert state.refusal is None and not (x / ss.ROOT_ID_FILE).exists()
-        assert ss._bindings(str(data)) == {} and (data / ss.POINTER_FILE).exists()
-    finally:
-        os.chmod(x, 0o700)
 
 
 def test_c3_2c_c_2_sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept(tmp_path):
@@ -1158,7 +1022,7 @@ def test_c3_2c_c_2_sol_874c511_1_a_pointer_that_is_no_regular_file_with_an_absol
         assert state.refusal is not None and not y.exists() and os.path.lexists(p), (kind, env)
     from test_shim_restore import fresh_node
     node = fresh_node(nenv, state=state)
-    assert node.journal_whole is False and node.owns_no_run_state() is False
+    assert node.journal_whole is False
 
 
 @pytest.mark.parametrize("kind", ["dangling-link", "link-to-an-empty-directory", "a-file"])
@@ -1238,30 +1102,6 @@ def test_c3_2c_c_2_sol_874c511_4_no_run_outbox_work_on_a_root_the_node_does_not_
         os.chmod(x, 0o700)
 
 
-@pytest.mark.parametrize("path", ["refused-before-go", "stopped-before-start"])
-@pytest.mark.parametrize("loss", ["gone", "replaced"])
-def test_c3_2c_c_2_sol_874c511_5_a_root_lost_after_the_start_proves_nothing(nenv, path, loss):
-    """(Finding 5) A key-off node with no run state; its state root is removed (or replaced by another, empty
-    directory) after the node opened it: the outbox's absence there proves nothing: no typed refusal, no stopped-before-
-    start release."""
-    rid, a, _ = published(nenv)
-    node = nenv.node
-    assert node.owns_no_run_state(), "(before the loss: provable)"
-    if path == "stopped-before-start":
-        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    root = node.log_dir
-    shutil.rmtree(root)
-    if loss == "replaced":
-        root.mkdir()
-    assert node.owns_no_run_state() is False
-    node.last_hello = float("-inf")
-    node.hello()
-    node._call("GET", "/api/nodes/assignments")      # (the hub is reachable)
-    node.tick()
-    r = nodes.run(nenv.board, rid)
-    assert r.get("disposition") is None and r["state"] == "assigned"
-
-
 # ---------------------------------------------------------------- Sol's review of c6eea71
 
 
@@ -1282,108 +1122,6 @@ def test_c3_2c_c_2_sol_c6eea71_1_a_root_replaced_between_the_look_and_the_lock_i
     state = _take(data, {ss.ENV: str(x)})
     assert state.refusal is not None and "ESTALE" in state.refusal and not state.root_owned, state.refusal
     assert not (x / ss.LOCK_FILE).exists(), "the replacement is never locked"
-
-
-def test_c3_2c_c_2_sol_c6eea71_1_the_nodes_baseline_is_the_root_take_locked(nenv, tmp_path):
-    """(Finding 1) A first use: `take` makes and locks X; X is replaced before the node is built: the node's baseline
-    is the directory `take` locked, so the replacement proves nothing (a key-off node sends no no-GO)."""
-    from agent_comms import supervisor_state as ss
-    from test_shim_restore import fresh_node
-    x = tmp_path / "x"
-    state = _take(nenv.node.log_dir, {ss.ENV: str(x)})
-    assert state.refusal is None and state.root_identity == (os.lstat(x).st_dev, os.lstat(x).st_ino)
-    x.rename(tmp_path / "x-saved")
-    x.mkdir()
-    node = fresh_node(nenv, state=state)
-    assert node.run_sup is None and node.journal_whole and node.owns_no_run_state() is False
-
-
-def _swap_at(monkeypatch, root, lookup=None, identity=None):
-    """Hooks for one interleaving: `lookup` runs once at the outbox's lookup (os.stat or os.lstat naming it),
-    `identity` once at the node's final look at its root's path (`node._dir_identity`)."""
-    from agent_comms import node as node_mod
-    done: set = set()
-    for name in ("stat", "lstat"):
-        real = getattr(os, name)
-
-        def hooked(path, *a, _real=real, **kw):
-            if lookup and "lookup" not in done and str(path).endswith("run-outbox"):
-                done.add("lookup")
-                lookup()
-            return _real(path, *a, **kw)
-        monkeypatch.setattr(os, name, hooked)
-    real_ident = node_mod._dir_identity
-
-    def ident(path):
-        if identity and "identity" not in done:
-            done.add("identity")
-            identity()
-        return real_ident(path)
-    monkeypatch.setattr(node_mod, "_dir_identity", ident)
-
-
-@pytest.mark.parametrize("path", ["refused-before-go", "stopped-before-start"])
-@pytest.mark.parametrize("loss", ["gone", "replaced"])
-def test_c3_2c_c_2_sol_c6eea71_2_a_root_lost_while_the_outbox_is_looked_up_proves_nothing(nenv, monkeypatch, path,
-                                                                                         loss):
-    """(Finding 2) The root goes (or is replaced) between the node opening it and its outbox lookup: no typed refusal,
-    no stopped-before-start release."""
-    rid, a, _ = published(nenv)
-    node = nenv.node
-    assert node.owns_no_run_state()
-    if path == "stopped-before-start":
-        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    root = node.log_dir
-
-    def lose():
-        shutil.rmtree(root)
-        if loss == "replaced":
-            root.mkdir()
-    _swap_at(monkeypatch, root, lookup=lose)
-    node.last_hello = float("-inf")
-    node.tick()
-    r = nodes.run(nenv.board, rid)
-    assert r.get("disposition") is None and r["state"] == "assigned"
-
-
-def test_c3_2c_c_2_sol_c6eea71_2_the_outbox_is_looked_up_in_the_root_itself(nenv, monkeypatch, tmp_path):
-    """(Finding 2) The root A holds a run outbox (made after the start); at the lookup A is swapped for an empty B, and
-    back before the final look at the path: the lookup through A's descriptor sees the outbox: nothing proved."""
-    published(nenv)
-    node = nenv.node
-    assert node.owns_no_run_state()
-    root = node.log_dir
-    (root / "run-outbox").mkdir(mode=0o700)
-    saved = tmp_path / "a-saved"
-
-    def swap_out():
-        root.rename(saved)
-        root.mkdir()
-
-    def swap_back():
-        shutil.rmtree(root)
-        saved.rename(root)
-    _swap_at(monkeypatch, root, lookup=swap_out, identity=swap_back)
-    assert node.owns_no_run_state() is False
-
-
-def test_c3_2c_c_2_sol_c6eea71_2_a_root_replaced_and_restored_by_the_final_look_proves_nothing(nenv, monkeypatch,
-                                                                                               tmp_path):
-    """(Finding 2) The root is replaced by an empty directory before the node opens it, and A is back by the final
-    look at the path: the descriptor's directory is not the baseline: nothing proved."""
-    published(nenv)
-    node = nenv.node
-    assert node.owns_no_run_state()
-    root = node.log_dir
-    saved = tmp_path / "a-saved"
-    root.rename(saved)
-    root.mkdir()
-
-    def swap_back():
-        shutil.rmtree(root)
-        saved.rename(root)
-    _swap_at(monkeypatch, root, identity=swap_back)
-    assert node.owns_no_run_state() is False
 
 
 def test_c3_2c_c_2_sol_c6eea71_3_a_fifo_pointer_with_data_is_not_read(tmp_path, monkeypatch):
@@ -1469,15 +1207,12 @@ def test_c3_2c_c_2_sol_c4a2f05_a_data_directory_writable_and_searchable_but_not_
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 
-@pytest.mark.parametrize("node_kind", ["key-on", "key-off-stateless"])
-def test_c3_2c_c_2_sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_never_released(worlds, node_kind):
+def test_c3_2c_c_2_sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_never_released(worlds):
     """(Finding 2) A base-build hub lists a marked run with a stop already set and does not affirm the protocol: the
-    node sends no release of it (no "stopped before start"), key on or off; with the hub's word, it does."""
-    w = worlds() if node_kind == "key-on" else worlds(sup=False)
+    node sends no release of it (no "stopped before start"); with the hub's word, it does. (The structure ruling, N:
+    the key-off case is gone; a node with no run supervision never sends it, word or not: the N pins.)"""
+    w = worlds()
     w.log_dir.mkdir(parents=True, exist_ok=True)        # (its state root exists, as `take` makes it)
-    if node_kind == "key-off-stateless":
-        assert w.node.run_sup is None and w.node.owns_no_run_state()
-        w.node.hub_marked = True        # (its hub's hello answer said so: it fetches stating the protocol)
     no_echo(w)
     a = w.hub.assign("r1", "out x", supervised=True, stop="terminate")
     for _ in range(3):
@@ -1487,29 +1222,6 @@ def test_c3_2c_c_2_sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_n
     w.node.tick()
     assert [(b["state"], b["go"], b["attempt"], b["error"]) for _r, b in w.hub.tried] == [
         ("ended", False, a, "stopped before start")]
-
-
-@pytest.mark.parametrize("stopped", [False, True], ids=["assigned", "stopped-before-start"])
-def test_c3_2c_c_2_sol_dcfe0d0_3_a_failed_lookup_of_the_outbox_proves_nothing(nenv, monkeypatch, stopped):
-    """(Finding 3) A key-off node with no run supervision whose look at its run outbox fails (not "no such file": a
-    permission error) cannot rule out a disposition there: no typed refusal, no "stopped before start"; held."""
-    rid, a, _ = published(nenv)
-    if stopped:
-        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    real = os.stat
-
-    def denied(path, *args, **kw):       # (the lookup through the root's descriptor: Sol's review of c6eea71, 2)
-        if str(path) == "run-outbox" or str(path).endswith(os.sep + "run-outbox"):
-            raise PermissionError(13, "denied")
-        return real(path, *args, **kw)
-    monkeypatch.setattr(os, "stat", denied)
-    node = nenv.node
-    assert node.owns_no_run_state() is False
-    node.last_hello = float("-inf")
-    node.tick()
-    node.tick()
-    r = nodes.run(nenv.board, rid)
-    assert r["state"] == "assigned" and r.get("disposition") is None and nenv.node_spawner.calls == []
 
 
 @pytest.mark.parametrize("word", [True, 1.0, "1", None])

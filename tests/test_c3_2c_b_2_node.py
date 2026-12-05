@@ -95,10 +95,12 @@ def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_clos
     # `marked_runs` from its hub), so a mark on its listing comes from a hub that did not affirm the protocol: held on
     # that, first; the same outcome (nothing started, nothing sent, said once)
     assert len(said) == 1 and "did not affirm the run-attempt protocol: held, nothing started" in said[0], said
-    # With the hub's word, such a node (its key off, provably no run state) refuses it before GO, typed (finding 3)
+    # (Restated by the structure ruling, N) with the hub's word too, a node with no run supervision claims nothing from
+    # the absence of state: held, nothing sent, nothing started
     u.node.hub_speaks = True
-    u.node._start(u.hub.runs["r1"])
-    assert spawned == [] and [b.get("reason") for _r, b in u.hub.tried] == ["refused_key_off"]
+    for _ in range(2):
+        u.node._start(u.hub.runs["r1"])
+    assert spawned == [] and u.hub.tried == [] and u.node.running == {}
 
 
 def test_c3_2c_b_2_a_supervised_assignment_failing_before_its_launch_is_a_no_go_release(w):

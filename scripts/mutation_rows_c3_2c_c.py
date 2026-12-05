@@ -355,15 +355,17 @@ ROWS = [
      'self.hub_marked = isinstance(out, dict) and out.get("marked_runs") is True', 'self.hub_marked = False'),
     ('N12', 'Sol fb13118 3 a node told of marked runs states the protocol',
      '        if self.run_sup is None and not self.hub_marked:', '        if self.run_sup is None:'),
-    ('N12', 'Sol fb13118 3 a key-off node with provably nothing of a run refuses it before GO',
-     '        if hub_attempt is not None and self.run_sup is None and self.owns_no_run_state():', '        if False:'),
-    ('N12', 'Sol fb13118 3 a run outbox takes the proof of nothing away',     # (re-anchored: Sol dcfe0d0 3; c6eea71 2)
-     'os.stat(run_outbox.OUTBOX_DIR, dir_fd=dfd, follow_symlinks=False)\n                return False',
-     'os.stat(run_outbox.OUTBOX_DIR, dir_fd=dfd, follow_symlinks=False)\n                pass'),
-    ('N12', 'Sol fb13118 3 a stop before start reaches a key-off node with provably nothing of it',
-     # (re-anchored: Sol dcfe0d0 2, the affirmation now its own branch before it)
-     '                            elif node_runs.hub_attempt_of(r) is not None and self.owns_no_run_state():',
-     '                            elif False:'),
+    # (the structure ruling, N: the three fb13118 3 rows on `owns_no_run_state` removed with it; these replace them)
+    ('N12', 'N a marked assignment on a node with no run supervision is held, not refused',
+     '                # (the structure ruling, N) no run supervision here: no refusal, no start\n'
+     '                self._say_no_run_supervision(rid)',
+     '                # (the structure ruling, N) no run supervision here: no refusal, no start\n'
+     '                node_runs.refuse_before_go(self, rid, hub_attempt, node_runs.REFUSED_KEY_OFF)'),
+    ('N12', 'N a stop of it on a node with no run supervision is held, not released',
+     '                                # (the structure ruling, N) no run supervision here: no "stopped before start"\n'
+     '                                self._say_no_run_supervision(rid)',
+     '                                # (the structure ruling, N) no run supervision here: no "stopped before start"\n'
+     '                                node_runs.no_go(self, rid, node_runs.hub_attempt_of(r), "stopped before start")'),
     # Sol's review of 39ea92c
     ('SS12', 'Sol 39ea92c a release left in the data directory refuses a move',
      '        elif external and _left_releases(data):', '        elif False:'),
@@ -394,9 +396,6 @@ ROWS = [
      '    recorded = False'),
     ('N12', 'Sol 874c511 4 no run supervision on a root the node does not own',
      '            or not self.state.root_owned else node_runs.resolve(', '            or False else node_runs.resolve('),
-    ('N12', 'Sol 874c511 5 the root must still be the one the node opened',     # (re-anchored: Sol c6eea71 2)
-     '        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity',
-     '        return True'),
     # Sol's review of c4a2f05
     ('NR12', 'Sol c4a2f05 4 an unreadable entry naming no attempt closes absence decisions',
      ' and node.journal_whole and not node.outbox_unattributed', ' and node.journal_whole'),
@@ -407,60 +406,19 @@ ROWS = [
      'and os.path.isabs(root) and "\\x00" not in root else ""', 'and os.path.isabs(root) else ""'),
     ('SS12', 'Sol c4a2f05 a write-and-search-only directory is locked as before',
      '        except PermissionError:\n            dfd = None', '        except PermissionError:\n            raise'),
-    # Sol's review of ccc9624
-    ('SS12', 'Sol ccc9624 a root without the lock file every used root keeps is not the one used',
-     '        elif refusal is None and last and not _was_locked(last):', '        elif False:'),
-    ('SS12', 'Sol ccc9624 a root not made here gets no lock file',
-     '(os.O_CREAT if create else 0)', 'os.O_CREAT'),
-    # Sol's reviews of 80d67ae and 20e2b57 (the 80d67ae rows on the pointer's id replaced: the id moved to the binding)
-    ('SS12', 'Sol 20e2b57 the pointer root must be the storage the binding recorded',
-     '        elif refusal is None and last and last in bound and _root_id(last) != bound[last]:',
-     '        elif False:'),
-    ('SS12', 'Sol 20e2b57 a binding that cannot be read whole shows no storage',
-     '        elif refusal is None and last and (bound := _bindings(data)) is None:',
-     '        elif refusal is None and last and (bound := _bindings(data) or {}) is None:'),
-    ('SS12', 'Sol 20e2b57 a binding is valid only with a valid id for every root',
-     'all(isinstance(k, str) and _is_id(v) for k, v in got.items())', 'all(isinstance(k, str) for k in got)'),
-    ('SS12', 'Sol 20e2b57 a file is read whole',
-     '            return f.read() if stat.S_ISREG', '            return f.read(4096) if stat.S_ISREG'),
-    ('SS12', 'Sol 20e2b57 a root first used gets its storage id',
-     '                    _write_synced(state.root, ROOT_ID_FILE, new_id := secrets.token_hex(16))\n'
-     '                    rid = new_id',
-     '                    pass'),
-    ('SS12', 'Sol 20e2b57 the binding records the root',
-     '| {state.root: rid}', '| {}'),
-    ('SS12', 'Sol 20e2b57 a root that cannot be written in starts unbound',
-     '                except OSError:\n                    pass\n            if rid is not None:',
-     '                except ValueError:\n                    pass\n            if rid is not None:'),
     # Sol's review of c6eea71
     ('SS12', 'Sol c6eea71 1 the directory locked is the one resolve looked at',
      '            if expect is not None and (st.st_dev, st.st_ino) != expect:', '            if False:'),
-    ('SS12', 'Sol c6eea71 1 take expects the identity resolve saw',
-     'not state.recorded, expect=state.root_identity,', 'not state.recorded, expect=None,'),
-    ('SS12', "Sol c6eea71 1 the locked directory is the node's baseline",
-     '                state = dataclasses.replace(state, root_identity=seen[0])', '                pass'),
+    ('SS12', 'Sol c6eea71 1 take expects the identity resolve saw',     # (re-anchored: the structure ruling, N)
+     'not state.recorded, expect=state.root_identity)', 'not state.recorded, expect=None)'),
+    # ("Sol c6eea71 1 the locked directory is the node's baseline": removed with the node's baseline, ruling N)
     ('SS12', 'Sol c6eea71 3 the opened pointer must be a regular file',
      '            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):\n                return ""',
      '            if False:\n                return ""'),
-    ('N12', "Sol c6eea71 1 the node's baseline is the root take locked",
-     'self._root_identity = getattr(self.state, "root_identity", None) or _dir_identity(self.state.root)',
-     'self._root_identity = _dir_identity(self.state.root)'),
-    ('N12', 'Sol c6eea71 2 the outbox is looked up through the root descriptor',
-     'os.stat(run_outbox.OUTBOX_DIR, dir_fd=dfd, follow_symlinks=False)',
-     'os.lstat(os.path.join(self.state.root, run_outbox.OUTBOX_DIR))'),
-    ('N12', "Sol c6eea71 2 the root's path still names the baseline",
-     '        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity',
-     '        return held == self._root_identity'),
-    ('N12', "Sol c6eea71 2 the descriptor's directory is the baseline",
-     '        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity',
-     '        return _dir_identity(self.state.root) == self._root_identity'),
     # Sol's review of dcfe0d0
     ('N12', 'Sol dcfe0d0 2 no release of a marked run on a listing whose hub did not affirm the protocol',
      "                            elif not self.hub_speaks:\n                                # (Sol's review of dcfe0d0",
      "                            elif False:\n                                # (Sol's review of dcfe0d0"),
-    ('N12', 'Sol dcfe0d0 3 only a lookup answering no such file is absence',     # (re-anchored: Sol c6eea71 2)
-     '                # (Sol\'s review of dcfe0d0, finding 3) only "no such file" is absence\n                return False',
-     '                # (Sol\'s review of dcfe0d0, finding 3) only "no such file" is absence\n                pass'),
     ('N12', 'Sol dcfe0d0 4 the version is an exact integer',
      '        return type(v) is int and v == node_runs.RUN_ATTEMPTS_VERSION',
      '        return v == node_runs.RUN_ATTEMPTS_VERSION'),

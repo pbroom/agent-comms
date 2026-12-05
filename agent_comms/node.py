@@ -18,7 +18,6 @@ import logging
 import os
 import shutil
 import signal
-import stat
 import sys
 import time
 from dataclasses import dataclass
@@ -90,16 +89,6 @@ class _Local:
     sup: Any = None
 
 
-def _dir_identity(path: str) -> tuple | None:
-    """(Sol's review of 874c511, finding 5) A directory's identity (device, inode), not followed through a link; None
-    when it is not there or is not a directory."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
-
-
 def checkout_state(cwd: str | None) -> dict | None:
     """What the hub needs to let a later run take over this run's work (workstreams._inactive): whether the
     checkout is clean, inspected here because the hub cannot see this machine's disk."""
@@ -126,8 +115,6 @@ class Node:
         # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
         # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
         self.state = state if state is not None else supervisor_state.resolve(log_dir)
-        # (Sol's reviews of 874c511, finding 5, and c6eea71, finding 1) the root as `take` locked it (else as it is now)
-        self._root_identity = getattr(self.state, "root_identity", None) or _dir_identity(self.state.root)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
         self.session_group_alive = session_group_alive
         from .session_host import group_alive
@@ -571,37 +558,16 @@ class Node:
             log.warning("run %s: a supervised assignment from a hub that did not affirm the run-attempt protocol: "
                         "held, nothing started", rid)
 
-    def owns_no_run_state(self) -> bool:
-        """(Sol's review of fb13118, finding 3) A node with no run supervision (its key off, and no run state at its
-        start) that can PROVE no attempt of a run is started or owned here: its journal was restored whole at its one
-        location, with no run's record (else `run_sup` would be built), and no run outbox exists there now."""
-        from . import run_outbox
-        if self.run_sup is not None or not self.journal_whole:
-            return False
-        # (Sol's reviews of 874c511, finding 5, and c6eea71, finding 2) the outbox is looked up IN the root through one
-        # descriptor of it, and its absence counts only if that descriptor and the root's path both still name the
-        # directory this node opened (its baseline: as `take` locked it, or at the first look when it was not there
-        # yet, as only a test's node is): a root gone, replaced, or swapped and back meanwhile proves nothing
-        try:
-            dfd = os.open(self.state.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            return False
-        try:
-            try:
-                os.stat(run_outbox.OUTBOX_DIR, dir_fd=dfd, follow_symlinks=False)
-                return False
-            except FileNotFoundError:
-                pass
-            except OSError:
-                # (Sol's review of dcfe0d0, finding 3) only "no such file" is absence
-                return False
-            st = os.fstat(dfd)
-            held = (st.st_dev, st.st_ino)
-        finally:
-            os.close(dfd)
-        if self._root_identity is None:
-            self._root_identity = held
-        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity
+    def _say_no_run_supervision(self, rid: str) -> None:
+        """(The structure ruling, N) A marked assignment, or a stop of one, on a node with NO run supervision: it claims
+        nothing about the attempt from the absence of state here (no start, no refusal, no release). Held, assigned, until
+        this node's key is on again (it then takes it in the ordinary way) or a person runs `board dispatch
+        release-attempt`; its typed reason is on the hub (`not_advertised`: this node states no run-attempt support).
+        Said once (a fixed text, the run id only)."""
+        if rid not in self.waits_said:
+            self.waits_said.add(rid)
+            log.warning("run %s: a supervised assignment on a node with no run supervision: held, nothing started or "
+                        "reported (it waits for this node's [dispatch.runs] supervisor or a person's release)", rid)
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:
         try:
@@ -652,10 +618,9 @@ class Node:
                             elif self.run_sup is not None and node_runs.hub_attempt_of(r) is not None:
                                 # (C3-2c-b-3, P0-2) not reported: said once, as `_start` says it
                                 self._say_journal_wait()
-                            elif node_runs.hub_attempt_of(r) is not None and self.owns_no_run_state():
-                                # (Sol's review of fb13118, finding 3) a key-off node with provably nothing of it
-                                attempt = node_runs.hub_attempt_of(r)
-                                node_runs.no_go(self, rid, attempt, "stopped before start")
+                            elif node_runs.hub_attempt_of(r) is not None:
+                                # (the structure ruling, N) no run supervision here: no "stopped before start"
+                                self._say_no_run_supervision(rid)
                     else:
                         self._start(r)
                 elif local is not None and r.get("stop") in ("terminate", "kill"):
@@ -939,15 +904,6 @@ class Node:
             # refused; held, said once
             self._say_unaffirmed(rid)
             return
-        if hub_attempt is not None and self.run_sup is None and self.owns_no_run_state():
-            # (Sol's review of fb13118, finding 3) its key off and no run state here, provably: no CLI of it started
-            # and nothing of it is owned here, so it is refused before GO, typed, for its exact attempt
-            if rid not in self.waits_said:
-                self.waits_said.add(rid)
-                log.warning("run %s: a supervised assignment this node does not admit (%s): refused before start",
-                            rid, node_runs.REFUSED_KEY_OFF)
-            node_runs.refuse_before_go(self, rid, hub_attempt, node_runs.REFUSED_KEY_OFF)
-            return
         if hub_attempt is not None and self.run_sup is not None and not node_runs.knows_all(self):
             # (the independent review of 6ba07fa, ruling 1a: no read of the outbox on this pass, said there; Sol's check
             # of 72ec6de: the journal not restored whole at this start, said once)
@@ -963,11 +919,13 @@ class Node:
                             hub_attempt)
             return
         if r.get("supervised") is not None and (hub_attempt is None or self.run_sup is None):
-            if rid not in self.waits_said:
+            if hub_attempt is not None:
+                # (the structure ruling, N) no run supervision here: no refusal, no start
+                self._say_no_run_supervision(rid)
+            elif rid not in self.waits_said:
                 self.waits_said.add(rid)
                 log.warning("run %s: a supervised assignment this node cannot run supervised (%s): refused, nothing "
-                            "started", rid, "no supervision here" if hub_attempt is not None
-                            else "its attempt is missing or malformed")
+                            "started", rid, "its attempt is missing or malformed")
             return
         refusal = node_runs.admits(self) if hub_attempt is not None else None
         if refusal is not None:

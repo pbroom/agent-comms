@@ -473,7 +473,7 @@ def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_
 @pytest.mark.parametrize("case", ["outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable",
                                   "pointer-not-json", "pointer-root-not-text",
                                   "root-missing-with-the-variable-set-to-it", "pointer-relative",
-                                  "pointer-a-dangling-link", "root-an-empty-mount-point"])
+                                  "pointer-a-dangling-link"])
 def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, monkeypatch, case):
     """(The independent review of 46d9e19, should 1; the orchestrator's ruling) A node last ran with an external root X
     (its data directory's pointer names X), and the check runs WITHOUT the variable: X is read too and said.
@@ -506,10 +506,6 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
         pointer.write_text("{not json")
     elif case == "pointer-root-not-text":
         pointer.write_text(json.dumps({"root": 5}))
-    elif case == "root-an-empty-mount-point":
-        ext.mkdir()     # (Sol's review of ccc9624: listable, but without the lock file every root a node used keeps)
-    if case in ("outbox-entry-only-there", "root-there-and-empty"):
-        (ext / supervisor_state.LOCK_FILE).write_text("")      # (the root a node used, as `take` leaves it)
     if case == "root-unreadable":
         os.chmod(ext, 0o000)
     try:
@@ -531,8 +527,6 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
                                                                         for u in got["unknown"])
     if case == "outbox-entry-only-there":
         assert "no single location" in got["unknown"][0] and "run-outbox" in got["unknown"][0], got
-    if case == "root-an-empty-mount-point":
-        assert any("no single location" in u and supervisor_state.LOCK_FILE in u for u in got["unknown"]), got
 
 
 @pytest.mark.parametrize("case", ["root-deleted", "pointer-a-dangling-link"])

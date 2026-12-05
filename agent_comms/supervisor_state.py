@@ -29,7 +29,6 @@ import errno
 import fcntl
 import json
 import os
-import secrets
 import stat
 import time
 from dataclasses import dataclass
@@ -41,8 +40,6 @@ ENV = "AGENT_COMMS_SUPERVISOR_STATE"
 MARKER_DIR = "supervisor-markers"
 LOCK_FILE = "node.lock"
 POINTER_FILE = "supervisor-state.json"   # in the data directory, only while the root is external
-ROOT_ID_FILE = "supervisor-root-id"     # (Sol's review of 80d67ae) in an external root: WHICH storage it is
-BINDING_FILE = "supervisor-root-ids.json"   # (Sol's review of 20e2b57) in the data directory: root -> its storage id
 
 
 @dataclass(frozen=True)
@@ -59,8 +56,8 @@ class State:
     refusal: str | None = None
     root_owned: bool = True
     recorded: bool = False      # (Sol's review of 874c511, finding 3) the pointer names this root: it was made before
-    # (Sol's review of c6eea71, finding 1) the root's identity (device, inode) as `resolve` saw it, then as `take`
-    # locked it (one directory, or the start is refused): the node's baseline for "still the same root"
+    # (Sol's review of c6eea71, finding 1) the root's identity (device, inode) as `resolve` saw it: `take` locks that
+    # directory or refuses the start
     root_identity: tuple | None = None
 
 
@@ -114,60 +111,6 @@ def _listable(root: str) -> bool:
     except OSError:
         return False
     return True
-
-
-def _was_locked(root: str) -> bool:
-    """(Sol's review of ccc9624) A node's lock file is in `root` (anything else at its name fails `_lock` after)."""
-    return os.path.lexists(os.path.join(root, LOCK_FILE))
-
-
-def _regular_text(path: str) -> str | None:
-    """A regular file's whole text, never through a link and never waited on; None when it cannot be read so."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)   # (as `_pointer`'s)
-        with os.fdopen(fd, encoding="utf-8") as f:
-            return f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
-    except (OSError, ValueError):
-        return None
-
-
-def _is_id(v: Any) -> bool:
-    return isinstance(v, str) and len(v) == 32 and all(c in "0123456789abcdef" for c in v)
-
-
-def _root_id(root: str) -> str | None:
-    """(Sol's review of 80d67ae) The storage id written in `root` at its first use as a state root, else None."""
-    got = _regular_text(os.path.join(root, ROOT_ID_FILE))
-    return got.strip() if got is not None and _is_id(got.strip()) else None
-
-
-def _bindings(data_dir: str) -> dict | None:
-    """(Sol's review of 20e2b57) Each external root this data directory's node took -> the storage id it found or wrote
-    there, in a file no older build writes (the pointer stays main's, so a downgrade that rewrites it loses nothing).
-    {} when there is no such file; None when it cannot be read whole or is malformed (an id that is null included)."""
-    path = os.path.join(data_dir, BINDING_FILE)
-    if not os.path.lexists(path):
-        return {}
-    text = _regular_text(path)
-    try:
-        got = json.loads(text) if text is not None else None
-    except ValueError:
-        got = None
-    ok = isinstance(got, dict) and all(isinstance(k, str) and _is_id(v) for k, v in got.items())
-    return got if ok else None
-
-
-def _write_synced(directory: str, name: str, text: str) -> None:
-    """`name` in `directory` replaced whole: written to a temporary name, synced, renamed, the directory synced."""
-    tmp = os.path.join(directory, name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(fd, text.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, os.path.join(directory, name))
-    _sync_dir(directory)
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -240,27 +183,6 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
                        f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
                        f"good and held nothing, remove the pointer file {os.path.join(data, POINTER_FILE)!r}")
-        elif refusal is None and last and not _was_locked(last):
-            # (Sol's review of ccc9624) POSITIVE evidence that it is the location used: every root a pointer names was
-            # locked before the pointer was written (here and on main), and its lock file is never removed. A listable
-            # directory without one (an empty mount point left by an unmount while the node was stopped) is not it
-            refusal = (f"the location this node last used, {last!r}, holds no {LOCK_FILE!r}, which every location a "
-                       f"node used keeps, so it is not that location (a volume not mounted over it?): mount it, or set "
-                       f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
-                       f"{os.path.join(data, POINTER_FILE)!r}")
-        elif refusal is None and last and (bound := _bindings(data)) is None:
-            # (Sol's review of 20e2b57) the record of which storage each root was cannot be read whole: none is shown
-            refusal = (f"the record of the storage this node used, {os.path.join(data, BINDING_FILE)!r}, cannot be "
-                       f"read: restore it, or remove it and the pointer file {os.path.join(data, POINTER_FILE)!r} if "
-                       f"{last!r} is the location this node used")
-        elif refusal is None and last and last in bound and _root_id(last) != bound[last]:
-            # (Sol's reviews of 80d67ae and 20e2b57) a lock file proves only that SOME node used the directory: the
-            # binding records which storage (the id `take` found or wrote in it), and a directory without that id (a
-            # mount point once used as a root itself, its volume not mounted now) is not that storage
-            refusal = (f"the location this node last used, {last!r}, is not the storage it used there (its "
-                       f"{ROOT_ID_FILE!r} is missing or another: a volume not mounted over it?): mount it, or set "
-                       f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
-                       f"{os.path.join(data, POINTER_FILE)!r}")
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
             if not last or _has_records(old):
@@ -300,11 +222,10 @@ CONTENDED_RETRY_SECONDS = 0.5
 CONTENDED_STEP_SECONDS = 0.01
 
 
-def _lock(directory: str, what: str, create: bool = True, expect: tuple | None = None,
-          seen: list | None = None) -> int:
+def _lock(directory: str, what: str, create: bool = True, expect: tuple | None = None) -> int:
     """(Sol's review of c6eea71, finding 1) The directory is opened ONCE: its identity checked against `expect` (what
-    `resolve` looked at; another directory in its place since is unusable) and given back in `seen`, and the lock
-    file opened through that descriptor, so what was judged, what is locked and the node's baseline are one."""
+    `resolve` looked at; another directory in its place since is unusable), and the lock file opened through that
+    descriptor, so what was judged and what is locked are one."""
     try:
         if create:
             os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -316,16 +237,12 @@ def _lock(directory: str, what: str, create: bool = True, expect: tuple | None =
             st = os.fstat(dfd) if dfd is not None else os.lstat(directory)
             if expect is not None and (st.st_dev, st.st_ino) != expect:
                 raise OSError(errno.ESTALE, "replaced since it was looked at")
-            # (Sol's review of ccc9624) a root not made here gets no lock file either: a recorded root has one (checked
-            # by `resolve`), and a refused start never leaves the evidence a later start would take for "used here"
-            flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
             fd = (os.open(LOCK_FILE, flags, 0o600, dir_fd=dfd) if dfd is not None
                   else os.open(os.path.join(directory, LOCK_FILE), flags, 0o600))
         finally:
             if dfd is not None:
                 os.close(dfd)
-        if seen is not None:
-            seen.append((st.st_dev, st.st_ino))
     except OSError as e:
         raise LockUnusable(_facts(e)) from None
     try:
@@ -392,14 +309,10 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
             # (Sol's reviews of 9861f0a and 874c511, finding 3) only an ACCEPTED first use makes the root: a root the
             # pointer already names, and every refused start, is locked without making it, so one that is not there
             # (a volume not mounted, or gone since `resolve` looked) is never recreated empty: unusable, not owned
-            # (Sol's review of c6eea71, finding 1) the directory locked is the one `resolve` saw (when it saw one), and
-            # its identity is the node's baseline
-            seen: list = []
+            # (Sol's review of c6eea71, finding 1) the directory locked is the one `resolve` saw (when it saw one)
             try:
                 fds.append(_lock(state.root, "supervisor state directory",
-                                 create=state.refusal is None and not state.recorded, expect=state.root_identity,
-                                 seen=seen))
-                state = dataclasses.replace(state, root_identity=seen[0])
+                                 create=state.refusal is None and not state.recorded, expect=state.root_identity))
             except LockUnusable as e:
                 # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
                 # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno
@@ -411,19 +324,6 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
                     f"instead)"))
         if state.external and state.refusal is None:
             tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
-            # (Sol's reviews of 80d67ae and 20e2b57) the root's storage id: the one it holds (checked against the
-            # binding by `resolve`), else a new one written there; then the binding; both synced BEFORE the pointer
-            # names the root. A root this node may lock but not write in gets none: unbound, as before this PR
-            rid = _root_id(state.root)
-            if rid is None:
-                try:
-                    _write_synced(state.root, ROOT_ID_FILE, new_id := secrets.token_hex(16))
-                    rid = new_id
-                except OSError:
-                    pass
-            if rid is not None:
-                _write_synced(state.data_dir, BINDING_FILE,
-                              json.dumps((_bindings(state.data_dir) or {}) | {state.root: rid}))
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
