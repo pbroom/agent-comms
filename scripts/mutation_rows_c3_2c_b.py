@@ -548,4 +548,20 @@ ROWS = [
     ('HN10', 'Sol 1bfbb6d 3 an unmarked row is never release evidence',
      '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
      '    if (not isinstance(r, dict) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3'),
+    # C3-2c-c part 0: the stop calls that had a pin and no row (the independent review of #153). A marked run refuses
+    # a stop naming no attempt, so each mutant's stop is LOST. The two dispatcher call sites carry the attempt through
+    # their tracked child: the mutant sends that one stop past the child, unbound (a local child keeps main's call).
+    ('HN10', 'C3-2c-c-0 the child\'s kill is bound to its attempt',
+     'request_stop(self.board, self.run_id, "kill", attempt=self.attempt)',
+     'request_stop(self.board, self.run_id, "kill")'),
+    ('DS10', 'C3-2c-c-0 the dispatcher\'s own timeout stops through its bound child',
+     '                    run.timed_out, run.terminated_at = True, now\n                    run.child.terminate()',
+     '                    run.timed_out, run.terminated_at = True, now\n'
+     '                    (nodes.request_stop(self.board, run.run_id, "terminate") if isinstance(run.child, '
+     'nodes.RemoteChild) else run.child.terminate())'),
+    ('DS10', 'C3-2c-c-0 a stopping dispatcher\'s kill escalation goes through its bound child',
+     '            for run in self.running.values():\n                run.child.kill()\n            sleep(0.2)',
+     '            for run in self.running.values():\n'
+     '                (nodes.request_stop(self.board, run.run_id, "kill") if isinstance(run.child, nodes.RemoteChild) '
+     'else run.child.kill())\n            sleep(0.2)'),
 ]
