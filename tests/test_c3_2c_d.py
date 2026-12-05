@@ -93,6 +93,18 @@ def deferred(env) -> list[tuple]:
     return [(d["post_id"], d["reason"], d["node"]) for d in dispatch.deferred_runs(env.board, env.p["human"])]
 
 
+def dispatch_list(env, monkeypatch, capsys, key: bool) -> str:
+    """`board dispatch list`'s text, on this machine's configuration with the dispatcher's key as given."""
+    from agent_comms import cli
+    from test_c3_2c_c_release import _cli
+    config = dispatch.DispatchConfig.from_dict({"runs": {"supervisor": key}})
+    monkeypatch.setattr(dispatch.DispatchConfig, "load", classmethod(lambda cls, *a, **k: config))
+    _cli(env, monkeypatch, env.tokens["human"])
+    capsys.readouterr()
+    cli.main(["dispatch", "list"])
+    return capsys.readouterr().out
+
+
 def link(env, wrapper_id: int, source_id: int, recipient="grok") -> None:
     """A server-made recovery lineage: `wrapper_id` inherits `source_id`'s execution requirements (recovery.py)."""
     import json
@@ -200,11 +212,10 @@ def test_c3_2c_d_a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait
     assert runs(nenv) == [] and "ready_wait" not in pending(nenv)[0]
     assert dispatch.waiting_runs(nenv.board, nenv.p["human"]) == []
     assert deferred(nenv) == [(post["id"], nodes.ROUTE_GONE, "laptop")], "said from the first deferred pass"
-    from agent_comms import cli
-    from test_c3_2c_c_release import _cli
-    _cli(nenv, monkeypatch, nenv.tokens["human"])
-    cli.main(["dispatch", "list"])
-    assert f"request {post['id']}: route_gone (node laptop)" in capsys.readouterr().out
+    listed = dispatch_list(nenv, monkeypatch, capsys, key=True)
+    assert f"request {post['id']}: route_gone (node laptop)" in listed
+    # (Sol's review of e21d9c4, finding 5) a dispatcher whose key is off now shows no deferral a key-on pass left
+    assert "deferred at the dispatcher's last pass" not in dispatch_list(nenv, monkeypatch, capsys, key=False)
     hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
     nenv.clock.advance(1)
     nenv.d.tick()
@@ -453,10 +464,10 @@ def test_c3_2c_d_sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_p
     post = signed_in_request(nenv, "grok")
     real, withdrawn = access._eligible, []
 
-    def eligible(board, human, sid, post_id, recipient, to_agent):
+    def eligible(board, human, sid, post_id, recipient, to_agent, **kw):
         if to_agent == "claude" and withdrawn:      # (withdrawn just before the handoff's transaction, and since)
             raise Conflict("withdrawn")
-        return real(board, human, sid, post_id, recipient, to_agent)
+        return real(board, human, sid, post_id, recipient, to_agent, **kw)
     monkeypatch.setattr(access, "_eligible", eligible)
     before(monkeypatch, access, "route_successor", lambda: withdrawn.append(True))
     nenv.d.tick()
@@ -589,6 +600,147 @@ def test_c3_2c_d_sol_the_headless_blocker_takes_the_decisions_routes_where_the_b
     nenv.clock.advance(1)
     nenv.d.tick()
     one_launch(nenv)
+
+
+def two_holders(nenv, desk_room=2):
+    """grok holds no sign-in; claude and codex both hold it on the desk (name order: claude first)."""
+    grok, codex = handoff_world(nenv)
+    nenv.d.config.nodes["desk"]["agents"] = ["codex", "claude"]
+    allow(nenv, agents=["claude"])
+    grok(ready(), held=False)
+    desk = lambda: nodes.hello(nenv.board, nenv.p["desk"], [PROJECT], ["codex", "claude"], desk_room,  # noqa: E731
+                               access={"codex": SIGNED_IN, "claude": SIGNED_IN}, run_attempts=ready())
+    desk()
+    return grok, desk
+
+
+def test_c3_2c_e21_1_the_successor_is_selected_in_the_snapshot_and_none_other_that_pass(nenv, monkeypatch):
+    """(Sol's review of e21d9c4, finding 1) The snapshot selects claude. claude's eligibility is withdrawn after the
+    decision and before the handoff: the handoff to claude is refused in its transaction and NO other holder (codex) is
+    tried that pass; the next pass selects afresh, passes claude over and hands to codex."""
+    from agent_comms.core import Conflict
+    two_holders(nenv)
+    post = signed_in_request(nenv, "grok")
+    real, withdrawn = access._eligible, []
+
+    def eligible(board, human, sid, post_id, recipient, to_agent, **kw):
+        if to_agent == "claude" and withdrawn:
+            raise Conflict("withdrawn")
+        return real(board, human, sid, post_id, recipient, to_agent, **kw)
+    monkeypatch.setattr(access, "_eligible", eligible)
+    real_decide = nenv.d._decide
+
+    def deciding(*a, **k):
+        out = real_decide(*a, **k)
+        withdrawn.append(True)      # (just after the snapshot, before anything else of this pass)
+        return out
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued"
+    assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_REFUSED, None)]
+    nenv.clock.advance(1)
+    nodes.hello(nenv.board, nenv.p["desk"], [PROJECT], ["codex", "claude"], 2,
+                access={"codex": SIGNED_IN, "claude": SIGNED_IN}, run_attempts=ready())
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.tick()
+    assert [r["routed_to"] for r in runs(nenv) if r["status"] == "routed"] == ["codex"]
+
+
+@pytest.mark.parametrize("when", ["at-the-selection", "before-the-commit"])
+def test_c3_2c_e21_2_a_full_successor_is_never_handed_the_request(nenv, monkeypatch, when):
+    """(Sol's review of e21d9c4, finding 2) The desk (claude's and codex's sign-in) has room for one run. Full at the
+    selection: no handoff, the item WAITS (`successor_full`, said), never fails; full by the commit: the handoff's own
+    transaction finds it full, nothing is written (`successor_full`). Room again: handed off once."""
+    grok, desk = two_holders(nenv, desk_room=1)
+    busy = lambda: nodes.assign(nenv.board, "desk", {"run_id": "busy", "agent": "codex", "thread_id": nenv.tid,  # noqa
+                                                     "project": PROJECT, "prompt": "x"})
+    if when == "at-the-selection":
+        busy()
+    else:
+        before(monkeypatch, access, "route_successor", busy)
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
+    assert deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_FULL, None)]
+    nodes.report(nenv.board, nenv.p["desk"], "busy", "ended", exit_code=0)
+    nenv.clock.advance(1)
+    desk()
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.tick()
+    assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
+
+
+def test_c3_2c_e21_3_a_denial_recorded_before_the_publication_lock_publishes_nothing(nenv, monkeypatch):
+    """(Sol's review of e21d9c4, finding 3) A browser policy denial for the request's signed-in origin lands after
+    `_launch`'s browser checks and before the publication transaction (the origin lists unchanged): nothing published
+    (`browser_denied`); the next pass's preflight fails it as any denied request, never published."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    charged = left(nenv)
+    before(monkeypatch, nodes, "assign", lambda: nenv.board.conn.execute(
+        "INSERT INTO browser_permission_gates(project,origin,denied,epoch,reason,created_by) VALUES (?,?,1,1,?,?)",
+        (PROJECT, ORIGIN, "denied by policy", "human")))
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], dispatch.BROWSER_DENIED, "laptop")]
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    assert assigned(nenv) == [] and request_state(nenv, post) == "blocked"
+    assert sorted(r["status"] for r in runs(nenv)) == ["preflight_failed", "unpublished"]
+
+
+def test_c3_2c_e21_4_selecting_a_successor_writes_nothing(nenv, monkeypatch):
+    """(Sol's review of e21d9c4, finding 4) The decision, its successor's eligibility included, writes nothing (no
+    session touched or made): the connection's change count is the same before and after it."""
+    two_holders(nenv)
+    signed_in_request(nenv, "grok")
+    real, seen = nenv.d._decide, []
+
+    def deciding(*a, **k):
+        before_ = nenv.board.conn.total_changes
+        out = real(*a, **k)
+        seen.append((out.kind, out.successor, nenv.board.conn.total_changes - before_))
+        return out
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    assert seen == [(dispatch.HANDOFF, ("claude", "desk"), 0)], seen
+
+
+def test_c3_2c_e21_4_an_unexpected_error_in_the_eligibility_check_is_no_denial(nenv, monkeypatch):
+    """(Sol's review of e21d9c4, finding 4) An error that is not one of the board's refusals while claude's eligibility
+    is read: not taken for a denial (codex is NOT selected in its place); the item waits, said `handoff_check_failed`."""
+    two_holders(nenv)
+    post = signed_in_request(nenv, "grok")
+    real = access._eligible
+
+    def eligible(board, human, sid, post_id, recipient, to_agent, **kw):
+        if to_agent == "claude" and kw.get("probe"):
+            raise RuntimeError("the read failed")
+        return real(board, human, sid, post_id, recipient, to_agent, **kw)
+    monkeypatch.setattr(access, "_eligible", eligible)
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
+    assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_CHECK_FAILED, None)]
+
+
+def test_c3_2c_e21_5_requirements_changed_after_the_reservation_are_said_that_pass(nenv, monkeypatch):
+    """(Sol's review of e21d9c4, finding 5) A browser requirement bound after the reservation and before `_launch`'s
+    first check: the launch refunded, the trigger kept, and `requirements_changed` said from that pass."""
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = human_post(nenv, ["grok"], body="Browser audit of the About dialog")
+    charged = left(nenv)
+    from test_dispatch_headless_browser import URL as HEADLESS
+    after_reservation(monkeypatch, nenv, lambda: br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"],
+                                                                post["id"], "grok", HEADLESS))
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert runs(nenv) == [] and deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")]
 
 
 # ---------------------------------------------------------------- the waiting reason on the first refused pass

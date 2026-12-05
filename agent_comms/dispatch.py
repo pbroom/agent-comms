@@ -1035,6 +1035,10 @@ DEFERRED = "deferred"     # (C3-2c-d) `_route_by_access`'s answer when its hando
 LOCAL, REMOTE, WAIT, HANDOFF, FAILED = "local", "remote", "wait", "handoff", "failed"    # (C3-2c-d) `Decision.kind`
 REQUIREMENTS_CHANGED = "requirements_changed"   # (C3-2c-d) the request's bound browser requirements changed since
 HANDOFF_REFUSED = "handoff_refused"     # (C3-2c-d) the chosen successor refused inside the handoff's transaction
+SUCCESSOR_FULL = "successor_full"       # (C3-2c-d) every eligible holder of the sign-in is full now: it waits
+HANDOFF_CHECK_FAILED = "handoff_check_failed"   # (C3-2c-d) a handoff's eligibility could not be read: it waits
+BROWSER_DENIED = "browser_denied"       # (C3-2c-d) the request's browser target is denied by policy now
+SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)     # (C3-2c-d) the WAITs kept as `deferred` (main's waits say nothing)
 
 
 @dataclass
@@ -1069,6 +1073,8 @@ class Decision:
     #                                     "signed_in_busy"
     waits: dict | None = None           # WAIT "node_not_ready": node -> its readiness reason (`nodes.readiness`)
     successors: list = field(default_factory=list)      # HANDOFF: [(agent, "local" or a node)], in name order
+    successor: tuple | None = None      # HANDOFF: the ONE (agent, route) selected in the snapshot, or None
+    request_row: dict | None = None     # HANDOFF: the original's request row as the snapshot read it
     access: list = field(default_factory=list)          # REMOTE: the node's declared access for this runner
     capability: dict = field(default_factory=dict)      # REMOTE: its runner key and whether it attaches a browser
     seen: float | None = None           # REMOTE: the node's last hello (freshness)
@@ -2515,7 +2521,7 @@ class Dispatcher:
                 # trigger defers; no other route this pass, never "here" for want of a node. A readiness reason is
                 # shown from this pass on (`waiting_runs`); any other reason is kept as this pass's deferral (`deferred`,
                 # `deferred_runs`: Sol's review of fc91a63, finding 5)
-                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED):
+                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED, BROWSER_DENIED):
                     item["deferred"] = {"reason": why, "node": decision.node}
                     return ROUTE_CHANGED
                 item["ready_wait"] = {decision.node: why}
@@ -2762,6 +2768,9 @@ class Dispatcher:
                         item["ready_wait"] = decision.waits
                         changed = True
                     elif decision.waits is None and item.pop("ready_wait", None) is not None:
+                        changed = True
+                    if decision.wait in SAID_WAITS:     # (Sol's review of e21d9c4: a handoff's wait is said)
+                        item["deferred"] = {"reason": decision.wait, "node": None}
                         changed = True
                     continue    # (a full or busy node: as behind max_concurrent, nothing said)
                 if item.pop("ready_wait", None) is not None:
@@ -3042,7 +3051,7 @@ class Dispatcher:
                 return d
             if d.signed_in and d.post_id and d.where_any is None:
                 d.kind, d.successors = HANDOFF, self._holders(agent, project, d.signed_in)
-                return d
+                return self._select_successor(d, item)
             if d.signed_in and d.where is None and d.where_any != "local":
                 d.kind, d.wait = WAIT, "signed_in_node_full"
                 return d
@@ -3069,6 +3078,42 @@ class Dispatcher:
                 d.kind = FAILED     # no route at all: here no checkout, and no node (ready or not) takes it
             return d
 
+    def _select_successor(self, d: Decision, item: dict) -> Decision:
+        """(C3-2c-d; Sol's review of e21d9c4, findings 1, 2 and 4) Inside `_decide`'s snapshot: the ONE successor of a
+        HANDOFF decision, the first holder (name order) that is approved (`_dispatchable`), listed (`_account_blocker`),
+        eligible by `route_successor`'s own checks read without a write (`access.handoff_refusal`: an expected denial
+        passes it over, as main passes over a holder whose handoff raised) and has room now. None selected: holders
+        refused all, so main's preflight judges it; holders eligible but all full: a WAIT (`successor_full`), never a
+        failure. An unexpected error in the check: a WAIT (`handoff_check_failed`). Both kept as `deferred`."""
+        post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (d.post_id,)).fetchone()
+        rows = [r for r in requests.for_post(self.board, post) if r['assigned_agent'] == d.agent
+                and r['state'] in ('queued', 'blocked')] if post is not None else []
+        if not rows or access.routed_successor(self.board, d.post_id) is not None:
+            return d    # (no request to hand, or routed once already: main's preflight blocks it with the reason)
+        d.request_row = dict(rows[0])
+        rules, full = self.board.active_dispatch_rules(self.human), False
+        for to_agent, route in d.successors:
+            if not self._dispatchable(rules, to_agent, d.thread_id, self.board.now()) or self._account_blocker(
+                    to_agent, item):
+                continue
+            try:
+                refused = access.handoff_refusal(self.board, self.human, d.post_id, rows[0]['recipient'], to_agent)
+            except Exception as e:
+                log.info("could not check a handoff of request %s to %s (%s): it waits", d.post_id, to_agent,
+                         type(e).__name__)
+                d.kind, d.wait = WAIT, HANDOFF_CHECK_FAILED
+                return d
+            if refused is not None:
+                continue
+            if self._signed_in_route(to_agent, d.project, d.signed_in) != route:
+                full = True     # (it holds the sign-in, room aside, but has no room now)
+                continue
+            d.successor = (to_agent, route)
+            return d
+        if full:
+            d.kind, d.wait = WAIT, SUCCESSOR_FULL
+        return d
+
     def _holders(self, exclude: str, project: str, origins: list[str]) -> list[tuple[str, str]]:
         """(C3-2c-d) `_access_agents`' holders as routes ("local" or a node), for the handoff's decision and its
         revalidation: other active agents whose runner holds a signed-in browser for these origins, in name order."""
@@ -3089,6 +3134,15 @@ class Dispatcher:
         a LOCAL one depends on this machine's configuration only: None."""
         if self._route_inputs(d.agent, d.thread_id, {"post_id": d.post_id}) != d.route()["inputs"]:
             return REQUIREMENTS_CHANGED
+        # (Sol's review of e21d9c4, finding 3) the request's browser policy too: a denial recorded since the last
+        # browser check leaves the origin lists as they were (a signed-in origin is never filtered by it), so it is
+        # asked here, of each requirement the run would carry (`_headless_blocker`'s gate). The item defers; the next
+        # pass's preflight then fails it as it would any denied request (never published, never routed around)
+        from . import browser_readiness
+        for req in self._execution_browser_requirements(d.agent, d.thread_id, [d.post_id] if d.post_id else [],
+                                                        include_thread_fallback=False):
+            if browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']):
+                return BROWSER_DENIED
         if d.kind != REMOTE or d.node is None:
             return None
         return nodes.fits(self.board, d.node, d.project, d.agent, d.runtime, self.config.nodes, **d.needs())
@@ -3164,56 +3218,31 @@ class Dispatcher:
                          decision: Decision | None = None) -> bool | str:
         """A signed-in browser request whose addressed agent has no runner holding that sign-in goes to another agent
         that has one (access.route_successor). True when it was routed: the item is settled for this agent.
-        (C3-2c-d) With a decision (the key on): only a HANDOFF decision is handed off, to the holders it named, and the
-        handoff revalidates both routes inside its own write transaction (`_handoff_check`); on drift nothing is written
-        and the answer is DEFERRED: this item's pass ends, its trigger kept."""
+        (C3-2c-d) With a decision (the key on): `_hand_off`, the ONE successor the decision selected, or none."""
         post_id, project = item.get('post_id'), rule['project']
         if not post_id or item.get('managed'):
             return False
         if decision is not None:
-            if decision.kind != HANDOFF:
-                return False
-            origins = decision.signed_in
-        else:
-            origins = self._signed_in_origins(agent, item['thread_id'], [post_id])
-            if not origins or self._signed_in_route(agent, project, origins, room=False) is not None:
-                return False
+            return self._hand_off(item, agent, rule, now, decision)
+        origins = self._signed_in_origins(agent, item['thread_id'], [post_id])
+        if not origins or self._signed_in_route(agent, project, origins, room=False) is not None:
+            return False
         if access.routed_successor(self.board, post_id) is not None:
             return False   # never routed twice: it blocks with the reason instead
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
         rows = [r for r in requests.for_post(self.board, post) if r['assigned_agent'] == agent
                 and r['state'] in ('queued', 'blocked')] if post is not None else []
-        holders = ([(a, "the board's machine" if w == "local" else f"node {w}", w) for a, w in decision.successors]
-                   if decision is not None else [(a, w, None) for a, w in self._access_agents(agent, project, origins)])
-        for to_agent, where, route in holders:
+        for to_agent, where in self._access_agents(agent, project, origins):
             if not rows:
                 break
             if not self._dispatchable(rules, to_agent, item['thread_id'], now):
                 continue   # it would never be launched: try the next holder
             if self._account_blocker(to_agent, item):
                 continue   # the hub's opt-in list bars it from the thread's project (agent_accounts.py): the next
-            if decision is not None and access.handoff_refusal(self.board, self.human, post_id, rows[0]['recipient'],
-                                                               to_agent) is not None:
-                continue   # (C3-2c-d) a genuine denial, seen at selection: passed over, as main passes it over
             try:
                 successor = access.route_successor(self.board, self.human, post_id, rows[0]['recipient'], to_agent,
-                                                   origins, where, **({} if decision is None else {
-                                                       "revalidate": self._handoff_check(item, agent, project, origins,
-                                                                                         rows[0], to_agent, route, now)}))
-            except access.HandoffDeferred as e:
-                log.info("not routing request %s from %s to %s by access this pass: %s; it stays pending", post_id,
-                         agent, to_agent, e.why)
-                item["deferred"] = {"reason": e.why, "node": None}
-                return DEFERRED
+                                                   origins, where)
             except Exception as e:
-                if decision is not None:
-                    # (Sol's review of fc91a63, finding 3) the selected successor passed every check at selection, so a
-                    # refusal inside the transaction is drift since then: nothing written, and no other holder is
-                    # chosen this pass (the next pass selects afresh, passing over one still refused). The type only
-                    log.info("not routing request %s from %s to %s by access this pass: refused inside the handoff "
-                             "(%s); it stays pending", post_id, agent, to_agent, type(e).__name__)
-                    item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}
-                    return DEFERRED
                 log.warning("could not route request %s by access to %s: %s", post_id, to_agent, e)
                 continue
             self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
@@ -3225,6 +3254,44 @@ class Dispatcher:
                      post_id, agent, to_agent, where, ", ".join(origins))
             return True
         return False
+
+    def _hand_off(self, item: dict, agent: str, rule: dict, now: float, decision: Decision) -> bool | str:
+        """(C3-2c-d; Sol's reviews of fc91a63 and e21d9c4, finding 1) The key-on handoff: only a HANDOFF decision, and
+        only to the ONE successor its snapshot selected (`_decide`: the first holder approved, listed, eligible by
+        `route_successor`'s own checks, and with room). That handoff commits, or the item defers: its own transaction
+        revalidates both routes (`_handoff_check`), and any refusal there is drift since the selection (the item
+        deferred, its typed reason kept, no other holder this pass). True when routed; DEFERRED; False when the
+        decision selected none (main's preflight then judges it)."""
+        if decision.kind != HANDOFF or decision.successor is None or decision.request_row is None:
+            return False
+        post_id, project, origins, row = item['post_id'], rule['project'], decision.signed_in, decision.request_row
+        to_agent, route = decision.successor
+        where = "the board's machine" if route == "local" else f"node {route}"
+        try:
+            successor = access.route_successor(
+                self.board, self.human, post_id, row['recipient'], to_agent, origins, where,
+                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now))
+        except access.HandoffDeferred as e:
+            log.info("not routing request %s from %s to %s by access this pass: %s; it stays pending", post_id,
+                     agent, to_agent, e.why)
+            item["deferred"] = {"reason": e.why, "node": None}
+            return DEFERRED
+        except Exception as e:
+            # (Sol's review of fc91a63, finding 3) the selected successor passed every check in the snapshot, so a
+            # refusal inside the transaction is drift since then: nothing written, and no other holder is chosen this
+            # pass (the next pass selects afresh, passing over one still refused). The type only
+            log.info("not routing request %s from %s to %s by access this pass: refused inside the handoff (%s); it "
+                     "stays pending", post_id, agent, to_agent, type(e).__name__)
+            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}
+            return DEFERRED
+        self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
+                      "thread_id": item['thread_id'], "rule_id": rule["id"], "post_seq": item["seq"],
+                      "request_ids": [post_id], "status": "routed", "routed_to": to_agent, "successor_post_id": successor,
+                      "note": f"routed by access to {to_agent} on {where}",
+                      "started_at": now, "ended_at": now, "pid": None})
+        log.info("routed request %s from %s to %s (%s holds a signed-in browser for %s)",
+                 post_id, agent, to_agent, where, ", ".join(origins))
+        return True
 
     def _handoff_check(self, item: dict, agent: str, project: str, origins: list[str], row: dict, to_agent: str,
                        route: str | None, now: float) -> Callable[[], str | None]:
@@ -3251,8 +3318,11 @@ class Dispatcher:
                 return "successor_not_approved"
             if self._account_blocker(to_agent, item):
                 return "successor_not_listed"
-            if self._signed_in_route(to_agent, project, origins, room=False) != route:
-                return "successor_route_changed"
+            if self._signed_in_route(to_agent, project, origins) != route:
+                # (Sol's review of e21d9c4, finding 2) with room, as at the selection: a node full since then is no
+                # route for a handoff that would block the original for a successor that must wait
+                return ("successor_full" if self._signed_in_route(to_agent, project, origins, room=False) == route
+                        else "successor_route_changed")
             return None
         return check
 
@@ -3618,6 +3688,8 @@ class Dispatcher:
             self._release_claim(rule.get("project"), agent, item)
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             item["requeue"] = True
+            if decision is not None:    # (Sol's review of e21d9c4, finding 5: said from this pass on)
+                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": reserved.get("node")}
             log.info("not launching %s for thread %s: its requirements changed since its checkout was reserved; it "
                      "waits for a new reservation", agent, thread_id)
             return

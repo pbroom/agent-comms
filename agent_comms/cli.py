@@ -999,7 +999,9 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
         # (C3-2c-c part 2) launches waiting for a node ready for supervised runs: only while there is one
         waiting = dispatch.waiting_runs(board, p)
         stated = dispatch.stated_readiness(board, p)    # (only nodes whose key is on say anything)
-        deferred = dispatch.deferred_runs(board, p)     # (C3-2c-d: the key-on dispatcher's other deferrals)
+        # (C3-2c-d: the key-on dispatcher's other deferrals; Sol's review of e21d9c4, finding 5: only while this
+        # machine's dispatcher key is on, so a key-off restart never shows one an earlier key-on pass left)
+        deferred = dispatch.deferred_runs(board, p) if config.runs.supervisor is True else []
         out({"dispatcher": status, "rules": rules, "inbox_policies": policies, "runs": runs, "runners": config.runners}
             | ({"waiting_for_ready_node": waiting} if waiting else {})
             | ({"deferred_last_pass": deferred} if deferred else {})

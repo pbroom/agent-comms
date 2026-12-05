@@ -82,14 +82,22 @@ class HandoffDeferred(Exception):
         self.why = why
 
 
-def _eligible(board, human, sid: int, post_id: int, recipient: str, to_agent: str):
+def _eligible(board, human, sid: int | None, post_id: int, recipient: str, to_agent: str, *, probe: bool = False):
     """`route_successor`'s checks before it writes, in its order (moved here unchanged, C3-2c-d): the request and
     recipient, not sealed or managed, queued or blocked, not routed already, `to_agent`'s execution authorization, the
     hub's opt-in list, the linked task's grant, a signed-in (desktop) requirement. Returns (source, row, requirement);
-    a refusal raises (Conflict and its kin), and nothing here writes."""
+    a refusal raises (Conflict and its kin). With `probe` (Sol's review of e21d9c4, finding 4) nothing is written: the
+    request is read as `requests._context` reads it for the human (the post as the human sees it, its recipient's
+    row) without validating, so touching, the human's session; the checks after it are reads."""
     from . import agent_accounts, browser_readiness, decision_actions, requests, workstreams
-    from .core import Conflict
-    source, row = requests._context(board, human, sid, post_id, recipient)
+    from .core import Conflict, Invalid
+    if probe:
+        source = board.get_post(human, post_id)
+        row = next((r for r in source['requests'] if r['recipient'] == recipient), None)
+        if row is None:
+            raise Invalid('post has no response request for that original recipient')
+    else:
+        source, row = requests._context(board, human, sid, post_id, recipient)
     if source['sealed'] or workstreams.get_for_post(board, post_id) is not None:
         raise Conflict('sealed or managed requests are not routed by access')
     if row['state'] not in ('queued', 'blocked'):
@@ -113,13 +121,15 @@ def _eligible(board, human, sid: int, post_id: int, recipient: str, to_agent: st
 
 
 def handoff_refusal(board, human, post_id: int, recipient: str, to_agent: str) -> str | None:
-    """(C3-2c-d) Whether `route_successor` would refuse this handoff on its own checks (`_eligible`), read now, outside
-    any write: the refusal's TYPE name (a genuine denial: the holder is passed over, as main passes over one whose
-    handoff raised), or None. The key-on dispatcher asks it when it selects a successor, so that a refusal INSIDE the
-    handoff's transaction can only be drift since the selection."""
+    """(C3-2c-d) Whether `route_successor` would refuse this handoff on its own checks (`_eligible`, probing: nothing
+    written, no session touched), read now: an EXPECTED denial (the board's own refusals, `BoardError`) gives its type
+    name (the holder is passed over, as main passes over one whose handoff raised), else None. Any other error is not a
+    denial and is raised to the caller. The key-on dispatcher asks it when it selects a successor, inside its snapshot,
+    so that a refusal INSIDE the handoff's transaction can only be drift since the selection."""
+    from .core import BoardError
     try:
-        _eligible(board, human, board.human_session(human), post_id, recipient, to_agent)
-    except Exception as e:      # (the type only: never the message, which may carry request text)
+        _eligible(board, human, None, post_id, recipient, to_agent, probe=True)
+    except BoardError as e:     # (the type only: never the message, which may carry request text)
         return type(e).__name__
     return None
 
