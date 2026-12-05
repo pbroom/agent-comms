@@ -1028,6 +1028,7 @@ SCALARS = ("live_minutes", "poll_seconds", "timeout_minutes", "kill_grace_second
 WORKTREE_PRUNE_SECONDS = 3600
 HOSTED_HOLDS = "hosted"     # reserve_dispatch_launch's reason when a hosted session took the request meanwhile
 CHECKOUT_BUSY = "checkout"  # ... and when an agent's task for a hosted session took the run directory meanwhile
+NODE_NOT_READY = "node_not_ready"   # ... and (the key on) when the run's node is no longer ready: it waits, uncharged
 # One run per checkout, both ways round, decided in the launch transaction (`_launch_check`): a reserved launch leaves
 # this claim on its project's checkout, which a hosted session's automatic turn respects (hosted._checkout_busy) until
 # the run's own record (which `_launch` writes right after) covers it. Expires by itself: the safe side is the wait.
@@ -2431,6 +2432,11 @@ class Dispatcher:
                 return refused
             t = self.board.now()
             dest = self._destination(agent, project, thread_id, item, inbox) if isinstance(project, str) else None
+            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:
+                # (The Codex review bot's finding on 312e9dc) "no ready node" is not "run it here": its node lost its
+                # readiness since `_ready_wait`; refused before anything is charged, and the trigger waits
+                item["ready_wait"] = waits
+                return NODE_NOT_READY
             try:
                 turns = hosted_wake.turn_sessions(self.board, t)
             except Exception:
@@ -2696,6 +2702,10 @@ class Dispatcher:
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
                     error = 'Configured runner directory differs from the verified fallback environment'
                 item['delivery'] = delivery
+            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:
+                item["ready_wait"] = waits      # (the bot's finding on 312e9dc) its node lost readiness: it waits
+                changed = True
+                continue
             if error:
                 self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
                               "thread_id": thread_id, "rule_id": rule["id"], "post_seq": item["seq"],
@@ -2874,6 +2884,14 @@ class Dispatcher:
             return nodes.unready(self.board, project, agent, rt, allowed, headless_browser=True) or None
         return None
 
+    def _node_wait(self, agent: str, project: Any, thread_id: int, item: dict, inbox: bool) -> dict[str, str] | None:
+        """(The Codex review bot's finding on 312e9dc) `_ready_wait` asked AGAIN where a later step would take "no ready
+        node" for "no node" (the reservation's destination, a failed preflight, routing by access): the key on, a run
+        for a node, not ready now: its waits. Else None (the key off: main's path, unchanged)."""
+        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):
+            return None
+        return self._ready_wait(agent, project, thread_id, item)
+
     def _browser_node_busy(self, agent: str, project: str, thread_id: int, item: dict) -> bool:
         """Browser-bound work for a node where every node that can attach the browser is full: it waits."""
         if not self._node_headless(agent, project):
@@ -2947,6 +2965,8 @@ class Dispatcher:
         origins = self._signed_in_origins(agent, item['thread_id'], [post_id])
         if not origins or self._signed_in_route(agent, project, origins, room=False) is not None:
             return False
+        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:
+            return False    # (the bot's finding on 312e9dc) its node holds the sign-in but is not ready now: it waits
         if access.routed_successor(self.board, post_id) is not None:
             return False   # never routed twice: it blocks with the reason instead
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()

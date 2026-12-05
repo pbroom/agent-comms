@@ -329,6 +329,106 @@ def test_c3_2c_c_2_assign_rechecks_readiness_inside_its_transaction(hub):
     assert nodes.run(hub.board, "r2")["supervised"] is True
 
 
+@pytest.mark.parametrize("lost", ["key-off-hello", "not-ready-hello"])
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger(nenv, monkeypatch, lost):
+    """(The Codex review bot's finding on 312e9dc) `_ready_wait` and the preflight passed; the only node's hello then
+    states no readiness (its key off, or not ready) just before the launch reservation. The run is never taken for a
+    local one (this machine has no run directory for it): nothing is reserved or charged, no run record, the request
+    stays queued, the trigger stays pending with the typed reason; ready again, it is published once, marked."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nenv.board.reserve_dispatch_launch
+    lose = {"key-off-hello": None, "not-ready-hello": ready(ready=False, reason="journal_not_whole")}[lost]
+
+    def racing(*a, **k):
+        racing.calls += 1
+        if racing.calls == 1:
+            say(nenv, lose)
+        return real(*a, **k)
+    racing.calls = 0
+    monkeypatch.setattr(nenv.board, "reserve_dispatch_launch", racing)
+    post_ = queued_post(nenv)
+    left = nenv.board.active_dispatch_rules(nenv.p["human"])[0]["launches_left"]
+    nenv.d.tick()
+    assert runs(nenv) == [] and nenv.node_spawner.calls == []
+    assert request_state(nenv, post_) == "queued" and [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    assert nenv.board.active_dispatch_rules(nenv.p["human"])[0]["launches_left"] == left, "nothing charged"
+    nenv.d.tick()
+    [w] = dispatch.waiting_runs(nenv.board, nenv.p["human"])
+    assert w["post_id"] == post_["id"] and w["nodes"]["laptop"] == (nodes.NOT_ADVERTISED if lost == "key-off-hello"
+                                                                    else "journal_not_whole")
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    for _ in range(2):
+        nenv.d.tick()
+    [r] = runs(nenv)
+    assert r.get("supervised") is True and nodes.run(nenv.board, r["run_id"])["supervised"] is True
+    assert request_state(nenv, post_) == "queued" and pending(nenv) == []
+
+
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_the_preflight_never_fails_the_run(nenv, monkeypatch):
+    """(The bot's finding on 312e9dc, the same hole one step earlier) The node loses readiness between `_ready_wait`
+    and the preflight, whose node lookup then finds no ready node and this machine no run directory: not a preflight
+    failure. No record, the request queued, the trigger pending with its reason; ready again, published once."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nenv.d._preflight
+
+    def racing(*a, **k):
+        if not racing.done:
+            racing.done = True
+            say(nenv, None)
+        return real(*a, **k)
+    racing.done = False
+    monkeypatch.setattr(nenv.d, "_preflight", racing)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    assert runs(nenv) == [] and request_state(nenv, post_) == "queued"
+    assert [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    assert pending(nenv)[0]["ready_wait"] == {"laptop": nodes.NOT_ADVERTISED}
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r.get("supervised") is True and request_state(nenv, post_) == "queued" and pending(nenv) == []
+
+
+def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_routing_by_access_never_reroutes(nenv, tmp_path, monkeypatch):
+    """(The bot's finding on 312e9dc, routing by access) grok's sign-in is held on the laptop, codex holds it on the
+    hub. The laptop loses readiness after `_ready_wait`: the request is not handed to codex (no successor, no `routed`
+    record); it waits for the laptop, and is published there once, marked, when it is ready again."""
+    from test_access_routing import SIGNED_IN, hub_checkout, laptop, signed_in_request
+    from agent_comms import access
+    hub_checkout(nenv, tmp_path)
+    laptop(nenv, runner="grok")
+    nenv.d.config.runner_access = {"codex": [access.browser("https://tenant.example:443")]}
+
+    def hello(cap):
+        return nodes.hello(nenv.board, nenv.p["laptop"], [PROJECT], ["grok"], 2, access={"grok": SIGNED_IN},
+                           run_attempts=cap)
+    hello(ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["codex", "grok"])
+    real = nenv.d._browser_node_busy        # (the step just before routing by access)
+
+    def racing(*a, **k):
+        if not racing.done:
+            racing.done = True
+            hello(None)
+        return real(*a, **k)
+    racing.done = False
+    monkeypatch.setattr(nenv.d, "_browser_node_busy", racing)
+    post_ = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert [r for r in runs(nenv) if r["status"] == "routed"] == [] and runs(nenv) == []
+    assert request_state(nenv, post_) == "queued" and [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    hello(ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["agent"] == "grok" and r["node"] == "laptop" and r.get("supervised") is True and pending(nenv) == []
+
+
 @pytest.mark.parametrize("way", ["unready-at-commit", "ready-at-commit"])
 def test_c3_2c_c_2_readiness_changing_between_the_choice_and_the_commit(nenv, monkeypatch, way):
     """The dispatcher chose a ready node; between that and the publication transaction the node's hello changes. Lost:

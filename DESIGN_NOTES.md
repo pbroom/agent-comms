@@ -28357,3 +28357,32 @@ An exposed mount point that is listable (an unmount while the node was stopped) 
 
 Removed in the structure ruling: the binding file (`supervisor-root-ids.json`), its whole read, the unwritable-root
 handling of the id write, their pins and their seven rows (S).
+
+### The Codex review bot's finding on 312e9dc
+
+**Held** (P2, dispatch.py's `_remote_node` with `ready=` the key). With the key on, a node lookup after `_ready_wait`
+read "no READY node" as "no node": readiness lost in between (another process's hello) made the run local, failed it,
+or handed it to another agent. Pin first: P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger
+[key-off-hello|not-ready-hello]` failed on that code (a run record made; the request blocked as a failed local start).
+Now `_node_wait` (the key on, a run for a node: `_ready_wait` asked again; else None, main's path byte for byte) is
+asked at each place that would act on that reading:
+- **the reservation** (`_launch_check`, inside its transaction, where `_destination` chose no node): refused with
+  `NODE_NOT_READY` before anything is charged; the trigger stays pending and waits;
+- **a failed preflight** (its node lookup found no ready node, this machine no run directory): not a failure; it waits;
+- **routing by access** (`_route_by_access`): a request whose sign-in holder is a node that is not ready now is never
+  handed to another agent; it waits.
+Checked, unchanged: `_launch` starts where the reservation's route says and asks no routing input again;
+`_browser_node_busy` already waits; the signed-in capacity gate falls through to the guards above; a dispatcher
+restart re-runs `_ready_wait` over the persisted triggers; the window between the reservation and `nodes.assign` was
+already closed (`NotReady`, `unpublished`, the launch refunded: P `..._readiness_changing_between_the_choice_and_the_
+commit[unready-at-commit]`).
+- Pins P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger[2]` (nothing charged, no record,
+  queued, pending, the typed reason in `waiting_runs`; ready again: published once, marked), `..._before_the_
+  preflight_never_fails_the_run`, `..._before_routing_by_access_never_reroutes` (grok's sign-in on the laptop, codex's
+  on the hub: no `routed` record; ready again: grok on the laptop, once).
+- Rows (DS12, each applied by hand, each caught): "Bot 312e9dc the reservation never takes no ready node for a local
+  run" (`[{'run_id': ...}] == []`, both cases); "... a failed preflight is no failure while the node is not ready" (the
+  preflight and routing pins, `[{'run_id': ...}] == []`); "... routing by access never reroutes while the node is not
+  ready" (a `routed` record); "... the recheck is the key on only" (key off: tests/test_c3_2c_b_3_e2e.py's dispatcher-
+  death pin, `('gone', None, 'queued', 1) == ('gone', None, 'blocked', 2)`; and tests/test_nodes.py
+  `test_browser_bound_work_is_refused_when_no_node_can_attach_a_browser`).

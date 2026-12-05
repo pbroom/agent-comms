@@ -438,4 +438,16 @@ ROWS = [
     ('DR11', 'C3-2c-c-2 P0c drain a pointer that cannot be read says what clears it',
      'is unreadable, malformed or not absolute"\n                           + clears)',
      'is unreadable, malformed or not absolute")'),
+    # The Codex review bot's finding on 312e9dc: "no ready node" never read as "no node"
+    ('DS12', 'Bot 312e9dc the reservation never takes no ready node for a local run',
+     '            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:',
+     '            if False:'),
+    ('DS12', 'Bot 312e9dc a failed preflight is no failure while the node is not ready',
+     "            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:",
+     '            if False:'),
+    ('DS12', 'Bot 312e9dc routing by access never reroutes while the node is not ready',
+     "        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:", '        if False:'),
+    ('DS12', 'Bot 312e9dc the recheck is the key on only',
+     '        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):',
+     '        if inbox or item.get("managed") or not isinstance(project, str):'),
 ]
