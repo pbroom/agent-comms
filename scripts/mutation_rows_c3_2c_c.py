@@ -9,6 +9,10 @@ FILES = {"HN11": "agent_comms/nodes.py", "RA11": "agent_comms/run_attempts.py", 
          "DR11": "agent_comms/drain.py", "DS11": "agent_comms/dispatch.py"}
 ONLY = {"HN11": _RELEASE, "RA11": _RELEASE, "CL11": _RELEASE + _DRAIN, "DR11": _DRAIN, "DS11": _DRAIN}
 
+# (C3-2c-c part 2) Part 0's hub steer refusal
+FILES |= {"HS12": "agent_comms/hosted_steer.py"}
+ONLY |= {"HS12": ["tests/test_c3_2c_c_2_part0.py"]}
+
 ROWS = [
     # Part 1: a person's release of a supervised attempt whose node is gone
     ('HN11', 'C3-2c-c only the human may view an attempt for release',
@@ -84,8 +88,9 @@ ROWS = [
      '            return _for_node(new)', '            return new'),
     ('DR11', 'Review 46d9e19 1 drain the root the pointer names is read too',
      '        roots.append(pointed)', '        pass'),
-    ('DR11', 'Review 46d9e19 1 drain a missing pointed root is unknown',
-     '            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")',
+    ('DR11', 'Review 46d9e19 1 drain a missing pointed root is unknown',     # (re-anchored: C3-2c-c part 2, Part 0 c)
+     '            unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})"\n'
+     '                               + clears)',
      '            pass'),
     ('CL11', 'Review 46d9e19 7a a drain check that cannot run exits 3',
      '    except Exception as e:\n        # (The independent review of 46d9e19, nit 7a)',
@@ -205,4 +210,15 @@ ROWS = [
      '        if not os.path.isabs(pointed):', '        if not pointed:'),
     ('DR11', 'C3-2c-c drain unknown exits apart from no',
      'EXIT = {YES: 0, NO: 1, UNKNOWN: 3}', 'EXIT = {YES: 0, NO: 1, UNKNOWN: 1}'),
+    # C3-2c-c part 2, Part 0 a: a steer refused before the process said what it can is no "cannot"
+    ('HS12', 'C3-2c-c-2 P0a a steer refused before the process said is said as not yet said',
+     '        return None, REFUSED["cli"] if r.get("modes") else REFUSED["cli_unsaid"]',
+     '        return None, REFUSED["cli"]'),
+    # C3-2c-c part 2, Part 0 c: a stale pointer says what clears it
+    ('DR11', 'C3-2c-c-2 P0c drain a pointed root that cannot be read says what clears it',
+     'cannot be read (errno {e.errno})"\n                               + clears)',
+     'cannot be read (errno {e.errno})")'),
+    ('DR11', 'C3-2c-c-2 P0c drain a pointer that cannot be read says what clears it',
+     'is unreadable, malformed or not absolute"\n                           + clears)',
+     'is unreadable, malformed or not absolute")'),
 ]

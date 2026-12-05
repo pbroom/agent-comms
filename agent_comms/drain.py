@@ -195,9 +195,14 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
         named = True
     if pointed is None and named:
         pointed = ""        # (there, and no pointer read from it: malformed, "unknown" below)
+    # (C3-2c-c part 2, Part 0 c) such an answer stays "unknown" until a person acts, so it says what clears it
+    clears = (f"; first check that root is not merely unmounted, moved or unreadable to you (mount it, or run the "
+              f"check as the node's user); if it is gone for good and held nothing, removing the pointer file "
+              f"{os.path.join(state.data_dir, supervisor_state.POINTER_FILE)!r} clears this (this check writes nothing)")
     if pointed is not None:
         if not os.path.isabs(pointed):
-            unknown.append(f"the state root pointer in {state.data_dir!r} is unreadable, malformed or not absolute")
+            unknown.append(f"the state root pointer in {state.data_dir!r} is unreadable, malformed or not absolute"
+                           + clears)
         else:
             pointed = os.path.realpath(pointed)
             roots.append(pointed)
@@ -205,7 +210,8 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
                 os.lstat(pointed)
                 os.listdir(pointed)
             except OSError as e:
-                unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})")
+                unknown.append(f"the state root the pointer names, {pointed!r}, cannot be read (errno {e.errno})"
+                               + clears)
     read = list(dict.fromkeys(roots))
     if state.refusal is not None:
         return _answer([], [f"the node's supervision state has no single location: {state.refusal}"] + unknown,

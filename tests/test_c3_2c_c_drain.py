@@ -522,6 +522,29 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
         assert [p["attempt"] for p in got["pending"]] == [A1] and got["unknown"] == []
 
 
+@pytest.mark.parametrize("case", ["root-deleted", "pointer-a-dangling-link"])
+def test_c3_2c_c_2_p0_c_a_stale_pointer_says_what_clears_it_and_removing_it_does(tmp_path, case):
+    """(C3-2c-c part 2, Part 0 c) A pointer left naming a root that was deleted (or a pointer that cannot be read)
+    answers "unknown" for good: the answer says what to check first and that removing the pointer file clears it; the
+    check itself writes nothing; once the pointer is removed (a person's act) it answers "yes"."""
+    data, ext = tmp_path / "node-logs", tmp_path / "ext"
+    data.mkdir()
+    pointer = data / supervisor_state.POINTER_FILE
+    if case == "root-deleted":
+        pointer.write_text(json.dumps({"root": str(ext)}))
+    else:
+        pointer.symlink_to(tmp_path / "gone.json")
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    got = drain.node(data, environ={})
+    assert got["drained"] == "unknown" and len(got["unknown"]) == 1
+    said = got["unknown"][0]
+    assert "first check that root is not merely unmounted, moved or unreadable" in said
+    assert f"removing the pointer file {str(pointer)!r} clears this (this check writes nothing)" in said
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before, "the check wrote nothing"
+    pointer.unlink()
+    assert drain.node(data, environ={})["drained"] == "yes"
+
+
 def test_c3_2c_c_drain_node_an_external_root_is_read_where_the_node_reads_it(tmp_path):
     data, ext = tmp_path / "node-logs", tmp_path / "ext"
     data.mkdir()

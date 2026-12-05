@@ -27160,7 +27160,7 @@ Each was applied by hand on its key's files and caught:
 
 | Row (`C3-2c-c-0 ...`) | Failing assertion |
 |---|---|
-| HN10 the child's kill is bound to its attempt | `[child-terminate-and-kill]` `'terminate' == 'kill'`; the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
+| HN10 the child's kill is bound to its attempt | `[child-terminate-and-kill]` `'terminate' == 'kill'`; `[dispatcher-timeout]` `('assigned', 'terminate') == ('assigned', 'kill')`; the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` (corrected by C3-2c-c part 2, Part 0 b: three fail, re-applied by hand; this said two) |
 | DS10 the dispatcher's own timeout stops through its bound child | `[dispatcher-timeout]` `('assigned', None) == ('assigned', 'terminate')` |
 | DS10 a stopping dispatcher's kill escalation goes through its bound child | the dispatcher-restart pin `('assigned', 'terminate') == ('assigned', 'kill')` |
 | DS10 the dispatcher's own kill after the grace goes through its bound child | `[dispatcher-timeout]` `('assigned', 'terminate') == ('assigned', 'kill')` |
@@ -27354,7 +27354,10 @@ statement is what rules that out.
   should 1) It also reads the root the data directory's pointer (`supervisor-state.json`) names, when that is
   another: a node that last ran with an external root X can have left a run outbox entry at X and no journal record,
   which `resolve` alone never looks at. A pointed root that is missing is "unknown" here. An unreadable or malformed
-  pointer, and a pointed root that cannot be listed, `resolve` itself refuses: "unknown" too.
+  pointer, and a pointed root that cannot be listed, are "unknown" too: `resolve` refuses some of them itself, but not
+  a pointer whose name is a dangling link, which it reads as no pointer (corrected by C3-2c-c part 2, Part 0 c; this
+  said `resolve` itself refuses them all). The check looks at the pointer's name itself for that (Sol's review of
+  403c370, below).
   - "no": a journal record an older build cannot read (version 3 or more; the deployed 6d51950 reads 1 and 2) or that
     names a run or a hub attempt; a run outbox entry in any phase (prepared, sendable, sealed, refused, voided); or a
     temporary outbox file (a write in flight or left by a crash: only a node's start sweeps one).
@@ -27385,6 +27388,12 @@ statement is what rules that out.
 3. **Run both checks.** Stop each node and run `board drain-check node` on its machine, with the node's own
    AGENT_COMMS_HOME and AGENT_COMMS_SUPERVISOR_STATE (the answer says where it read). With the dispatcher stopped, run
    `board drain-check hub` on the hub.
+   (C3-2c-c part 2, Part 0 c) A node check that stays "unknown" because the data directory's pointer
+   (`supervisor-state.json`) names a root that cannot be read, or cannot itself be read (a dangling link), says so and
+   what clears it. Check first that the root is not merely unmounted, moved or unreadable to the user running the
+   check (mount it, or run the check as the node's user), and run the check again. Only if that root is gone for good
+   and held nothing, remove the pointer file by hand; the next check then reads the other roots. The check itself
+   never writes, so nothing clears it but that.
 4. **Only then downgrade.** While any check is not "yes", the installed version stays pinned at or after the floor.
 
 A node gone for good (the reason for a person's release) cannot run its check (the independent review of 46d9e19,
