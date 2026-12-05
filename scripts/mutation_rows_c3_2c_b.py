@@ -564,4 +564,11 @@ ROWS = [
      '            for run in self.running.values():\n'
      '                (nodes.request_stop(self.board, run.run_id, "kill") if isinstance(run.child, nodes.RemoteChild) '
      'else run.child.kill())\n            sleep(0.2)'),
+    # (found while adding those: `_reap`'s own kill after the grace had no pin either; the dispatcher-timeout pin now
+    # takes it to the kill)
+    ('DS10', 'C3-2c-c-0 the dispatcher\'s own kill after the grace goes through its bound child',
+     '                    run.killed = True\n                    run.child.kill()',
+     '                    run.killed = True\n'
+     '                    (nodes.request_stop(self.board, run.run_id, "kill") if isinstance(run.child, nodes.RemoteChild) '
+     'else run.child.kill())'),
 ]
