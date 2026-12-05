@@ -206,7 +206,10 @@ def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     before = nodes.run(hub.board, "r1")
     v = view(hub, "r1", attempt)
-    assert v["refused"] and v["released_by_person"] is None
+    said = {"wrong-attempt": "not the one named", "ordinary-run": "ordinary run",
+            "released-by-its-node": "its node has already released", "ended-unreleased": "unusable",
+            "no-such-run": "no such run", "malformed-attempt": "unusable"}[case]
+    assert said in v["refused"] and v["released_by_person"] is None
     with pytest.raises(NotFound if case == "no-such-run" else Conflict):
         let_go(hub, "r1", attempt, seen=v["seen"], despite=True)
     assert nodes.run(hub.board, "r1") == before

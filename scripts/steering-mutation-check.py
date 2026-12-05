@@ -893,6 +893,10 @@ def main() -> int:
     FILES.update(c3_2c_b.FILES)
     ONLY.update(c3_2c_b.ONLY)
     ROWS.extend(c3_2c_b.ROWS)
+    import mutation_rows_c3_2c_c as c3_2c_c     # (Ownership C3-2c-c part 1) a person's release; the drain checks
+    FILES.update(c3_2c_c.FILES)
+    ONLY.update(c3_2c_c.ONLY)
+    ROWS.extend(c3_2c_c.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

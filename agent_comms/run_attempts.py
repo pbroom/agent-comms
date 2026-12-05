@@ -186,8 +186,7 @@ def person_release(r: dict, attempt: Any, now: float, audit: dict) -> tuple[dict
         return r, STALE
     if released(r):
         return r, (None if by_person(r) else BY_NODE)
-    if r.get("state") == "ended":
-        return r, INVALID
+    # (ended WITHOUT its release, a damaged record: `apply`'s own P0-3 refusal, INVALID)
     out, why = apply(r, "ended", now, attempt=attempt, disposition=RELEASED, error=PERSON_ERROR, go=None,
                      released_by="person")
     if why is not None:

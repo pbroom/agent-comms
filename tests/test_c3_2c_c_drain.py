@@ -65,13 +65,21 @@ def test_c3_2c_c_drain_hub_an_unreleased_attempt_answers_no_until_released_and_s
     assert drain.hub(path) == {"drained": "yes", "pending": [], "unknown": [], "floor": drain.FLOOR}
 
 
-def test_c3_2c_c_drain_hub_an_active_supervised_dispatch_record_alone_answers_no(nenv):
-    """A supervised dispatch record still active (or settled without taking its attempt's release) answers no, even
-    with the hub's record of the run gone."""
+@pytest.mark.parametrize("case", ["active-its-hub-record-gone", "settled-without-taking-the-release"])
+def test_c3_2c_c_drain_hub_a_supervised_dispatch_record_not_settled_answers_no(nenv, case):
+    """A supervised dispatch record still active with the hub's record of the run gone, or one no longer active that
+    never took its attempt's release (`released_attempt`: a dispatcher that died mid-settlement), answers no."""
     rid, a, _ = published(nenv)
-    with db.write_tx(nenv.board.conn) as c:
-        c.execute("DELETE FROM board_state WHERE key = ?", (nodes.RUN_PREFIX + rid,))
-    assert drain.hub(nenv.settings.db_path)["pending"] == [{"run_id": rid, "attempt": a, "why": "not settled"}]
+    if case == "active-its-hub-record-gone":
+        with db.write_tx(nenv.board.conn) as c:
+            c.execute("DELETE FROM board_state WHERE key = ?", (nodes.RUN_PREFIX + rid,))
+        why = "not settled"
+    else:
+        release(nenv, rid, a)
+        nenv.d.running.pop(rid)
+        nenv.d._record(drec(nenv, rid) | {"status": "exited"})
+        why = "released, not settled"
+    assert drain.hub(nenv.settings.db_path)["pending"] == [{"run_id": rid, "attempt": a, "why": why}]
 
 
 def test_c3_2c_c_drain_hub_ordinary_runs_and_a_main_made_database_answer_yes(nenv, tmp_path):
