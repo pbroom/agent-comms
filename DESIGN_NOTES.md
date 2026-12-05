@@ -27686,12 +27686,13 @@ DR11); each applied by hand, each caught; the table at the end.
 - With the dispatcher's key on, a run for a node is supervised and goes only to a node whose latest hello says it is
   ready for supervised runs, judged again inside the publication transaction; with none it waits, and says why.
 - With a node's key on, it says whether it is ready, admits marked runs, and finishes them as 2c-a to 2c-b-3 built.
-  Turned off, it admits none. While it has run supervision (it owns run state), it refuses a marked run sent to it,
-  typed, before any launch, and finishes what it admitted earlier under supervision. With no run supervision it claims
-  nothing from the absence of state: such a run is held, visibly, until the key is back on or a person releases it
-  (the structure ruling, N).
-- The state root's storage must be the same at every start and for the node's life (H). Binding the root to its
-  storage is a later PR, required before a key is turned on for a node whose state root is off its data directory's
+  Turned off, it admits none, and still recovers, stops, releases and replays the attempts it already owns. If its run
+  supervision is still active, it CAN refuse a new marked attempt, typed, before any launch, once its journal and
+  outbox establish that the attempt never started and is not owned. With no run supervision it holds the attempt
+  without reporting a refusal or release; `board dispatch list` shows `not_advertised`; it waits for the node's restart
+  with the key on or a person's `board dispatch release-attempt` (the structure ruling, N).
+- The state root's storage must be the same at every start and for the node's life (H). Until storage binding (a
+  later PR) ships, the key is enabled only where the state root and the data directory are on the same filesystem
   device (S). See "The structure ruling" at the end of this section.
 
 ### Part 0
@@ -27742,8 +27743,8 @@ Read when each process starts; a change needs a restart.
   in board.local.toml on a build that has it.
 - **The contract (H) and the prerequisite (S), also in board.toml:** the supervision state's storage, named by its
   path, must be the same at every start and for the node's life (an unmount, remount, exposed mount point or replaced
-  directory there is unsupported; the worst case is in "The structure ruling"). Do not turn the key on for a node whose
-  state root is off its data directory's device until storage binding (a later PR) is in.
+  directory there is unsupported; the worst case is in "The structure ruling"). Until storage binding (a later PR)
+  ships, enable the key only if the state root and the data directory are on the same filesystem device.
 
 ### Part 2: the capability handshake
 
@@ -28271,9 +28272,9 @@ hub's word: nothing started, nothing reported (no typed refusal, no release), no
 said once (`_say_no_run_supervision`). `board dispatch list` shows the typed reason (`not_advertised`: its hello states
 no run-attempt support) and the hub's drain check answers "no". It waits for the key back on (the same node then takes
 it the ordinary way, from its journal and outbox: started under supervision, or, a stop asked first, released with no
-GO) or for a person's `board dispatch release-attempt` (settled once). A node WITH run supervision keeps the
-exact-attempt typed refusal and release where its journal and outbox establish the disposition (`knows_all`, not
-fenced, not owned), unchanged.
+GO) or for a person's `board dispatch release-attempt` (settled once). A node whose run supervision is still active
+CAN refuse a new marked attempt before start, typed, for its exact attempt, once its journal and outbox establish that
+the attempt never started and is not owned (`knows_all`, not fenced, not owned), unchanged.
 - Pins P `..._n_a_node_with_no_run_supervision_holds_a_marked_attempt_visibly[assigned|stop-requested]`, `..._n_the_
   key_back_on_the_same_node_takes_the_held_attempt[assigned|stop-requested]`, `..._n_a_persons_release_settles_the_
   held_attempt_once`. Restated: `test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_closed` (with
@@ -28295,10 +28296,16 @@ fenced, not owned), unchanged.
   the identity resolve saw" (`None is not None`, the replaced-root pin), C3-2b-5's "R5 S3 an external root is locked
   too" (6 pins of tests/test_review_fixes_storage.py).
 
-**S, storage binding: a later PR.** Binding the state root to its storage gets its own plan check and PR. It is
-REQUIRED before `[dispatch.runs] supervisor` is turned on for any node whose state root is not on its data directory's
-device. A same-device check is no substitute: it compares the directories visible now, and an exposed mount point can
-pass it.
+**S, storage binding: a later PR.** Binding the state root to its storage gets its own plan check and PR. Until it
+ships, enable `[dispatch.runs] supervisor` only if the node's state root and its data directory are on the same
+filesystem device. That is the enablement rule a person follows, not a check the code makes, and no substitute for
+the binding: a same-device comparison sees only the directories visible now, and an exposed mount point can pass it.
+
+**For the binding PR**, two pins to carry (Sol):
+- A restart over an exposed mount point at the state root's path, including one that holds an old lock file (the
+  mount point once used as a root itself): no claim about the attempt whose evidence is on the hidden volume.
+- Root selection A to B to A: the node moves its state root from A to B and back to A; each start takes the storage
+  it used, never another directory that now answers at that path.
 
 **What changes with both keys off, at this head** (the resolver and `take`, against main; these reach hosted sessions:
 every refusal is a refused start, admission closed for every start, a hosted session's included, with the reason in
