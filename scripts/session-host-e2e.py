@@ -1522,8 +1522,10 @@ claude_steer = false
                       seconds)
 
     def _z_queued(self, sid: str, text: str) -> bool:
-        """A line carrying `text` was written to the session's process and the process queued it inside the turn in
-        flight (its `command_lifecycle` "queued" for that line's uuid, in the session's transcript)."""
+        """A line carrying `text` was written to the session's process, and the process said `command_lifecycle`
+        "queued" for that line's uuid (in the session's transcript). It shows the process received the line while a
+        turn ran; it does not show which turn the line will run in, nor that the turn in flight is still running when
+        this answers (C3-2c-c part 2, Part 0 b: corrected; it said "queued it inside the turn in flight")."""
         try:
             mine = {x.get("uuid") for x in self._z_framed(text)} - {None}
             return any(f.get("type") == "command_lifecycle" and f.get("state") == "queued"
@@ -1579,14 +1581,24 @@ claude_steer = false
 
         print("\n[Z2] a human steer into a text-only turn: N's end is held; S runs as its own turn (next_turn)")
         z2 = self.Z_STEER + " z2"
+        # (C3-2c-c part 2, Part 0 b) the stand-in's text-only turn lasts until S is queued in it (`think-until`,
+        # released below), not a fixed 4 s that a slow machine could outrun
+        z2_release = self.tmp / "z2-release"
         n_text = ("Write a story of about 500 words about a lighthouse keeper, then a last line: DONE followed by any "
-                  "codeword you were given. Use no tools.") if real else "think 4 z2"
+                  "codeword you were given. Use no tools.") if real else f"think-until {z2_release} z2"
         s_text = z2 if real else "sleep 3 " + z2
         sid = self._claude_root(n_text, model)
         m = self.message(sid, 1, lambda m: m["state"] == "delivered", 90)
         self.check(m is not None, "message 1's turn is in flight")
         self._z_steers(sid, "Z2")
-        _, _, _, line = self._z_steer(sid, "z2", s_text)
+        try:
+            _, _, _, line = self._z_steer(sid, "z2", s_text)
+            if not real:
+                self.wait_for("Z2: the process to queue S inside N's turn",
+                              lambda: self._z_queued(sid, s_text), 120)
+        finally:
+            if not real:
+                z2_release.touch()
         n_line = self._z_line(n_text)
         if not real:
             # while S's own turn runs (3 s), N is still in flight on the hub, with its checkpoint

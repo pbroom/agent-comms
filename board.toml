@@ -260,6 +260,37 @@ supervisor = false
 # start is refused in a checkout that contains that directory or is inside it. One node process per data directory:
 # a second `board node` there is refused at its start.
 
+# Supervised DISPATCHED runs (DESIGN_NOTES "Ownership C3-2c-c part 2"): `[dispatch.runs] supervisor`, OFF by default,
+# read on BOTH sides when each starts (a change needs a restart). Off on both: everything is as before this setting
+# existed. On the DISPATCHER (the hub's machine): every run it assigns to a NODE is supervised (the hub mints its
+# attempt, marks the assignment, and owns it until its node releases it), and goes only to a node whose hello says it
+# is ready; with none ready the run waits, and `board dispatch list` says why for each node (not_advertised: its key
+# off or an older build; readiness_stale; supervision_not_working; journal_not_whole; outbox_unreadable). Runs the
+# dispatcher starts on its own machine, and hosted sessions, are untouched by it. On a NODE: it says it is ready (when
+# supervision works there, its launch journal was restored whole and its run outbox reads) and admits supervised
+# runs; turned off again it admits none.
+# With the key off, the node still recovers, stops, releases and replays attempts it already owns. If run supervision
+# is still active, the node can refuse a new marked attempt before start once its journal and outbox establish that
+# the attempt never started and is not owned. A node with no run supervision holds the attempt without reporting a
+# refusal or release. `board dispatch list` shows `not_advertised`. The attempt waits until the node restarts with the
+# key enabled or a person runs `board dispatch release-attempt`.
+# The configured state path must name the same storage across starts and throughout the node's life. Unmounting,
+# remounting, exposing an underlying mount point or replacing the directory at that path is unsupported. A false
+# "stopped before start" report can release a timed-out attempt and make it eligible for automatic retry in the same
+# checkout while the first CLI is unwatched. Until storage binding ships, enable this key only if the state root and
+# data directory are on the same filesystem device.
+# Do NOT turn this key on for the DISPATCHER with this build: readiness can change inside one dispatch pass, and
+# until a follow-up release ("one readiness decision per pass") ships, work can then fail, block or be rerouted
+# instead of waiting (DESIGN_NOTES "Known limits of the key-on dispatcher"). A node's key may be turned on as a
+# canary with the dispatcher's key off. Order: every node that will take supervised runs upgraded (keys off), then
+# one canary node's key; the dispatcher's key only after that follow-up ships, once `board dispatch list` shows the
+# node ready.
+# Rollback: the dispatcher's key off first, then `board drain-check hub|node` (DESIGN_NOTES "Ownership C3-2c-c part 1",
+# the rollback procedure); before starting an older build, remove the [dispatch.runs] table, even set to false. Not set
+# here: an older build refuses an unknown [dispatch.runs] table, so set it in board.local.toml on a build that has it.
+# [dispatch.runs]
+# supervisor = false
+
 # Child sessions (README "Parent and child sessions"): `board session start --parent <id> ...` starts a session
 # under another one, on the same node and in the same project, possibly for another agent and model, with its own
 # access (read-only, workspace or full; never above its parent's) and isolation (the parent's checkout, or a git

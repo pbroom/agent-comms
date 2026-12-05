@@ -29,10 +29,11 @@ class Frames:
 
     def __init__(self, proc):
         self.lines: queue.Queue = queue.Queue()
+        self.arrived: dict[int, float] = {}     # (C3-2c-c part 2, Part 0 b) id of a returned frame -> when it was read
 
         def read():
             for raw in proc.stdout:
-                self.lines.put(raw)
+                self.lines.put((time.monotonic(), raw))
             self.lines.put(None)
         threading.Thread(target=read, daemon=True).start()
 
@@ -50,9 +51,23 @@ class Frames:
                 raise AssertionError(f"no {what} from the stand-in within {seconds} s") from None
             if raw is None:
                 raise AssertionError(f"the stand-in exited before its {what}")
+            at, raw = raw
             ev = json.loads(raw)
             if stop(ev):
+                self.arrived[id(ev)] = at
                 return ev
+
+    def quiet(self, what: str, seconds: float) -> None:
+        """(C3-2c-c part 2, Part 0 b) No `result` frame for `seconds`: the turn in flight is still running."""
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                got = self.lines.get(timeout=left)
+            except queue.Empty:
+                return
+            assert got is not None, f"the stand-in exited while {what}"
+            ev = json.loads(got[1])
+            assert ev.get("type") != "result", f"a result came while {what}: {ev}"
 
 
 def stand_in(tmp_path):
@@ -65,18 +80,29 @@ def test_think_until_lasts_until_its_file_and_takes_no_queued_line_into_the_turn
     release = tmp_path / "release"
     framed = f"<<<task 0a1b>>>\n{word} {release} n\n<<<end task 0a1b>>>"
     proc = stand_in(tmp_path)
-    until = Frames(proc).until
+    frames = Frames(proc)
+    until = frames.until
     try:
         proc.stdin.write(line(framed, "u-n"))
         proc.stdin.flush()
         until("init of N's turn", lambda ev: ev.get("subtype") == "init")
         proc.stdin.write(line("s text", "u-s"))
         proc.stdin.flush()
-        until("command_lifecycle queued for S", lambda ev: ev.get("type") == "command_lifecycle"
-              and ev.get("command_uuid") == "u-s" and ev.get("state") == "queued")
+
+        def queued(ev: dict) -> bool:
+            # (C3-2c-c part 2, Part 0 b) N's turn must still be running: a result before the release fails here
+            assert ev.get("type") != "result", f"N's turn ended before its file existed: {ev}"
+            return (ev.get("type") == "command_lifecycle" and ev.get("command_uuid") == "u-s"
+                    and ev.get("state") == "queued")
+        until("command_lifecycle queued for S", queued)
+        # the turn outlasts S's arrival: nothing ends it while its file does not exist (a turn that ignored the file
+        # would have ended within milliseconds of its init)
+        frames.quiet("N's file does not exist yet", 1.0)
         assert proc.poll() is None
+        released = time.monotonic()
         release.touch()
         first = until("result of N's turn", lambda ev: ev.get("type") == "result")
+        assert frames.arrived[id(first)] >= released, "N's result was read before its file existed"
         if word == "hold":
             assert first["user_message_uuids"] == ["u-n", "u-s"] and "; STEERED: S TEXT" in first["result"]
             return

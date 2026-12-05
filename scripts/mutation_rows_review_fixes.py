@@ -71,8 +71,10 @@ ROWS = [
     # R5 S3: one node process per data directory, one data directory per external root
     ('SSRF', 'R5 S3 the lock is exclusive', 'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)',
      'fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)'),
-    ('SSRF', 'R5 S3 an external root is locked too',      # (re-anchored, ruling S2)
-     '            try:\n                fds.append(_lock(state.root, "supervisor state directory"))',
+    ('SSRF', 'R5 S3 an external root is locked too',      # (re-anchored, ruling S2; again, C3-2c-c part 2: Sol 874c511 3)
+     # (re-anchored again: Sol c6eea71 1, the lock's expected identity; and the structure ruling, N: no baseline)
+     '            try:\n                fds.append(_lock(state.root, "supervisor state directory",\n'
+     '                                 create=state.refusal is None and not state.recorded, expect=state.root_identity))',
      '            try:\n                pass'),
     ('NRF', 'R5 S3 the node takes ownership before it builds anything',
      '        state, ownership = supervisor_state.take(log_dir)',

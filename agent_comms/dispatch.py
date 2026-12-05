@@ -1028,6 +1028,7 @@ SCALARS = ("live_minutes", "poll_seconds", "timeout_minutes", "kill_grace_second
 WORKTREE_PRUNE_SECONDS = 3600
 HOSTED_HOLDS = "hosted"     # reserve_dispatch_launch's reason when a hosted session took the request meanwhile
 CHECKOUT_BUSY = "checkout"  # ... and when an agent's task for a hosted session took the run directory meanwhile
+NODE_NOT_READY = "node_not_ready"   # ... and (the key on) when the run's node is no longer ready: it waits, uncharged
 # One run per checkout, both ways round, decided in the launch transaction (`_launch_check`): a reserved launch leaves
 # this claim on its project's checkout, which a hosted session's automatic turn respects (hosted._checkout_busy) until
 # the run's own record (which `_launch` writes right after) covers it. Expires by itself: the safe side is the wait.
@@ -1241,6 +1242,40 @@ class SessionsConfig:
 
 
 @dataclass
+class RunsConfig:
+    """(Ownership C3-2c-c part 2) `[dispatch.runs]`: dispatched runs. OFF by default, and then the hub, the dispatcher
+    and the node behave and speak exactly as before.
+
+    `supervisor`, read on BOTH sides when each starts (a change needs a restart):
+    - on the dispatcher (the hub's machine): every run it assigns to a NODE is supervised (the hub mints its attempt
+      and marks the assignment), and goes only to a node whose hello says it is ready for supervised runs; with none,
+      the run waits. Runs the dispatcher starts on its own machine, and hosted sessions, are untouched by it;
+    - on a node: it ADMITS new supervised attempts and says it is ready in its hello (when supervision works here and
+      its launch journal and run outbox read). Off, it admits none, but an attempt it already owns is still recovered,
+      stopped, released and replayed. A marked assignment sent to it then: a node whose run supervision is still active
+      can refuse it before GO, typed, once its journal and outbox establish that it never started and is not owned; a
+      node with no run supervision HOLDS it (`board dispatch list`: not_advertised) until its key is on again or a
+      person runs `board dispatch release-attempt`."""
+
+    supervisor: bool = field(default=False)
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "RunsConfig":
+        where = "[dispatch.runs]"
+        if not isinstance(d, dict):
+            raise ValueError(f"{where} must be a table")
+        c = cls()
+        for k, v in d.items():
+            if k == "supervisor":
+                if not isinstance(v, bool):
+                    raise ValueError(f"{where} {k} must be true or false")
+                c.supervisor = v
+            else:
+                raise ValueError(f"unknown setting {where} {k}")
+        return c
+
+
+@dataclass
 class DispatchConfig:
     """The `[dispatch]` section of board.toml, with board.local.toml merged over it."""
 
@@ -1265,6 +1300,7 @@ class DispatchConfig:
     nodes: dict[str, dict] = field(default_factory=dict)   # node name -> {projects, agents} it may take (nodes.py)
     undelivered_alert_minutes: float = 0.0   # 0 = off when unset; the shipped board.toml sets 10 (delivery.py)
     sessions: SessionsConfig = field(default_factory=SessionsConfig)   # hosted sessions on this machine's node
+    runs: RunsConfig = field(default_factory=RunsConfig)    # (C3-2c-c part 2) supervised dispatched runs; off
     # Agent accounts (agent_accounts.py). `runner_homes`: runner key -> the account folder its processes use (read
     # where the runner is launched). `agent_projects`: agent name -> the projects it may run in (read on the hub).
     runner_homes: dict[str, str] = field(default_factory=dict)
@@ -1368,6 +1404,8 @@ class DispatchConfig:
                 c.browser_profiles = validate_browser_profiles(v)
             elif k == "sessions":
                 c.sessions = SessionsConfig.from_dict(v)
+            elif k == "runs":
+                c.runs = RunsConfig.from_dict(v)
             elif k == "runner_homes":
                 homes = v      # checked below, against the runners and [dispatch.env]
             elif k == "agent_projects":
@@ -1863,6 +1901,26 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     return alive
 
 
+REFUSED_TEXT = {"refused_key_off": "its node refused it before start: that node does not admit supervised runs "
+                                   "([dispatch.runs] supervisor is off there)",
+                "refused_supervision_not_working": "its node refused it before start: supervision does not work on "
+                                                   "that node"}
+
+
+def refusal_fields(hub_record: Any) -> dict:
+    """(C3-2c-c part 2) What a supervised run's dispatch record takes when its node refused it before GO with a typed
+    reason (`run_attempts.refused_before_go`): the reason (`refused_before_go`) and a fixed text as its error. Its
+    requests are then settled as a failed start's: blocked, never requeued (`_requeues`: a missing prerequisite on that
+    node is not fixed by launching again, requeue.py's rule for a start that failed). {} for every other release."""
+    why = run_attempts.refused_before_go(hub_record)
+    return {"refused_before_go": why, "error": REFUSED_TEXT[why]} if why is not None else {}
+
+
+def _requeues(rec: dict) -> bool:
+    """`requeue.requeue_stop`, except for a run its node refused before GO (C3-2c-c part 2: a failed start)."""
+    return requeue.requeue_stop(rec) and not rec.get("refused_before_go")
+
+
 def _supervised_orphan(c, board: Board, scanned: dict, note: str, ended_as: dict[str, str] | None,
                        stop_mode: str | None) -> tuple[dict | None, dict | None]:
     """(C3-2c-b-3; Sol's review of 6df4900) A supervised orphan's update, derived INSIDE check_orphans' write
@@ -1891,6 +1949,7 @@ def _supervised_orphan(c, board: Board, scanned: dict, note: str, ended_as: dict
     ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(), "exit_code": code,
                    "released_attempt": cur.get("attempt"),
                    "note": "released by its node while no dispatcher was watching it"}
+    ended |= refusal_fields(nodes._get(c, nodes.RUN_PREFIX + rid))      # (C3-2c-c part 2)
     if stop_mode is not None and rid in (ended_as or {}):
         ended["stop_mode"] = stop_mode
     return ended, None
@@ -1909,12 +1968,13 @@ class Dispatcher:
 
     def __init__(self, board: Board, human: Principal, config: DispatchConfig, spawner: Spawner = spawn_process,
                  log_dir: Path | None = None, probe: Probe = probe_process,
-                 process_start: Callable[[int], str | None] = process_start, supervised_runs: bool = False):
+                 process_start: Callable[[int], str | None] = process_start):
         board._require_human(human, "run the dispatcher")
         self.board, self.human, self.config, self.spawner = board, human, config, spawner
-        # (C3-2c-b-3) THE hub-side seam, TEST-ONLY: no production construction point passes it (pinned, as the node's
-        # seam is), so every production dispatcher publishes ordinary assignments only, as main
-        self.supervised_runs = supervised_runs
+        # (C3-2c-c part 2) `[dispatch.runs] supervisor`, read at the dispatcher's start (C3-2c-b-3's test seam is gone:
+        # this is the ONE way in; a test sets this attribute as the key would). Off (the default): every run it assigns
+        # to a node is an ordinary one, and routing is main's
+        self.supervised_runs = config.runs.supervisor is True
         self.probe, self.process_start = probe, process_start
         self.log_dir = log_dir or board.s.db_path.parent / "dispatch"
         self.token = secrets.token_hex(16)
@@ -2375,6 +2435,11 @@ class Dispatcher:
                 return refused
             t = self.board.now()
             dest = self._destination(agent, project, thread_id, item, inbox) if isinstance(project, str) else None
+            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:
+                # (The Codex review bot's finding on 312e9dc) "no ready node" is not "run it here": its node lost its
+                # readiness since `_ready_wait`; refused before anything is charged, and the trigger waits
+                item["ready_wait"] = waits
+                return NODE_NOT_READY
             try:
                 turns = hosted_wake.turn_sessions(self.board, t)
             except Exception:
@@ -2602,6 +2667,17 @@ class Dispatcher:
                 continue
             if inbox and self._inbox_busy(item['thread_id'], now):
                 continue
+            if self.supervised_runs and not inbox and not item.get('managed'):
+                # (C3-2c-c part 2) the key on: a run for a node waits while no node it could go to is ready, and the
+                # status says why for each (`waiting_runs`); never rerouted, never sent unmarked, never failed for it
+                waits = self._ready_wait(agent, rule['project'], thread_id, item)
+                if waits is not None:
+                    if item.get("ready_wait") != waits:
+                        item["ready_wait"] = waits
+                        changed = True
+                    continue
+                if item.pop("ready_wait", None) is not None:
+                    changed = True
             if not inbox and not item.get('managed') and self._browser_node_busy(agent, rule['project'], thread_id,
                                                                                  item):
                 continue   # the node that can attach a browser is full: wait for it, as behind max_concurrent
@@ -2629,6 +2705,10 @@ class Dispatcher:
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
                     error = 'Configured runner directory differs from the verified fallback environment'
                 item['delivery'] = delivery
+            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:
+                item["ready_wait"] = waits      # (the bot's finding on 312e9dc) its node lost readiness: it waits
+                changed = True
+                continue
             if error:
                 self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
                               "thread_id": thread_id, "rule_id": rule["id"], "post_seq": item["seq"],
@@ -2782,7 +2862,38 @@ class Dispatcher:
         if cwd and os.path.isabs(cwd) and os.path.isdir(cwd):
             return None
         return nodes.node_for(self.board, project, agent, self._runtime(agent), self.config.nodes,
-                              headless_browser=headless_browser)
+                              headless_browser=headless_browser, ready=self.supervised_runs)
+
+    def _ready_wait(self, agent: str, project: str, thread_id: int, item: dict) -> dict[str, str] | None:
+        """(C3-2c-c part 2; the key on) A run that would go to a node, but no node it could go to is ready for
+        supervised runs now: the nodes it waits for, each with why (`nodes.readiness`, typed), and the run waits
+        (pending, no assignment): no unmarked remote run, no other route, no downgrade. None: it does not wait here
+        (it runs on this machine, a ready node can take it, or no node would take it at all: main's path decides)."""
+        ids = [item["post_id"]] if item.get("post_id") else []
+        rt, allowed = self._runtime(agent), self.config.nodes
+        signed_in = self._signed_in_origins(agent, thread_id, ids)
+        if signed_in:
+            if self._local_access(agent, project, signed_in) or nodes.node_for(
+                    self.board, project, agent, rt, allowed, browser_origins=signed_in, room=False, ready=True):
+                return None
+            return nodes.unready(self.board, project, agent, rt, allowed, browser_origins=signed_in) or None
+        cwd = self.config.run_dir(project)
+        if cwd and os.path.isabs(cwd) and os.path.isdir(cwd):
+            return None     # (this machine runs it: the key is not about such a run)
+        if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:
+            return nodes.unready(self.board, project, agent, rt, allowed) or None
+        if self._headless_origins(agent, thread_id, ids) and nodes.node_for(
+                self.board, project, agent, rt, allowed, headless_browser=True, room=False, ready=True) is None:
+            return nodes.unready(self.board, project, agent, rt, allowed, headless_browser=True) or None
+        return None
+
+    def _node_wait(self, agent: str, project: Any, thread_id: int, item: dict, inbox: bool) -> dict[str, str] | None:
+        """(The Codex review bot's finding on 312e9dc) `_ready_wait` asked AGAIN where a later step would take "no ready
+        node" for "no node" (the reservation's destination, a failed preflight, routing by access): the key on, a run
+        for a node, not ready now: its waits. Else None (the key off: main's path, unchanged)."""
+        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):
+            return None
+        return self._ready_wait(agent, project, thread_id, item)
 
     def _browser_node_busy(self, agent: str, project: str, thread_id: int, item: dict) -> bool:
         """Browser-bound work for a node where every node that can attach the browser is full: it waits."""
@@ -2800,7 +2911,7 @@ class Dispatcher:
         if cwd and os.path.isabs(cwd) and os.path.isdir(cwd):
             return None
         find = lambda **kw: nodes.node_for(self.board, project, agent, self._runtime(agent), self.config.nodes,
-                                           room=False, **kw)
+                                           room=False, ready=self.supervised_runs, **kw)
         if find() is None:
             return None
         return find(headless_browser=True) is not None
@@ -2826,7 +2937,7 @@ class Dispatcher:
         if self._local_access(agent, project, origins):
             return "local"
         return nodes.node_for(self.board, project, agent, self._runtime(agent), self.config.nodes,
-                              browser_origins=origins, room=room)
+                              browser_origins=origins, room=room, ready=self.supervised_runs)
 
     def _access_agents(self, exclude: str, project: str, origins: list[str]) -> list[tuple[str, str]]:
         """Other agents whose runner (here or on a node) holds a signed-in browser for these origins, as (agent, where),
@@ -2857,6 +2968,8 @@ class Dispatcher:
         origins = self._signed_in_origins(agent, item['thread_id'], [post_id])
         if not origins or self._signed_in_route(agent, project, origins, room=False) is not None:
             return False
+        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:
+            return False    # (the bot's finding on 312e9dc) its node holds the sign-in but is not ready now: it waits
         if access.routed_successor(self.board, post_id) is not None:
             return False   # never routed twice: it blocks with the reason instead
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
@@ -3207,8 +3320,9 @@ class Dispatcher:
         return run_id
 
     def _launch(self, agent: str, rule: dict, item: dict, now: float, left: int) -> None:
-        """Start a run whose launch is already reserved (`left` launches remain). A failure refunds it. It starts where
-        its launch transaction reserved (`route`, `_destination`) and nowhere else: no routing input is read again.
+        """Start a run whose launch is already reserved (`left` launches remain). A failure refunds it. A reserved
+        launch uses the destination recorded by `_destination()`. `_launch()` rechecks browser requirements and its
+        browser blockers still consult current routing before publication.
         If what that destination was computed from has changed since (an authorised browser requirement added while
         the request was queued, `_route_inputs`), it does not start: the launch is refunded, its claim released and
         the trigger requeued (`requeue`) for a fresh reservation."""
@@ -3423,6 +3537,22 @@ class Dispatcher:
                 return
             for k in ("supervised", "attempt"):
                 record.pop(k, None)     # (C3-2c-b-3: never published, so settled as main's, with no attempt to own)
+            if isinstance(e, nodes.NotReady):
+                # (C3-2c-c part 2) its node stopped being ready between the choice and the publication transaction:
+                # nothing was published, nothing failed. The launch is given back and the trigger waits for a ready
+                # node (a fresh reservation), as when its routing inputs change; its record says so
+                self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
+                record |= {"status": "unpublished", "ended_at": now,
+                           "note": "its node was no longer ready for supervised runs when it was to be published; "
+                                   "it waits for a ready node"}
+                # (The independent review of 312e9dc, blocker 1) its requests under another name: an OLDER dispatcher
+                # (6d51950, 1ec7bff) settles every `request_ids` of a record that is not active, and would block a
+                # request a later run is working on
+                record["unpublished_request_ids"] = record.pop("request_ids", [])
+                self._record(record)
+                item["requeue"] = True
+                log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
+                return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
             self._record(record)
@@ -3466,12 +3596,13 @@ class Dispatcher:
             rec["stop_mode"] = stop_mode
         if run_attempts.supervised(rec):
             rec["released_attempt"] = rec.get("attempt")    # (finding 1: the release taken, with the status)
+            rec |= refusal_fields(nodes.run(self.board, run.run_id))     # (C3-2c-c part 2: a failed start, once)
         self._record(rec)
         remove_browser_output(rec)
         for post_id in rec.get("request_ids", []):
             self._request_failure(post_id, run.agent, "Runner ended without explicit request completion: "
                                   + status + " (exit " + str(code) + ")" + (": " + rec["error"] if rec.get("error") else ""), run.run_id,
-                                  stopped=requeue.requeue_stop(rec))
+                                  stopped=_requeues(rec))
         if run_attempts.supervised(rec):
             self._requests_settled(run.run_id)
         log.info("%s run %s ended: %s (exit %s)", run.agent, run.run_id, status, code)
@@ -3513,7 +3644,7 @@ class Dispatcher:
             record = json.loads(value)
             if record.get("status") in ACTIVE or self._unreleased(record):
                 continue
-            stopped = requeue.requeue_stop(record)
+            stopped = _requeues(record)
             for post_id in record.get("request_ids", []):
                 if stopped and requeue.decided(record, post_id):
                     continue    # settled when the run ended; never rewrite an old run record on every tick
@@ -3722,9 +3853,39 @@ def list_runs(board: Board, p: Principal, limit: int = 20) -> list[dict]:
                 # node's word), its node's silence (which never ends it), or a record that is missing (never a release)
                 d["supervised_attempt"] = {
                     "attempt": d.get("attempt"), "stop": remote.get("stop"), "disposition": remote.get("disposition"),
-                    "node_silent": bool(remote) and nodes.lost(board, remote), "record_missing": not remote}
+                    "node_silent": bool(remote) and nodes.lost(board, remote), "record_missing": not remote,
+                    # (C3-2c-c part 2) its node's readiness now (None: ready): an assigned run its node does not take
+                    # (its key off now, an older process polling, supervision not working, its journal or outbox
+                    # unreadable) stays assigned and visible, with why
+                    "node_readiness": nodes.readiness(nodes._get(board.conn, nodes.NODE_PREFIX + d["node"]),
+                                                      board.now())}
         out.append(d)
     return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
+
+
+def stated_readiness(board: Board, p: Principal) -> dict[str, str]:
+    """(C3-2c-c part 2) Each node whose latest hello states the run-attempt capability (its key on): "ready", or why
+    not (`nodes.readiness`). What a person checks on a canary node before turning the dispatcher's key on. Empty while
+    no node states it (every node with its key off)."""
+    board._require_human(p, "view dispatcher launches")
+    now = board.now()
+    return {i["node"]: why or "ready" for i in nodes.nodes(board)
+            if (why := nodes.readiness(i, now)) != nodes.NOT_ADVERTISED}
+
+
+def waiting_runs(board: Board, p: Principal) -> list[dict]:
+    """(C3-2c-c part 2) The launches that wait for a node ready for supervised runs (`[dispatch.runs] supervisor` on,
+    and no node they could go to is ready): each trigger's agent, thread and request, and for each node it could go to
+    why it is not ready (typed: `nodes.readiness`), as the dispatcher saw it at its last pass. Empty with the key off."""
+    board._require_human(p, "view dispatcher launches")
+    row = board.conn.execute("SELECT value FROM board_state WHERE key = ?", (Dispatcher.PENDING_KEY,)).fetchone()
+    try:
+        pending = json.loads(row[0]) if row is not None else {}
+    except ValueError:
+        pending = {}
+    return [{"agent": i.get("agent"), "thread_id": i.get("thread_id"), "post_id": i.get("post_id"),
+             "nodes": dict(i["ready_wait"])} for i in (pending.values() if isinstance(pending, dict) else ())
+            if isinstance(i, dict) and isinstance(i.get("ready_wait"), dict)]
 
 
 def loop_status(board: Board, config: DispatchConfig) -> dict:

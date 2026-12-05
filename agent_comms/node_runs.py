@@ -54,6 +54,19 @@ COLLISION = "another launch's release is kept in the run outbox for its hub atte
 # (Sol's review of 859f45b, finding 3) the proof bound's default: the restore watch's (its grace, repeated, + a margin)
 PROOF_ROUNDS, PROOF_MARGIN = 3, 30.0
 
+# (C3-2c-c part 2) The run-attempt protocol this node speaks: in its hello's capability (`run_attempts`) and on every
+# assignment fetch (`?run_attempts=`). The hub serves a marked assignment only to a fetch that states it
+RUN_ATTEMPTS_VERSION = 1
+# Why a node with the key on is not ready (typed, said in its hello and shown in the hub's dispatch status)
+NOT_READY_SUPERVISION = "supervision_not_working"    # supervision refused on this machine (the session start's checks)
+NOT_READY_JOURNAL = "journal_not_whole"             # the launch journal was not restored whole at this start
+NOT_READY_OUTBOX = "outbox_unreadable"              # the run outbox could not be read on the last try
+# The typed refusals of a marked assignment before GO (`refuse_before_go`): the hub settles such a run ONCE, as a
+# failed start (its requests blocked, never requeued: relaunching cannot fix a missing prerequisite)
+REFUSED_KEY_OFF = "refused_key_off"                         # this node's [dispatch.runs] supervisor is off now
+REFUSED_SUPERVISION = "refused_supervision_not_working"     # supervision does not work on this machine
+REFUSALS = (REFUSED_KEY_OFF, REFUSED_SUPERVISION)
+
 
 @dataclass
 class RunSupervision:
@@ -407,7 +420,9 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
     sup = node.run_sup
     if sup.refusal is not None:
         node._remove_browser_output(rid, browser_out)
-        no_go(node, rid, attempt, f"supervised runs are refused on this node: {sup.refusal}"[:300])
+        # (C3-2c-c part 2: typed; `Node._start` refuses it before this, so this is a second line only)
+        no_go(node, rid, attempt, f"supervised runs are refused on this node: {sup.refusal}"[:300],
+              reason=REFUSED_SUPERVISION)
         return
     before = {la.launch_id for la in sup.owners.parked()}
     bound = sup.proof_seconds
@@ -436,9 +451,14 @@ def start(node: Any, r: dict, argv: list[str], env: dict[str, str], cwd: str, br
             uncertain.append("no hub contact")
             return False
         try:
-            got = node._call("GET", "/api/nodes/assignments")
+            got = node.fetch_assignments()      # (C3-2c-c part 2: stating the protocol, or a marked run is not listed)
         except Exception:
             uncertain.append("the assignment could not be read")
+            return False
+        if not node.affirms(got):
+            # (Sol's review of fb13118, finding 2) no affirmative word that the hub speaks the protocol (a hub that lists
+            # marks without enforcing it): no GO; uncertain, as a failed read
+            uncertain.append("the hub did not affirm the run-attempt protocol")
             return False
         runs = got.get("runs") if isinstance(got, dict) else None
         if not isinstance(runs, list):
@@ -654,12 +674,14 @@ def disposition(sr: SupRun, evidence: Any = None) -> Any:
                                   cwd=run_outbox.storable_cwd(sr.cwd) if sr.attached else None)
 
 
-def no_go(node: Any, rid: str, attempt: str, error: str) -> Any:
+def no_go(node: Any, rid: str, attempt: str, error: str, reason: str | None = None) -> Any:
     """(C3-2c-b-2) A supervised assignment that committed NOTHING (refused before its launch, or its launch failed with
     nothing left): this attempt released with no GO. Nothing local is owed, so it is not durable: the hub still lists
-    the run until it takes this, and the next pass says it again."""
+    the run until it takes this, and the next pass says it again. (C3-2c-c part 2) `reason`: a typed refusal
+    (REFUSALS), sent only with one, so every other no-GO body is as before."""
     return _post(node, rid, {"state": "ended", "attempt": attempt, "disposition": RELEASED, "exit_code": None,
-                             "go": False, "released_by": None, "error": error[:300]})
+                             "go": False, "released_by": None, "error": error[:300]}
+                 | ({"reason": reason} if reason is not None else {}))
 
 
 def report_held(node: Any, rid: str, attempt: str | None) -> None:
@@ -828,6 +850,10 @@ def _view(node: Any, entries: list, problems: list, restored: list) -> dict:
                             "never started or reported here while it is there; a person may delete it", d.run_id,
                             d.hub_attempt)
     node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}
+    node.outbox_problems = len(problems)    # (Sol's review of fb13118, finding 6: readiness reads it)
+    # (Sol's review of c4a2f05, finding 4) an unreadable entry whose name gives no attempt fences none: while there is
+    # one, no decision from absence is made (`knows_all`); one with a recognizable name still fences its own attempt
+    node.outbox_unattributed = any(getattr(p, "attempt", None) is None for p in problems)
     node.sup_done_attempts |= {d.hub_attempt for d in entries}
     owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
     node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}
@@ -845,7 +871,46 @@ def knows_all(node: Any) -> bool:
     """(The node's loop) Whether the node may decide from ABSENCE about a marked assignment (start it, or no-GO report
     it): this pass's read of the outbox succeeded (the independent review of 6ba07fa, ruling 1a) AND the launch journal
     was restored whole at this start (Sol's check of 72ec6de), so no released attempt and no started one is unseen."""
-    return node.outbox_read and node.journal_whole
+    return node.outbox_read and node.journal_whole and not node.outbox_unattributed
+
+
+def readiness(node: Any) -> dict:
+    """(C3-2c-c part 2; the node's loop, building its hello, key on) Whether this node can take a NEW supervised
+    attempt now: supervision works on this machine (the checks a supervised session's start makes: `resolve`'s
+    refusal), its launch journal was restored whole at this start, and its run outbox reads now (one read, as each
+    pass's). Not ready says the first reason (typed). The hub counts on ready only while this hello is fresh."""
+    if node.run_sup.refusal is not None:
+        why = NOT_READY_SUPERVISION
+    elif not node.journal_whole:
+        why = NOT_READY_JOURNAL
+    else:
+        _read(node)
+        # (Sol's review of fb13118, finding 6) also not ready while any entry is unreadable (its attempt stays fenced
+        # and its file kept, as before): only a whole read is ready
+        why = None if node.outbox_read and not node.outbox_problems else NOT_READY_OUTBOX
+    return {"version": RUN_ATTEMPTS_VERSION, "ready": why is None} | ({"reason": why} if why else {})
+
+
+def admits(node: Any) -> str | None:
+    """(C3-2c-c part 2) Why this node does NOT admit a new supervised attempt now (a typed refusal), else None: its key
+    off (`run_admit`, read at its start), or supervision not working here. Decides only ADMISSION: an attempt already
+    owned is finished under supervision whatever this says."""
+    if not node.run_admit:
+        return REFUSED_KEY_OFF
+    if node.run_sup.refusal is not None:
+        return REFUSED_SUPERVISION
+    return None
+
+
+def refuse_before_go(node: Any, rid: str, attempt: str, why: str) -> Any:
+    """(C3-2c-c part 2) A marked assignment this node cannot admit, refused BEFORE any launch, for its exact attempt:
+    a release with no GO, carrying the typed refusal (`reason`), through `no_go`. The caller has established that no
+    CLI of it started here and nothing of it is owned here (`knows_all`, not `fenced`, not `_sup_owns`); without that
+    it is never refused (it waits, visibly). Not durable, as every `no_go`: sent again on each pass while listed."""
+    text = {REFUSED_KEY_OFF: "refused before start: this node does not admit supervised runs ([dispatch.runs] "
+                             "supervisor is off)",
+            REFUSED_SUPERVISION: "refused before start: supervision does not work on this node"}[why]
+    return no_go(node, rid, attempt, text, reason=why)
 
 
 def read_outbox(node: Any) -> None:

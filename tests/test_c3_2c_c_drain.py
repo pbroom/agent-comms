@@ -157,7 +157,8 @@ def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nen
 # (Sol's approval of 46d9e19) The expected set, written out HERE apart from drain.ORDINARY_STATUSES (whose comment
 # names each one's writer), so a status dropped there fails its own case, and one added there fails the set pin below
 EXPECTED_ORDINARY_STATUSES = ("starting", "running", "orphaned", "exited", "timeout", "stopped", "gone", "spawn_failed",
-                              "preflight_failed", "routed")
+                              "preflight_failed", "routed",
+                              "unpublished")    # (C3-2c-c part 2: `_launch`, a node no longer ready at publication)
 
 
 def test_c3_2c_c_drain_the_ordinary_statuses_are_exactly_the_expected_ones():
@@ -310,6 +311,15 @@ def test_c3_2c_c_drain_a_check_that_cannot_run_exits_3_unknown(monkeypatch, caps
         cli.main(["drain-check", side.split("-")[0]])
     out = capsys.readouterr().out
     assert e.value.code == 3 and "drained: unknown" in out and "ValueError" in out and "SECRET-BOOM-TEXT" not in out
+    # (C3-2c-c part 2: the full mutation run found this pin could not tell the two handlers apart) a failure INSIDE the
+    # check is answered by `_drain_answer`'s own handler, through its ordinary formatting: the text says the floor, and
+    # the JSON answer carries it; `_drain_check`'s outer handler (failures importing, formatting or printing) does not
+    assert f"keep the installed version at or after {drain.FLOOR[:12]} (the floor)" in out, out
+    with pytest.raises(SystemExit) as e:
+        cli.main(["drain-check", side.split("-")[0], "--json"])
+    got = json.loads(capsys.readouterr().out)
+    assert e.value.code == 3 and got["drained"] == "unknown" and got["floor"] == drain.FLOOR, got
+    assert got["unknown"] == ["the check could not run (ValueError)"]
 
 
 @pytest.mark.parametrize("where", ["import", "format", "print-json"])
@@ -512,14 +522,45 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
     finally:
         if ext.exists():
             os.chmod(ext, 0o700)
-    want = {"outbox-entry-only-there": "no", "root-there-and-empty": "yes"}.get(case, "unknown")
+    # (Restated by C3-2c-c part 2, Sol's review of 39ea92c) the reviewer's case, a release left at X with no journal
+    # record, is now a move the resolver refuses ("no single location", naming X's run outbox), as a journal record
+    # left there always was: "unknown", never "yes"
+    want = {"root-there-and-empty": "yes"}.get(case, "unknown")
     assert got["drained"] == want, got
     if case in ("outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable"):
         assert got["read"] == [os.path.realpath(data), os.path.realpath(ext)]
     if case == "root-missing-with-the-variable-set-to-it":
-        assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 1
+        # (Sol's review of 9861f0a) also the resolver's refusal now (the same missing root, named by the variable too)
+        assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 2
+        assert any("first check" in u for u in got["unknown"]) and any("no single location" in u
+                                                                        for u in got["unknown"])
     if case == "outbox-entry-only-there":
-        assert [p["attempt"] for p in got["pending"]] == [A1] and got["unknown"] == []
+        assert "no single location" in got["unknown"][0] and "run-outbox" in got["unknown"][0], got
+
+
+@pytest.mark.parametrize("case", ["root-deleted", "pointer-a-dangling-link"])
+def test_c3_2c_c_2_p0_c_a_stale_pointer_says_what_clears_it_and_removing_it_does(tmp_path, case):
+    """(C3-2c-c part 2, Part 0 c) A pointer left naming a root that was deleted (or a pointer that cannot be read)
+    answers "unknown" for good: the answer says what to check first and that removing the pointer file clears it; the
+    check itself writes nothing; once the pointer is removed (a person's act) it answers "yes"."""
+    data, ext = tmp_path / "node-logs", tmp_path / "ext"
+    data.mkdir()
+    pointer = data / supervisor_state.POINTER_FILE
+    if case == "root-deleted":
+        pointer.write_text(json.dumps({"root": str(ext)}))
+    else:
+        pointer.symlink_to(tmp_path / "gone.json")
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    got = drain.node(data, environ={})
+    # (Sol's review of e245485) a pointed root that is gone is also the resolver's refusal (a second line, naming the
+    # same pointer file); the check's own line says what to check first and what clears it
+    assert got["drained"] == "unknown" and got["unknown"]
+    [said] = [u for u in got["unknown"] if "first check" in u]
+    assert "first check that root is not merely unmounted, moved or unreadable" in said
+    assert f"removing the pointer file {str(pointer)!r} clears this (this check writes nothing)" in said
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before, "the check wrote nothing"
+    pointer.unlink()
+    assert drain.node(data, environ={})["drained"] == "yes"
 
 
 def test_c3_2c_c_drain_node_an_external_root_is_read_where_the_node_reads_it(tmp_path):
