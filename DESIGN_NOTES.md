@@ -27684,7 +27684,9 @@ DR11); each applied by hand, each caught; the table at the end.
 - With the key off on both sides, the hub, the dispatcher and the node speak and store exactly what they did before
   (below, "What a production hub, dispatcher and node run with the key off").
 - With the dispatcher's key on, a run for a node is supervised and goes only to a node whose latest hello says it is
-  ready for supervised runs, judged again inside the publication transaction; with none it waits, and says why.
+  ready for supervised runs, judged again inside the publication transaction; with none it waits, and says why. Not
+  to be turned on until the follow-up PR "one readiness decision per pass" ships ("Known limits of the key-on
+  dispatcher").
 - With a node's key on, it says whether it is ready, admits marked runs, and finishes them as 2c-a to 2c-b-3 built.
   Turned off, it admits none, and still recovers, stops, releases and replays the attempts it already owns. If its run
   supervision is still active, it CAN refuse a new marked attempt, typed, before any launch, once its journal and
@@ -27884,9 +27886,10 @@ Read when each process starts; a change needs a restart.
    board.local.toml), node restarted. Verify readiness in the status view: `board dispatch list` says "node <name>:
    supervised runs ready" (or the typed reason it is not; JSON `supervised_run_readiness`), shown for every node whose
    key is on, whatever the dispatcher's key (P `..._board_dispatch_list_shows_a_canary_nodes_readiness_before_the_
-   dispatchers_key`).
-4. On the owner's separate yes: the dispatcher's key on, dispatcher restarted. Runs for nodes go only to ready nodes;
-   the others' runs wait, said.
+   dispatchers_key`). The canary proceeds with the DISPATCHER's key off.
+4. NOT with this build: the dispatcher's key stays off until the follow-up PR "one readiness decision per pass" ships
+   ("Known limits of the key-on dispatcher" below). Then, on the owner's separate yes: the dispatcher's key on,
+   dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said.
 5. Rollback: part 1's procedure, where "stop minting" now means the DISPATCHER's key off (and the dispatcher
    restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
    owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
@@ -28334,6 +28337,8 @@ An exposed mount point that is listable (an unmount while the node was stopped) 
 - H broken: the storage under the state root's path unmounted, remounted, exposed or replaced (unsupported; S).
 - The state directories replaced or renamed by a same-user process while the node resolves, locks or runs (the
   round-8 stated limit, the trust boundary).
+- Readiness changing inside one dispatch pass with the dispatcher's key on: four windows, activation blockers for that
+  key ("Known limits of the key-on dispatcher" below; the follow-up PR "one readiness decision per pass").
 
 ### Sol's review of ccc9624 (four findings, all held)
 
@@ -28371,11 +28376,13 @@ asked at each place that would act on that reading:
 - **a failed preflight** (its node lookup found no ready node, this machine no run directory): not a failure; it waits;
 - **routing by access** (`_route_by_access`): a request whose sign-in holder is a node that is not ready now is never
   handed to another agent; it waits.
-Checked, unchanged: `_launch` starts where the reservation's route says and asks no routing input again;
-`_browser_node_busy` already waits; the signed-in capacity gate falls through to the guards above; a dispatcher
-restart re-runs `_ready_wait` over the persisted triggers; the window between the reservation and `nodes.assign` was
-already closed (`NotReady`, `unpublished`, the launch refunded: P `..._readiness_changing_between_the_choice_and_the_
-commit[unready-at-commit]`).
+Checked, unchanged: `_launch` starts where the reservation's route says (its destination is not chosen again), but
+its browser blockers (`_browser_blocker`, `_headless_blocker`) still ask CURRENT routing before it publishes: one of
+the windows below. `_browser_node_busy` already waits; the signed-in capacity gate falls through to the guards above;
+a dispatcher restart re-runs `_ready_wait` over the persisted triggers; the window between the reservation and
+`nodes.assign` was already closed (`NotReady`, `unpublished`, the launch refunded: P `..._readiness_changing_between_
+the_choice_and_the_commit[unready-at-commit]`). Not every window is closed: Sol's delta review of 5fae418 found four
+more, carried as activation blockers for the dispatcher's key (next subsection).
 - Pins P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger[2]` (nothing charged, no record,
   queued, pending, the typed reason in `waiting_runs`; ready again: published once, marked), `..._before_the_
   preflight_never_fails_the_run`, `..._before_routing_by_access_never_reroutes` (grok's sign-in on the laptop, codex's
@@ -28386,3 +28393,43 @@ commit[unready-at-commit]`).
   ready" (a `routed` record); "... the recheck is the key on only" (key off: tests/test_c3_2c_b_3_e2e.py's dispatcher-
   death pin, `('gone', None, 'queued', 1) == ('gone', None, 'blocked', 2)`; and tests/test_nodes.py
   `test_browser_bound_work_is_refused_when_no_node_can_attach_a_browser`).
+
+### Known limits of the key-on dispatcher: readiness changing inside one pass (activation blockers for the dispatcher's key)
+
+The orchestrator's ruling on Sol's delta review of 5fae418 (option L, agreed in a structure consult). One dispatch
+pass reads readiness at several moments; a hello landing between two of them makes the pass disagree with itself.
+The bot's three guards above stay, with their pins and rows; the rest of the family is carried, not fixed here.
+
+**(a) The rule.** The DISPATCHER's `[dispatch.runs] supervisor` stays OFF everywhere until a follow-up PR, "one
+readiness decision per pass", ships. The node key's canary does not need it: with the dispatcher's key off nothing is
+minted or marked, and a node with its key on only says its readiness (rollout step 3).
+
+**(b) No window launches a remote run unsupervised.** With the dispatcher's key on, the remote branch of `_launch`
+publishes only a marked attempt through `nodes.assign`, which re-checks the node's readiness inside its own write
+transaction (`NotReady`: nothing published, the launch refunded, `unpublished`). The windows decide whether work
+waits, fails or is rerouted, never whether a remote run is supervised.
+
+**(c) The four windows** (Sol's delta review of 5fae418):
+1. **The generic-node fallback for headless work.** The browser-capable node loses readiness before the reservation
+   while a generic node stays ready: `_destination` falls back to the generic node (not None, so the reservation's
+   guard passes), and `_launch` fails because that node cannot attach the required browser. The request can be
+   blocked.
+2. **A browser blocker failing after the reservation.** For signed-in (or browser-bound) work, a hello without
+   readiness after the reservation makes `_browser_blocker` / `_headless_blocker` raise in `_launch` before
+   `nodes.assign` could answer `NotReady`: the launch is refunded, but the record is `spawn_failed` and the request is
+   blocked.
+3. **A stale preflight error after readiness recovers.** The node is not ready at the preflight (it errors) and ready
+   again by the guard's recheck (`_node_wait` answers None): the stale error is recorded, `preflight_failed`, and the
+   request is blocked.
+4. **The access handoff after its guard.** The guard in `_route_by_access` reads readiness, then the handoff
+   (`access.route_successor`) commits: if the original's node becomes ready again, or the successor's route changes,
+   after that read, the handoff still commits a successor for the other agent, blocks the original and removes its
+   pending trigger, even when the successor's own launch then waits (or, the successor able to run on the hub, runs
+   there).
+
+**(d) What the follow-up PR must cover:** the wait gate, the preflight, access routing, the destination and the
+reservation, `_launch`'s browser checks, and publication, with a pin for each of the four windows. Sol's design notes
+for it: a readiness-only snapshot is not enough (candidate selection also reads browser capabilities, access,
+liveness and capacity, which change too, and comparing two readiness reads misses a flip away and back); and the
+handoff must revalidate BOTH routes (the original's and the successor's) inside the handoff's own write transaction,
+since `access.route_successor` commits before `nodes.assign` can intervene.

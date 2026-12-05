@@ -279,8 +279,12 @@ supervisor = false
 # "stopped before start" report can release a timed-out attempt and make it eligible for automatic retry in the same
 # checkout while the first CLI is unwatched. Until storage binding ships, enable this key only if the state root and
 # data directory are on the same filesystem device.
-# Turn it on in this order, each on its own: every node that will take supervised runs upgraded
-# (keys off), then one canary node's key, then, once `board dispatch list` shows that node ready, the dispatcher's.
+# Do NOT turn this key on for the DISPATCHER with this build: readiness can change inside one dispatch pass, and
+# until a follow-up release ("one readiness decision per pass") ships, work can then fail, block or be rerouted
+# instead of waiting (DESIGN_NOTES "Known limits of the key-on dispatcher"). A node's key may be turned on as a
+# canary with the dispatcher's key off. Order: every node that will take supervised runs upgraded (keys off), then
+# one canary node's key; the dispatcher's key only after that follow-up ships, once `board dispatch list` shows the
+# node ready.
 # Rollback: the dispatcher's key off first, then `board drain-check hub|node` (DESIGN_NOTES "Ownership C3-2c-c part 1",
 # the rollback procedure); before starting an older build, remove the [dispatch.runs] table, even set to false. Not set
 # here: an older build refuses an unknown [dispatch.runs] table, so set it in board.local.toml on a build that has it.
