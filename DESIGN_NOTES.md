@@ -27918,8 +27918,10 @@ independent review of 312e9dc corrected an earlier sentence here that called the
   ended run (`exited`: requeue-able) whose requests are not recorded decided. On its first pass a request this build
   left blocked is untouched (`_request_failure` skips blocked and finished rows) and is recorded decided. A request a
   PERSON requeued in between (queued, no session of that run) is settled as a stopped run's: requeued within the daily
-  retry budget (the run's launch refunded to its rule once), else blocked (`requeue.USED`). Rollback: do not requeue a
-  refused run's blocked request between the drain checks' "yes" and the older dispatcher's first pass. Its hub record
+  retry budget (the run's launch refunded to its rule once), else blocked (`requeue.USED`). Rollback: From the start of
+  rollback, leave requests blocked by a typed refusal in that state. Before starting the older dispatcher, check that
+  none has already been requeued. Wait for the older dispatcher to complete its first reconciliation pass before
+  manually requeuing them. Its hub record
   (`disposition.reason`) is kept and ignored by an older hub; an older dispatcher that found it UNSETTLED would settle
   it as an ordinary end (requeued, not blocked), which the drain checks rule out before any downgrade below the floor.
 - **`run_attempts` in node.info:** an older hub's hello rewrites the node's record whole, without it.
@@ -28397,14 +28399,16 @@ asked at each place that would act on that reading:
 - **the reservation** (`_launch_check`, inside its transaction, where `_destination` chose no node): refused with
   `NODE_NOT_READY` before anything is charged; the trigger stays pending and waits;
 - **a failed preflight** (its node lookup found no ready node, this machine no run directory): not a failure; it waits;
-- **routing by access** (`_route_by_access`): a request whose sign-in holder is a node that is not ready now is never
-  handed to another agent; it waits.
+- **routing by access** (`_route_by_access`): If `_route_by_access()` sees the original agent's node as unready at
+  its guard, it declines the handoff. Changes after that guard can still result in a successor being committed, as
+  described below.
 Checked, unchanged: `_launch` starts where the reservation's route says (its destination is not chosen again), but
 its browser blockers (`_browser_blocker`, `_headless_blocker`) still ask CURRENT routing before it publishes: one of
 the windows below. `_browser_node_busy` already waits; the signed-in capacity gate falls through to the guards above;
-a dispatcher restart re-runs `_ready_wait` over the persisted triggers; the window between the reservation and
-`nodes.assign` was already closed (`NotReady`, `unpublished`, the launch refunded: P `..._readiness_changing_between_
-the_choice_and_the_commit[unready-at-commit]`). Not every window is closed: Sol's delta review of 5fae418 found four
+a dispatcher restart re-runs `_ready_wait` over the persisted triggers. If the launch reaches `nodes.assign()` after
+readiness is lost, `NotReady` prevents publication, refunds the launch and keeps the trigger (P `..._readiness_
+changing_between_the_choice_and_the_commit[unready-at-commit]`). Browser checks can fail earlier, as described
+below. Not every window is closed: Sol's delta review of 5fae418 found four
 more, carried as activation blockers for the dispatcher's key (next subsection).
 - Pins P `..._bot_312e9dc_readiness_lost_before_the_reservation_keeps_the_trigger[2]` (nothing charged, no record,
   queued, pending, the typed reason in `waiting_runs`; ready again: published once, marked), `..._before_the_
