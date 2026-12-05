@@ -44,7 +44,7 @@ import re
 import unicodedata
 from typing import Any
 
-from . import access as _access, db
+from . import access as _access, db, run_attempts
 from .core import Board, Conflict, Forbidden, Invalid, NotFound, Principal
 
 NODE_RUNTIME = "node"
@@ -52,6 +52,7 @@ NODE_PREFIX = "node.info."     # <node name>: {projects, runners, headless_brows
 RUN_PREFIX = "node.run."       # <run id>: the assignment and its state
 NODE_STALE_SECONDS = 60        # a node unseen this long is offered no new work
 NODE_LOST_SECONDS = 180        # ... and its unfinished runs count as ended
+RELEASED_RETAIN_SECONDS = 30 * 86400    # (C3-2c-b-3) a settled supervised run's release kept this long, for replays
 MAX_ITEMS = 200
 STATES = ("assigned", "running", "ended")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -97,7 +98,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
           held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None,
-          held_checkouts_cut: Any = None, supervisor: Any = None) -> dict:
+          held_checkouts_cut: Any = None, supervisor: Any = None, held_runs: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -123,6 +124,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     both ways: an older node never sends it, an older hub refuses it once (422) and the node sends it no more."""
     _require_node(board, p)
     held_launches = _held_launches(held_launches)
+    held_runs = _held_runs(held_runs)
     held_checkouts = _with_cut(_held_checkouts(held_checkouts), held_checkouts_cut)
     admission_closed = admission_closed if _text(admission_closed, 600) else None
     supervisor = _supervisor(supervisor)
@@ -194,6 +196,8 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         info["homes"] = dict(homes)
     if held_launches:
         info["held_launches"] = held_launches
+    if held_runs:
+        info["held_runs"] = held_runs   # (C3-2c-b-3) only while there is one: an older node's record is main's
     if held_checkouts:
         info["held_checkouts"] = held_checkouts
     if admission_closed is not None:
@@ -212,10 +216,23 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
         # had there, in this transaction (hosted_tree.end_orphans, which ends nothing for a node that is as it was).
         from . import hosted_tree
         hosted_tree.end_orphans(c, p.name, "hub", now, results=hosted_tree.hosted._results_on(board))
-        # Ended runs are kept a day for the record, then dropped so polls never scan the whole history.
+        # Ended runs are kept a day for the record, then dropped so polls never scan the whole history. (C3-2c-b-3) A
+        # supervised run's released record is its release evidence and the acknowledgment its node may replay after a
+        # lost answer: kept until its dispatch record has DURABLY taken this exact attempt's release (its
+        # `released_attempt`, written with its settled status, from which the settlement of its requests completes
+        # even if this record is gone) and for RELEASED_RETAIN_SECONDS (DESIGN_NOTES, the retention boundary); an
+        # ordinary run's (no marker) is main's, as before
+        from .dispatch import Dispatcher
         c.execute("""DELETE FROM board_state WHERE key >= ? AND key < ? AND updated_at < ?
-                     AND json_valid(value) AND json_extract(value, '$.state') = 'ended'""",
-                  (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400))
+                     AND json_valid(value) AND json_extract(value, '$.state') = 'ended'
+                     AND (COALESCE(json_type(value, '$.supervised'), 'null') IN ('null', 'false')
+                          OR (updated_at < ? AND EXISTS (
+                              SELECT 1 FROM board_state d WHERE d.key = ? || json_extract(board_state.value, '$.run_id')
+                              AND json_valid(d.value)
+                              AND json_extract(d.value, '$.released_attempt')
+                                  = json_extract(board_state.value, '$.attempt'))))""",
+                  (RUN_PREFIX, RUN_PREFIX[:-1] + chr(ord(RUN_PREFIX[-1]) + 1), now - 86400,
+                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX))
     # Only a hub with account pools asks for usage (`report_usage`): without them the answer is what it always was.
     return {"node": p.name, "hub_time": now, **info} | ({"report_usage": True} if pooled else {})
 
@@ -243,6 +260,19 @@ def _held_launches(value: Any) -> list[dict]:
 
 def _text(v: Any, n: int) -> bool:
     return isinstance(v, str) and 0 < len(v) <= n and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+
+
+def _held_runs(value: Any) -> list[dict]:
+    """(C3-2c-b-3) A node's restored runs, each exactly {launch: 32 hex, run: a run id, attempt: a hub attempt}. A
+    DIAGNOSTIC for the human's view: what is not one is dropped (never a refusal of the hello), and nothing here, kept,
+    absent, malformed or refused, ever clears or changes a run's ownership (only its node's release does)."""
+    def fits(h: Any) -> bool:
+        return (isinstance(h, dict) and set(h) == {"launch", "run", "attempt"}
+                and isinstance(h["launch"], str) and re.fullmatch(r"[0-9a-f]{32}", h["launch"]) is not None
+                and _text(h["run"], 200) and run_attempts.is_attempt(h["attempt"]))
+    if not isinstance(value, list):
+        return []
+    return [dict(h) for h in value[:MAX_ITEMS] if fits(h)]
 
 
 _CHECKOUT_KEYS = {"checkout", "reason", "session", "waiting_sessions", "waiting_runs"}
@@ -455,8 +485,10 @@ def node_for(board: Board, project: str, agent: str, runtime: str | None,
     return None
 
 
-def assign(board: Board, node: str, run: dict) -> None:
-    """Record an assignment for `node` (called by the hub's dispatcher, in its own process)."""
+def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = None) -> None:
+    """Record an assignment for `node` (called by the hub's dispatcher, in its own process). (C3-2c-b-3) `also`: one
+    more (key, value) written in the SAME transaction (the dispatcher's own record of a supervised run, so both
+    ownership records commit together, or neither does)."""
     now = board.now()
     record = {"node": node, "state": "assigned", "pid": None, "exit_code": None, "stop": None, "error": None,
               "created_at": now, "updated_at": now, **run}
@@ -464,6 +496,7 @@ def assign(board: Board, node: str, run: dict) -> None:
         if _get(c, RUN_PREFIX + run["run_id"]) is not None:
             raise Conflict(f"run {run['run_id']} is already assigned")
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
+        _put_also(c, also, now)
 
 
 def run(board: Board, run_id: str) -> dict | None:
@@ -487,16 +520,35 @@ def assignments(board: Board, p: Principal) -> dict:
                                           "stop")}
             if r.get("browser_access"):   # only then, so a node older than this field sees nothing new
                 item["browser_access"] = r["browser_access"]
+            if run_attempts.supervised(r):
+                # (C3-2c-b-3) only a marked run, its attempt as kept (a malformed one too: the node then fails closed,
+                # never runs it as an ordinary run); an ordinary run's entry is main's, byte for byte
+                item["supervised"] = {"attempt": r.get("attempt")}
             out.append(item)
     return {"node": p.name, "runs": out}
 
 
 def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None, exit_code: Any = None,
-           error: Any = None, checkout: Any = None) -> dict:
+           error: Any = None, checkout: Any = None, *, attempt: Any = None, disposition: Any = None,
+           reason: Any = None, go: Any = None, released_by: Any = None) -> dict:
     """The node reports a run `running` (with its pid) or `ended` (with its exit code, or an error, and what it found
     in the run's checkout: {"clean": bool, "detail": str, "path": the checkout it inspected},
-    workstreams.checkout_blocker)."""
+    workstreams.checkout_blocker).
+
+    (C3-2c-b-3) A supervised run's reports are ATTEMPT-scoped (`attempt`, and `disposition`, `reason`, `go`,
+    `released_by`): malformed ones are refused (400) before anything is read; then, INSIDE the write transaction, the
+    node (404) and the exact attempt (409: another attempt, none for a marked run, one for an unmarked run, or a record
+    whose own identity is unusable) BEFORE terminal idempotency, so a duplicate release is answered with the committed
+    record, unchanged, and a stale one is never swallowed as a duplicate (`run_attempts.apply`). Every 409 is
+    definitive: the node keeps such a release, refused, and never sends it again. The answer is the record as `apply`
+    leaves it (its flat `attempt`, its `disposition`, its `stop`). A report with none of these fields about an
+    unmarked run is main's, byte for byte."""
     _require_node(board, p)
+    scoped = (attempt, disposition, reason, go, released_by) != (None,) * 5
+    if scoped:
+        why = run_attempts.check_report(state, attempt, disposition, reason, go, released_by, exit_code)
+        if why is not None:
+            raise Invalid(why)
     if state not in ("running", "ended"):
         raise Invalid("state must be running or ended")
     for name, v in (("pid", pid), ("exit_code", exit_code)):
@@ -517,6 +569,17 @@ def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None,
         r = _get(c, RUN_PREFIX + run_id)
         if not isinstance(r, dict) or r.get("node") != p.name:
             raise NotFound(f"run {run_id} is not assigned to this node")
+        if scoped or run_attempts.supervised(r):
+            new, refused = run_attempts.apply(r, state, now, attempt=attempt, disposition=disposition, reason=reason,
+                                              exit_code=exit_code, error=error, checkout=checkout, go=go,
+                                              released_by=released_by)
+            if refused == run_attempts.MALFORMED:
+                raise Invalid("the report's attempt-scoped fields are malformed")
+            if refused is not None:
+                raise Conflict(_REFUSED.get(refused, "the report does not fit this run's attempt"))
+            if new is not r:
+                _put(c, RUN_PREFIX + run_id, new, p.name, now)
+            return new
         if r["state"] == "ended":
             return r                      # idempotent: a retried report changes nothing
         if state == "running" and r["state"] != "assigned":
@@ -532,12 +595,59 @@ def report(board: Board, p: Principal, run_id: str, state: str, pid: Any = None,
     return r
 
 
-def request_stop(board: Board, run_id: str, how: str) -> None:
-    """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it."""
+_REFUSED = {     # (C3-2c-b-3) why an attempt-scoped report is refused (409), fixed texts
+    run_attempts.STALE: "the report names another attempt of this run",
+    run_attempts.MISSING: "a supervised run's report must name its attempt",
+    run_attempts.NOT_SUPERVISED: "this run has no attempt",
+    run_attempts.INVALID: "this run's attempt record is unusable"}
+
+
+def _put_also(c, also: tuple[str, Any] | None, now: float) -> None:
+    """(C3-2c-b-3) The dispatcher's own record, written in the caller's transaction (both ownership records
+    together)."""
+    if also is not None:
+        _put(c, also[0], also[1], "dispatcher", now)
+
+
+def _stop_fields(c, also: tuple[str, dict] | None, attempt: Any, now: float) -> None:
+    """(Sol's review of 1bfbb6d, finding 1) The dispatcher's stop fields (`also`: its record's key, the fields),
+    merged into its record AS IT IS NOW, read in this transaction: only while that record still captures this very
+    attempt and is still active. A record settled meanwhile (its release taken, its requests decided) is never
+    overwritten by a snapshot read before."""
+    if also is None:
+        return
+    from .dispatch import ACTIVE
+    cur = _get(c, also[0])
+    if (isinstance(cur, dict) and run_attempts.supervised(cur) and cur.get("attempt") == attempt
+            and cur.get("status") in ACTIVE):
+        _put(c, also[0], cur | also[1], "dispatcher", now)
+
+
+def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
+                 also: tuple[str, dict] | None = None) -> None:
+    """Ask the node to stop a run. One it has not started yet ends here and now: the node will refuse it.
+
+    (C3-2c-b-3) A supervised run's stop is an INTENT kept on its record (`run_attempts.stop`), never an end, even
+    while it is `assigned` (it may have passed GO with its `running` report lost): the node sees it in the listing
+    and in the answer to its `running` report, and the run ends on its release alone. The stop is BOUND to the
+    attempt the dispatcher captured (`attempt`), checked both ways in this transaction: a stop naming an attempt
+    changes no unmarked run, and a marked run takes no stop that names none or another. `also`: the dispatcher's
+    record's key and its stop fields (its stop mode), merged in the SAME transaction into that record as it is then
+    (`_stop_fields`), so the node never sees a stop whose mode is not durable."""
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
-        if not isinstance(r, dict) or r.get("state") == "ended":
+        if not isinstance(r, dict):
+            return
+        if run_attempts.supervised(r) or attempt is not None:
+            if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):
+                return      # (a mismatch either way: nothing changes)
+            new, _ = run_attempts.stop(r, how, now)     # (its attempt is this row's: checked just above)
+            if new is not None:
+                _put(c, RUN_PREFIX + run_id, new, "dispatcher", now)
+            _stop_fields(c, also, attempt, now)
+            return
+        if r.get("state") == "ended":
             return
         if r.get("state") == "assigned":
             r |= {"state": "ended", "stop": how, "error": "stopped before start", "updated_at": now}
@@ -562,20 +672,37 @@ def end_lost(board: Board, run_id: str) -> None:
     now = board.now()
     with db.write_tx(board.conn) as c:
         r = _get(c, RUN_PREFIX + run_id)
-        if isinstance(r, dict) and r.get("state") != "ended":
+        # (C3-2c-b-3) never a supervised run's: silence proves neither its exit nor its release
+        if isinstance(r, dict) and r.get("state") != "ended" and run_attempts.lost_ends(r):
             _put(c, RUN_PREFIX + run_id, r | {"state": "ended", "error": "node_lost", "updated_at": now},
                  "dispatcher", now)
 
 
+def released_code(r: Any, attempt: Any) -> int | None:
+    """(C3-2c-b-3) A supervised run's settlement evidence, for the dispatcher that captured `attempt`: its exit code
+    (-1 when its node observed none) once THAT attempt is released, else None. A missing record, another attempt, an
+    unusable record, a stop, a hold or the node's silence are no release, and none is evidence."""
+    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3: never an unmarked row's)
+            or not run_attempts.may_settle(r)):
+        return None
+    code = r["disposition"].get("exit_code")
+    return code if type(code) is int else -1
+
+
 class RemoteChild:
     """A run on a node, with the shape of dispatch.Child: poll() is None while it runs, else its exit code (-1 when
-    the node reported none, or went silent); terminate() and kill() ask the node to stop it."""
+    the node reported none, or went silent); terminate() and kill() ask the node to stop it.
 
-    def __init__(self, board: Board, run_id: str):
-        self.board, self.run_id, self.pid = board, run_id, None
+    (C3-2c-b-3) A supervised run's child is bound to the attempt the dispatcher captured at publication (`attempt`):
+    it ends only on that attempt's release (`released_code`), and its stops name that attempt."""
+
+    def __init__(self, board: Board, run_id: str, attempt: str | None = None):
+        self.board, self.run_id, self.pid, self.attempt = board, run_id, None, attempt
 
     def poll(self) -> int | None:
         r = run(self.board, self.run_id)
+        if self.attempt is not None or run_attempts.supervised(r):
+            return released_code(r, self.attempt)
         if r is None:
             return -1
         if r.get("state") != "ended" and lost(self.board, r):
@@ -587,16 +714,19 @@ class RemoteChild:
         return code if isinstance(code, int) and not isinstance(code, bool) else -1
 
     def terminate(self) -> None:
-        request_stop(self.board, self.run_id, "terminate")
+        request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)
 
     def kill(self) -> None:
-        request_stop(self.board, self.run_id, "kill")
+        request_stop(self.board, self.run_id, "kill", attempt=self.attempt)
 
 
-def probe(board: Board, run_id: str) -> str:
+def probe(board: Board, run_id: str, attempt: Any = None) -> str:
     """check_orphans' probe for a node run: 'dead' once ended (or its node is lost), else 'unknown' (counted, never
-    signalled by a later dispatcher; the node enforces its own timeout)."""
+    signalled by a later dispatcher; the node enforces its own timeout). (C3-2c-b-3) For a supervised run (its
+    dispatch record's captured `attempt`): 'dead' only once that attempt is released."""
     r = run(board, run_id)
+    if attempt is not None or run_attempts.supervised(r):
+        return "dead" if released_code(r, attempt) is not None else "unknown"
     if r is None or r.get("state") == "ended":
         return "dead"
     if lost(board, r):

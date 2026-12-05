@@ -17,6 +17,11 @@ _NODE = ["tests/test_c3_2c_b_2_node.py", "tests/test_supervised_runs.py", "tests
 FILES |= {"N9": "agent_comms/node.py", "NR9": "agent_comms/node_runs.py", "SR9": "agent_comms/shimrestore.py"}
 ONLY |= {"N9": _NODE, "NR9": _NODE, "SR9": _NODE}
 
+# (C3-2c-b-3, Part 1) the hub side wired: each row against the PR's hub-side pins and main's node protocol pins
+_HUB = ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py", "tests/test_c3_2c_b_3_forward_db.py"]
+FILES |= {"HN10": "agent_comms/nodes.py", "HA10": "agent_comms/api.py", "DS10": "agent_comms/dispatch.py"}
+ONLY |= {"HN10": _HUB, "HA10": _HUB, "DS10": _HUB + ["tests/test_dispatch.py"]}
+
 ROWS = [
     # Part 0, from the independent review of #149
     ('NR8', 'C3-2c-b P0-1 a run owner thread that died is replaced (liveness, not existence)',
@@ -389,8 +394,8 @@ ROWS = [
     ('N9', 'Sol 72ec6de 1 records at another location are not a whole journal',
      '        self.journal_whole = closed is None and self.state.refusal is None',
      '        self.journal_whole = closed is None'),
-    ('N9', 'Sol 72ec6de 1 said once',
-     '            if not self.journal_whole and not self._journal_wait_said:', '            if not self.journal_whole:'),
+    ('N9', 'Sol 72ec6de 1 said once',     # (re-anchored: C3-2c-b-3 P0-2, one helper for both paths)
+     '        if not self.journal_whole and not self._journal_wait_said:', '        if not self.journal_whole:'),
     ('N9', 'Sol 72ec6de 2 the start leaves the restored attempts prepared',
      'skip={a for a, _ in start_restored if a is not None},', 'skip=set(),'),     # (re-anchored: Sol 0aa3bdf)
     ('RO8', 'Sol 72ec6de 2 resume leaves a skipped attempt prepared',
@@ -402,4 +407,145 @@ ROWS = [
      '        if not node.journal_whole:\n            only = set()', '        if False:\n            only = set()'),
     ('RO8', 'Sol 0aa3bdf reconcile passes its only to resume',
      '        return self.resume(journal, only=only, skip=skip)', '        return self.resume(journal, skip=skip)'),
+    # C3-2c-b-3, Part 0 (the independent review of #151)
+    ('NR9', 'C3-2c-b-3 P0-1 the attempt fence is never forgotten in a process',
+     '    node.sup_done_attempts |= {d.hub_attempt for d in entries}',
+     '    node.sup_done_attempts = {d.hub_attempt for d in entries}'),
+    ('N9', 'C3-2c-b-3 P0-2 a stopped marked assignment without the whole journal is said',
+     '                                self._say_journal_wait()', '                                pass'),
+    # C3-2c-b-3, Part 1 (a): the wire contract
+    ('HN10', 'C3-2c-b-3 a only a marked run is listed supervised',
+     '            if run_attempts.supervised(r):\n                # (C3-2c-b-3) only a marked run',
+     '            if False:\n                # (C3-2c-b-3) only a marked run'),
+    ('HN10', 'C3-2c-b-3 a a malformed attempt-scoped report is refused before anything is read',
+     '        if why is not None:\n            raise Invalid(why)', '        pass'),
+    ('HN10', 'C3-2c-b-3 a a marked run takes no unscoped report',
+     '        if scoped or run_attempts.supervised(r):', '        if scoped:'),
+    ('HN10', 'C3-2c-b-3 a an unmarked run takes no attempt-scoped report',
+     '        if scoped or run_attempts.supervised(r):', '        if run_attempts.supervised(r):'),
+    ('HN10', 'C3-2c-b-3 a a report that does not fit the attempt is refused',
+     '            if refused is not None:\n                raise Conflict(', '            if False:\n                raise Conflict('),
+    ('HN10', 'C3-2c-b-3 a a marked run\'s stop is intent, never an end',     # (re-anchored: Sol ee36dc1 4)
+     '        if run_attempts.supervised(r) or attempt is not None:\n',
+     '        if False:\n'),
+    ('HN10', 'C3-2c-b-3 a malformed held runs are dropped',
+     '    held_runs = _held_runs(held_runs)', '    held_runs = held_runs if isinstance(held_runs, list) else []'),
+    ('HA10', 'C3-2c-b-3 a no coercion of a malformed attempt by validation',
+     '    attempt: Any = None\n    disposition: Any = None', '    attempt: str | None = None\n    disposition: Any = None'),
+    ('HA10', 'C3-2c-b-3 a the route passes the attempt-scoped fields',
+     '                            attempt=body.attempt, disposition=body.disposition,',
+     '                            disposition=body.disposition,'),
+    # C3-2c-b-3, Part 1 (b): the dispatcher's guards
+    ('HN10', 'C3-2c-b-3 b silence never ends a supervised run',
+     ' and run_attempts.lost_ends(r):', ':'),
+    ('HN10', 'C3-2c-b-3 b only the captured attempt\'s release is evidence',
+     # (re-anchored: Sol 1bfbb6d 3)
+     '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
+     '    if (not run_attempts.identity_ok(r)  # (Sol 1bfbb6d 3'),
+    ('HN10', 'C3-2c-b-3 b a supervised child ends only on its release',
+     '        if self.attempt is not None or run_attempts.supervised(r):\n            return released_code(',
+     '        if False:\n            return released_code('),
+    ('HN10', 'C3-2c-b-3 b the orphan probe of a supervised run waits for its release',
+     '    if attempt is not None or run_attempts.supervised(r):\n        return "dead" if',
+     '    if False:\n        return "dead" if'),
+    ('HN10', 'C3-2c-b-3 b a child\'s stop is bound to its attempt',
+     'request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)',
+     'request_stop(self.board, self.run_id, "terminate")'),
+    # (Removed for the mutation rows on b9ee38f: "a stop is bound to the captured attempt" (`run_attempts.stop`'s own
+    # attempt, redundant once request_stop checks identity both ways first): the argument is gone, see DESIGN_NOTES)
+    ('DS10', 'C3-2c-b-3 b the orphan check probes the captured attempt',     # (restored: Sol's check of 7bbc7a5)
+     'nodes.probe(board, d["run_id"], d.get("attempt"))', 'nodes.probe(board, d["run_id"])'),
+    ('DS10', 'C3-2c-b-3 b the settlement boundary re-checks the release',
+     '        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):\n            return',
+     '        if False:\n            return'),
+    ('DS10', 'C3-2c-b-3 b reconciliation settles nothing before the release',
+     '            if record.get("status") in ACTIVE or self._unreleased(record):',
+     '            if record.get("status") in ACTIVE:'),
+    ('DS10', 'C3-2c-b-3 b the orphan timeout\'s stop is bound to the captured attempt',
+     'nodes.request_stop(self.board, rid, "terminate", attempt=d.get("attempt"))',
+     'nodes.request_stop(self.board, rid, "terminate")'),
+    ('DS10', 'C3-2c-b-3 b a stopping dispatcher\'s stop is bound to the captured attempt',     # (re-anchored: Sol ee36dc1)
+     '    nodes.request_stop(board, d["run_id"], "terminate", attempt=d.get("attempt"),\n',
+     '    nodes.request_stop(board, d["run_id"], "terminate", attempt=None,\n'),
+    ('DS10', 'C3-2c-b-3 b the status shows the attempt',
+     '            if run_attempts.supervised(d):\n                # (C3-2c-b-3) a supervised run\'s attempt',
+     '            if False:\n                # (C3-2c-b-3) a supervised run\'s attempt'),
+    # (c) retention
+    ('HN10', 'C3-2c-b-3 c a supervised release outlives the one-day prune',
+     "AND (COALESCE(json_type(value, '$.supervised'), 'null') IN ('null', 'false')",
+     "AND (1"),
+    ('HN10', 'C3-2c-b-3 c pruned only once settled',
+     'OR (updated_at < ? AND EXISTS (', 'OR (updated_at < ? OR EXISTS ('),
+    ('HN10', 'C3-2c-b-3 c kept for its replay window',
+     '                   now - RELEASED_RETAIN_SECONDS, Dispatcher.RUN_PREFIX))',
+     '                   now - 86400, Dispatcher.RUN_PREFIX))'),
+    # (d) publication
+    ('HN10', 'C3-2c-b-3 d both ownership records commit in one transaction',     # (re-anchored: Sol ee36dc1 2)
+     '    if also is not None:\n        _put(c, also[0], also[1], "dispatcher", now)',
+     '    if False:\n        _put(c, also[0], also[1], "dispatcher", now)'),
+    ('DS10', 'C3-2c-b-3 d the seam publishes marked',
+     '                if self.supervised_runs:', '                if False:'),
+    ('DS10', 'C3-2c-b-3 d a failure after publication keeps the reservation',
+     '            if published:\n                # (C3-2c-b-3) failed AFTER',
+     '            if False:\n                # (C3-2c-b-3) failed AFTER'),
+    ('DS10', 'C3-2c-b-3 d a launch never published is recorded unmarked',
+     '                record.pop(k, None)', '                pass'),
+    # Sol's review of ee36dc1
+    ('HN10', 'Sol ee36dc1 1 a release is pruned only once its dispatch record took it',
+     "AND json_extract(d.value, '$.released_attempt')\n                                  = json_extract("
+     "board_state.value, '$.attempt'))))",
+     "AND 1)))"),
+    ('DS10', 'Sol ee36dc1 1 the settlement boundary takes the release durably',
+     '            rec["released_attempt"] = rec.get("attempt")', '            pass'),
+    ('DS10', 'Sol ee36dc1 1 a durably taken release needs no hub record',
+     '        if run_attempts.is_attempt(rec.get("attempt")) and rec.get("released_attempt") == rec.get("attempt"):\n'
+     '            return False',
+     '        if False:\n            return False'),
+    ('DS10', 'Sol ee36dc1 1 and 5 an orphan\'s release is taken with its exit code',     # (re-anchored: Sol 6df4900)
+     '    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(), "exit_code": code,\n'
+     '                   "released_attempt": cur.get("attempt"),',
+     '    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(),'),
+    ('DS10', 'Sol ee36dc1 2 a tracked child\'s stop and its mode commit together',
+     '            if run_attempts.supervised(rec):\n                stop_supervised(self.board, rec, mode)',
+     '            if False:\n                stop_supervised(self.board, rec, mode)'),
+    ('DS10', 'Sol ee36dc1 2 an earlier dispatcher\'s run\'s stop and its mode commit together',
+     '            if run_attempts.supervised(d):\n                # (Sol\'s review of ee36dc1, finding 2)',
+     '            if False:\n                # (Sol\'s review of ee36dc1, finding 2)'),
+    ('DS10', 'Sol ee36dc1 2 the stop mode is carried with the stop',     # (re-anchored: Sol 1bfbb6d 1)
+     '                       also=(Dispatcher.RUN_PREFIX + d["run_id"],',
+     '                       also=None and (Dispatcher.RUN_PREFIX + d["run_id"],'),
+    ('DS10', 'Sol ee36dc1 3 with no loop, a supervised run is stopped through its node',
+     '        for d in supervised:\n            stop_supervised(board, d, mode)',
+     '        for d in supervised:\n            pass'),
+    ('HN10', 'Sol ee36dc1 4 a stop naming an attempt changes no ordinary run',
+     '            if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):',
+     '            if attempt is None or attempt != r.get("attempt"):'),
+    ('HN10', 'Sol ee36dc1 4 a marked run takes no stop that names none',
+     '            if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):',
+     '            if not run_attempts.supervised(r) or (attempt is not None and attempt != r.get("attempt")):'),
+    # Sol's review of 1bfbb6d
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields go only into an active record',
+     '            and cur.get("status") in ACTIVE):', '            ):'),
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields go only into a record of this attempt',
+     'run_attempts.supervised(cur) and cur.get("attempt") == attempt', 'run_attempts.supervised(cur)'),
+    ('HN10', 'Sol 1bfbb6d 1 the stop fields are merged into the record as it is then',
+     '_put(c, also[0], cur | also[1], "dispatcher", now)', '_put(c, also[0], also[1], "dispatcher", now)'),
+    # Sol's review of 6df4900
+    ('DS10', 'Sol 6df4900 the orphan write reads the record in its own transaction',
+     '        cur = json.loads(row[0]) if row is not None else None',
+     '        cur = {k: v for k, v in scanned.items() if k != "_supervised"}'),
+    ('DS10', 'Sol 6df4900 a record settled meanwhile is left as it is',
+     'cur.get("status") not in ACTIVE or cur.get("attempt") != scanned.get("attempt")',
+     'cur.get("attempt") != scanned.get("attempt")'),
+    ('DS10', 'Sol 6df4900 a record of another attempt meanwhile is left as it is',
+     ' or cur.get("attempt") != scanned.get("attempt"):', ':'),
+    ('DS10', 'Sol f5512cf a supervised orphan is returned alive only as its write decides',
+     '                    d, still = _supervised_orphan(c, board, d, note, ended_as, stop_mode)',
+     '                    scanned_, (d, still) = d, _supervised_orphan(c, board, d, note, ended_as, stop_mode)\n'
+     '                    still = scanned_ if scanned_["_state"] != "dead" else None'),
+    ('DS10', 'Sol 6df4900 a released orphan settles in the stop mode committed with its stop',
+     '("stopped" if cur.get("stop_mode") else "gone")', '"gone"'),
+    ('HN10', 'Sol 1bfbb6d 3 an unmarked row is never release evidence',
+     '    if (not run_attempts.identity_ok(r) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3',
+     '    if (not isinstance(r, dict) or r.get("attempt") != attempt  # (Sol 1bfbb6d 3'),
 ]

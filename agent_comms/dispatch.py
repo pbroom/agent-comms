@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from . import access, agent_accounts, db, nodes, requests, requeue, workstreams, pickup
+from . import access, agent_accounts, db, nodes, requests, requeue, run_attempts, workstreams, pickup
 from .config import NAME_RE, RUNTIME_RE, Settings, home, human_token_file
 from .core import Board, Conflict, Principal, iso
 from .notify import clean
@@ -1823,7 +1823,16 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     for d in _active_records(board):
         if d["run_id"] in exclude or (owner_token is not None and d.get("loop") == owner_token):
             continue
-        state = nodes.probe(board, d["run_id"]) if d.get("node") else probe(d.get("pid"), d.get("proc_start"))
+        # (C3-2c-b-3) a supervised node run's settlement is decided in the write below (`_supervised_orphan`); the
+        # probe stays BOUND to the attempt the record captured (Sol's check of 7bbc7a5): unbound, on a hub row that is
+        # no longer that attempt's (an ordinary run there, its node silent), main's probe would END that row
+        state = (nodes.probe(board, d["run_id"], d.get("attempt")) if d.get("node")
+                 else probe(d.get("pid"), d.get("proc_start")))
+        if d.get("node") and run_attempts.supervised(d):
+            # (Sol's review of 6df4900) its update is DERIVED in the write transaction below, from its record and its
+            # attempt's release as they are then: never written from this scan's snapshot
+            updates.append(d | {"_supervised": True, "_state": state})
+            continue
         if state == "dead":
             # A node run the previous dispatcher stopped (stop_children) ends as stopped, in the mode it chose.
             status = (ended_as or {}).get(d["run_id"]) or ("stopped" if d.get("stop_mode") else "gone")
@@ -1841,10 +1850,50 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     if updates:
         with db.write_tx(board.conn) as c:
             for d in updates:
+                if d.get("_supervised"):
+                    # (Sol's approval of f5512cf) its place in `alive` is decided here too, from the same reads
+                    d, still = _supervised_orphan(c, board, d, note, ended_as, stop_mode)
+                    if still is not None:
+                        alive.append(still)
+                    if d is None:
+                        continue
                 c.execute("""INSERT INTO board_state(key, value, updated_by, updated_at) VALUES (?, ?, 'dispatcher', ?)
                              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
                           (Dispatcher.RUN_PREFIX + d["run_id"], json.dumps(d), board.now()))
     return alive
+
+
+def _supervised_orphan(c, board: Board, scanned: dict, note: str, ended_as: dict[str, str] | None,
+                       stop_mode: str | None) -> tuple[dict | None, dict | None]:
+    """(C3-2c-b-3; Sol's review of 6df4900) A supervised orphan's update, derived INSIDE check_orphans' write
+    transaction from its dispatch record and its exact attempt's release as they are now. Nothing (None) for a record
+    no longer active or no longer of the scanned attempt (settled, or replaced, meanwhile). Released: settled ("stopped"
+    in the mode a stop committed with it, else as asked, else "gone"), with its node's exit code and the release taken
+    durably (`released_attempt`: Sol's review of ee36dc1, findings 1 and 5). Not released: 'orphaned', every field of
+    the record as it is now kept (a stop mode committed after the scan included). `scanned` (the scan's snapshot)
+    gives only the run, its attempt and its probe's answer. Returns (the record to write or None, the record as an
+    active orphan for `alive` or None: only one that is still active, of this attempt and NOT released, as decided
+    here: Sol's approval of f5512cf)."""
+    rid = scanned["run_id"]
+    row = c.execute("SELECT value FROM board_state WHERE key = ?", (Dispatcher.RUN_PREFIX + rid,)).fetchone()
+    try:
+        cur = json.loads(row[0]) if row is not None else None
+    except ValueError:
+        cur = None
+    if not isinstance(cur, dict) or cur.get("status") not in ACTIVE or cur.get("attempt") != scanned.get("attempt"):
+        return None, None
+    code = nodes.released_code(nodes._get(c, nodes.RUN_PREFIX + rid), cur.get("attempt"))
+    if code is None:
+        orphan = cur if cur.get("status") == "orphaned" else cur | {
+            "status": "orphaned", "note": note or "left running by an earlier dispatcher"}
+        return (None if orphan is cur else orphan), orphan | {"_state": scanned.get("_state")}
+    status = (ended_as or {}).get(rid) or ("stopped" if cur.get("stop_mode") else "gone")
+    ended = cur | {"status": status, "ended_at": cur.get("ended_at") or board.now(), "exit_code": code,
+                   "released_attempt": cur.get("attempt"),
+                   "note": "released by its node while no dispatcher was watching it"}
+    if stop_mode is not None and rid in (ended_as or {}):
+        ended["stop_mode"] = stop_mode
+    return ended, None
 
 
 # ---------------------------------------------------------------- the dispatcher
@@ -1860,9 +1909,12 @@ class Dispatcher:
 
     def __init__(self, board: Board, human: Principal, config: DispatchConfig, spawner: Spawner = spawn_process,
                  log_dir: Path | None = None, probe: Probe = probe_process,
-                 process_start: Callable[[int], str | None] = process_start):
+                 process_start: Callable[[int], str | None] = process_start, supervised_runs: bool = False):
         board._require_human(human, "run the dispatcher")
         self.board, self.human, self.config, self.spawner = board, human, config, spawner
+        # (C3-2c-b-3) THE hub-side seam, TEST-ONLY: no production construction point passes it (pinned, as the node's
+        # seam is), so every production dispatcher publishes ordinary assignments only, as main
+        self.supervised_runs = supervised_runs
         self.probe, self.process_start = probe, process_start
         self.log_dir = log_dir or board.s.db_path.parent / "dispatch"
         self.token = secrets.token_hex(16)
@@ -3203,6 +3255,7 @@ class Dispatcher:
                 raise
         else:
             self._record(record)  # registration may happen immediately after the child is spawned
+        attempt, published = None, False    # (C3-2c-b-3) set only by the supervised seam, at its publication
         try:
             if item.get('post_id') and not inbox:
                 browser_blocker = self._browser_blocker(item['post_id'], agent)
@@ -3249,13 +3302,23 @@ class Dispatcher:
                 prompt = build_prompt(thread_id, rule['id'], rule['purpose'], record['request_ids'], run_id,
                                       headless_browser=browser is not None, signed_in_browser=bool(signed_in))
                 record |= {"node": node, "cwd": project}
-                self._record(record)
-                nodes.assign(self.board, node, {
+                assignment = {
                     "run_id": run_id, "agent": agent, "runtime": self._runtime(agent), "thread_id": thread_id,
                     "project": project, "prompt": prompt, "timeout_seconds": self.config.timeout_minutes * 60,
                     "kill_grace_seconds": self.config.kill_grace_seconds, "headless_browser": browser,
-                    **({"browser_access": signed_in} if signed_in else {})})
-                child = nodes.RemoteChild(self.board, run_id)
+                    **({"browser_access": signed_in} if signed_in else {})}
+                if self.supervised_runs:
+                    # (C3-2c-b-3, the TEST-ONLY seam) the attempt minted here, both ownership records marked with it
+                    # and committed in ONE transaction: published together, or neither
+                    attempt = run_attempts.new_attempt()
+                    record |= {"supervised": True, "attempt": attempt}
+                    nodes.assign(self.board, node, assignment | {"supervised": True, "attempt": attempt},
+                                 also=(self.RUN_PREFIX + run_id, record))
+                    published = True
+                else:
+                    self._record(record)
+                    nodes.assign(self.board, node, assignment)
+                child = nodes.RemoteChild(self.board, run_id, attempt)
                 cwd = project
             if node is None:
                 planned = (cwd if inbox else route["run_dir"] if "run_dir" in route
@@ -3348,6 +3411,18 @@ class Dispatcher:
                 child = self.spawner(argv, cwd=cwd, env=child_env(agent, self.config, runtime=self._runtime(agent)),
                                      log_path=log_path)
         except Exception as e:
+            if published:
+                # (C3-2c-b-3) failed AFTER its publication: the node may already run it, so its reservation is KEPT
+                # (no refund, no spawn failure, no cleanup, no retry): tracked by a child bound to its attempt and
+                # settled once, on that attempt's release. Said with the exception's type only
+                log.warning("run %s was published to node %s, then its launch step failed (%s): kept, and settled "
+                            "on its node's release", run_id, node, type(e).__name__)
+                self.running[run_id] = _Run(run_id, agent, thread_id, rule["id"], item["seq"],
+                                            nodes.RemoteChild(self.board, run_id, attempt), now, str(log_path),
+                                            cwd=project)
+                return
+            for k in ("supervised", "attempt"):
+                record.pop(k, None)     # (C3-2c-b-3: never published, so settled as main's, with no attempt to own)
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
             self._record(record)
@@ -3368,13 +3443,29 @@ class Dispatcher:
         self.board._notify("dispatch.launched", {"run_id": run_id, "agent": agent, "thread_id": thread_id,
                                                  "rule_id": rule["id"], "launches_left": left})
 
+    def _unreleased(self, rec: Any) -> bool:
+        """(C3-2c-b-3) A supervised run's dispatch record whose captured attempt its node has NOT released: it is not
+        settled, requeued or cleaned up (its reservation, agent and directory kept), whatever else says it ended.
+        Re-checked at each such boundary, from the hub's record of that exact attempt, or (Sol's review of ee36dc1,
+        finding 1) from this record's own `released_attempt`: the release, durably taken with its settled status, so
+        the settlement of its requests completes even once the hub's record of it is pruned."""
+        if not run_attempts.supervised(rec):
+            return False
+        if run_attempts.is_attempt(rec.get("attempt")) and rec.get("released_attempt") == rec.get("attempt"):
+            return False
+        return nodes.released_code(nodes.run(self.board, rec.get("run_id")), rec.get("attempt")) is None
+
     def _finish(self, run: _Run, status: str, code: int | None, stop_mode: str | None = None) -> None:
+        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):
+            return      # (C3-2c-b-3: owned until its release; still tracked, settled once released)
         self.running.pop(run.run_id, None)
         self.ended[run.agent] = self.ended_on[(run.agent, run.thread_id)] = self.board.now()
         rec = self._get(self.RUN_PREFIX + run.run_id) or {}
         rec |= {"status": status, "exit_code": code, "ended_at": self.board.now()}
         if stop_mode is not None:
             rec["stop_mode"] = stop_mode
+        if run_attempts.supervised(rec):
+            rec["released_attempt"] = rec.get("attempt")    # (finding 1: the release taken, with the status)
         self._record(rec)
         remove_browser_output(rec)
         for post_id in rec.get("request_ids", []):
@@ -3405,7 +3496,7 @@ class Dispatcher:
         # A prior loop may have died between recording a process exit and updating its request.
         for (value,) in self.board.conn.execute("SELECT value FROM board_state WHERE key LIKE 'dispatch.run.%'").fetchall():
             record = json.loads(value)
-            if record.get("status") in ACTIVE:
+            if record.get("status") in ACTIVE or self._unreleased(record):
                 continue
             stopped = requeue.requeue_stop(record)
             for post_id in record.get("request_ids", []):
@@ -3428,7 +3519,8 @@ class Dispatcher:
         for d in alive:
             rid, started = d["run_id"], d.get("started_at")
             if d.get("node") and isinstance(started, (int, float)) and now - started >= timeout:
-                nodes.request_stop(self.board, rid, "terminate")   # its node enforces the stop and the kill grace
+                # its node enforces the stop and the kill grace; (C3-2c-b-3) bound to the attempt the record captured
+                nodes.request_stop(self.board, rid, "terminate", attempt=d.get("attempt"))
                 continue
             if d["_state"] != "ours" or not isinstance(started, (int, float)):
                 continue  # unverified: counted, never signalled
@@ -3463,9 +3555,18 @@ class Dispatcher:
         for d in orphans:
             _signal_group(d["pid"], signal.SIGTERM)
         for d in self._remote_orphans():
-            nodes.request_stop(self.board, d["run_id"], "terminate")
+            if run_attempts.supervised(d):
+                # (Sol's review of ee36dc1, finding 2) the stop and its mode in ONE transaction: the node never sees a
+                # stop whose mode a dispatcher's death could lose
+                stop_supervised(self.board, d, mode)
+                continue
+            nodes.request_stop(self.board, d["run_id"], "terminate", attempt=d.get("attempt"))
             self._record(d | {"stop_mode": mode, "note": "stop requested; waiting for its node to confirm"})
         for run in self.running.values():
+            rec = self._get(self.RUN_PREFIX + run.run_id) if isinstance(run.child, nodes.RemoteChild) else None
+            if run_attempts.supervised(rec):
+                stop_supervised(self.board, rec, mode)      # (finding 2, a tracked child: the same)
+                continue
             run.child.terminate()
         deadline = time.monotonic() + self.config.kill_grace_seconds
         while self.running and time.monotonic() < deadline:
@@ -3599,6 +3700,12 @@ def list_runs(board: Board, p: Principal, limit: int = 20) -> list[dict]:
                                             run_id=d["run_id"], waiting=remote.get("state") == "assigned")
             if waiting is not None:
                 d["waiting_on_node"] = waiting
+            if run_attempts.supervised(d):
+                # (C3-2c-b-3) a supervised run's attempt, as its hub record says it now: its stop, its hold (the
+                # node's word), its node's silence (which never ends it), or a record that is missing (never a release)
+                d["supervised_attempt"] = {
+                    "attempt": d.get("attempt"), "stop": remote.get("stop"), "disposition": remote.get("disposition"),
+                    "node_silent": bool(remote) and nodes.lost(board, remote), "record_missing": not remote}
         out.append(d)
     return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
 
@@ -3624,6 +3731,17 @@ def set_stop_flag(board: Board, p: Principal, requeue_requests: bool = False) ->
                      updated_at = excluded.updated_at""", (Dispatcher.STOP_KEY, json.dumps(value), p.name, board.now()))
 
 
+def stop_supervised(board: Board, d: dict, mode: str) -> None:
+    """(C3-2c-b-3; Sol's review of ee36dc1, findings 2 and 3) A supervised node run's stop, bound to the attempt its
+    record captured, and its dispatch record's stop mode, committed TOGETHER (`nodes.request_stop(also=...)`): the
+    reservation stays (the record stays active), and whichever dispatcher settles it after its release settles it
+    "stopped" in this mode. (Sol's review of 1bfbb6d, finding 1) Only the stop fields are given: they are merged into
+    the record as it is inside that transaction, and only while it is still active for this attempt."""
+    nodes.request_stop(board, d["run_id"], "terminate", attempt=d.get("attempt"),
+                       also=(Dispatcher.RUN_PREFIX + d["run_id"],
+                             {"stop_mode": mode, "note": "stop requested; waiting for its node to confirm"}))
+
+
 def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_seconds: float | None = None,
                  sleep: Callable[[float], None] = time.sleep, probe: Probe = probe_process,
                  requeue_requests: bool = False) -> dict:
@@ -3641,6 +3759,12 @@ def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_second
     status = loop_status(board, config)
     if not status["running"]:
         alive = check_orphans(board, probe, note="dispatcher not running at stop", respect_owner=False)
+        # (Sol's review of ee36dc1, finding 3) a supervised node run needs no local process to be stopped: its stop,
+        # bound to its captured attempt, and its stop mode are committed together; it stays reserved until its release
+        supervised = [d for d in alive if d.get("node") and run_attempts.supervised(d)]
+        for d in supervised:
+            stop_supervised(board, d, mode)
+        alive = [d for d in alive if d not in supervised]
         ours = [d for d in alive if d["_state"] == "ours"]
         for d in ours:
             _signal_group(d["pid"], signal.SIGTERM)
@@ -3652,7 +3776,10 @@ def request_stop(board: Board, p: Principal, config: DispatchConfig, wait_second
             check_orphans(board, probe, ended_as={d["run_id"]: "stopped" for d in ours}, respect_owner=False,
                           stop_mode=mode)
         if mode == requeue.REQUEUE:
-            extra["requeue_pending"] = sorted({i for d in ours for i in d.get("request_ids", []) if type(i) is int})
+            extra["requeue_pending"] = sorted({i for d in ours + supervised for i in d.get("request_ids", [])
+                                               if type(i) is int})
+        if supervised:
+            extra["stop_requested_runs"] = [d["run_id"] for d in supervised]
         return {"stopped": False, "was_running": False, "terminated_runs": [d["run_id"] for d in ours],
                 "unverified_runs": [d for d in alive if d["_state"] != "ours"], **extra}
     asked_at = board.now()

@@ -2,9 +2,9 @@
 record (nodes.py RUN_PREFIX, `board_state`). DESIGN_NOTES "Ownership C3-2c-b: the hub owns a supervised run's attempt
 (dark)" has the rules.
 
-INERT until wired: no production code imports it (tests/test_c3_2c_b_foundations.py pins that); nothing marks an
-assignment supervised. The functions take and return plain dicts and do no I/O, so the hub's transaction that reads a
-run's record applies them and writes the result (the second half of this PR).
+(C3-2c-b-3) Wired on the hub side only (nodes.py, dispatch.py; tests/test_c3_2c_b_foundations.py pins that): the
+hub's transaction that reads a run's record applies these and writes the result. Nothing in production marks an
+assignment supervised (only the dispatcher's test seam does). The functions take and return plain dicts and do no I/O.
 
 A supervised run's record carries, beside main's fields (all additive, so an ordinary run's record is main's):
 - `supervised: true` and `attempt`: the hub's attempt id (32 lowercase hex), minted when the assignment is published

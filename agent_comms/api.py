@@ -64,6 +64,7 @@ class NodeHelloIn(Body):
     admission_closed: Any = None    # (review fixes, R5 S1) why the node admits no work at all (nodes.hello)
     held_checkouts_cut: Any = None  # (C3-2b-6, P4) how many waiters a held checkout's lists left out (nodes.hello)
     supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
+    held_runs: Any = None       # (C3-2c-b-3) diagnostic: the restored runs' {launch, run, attempt} (nodes.hello)
 
 
 class NodeReportIn(Body):
@@ -72,6 +73,13 @@ class NodeReportIn(Body):
     exit_code: StrictInt | None = None
     error: str | None = None
     checkout: dict[str, Any] | None = None
+    # (C3-2c-b-3) a supervised run's attempt-scoped fields: Any, so a malformed one reaches `nodes.report` and is
+    # refused there (run_attempts.check_report), never coerced or repaired by validation
+    attempt: Any = None
+    disposition: Any = None
+    reason: Any = None
+    go: Any = None
+    released_by: Any = None
 
 
 class HostedEventIn(Body):
@@ -910,7 +918,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
                            held_launches=body.held_launches, held_checkouts=body.held_checkouts,
                            admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
-                           supervisor=body.supervisor)
+                           supervisor=body.supervisor, held_runs=body.held_runs)
 
     @app.get("/api/nodes/assignments")
     def node_assignments(p: Principal = P):
@@ -920,7 +928,9 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     @app.post("/api/nodes/runs/{run_id}")
     def node_report(run_id: str, body: NodeReportIn, p: Principal = P):
         from . import nodes
-        return nodes.report(board, p, run_id, body.state, body.pid, body.exit_code, body.error, body.checkout)
+        return nodes.report(board, p, run_id, body.state, body.pid, body.exit_code, body.error, body.checkout,
+                            attempt=body.attempt, disposition=body.disposition, reason=body.reason, go=body.go,
+                            released_by=body.released_by)
 
     # Hosted sessions, the node's side (hosted.py): inside the node-identity gate with the routes above (`principal`
     # lets a node identity reach only /api/nodes/*, and hosted.py refuses everyone but a node here).

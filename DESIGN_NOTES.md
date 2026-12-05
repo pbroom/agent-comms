@@ -26764,3 +26764,387 @@ rows nor the product changed.
   - The pins changed in test_shim_held.py and test_review_fixes_signals.py were changed for races, not these causes.
   - Not proved: tests this PR did not touch whose only signal was a body built at `reap`. The full row run is the
     check for those, and it found only these two.
+
+## Ownership C3-2c-b-3: the hub and dispatcher side of the hub owning a supervised run's attempt (dark)
+
+PR 3 of C3-2c-b, from main 3d2d732 (#151 merged). Part 0 first, then Part 1 in the ruled order: the wire contract,
+then the dispatcher's guards, then retention, and the publication seam LAST.
+
+### Part 0 (the independent review of #151)
+
+All three held against the code. Rows (scripts/mutation_rows_c3_2c_b.py), each applied by hand, each caught.
+- **P0-1 The attempt fence is never forgotten in a process.** `_view`'s `|=` changed to `=` passed every test: no pin
+  had a release TAKEN (its entry deleted) and then the same attempt listed again in that process. Pin N `test_c3_2c_b_3_
+  p0_1_an_attempt_whose_release_the_hub_took_is_never_started_or_no_go_reported_again[listed-assigned|listed-stopped]`
+  (nothing sent, nothing launched). Row "C3-2c-b-3 P0-1 the attempt fence is never forgotten in a process".
+- **P0-2 Said from both paths.** With the launch journal not restored whole, a marked assignment listed stopped before
+  its start was skipped without a word (the warning was said only by `_start`). Now `Node._say_journal_wait` says the
+  same fixed text (no message, no exception text) once per process, from `_start` and from that branch; nothing else
+  changes (no report either way). With the seam unset neither path is reached. Pin N `test_c3_2c_b_3_p0_2_a_stopped_
+  marked_assignment_without_the_whole_journal_is_said_once`. Row "C3-2c-b-3 P0-2 ... is said"; "Sol 72ec6de 1 said
+  once" re-anchored into the helper and re-applied.
+- **P0-3 The NR8 shutdown pin, synchronised.** It still assumed the run owner reached `_released` within
+  OWNER_JOIN_SECONDS of the shutdown starting. Now the shutdown's `finish` (its join, then its one read of the queue)
+  begins only once the owner is inside the release's held close, which the test waits for. Nothing it pins changed. Row
+  NR8 "a released attempt is queued for the loop before it is seen RELEASED" applied by hand: still caught, with the
+  same assertion.
+
+### Part 1 (a): the wire contract (pins in tests/test_c3_2c_b_3_hub.py, "H" below; rows HN10, HA10)
+
+The fake hub's contract, now the real hub's (`nodes.py`, `api.py`; `run_attempts` imported by the hub side only, the
+foundations' inertness pin restated to say so).
+- **Listing.** `assignments` adds `supervised: {"attempt": ...}` only for a record carrying the marker, its attempt as
+  kept: a malformed one too, so the node fails closed and never runs it as ordinary. An ordinary entry has main's keys
+  exactly (H `..._only_a_marked_run_is_listed_supervised_...`).
+- **Reports.**
+  - `NodeReportIn` takes `attempt`, `disposition`, `reason`, `go` and `released_by` as `Any`, so no validation coerces
+    or repairs one: a malformed attempt reaches `nodes.report` as sent and is refused there (400; H `..._a_malformed_
+    attempt_is_refused_never_coerced[int|uppercase|short|list|object|bool]`).
+  - `nodes.report` refuses malformed attempt-scoped fields before anything is read. Then, INSIDE its write transaction:
+    the node (404), then `run_attempts.apply`, identity first. Another attempt, none for a marked run (an unscoped
+    `running` or terminal report), one for an unmarked run, or an unusable record are each 409, nothing changed, also
+    after a release (never swallowed as a duplicate). A duplicate release is answered with the committed record,
+    unchanged.
+  - The answer is the record as `apply` leaves it: flat `attempt`, `disposition`, `stop`. Every 4xx here is definitive
+    (the node keeps such a release REFUSED); none is answered for anything a retry could fix.
+  - A report with none of these fields about an unmarked run takes main's path, byte for byte (H `..._an_ordinary_
+    report_and_record_are_mains`).
+- **Stops.** `request_stop` keeps a marked run's stop as intent (`run_attempts.stop`), even while it is `assigned`: the
+  node sees it in the listing and in its `running` answer, and the run ends on its release alone. A stop bound to
+  another attempt (the dispatcher's captured one, (b)) changes nothing. An ordinary assigned run is still "stopped before
+  start", as on main.
+- **`held_runs` in a hello** is kept when well-formed ({launch, run, attempt}), dropped when not (never a refusal), and
+  absent from the node's record when there is none. Kept, absent or malformed, it never changes a run's record (H
+  `..._held_runs_in_a_hello_is_a_diagnostic_that_never_touches_ownership[absent|valid|malformed]`).
+- Rows, each applied by hand on H and tests/test_nodes.py, each caught:
+
+| Row (`C3-2c-b-3 a ...`) | Failing assertion |
+|---|---|
+| only a marked run is listed supervised | `KeyError: 'supervised'` |
+| a malformed attempt-scoped report is refused before anything is read | `409 == 400` |
+| a marked run takes no unscoped report | `200 == 409` |
+| an unmarked run takes no attempt-scoped report | `200 == 409` |
+| a report that does not fit the attempt is refused | `200 == 409` |
+| a marked run's stop is intent | `('ended', … 'stopped before start') == ('assigned', …)` |
+| a stop is bound to the captured attempt | `'kill' == 'terminate'` |
+| malformed held runs are dropped | the malformed list kept |
+| no coercion of a malformed attempt by validation | `422 == 400` |
+| the route passes the attempt-scoped fields | `400 == 200` |
+
+### Part 1 (b), (c), (d): the dispatcher's guards, retention, and the publication seam (H; rows HN10, DS10)
+
+**(b) Guards.** The dispatcher reaches a node run only through `nodes.RemoteChild`, `nodes.probe` (inside
+`check_orphans`), `nodes.request_stop` and its status view, so the guards live there, bound to the attempt the dispatch
+record captured at publication.
+- `nodes.released_code(r, attempt)` is the ONE settlement evidence: that exact attempt released (`run_attempts.may_
+  settle`), giving its exit code (-1 when none was observed). A missing record, another attempt, an ended-but-
+  unreleased record, a stop, a hold or the node's silence are no release.
+- Users of that evidence:
+  - `RemoteChild.poll` (a supervised child ends only so);
+  - `nodes.probe` (an orphan is 'dead' only so, else 'unknown': counted, never settled);
+  - `end_lost` (never a supervised record: `run_attempts.lost_ends`);
+  - `Dispatcher._unreleased`, which re-checks at the durable settlement boundary (`_finish`) and before
+    reconciliation (`_reconcile_ended_requests`). Settlement, requeue, browser-output cleanup and any reuse of the
+    run's agent or directory therefore wait for the release. They happen once, because the record then leaves ACTIVE
+    and `_finish` pops the run.
+- Every stop names the captured attempt: the child's terminate and kill, the orphan timeout in `_reap_orphans`, and
+  `stop_children`'s stop of an earlier dispatcher's runs.
+- A dispatcher stopping before the release keeps the run ACTIVE, with its `stop_mode`. The next dispatcher counts it
+  orphaned and settles it once, "stopped" in that mode, after the release: the reservation and the stop mode survive the
+  restart.
+- `list_runs` adds `supervised_attempt` (attempt, stop, disposition, the node's silence, a missing record) for a marked,
+  unsettled run.
+- Pins H: `..._node_silence_never_ends_a_supervised_run_and_the_status_says_it`, `..._missing_or_mismatched_state_is_
+  no_release_evidence[missing|another-attempt|ended-unreleased]` (each guard asserted on its own: the child's poll, the
+  probe, the boundary), `..._an_ended_record_is_not_settled_by_reconciliation_before_its_release`, `..._a_dispatcher_
+  restart_keeps_the_reservation_and_the_stop_mode_until_the_release`, `..._every_stop_the_dispatcher_sends_is_bound_to_
+  its_captured_attempt`.
+
+**(c) The retention boundary.** Main's hello pruned every ended `node.run.*` record a day after its last update. For a
+supervised run that record is the release evidence the dispatcher settles from, and the acknowledgment its node
+replays after a lost answer. Ruled here:
+- An ordinary record is pruned as on main.
+- A supervised one is pruned only once its dispatch record is SETTLED (exists, status no longer active; dispatch
+  records are never deleted) AND at least RELEASED_RETAIN_SECONDS (30 days) after its last update.
+- Unsettled, it is kept whatever its age, so evidence never goes before the dispatcher has used it.
+- Settled, it is kept a month for replays. A node offline longer that replays after the prune gets 404, which it keeps
+  REFUSED and says; the hub has nothing left to settle by then.
+- A record whose dispatch record is missing is never pruned.
+- Pins H: `..._a_release_and_its_acknowledgment_outlive_the_prune_until_settled_and_replayed` (a replay across the
+  one-day boundary answered with the committed record; unsettled past 30 days kept; settled and past the window
+  pruned, then 404), `..._a_settled_release_is_kept_for_its_replay_window`, `..._an_ordinary_ended_record_is_pruned_
+  after_a_day_as_mains`.
+
+**(d) Publication, last.**
+- `Dispatcher(supervised_runs=...)` is the hub-side seam, TEST-ONLY: no construction point passes it, sets it or builds
+  a dispatcher from `**` keywords (H `..._no_production_construction_point_sets_the_hub_seam`).
+- With it, `_launch` mints the attempt and marks BOTH records (`supervised: true`, `attempt`). `nodes.assign(also=...)`
+  writes the dispatch record in the assignment's own transaction: published together, or neither (H `..._both_records_
+  commit_together_or_neither`). The failed launch is then main's spawn failure, its record unmarked, because nothing was
+  published.
+- A failure AFTER publication keeps the reservation: no refund, no spawn failure, no cleanup, no retry. It is tracked by
+  a child bound to the attempt and settled once on the release (H `..._a_failure_after_publication_keeps_the_
+  reservation`), and said with the exception's type only.
+- Unset: both records are main's (H `..._without_the_seam_neither_record_carries_an_attempt`).
+
+**Rows**, each applied by hand on H, tests/test_nodes.py and (DS10) tests/test_dispatch.py, each caught:
+
+| Row (`C3-2c-b-3 ...`) | Failing assertion |
+|---|---|
+| b silence never ends a supervised run | `'ended' == 'assigned'` |
+| b only the captured attempt's release is evidence | `'s1-grok' in {}` (settled) |
+| b a supervised child ends only on its release | first SURVIVED: `_finish`'s re-check covered it; the pin now asserts the child's own poll (`-1 is None`, `0 is None`) |
+| b the orphan probe waits for its release | `'dead' == 'unknown'` |
+| b a child's stop is bound to its attempt | `'terminate' is None` |
+| b the orphan check probes the captured attempt | `'orphaned' == 'stopped'` |
+| b the settlement boundary re-checks the release | `'s1-grok' in {}` |
+| b reconciliation settles nothing before the release | the failure recorded |
+| b the orphan timeout's stop is bound | `'terminate' is None` |
+| b a stopping dispatcher's stop is bound | `'terminate' is None` |
+| b the status shows the attempt | `KeyError: 'supervised_attempt'` |
+| c a supervised release outlives the one-day prune | NotFound on the replay |
+| c pruned only once settled | "unsettled: kept whatever its age" |
+| c kept for its replay window | the record pruned at two days |
+| d both records commit in one transaction | the assignment left without its record |
+| d the seam publishes marked | `'s1-grok' in {}` and three more |
+| d a failure after publication keeps the reservation | the refund made |
+| d a launch never published is recorded unmarked | the marker kept |
+
+### End to end, both seams (tests/test_c3_2c_b_3_e2e.py)
+
+The real hub (API, database), the dispatcher with its seam, a node with its seam, a real supervisor and the stand-in CLI.
+The node's runner passes the stand-in's words as its last argument, after the hub's prompt (which it never reads).
+- **Settled once:** published marked, started through the exact-attempt GO read, `running` named, the CLI exits 3,
+  released through the outbox, settled once with exit 3.
+- **Node death before its first `running` report:**
+  - The hub keeps the run assigned past NODE_LOST (silence never ends it).
+  - The restarted node restores the attempt's record, never starts it again, and says it stopping.
+  - After the proof it releases it with no exit code, and it is settled once (-1).
+- **Stop before the final GO read:** no CLI, released with no GO.
+- **Stop right after the GO read:** GO goes; the stop reaches the node in its `running` answer; it stops its own attempt
+  and releases it.
+- **Dispatcher death before settlement:** the next dispatcher settles it once, and the request fares EXACTLY as an
+  ordinary run's in the same case (status, request state, number of launches): a retry only where the request policy
+  calls for one.
+- **A lost acknowledgment replayed across the prune:** answered with the committed record two days later.
+- **`held_runs`** absent while nothing is held, taken by this hub, or refused with 422 as an older hub would: ownership
+  unchanged either way.
+
+### The forward database and the mixed-version pairings (tests/test_c3_2c_b_3_forward_db.py)
+
+- **The fixture** (tests/fixtures/c3_2c_b_3_forward/: `main.sqlite3`, `golden.json`; `.db` is git-ignored here) was
+  made by main's code at 3d2d732da64226366cc771d0f1d7b15aa3892559, with:
+  `git worktree add -b codex/c3-2c-b-3-main-3d2d732 .tmp/main-3d2d732 3d2d732da64226366cc771d0f1d7b15aa3892559`, then
+  `uv run pytest scripts/c3_2c_b_3_forward_fixture.py -q -p no:randomly`.
+  - The generator imports main's agent_comms and main's test helpers from that worktree before anything else.
+  - It runs the shared scenario (tests/c3_2c_b_3_forward.py, which takes the code under test as an argument): a hub and
+    an ordinary node make one ordinary run, reported running, and the database is copied right then. The node then
+    reports it ended and says hello, every request recorded.
+  - A later hub process then opens a copy: a new dispatcher takes over the orphan, main's node's `ended` and hello are
+    replayed, it is settled, a second request is assigned and listed, then stopped before its start and settled.
+  - Every answer and the stored records after are recorded, normalized only for the temporary directories and the
+    dispatcher's random loop token.
+  - Remade with the committed generator, the golden recordings came out identical (the database's own bytes differ;
+    its rows do not).
+- **The suite needs no git at run time.**
+  - `..._this_hub_opens_mains_database_and_answers_mains_node_as_main_did` (forward, and THIS hub with MAIN's node):
+    this PR's hub on a copy of main's database, given main's node's requests, gives main's answers and stores main's
+    records, byte for byte.
+  - `..._this_node_speaks_to_a_hub_as_mains_node_did[node-seam-unset|node-seam-set]` (MAIN's hub with THIS node): this
+    PR's node sends exactly main's node's requests, so main's hub answers as it did, and the stored records are main's.
+  - The hub rows (HN10, HA10, DS10) also run this file. Hand-checked: listing a mark on every run fails three of its
+    four tests.
+
+### The backward experiment (one-off, recorded here; not a suite test)
+
+On disposable copies of a database written through this PR's seams (three supervised attempts on one node: assigned;
+running; assigned with a stop kept as intent), the hub code of main (3d2d732) and of the deployed build (6d51950), each
+imported from its own worktree under .tmp/, did the SAME:
+
+| Asked | main 3d2d732 and deployed 6d51950 |
+|---|---|
+| the node's listing | omits the mark: main's keys only, so a node sees an ordinary assignment |
+| an attempt-scoped report | 422 (the new fields are unknown to it) |
+| a stop of an assigned attempt | ends it on the hub, "stopped before start" |
+| its node silent past NODE_LOST | the child polls -1; the record ends `node_lost` |
+| a dispatcher restart | settles all three "gone", none released |
+| an unscoped end of a running attempt | 200, ended |
+
+So an older hub can end, settle and requeue an attempt its node has not released, and hands a node an ordinary
+assignment for it.
+
+**The rollback rule.** A database holding supervised attempts stays on an ownership-aware hub and dispatcher (this PR's
+or later) until every attempt in it is released and settled. A seam-written database is kept isolated (tests and
+experiments only; no seam is set in production). Rollout and its mechanics are 2c-c's. No SQL migration: the new
+fields are additive JSON, and the forward test shows main's database is used as it is.
+
+### Sol's review of ee36dc1
+
+All five held. Pins in H; rows "Sol ee36dc1 ...", each applied by hand, each caught.
+
+**1 (blocker) The prune could outrun settlement.**
+- The problem: `_finish` writes the inactive status BEFORE settling the requests. A release already past its window,
+  then a dispatcher that died right after that write, let a hello prune the release; the next dispatcher's
+  reconciliation then found no evidence and skipped the request for good.
+- Now the dispatch record takes the release durably: `released_attempt`, written in the same write as the settled
+  status, by `_finish` and by `check_orphans`. `_unreleased` accepts it in place of the hub's record. The prune keeps a
+  supervised release until its dispatch record carries that EXACT attempt as `released_attempt` (no longer merely "not
+  active").
+- Pin `..._a_crash_between_the_settled_status_and_its_requests_still_settles_after_the_prune` (the request settled
+  once, after the prune).
+- Rows:
+  - the prune gate (`AND 1`): "unsettled: kept whatever its age";
+  - `_finish` takes it (`pass`): "settled and past the window: pruned", `KeyError: 'released_attempt'`;
+  - stored evidence (`if False`): `[] == ['s1-grok']`;
+  - the orphan's (finding 5's row): `KeyError: 'released_attempt'`.
+
+**2 (blocker) The stop mode is committed with the stop.**
+- `stop_supervised` sends the bound stop and writes the dispatch record's `stop_mode` in ONE transaction
+  (`nodes.request_stop(also=...)`), for a child this dispatcher tracks and for a run an earlier one left. The node never
+  sees a stop whose mode a death could lose. Ordinary runs keep main's order.
+- Pin `..._a_dispatcher_dying_right_after_its_stop_commit_keeps_the_stop_mode[halt|requeue][tracked|orphan]`: death
+  at that commit; the successor settles "stopped" in that mode after the release.
+- Rows:
+  - tracked (`if False`): `KeyError: 'stop_mode'` [tracked];
+  - orphan: the same [orphan];
+  - the mode carried (`also` dropped): all four;
+  - "both records commit together", re-anchored into `_put_also`: three pins.
+
+**3 (should) `board dispatch stop` with no loop.** A supervised node run needs no local process to be stopped: it gets
+the same bound stop and mode, is reported in `stop_requested_runs` (not `unverified_runs`), and its requests are listed
+in `requeue_pending` in requeue mode. It stays reserved (`orphaned`, active) until its release, then is settled
+"stopped" in that mode. Ordinary runs: main's. Pin `..._board_dispatch_stop_with_no_loop_stops_a_supervised_run_and_
+keeps_it_until_release[halt|requeue]`. Row (`pass`): `('assigned', None) == ('assigned', 'terminate')`.
+
+**4 (should) Stop identity both ways, inside the transaction.**
+- A stop naming an attempt changes no unmarked run, even one carrying a stray `attempt` field (the marker decides). A
+  marked run takes no stop that names none or another. `also` is not written then either.
+- The callers that stopped a marked run without an attempt were tests only; the dispatcher always passes its captured
+  attempt.
+- Pin `..._a_stop_whose_identity_does_not_match_changes_nothing[attempt-on-ordinary|attempt-on-unmarked-with-a-stray-
+  attempt|none-on-marked|another-on-marked]`.
+- Rows:
+  - "changes no ordinary run": first SURVIVED (on a row with no attempt the comparison already refuses); the
+    stray-field case was added, now caught;
+  - "names none": caught [none-on-marked].
+
+**5 (should) An orphan's release keeps its exit code.** `check_orphans` records the code the node durably reported
+(`nodes.released_code`), with `released_attempt`, instead of "exit code unknown". Pins `..._a_takeover_keeps_the_
+released_exit_code_and_takes_the_release_durably` (4 kept; prunable afterwards). The e2e dispatcher-death pin now
+expects the one difference from an ordinary run, the kept code (4 vs None).
+
+**Re-anchored rows**, each re-applied: "a marked run's stop is intent" (three pins), "kept for its replay window"
+(settled release pruned at two days), "a stopping dispatcher's stop is bound" (now in `stop_supervised`: four pins).
+
+### Sol's review of 1bfbb6d
+
+- **1 (blocker) A stale scan overwrote the current record. Held.**
+  - `stop_supervised` passed a whole dispatch snapshot read before the transaction. A run released and settled between
+    the scan (`board dispatch stop` with no loop, or a stopping dispatcher) and the stop's transaction had its settled
+    record, with its `released_attempt` and requeue decision, overwritten.
+  - Now only the stop fields (`stop_mode`, note) are passed. `nodes._stop_fields` reads the dispatch record INSIDE the
+    transaction and merges them only while that record is supervised, captures this very attempt, and is active. The
+    publication's own `also` (a record that does not exist yet) is unchanged.
+  - Pins H: `..._a_stop_from_a_stale_scan_never_overwrites_the_current_dispatch_record[released-and-settled|record-
+    names-another-attempt]`, `..._a_stop_merges_only_its_fields_into_the_active_record`.
+  - Rows (each caught):
+    - only active: [released-and-settled] fails;
+    - only this attempt: [record-names-another-attempt] fails;
+    - merged, not replaced: `KeyError: 'status'`;
+    - "Sol ee36dc1 2 the stop mode is carried", re-anchored: `KeyError: 'stop_mode'`.
+- **2 (should) Browser-output cleanup across the crash gap: left, with the reason.**
+  - A supervised run is always a NODE run. Its dispatch record's `headless_browser` holds `origins` only, never an
+    `output_dir` (`_launch`'s node branch), and `signed_in_browser` is written by the local branch alone. So
+    `remove_browser_output` has nothing on the hub to remove for one, and the node removes its own output.
+  - The same gap for LOCAL runs is main's, unchanged by this PR.
+- **3 (should) An unmarked row as release evidence. Held.** `released_code` now requires a well-formed supervised
+  identity (`run_attempts.identity_ok`) before anything else. An unmarked row carrying a stray `attempt` that ended as
+  an ordinary run is no evidence (and no KeyError).
+  - Pin H `..._an_unmarked_ended_row_with_a_stray_attempt_is_no_release_evidence` (`released_code` None, the probe
+    'unknown', the bound child still running).
+  - Row (`isinstance` in its place): `KeyError: 'disposition'`.
+  - "only the captured attempt's release is evidence", re-anchored: `'s1-grok' in {}`.
+
+### Sol's review of 6df4900
+
+**(blocker) `check_orphans` wrote its scan's snapshot. Held.**
+- It scanned the active records, then replaced each in a later transaction. A stop mode committed between them (a
+  halt from `stop_supervised`) was erased, and a run released meanwhile could be settled "gone" (requeued) instead of
+  "stopped" in that halt.
+- Now a SUPERVISED node orphan's update is derived inside the write transaction (`_supervised_orphan`). It reads the
+  dispatch record and the hub's record of that exact attempt as they are then:
+  - released: settled "stopped" in the stop mode the record carries now (else as asked, else "gone"), with the node's
+    exit code and `released_attempt`;
+  - not released: marked orphaned, every field of the current record kept;
+  - a record no longer active, or now capturing another attempt: left exactly as it is.
+- Ordinary orphans keep main's path, byte for byte.
+- Pin H `..._what_is_committed_between_the_orphan_scan_and_its_write_is_kept[halt-after-a-release|halt-not-released|
+  settled|another-attempt]`.
+- Rows, each caught:
+
+| Row | Failing assertion |
+|---|---|
+| the write reads the record in its own transaction (the scan's snapshot in its place) | `KeyError: 'stop_mode'` (halt cases), and the settled and another-attempt records rewritten |
+| a record settled meanwhile is left | `('gone', …) == ('exited', …)` [settled] |
+| a record of another attempt is left | `(…, 'orphaned') == (…, 'running')` [another-attempt] |
+| a released orphan settles in the committed stop mode | `('gone', 'halt') == ('stopped', 'halt')` and three more |
+| "an orphan's release is taken with its exit code", re-anchored into the helper | `KeyError: 'released_attempt'` |
+
+### Sol's approval of f5512cf (one should)
+
+**`check_orphans` returned a supervised orphan alive from its scan. Held.**
+- A release between the probe and the write was settled by the write, but the caller still got the run as a live
+  orphan, so `board dispatch stop` with no loop listed it in `stop_requested_runs`.
+- Now `_supervised_orphan` decides both the write AND the run's place in `alive`, from the same reads in the same
+  transaction: only a record still active, of the scanned attempt and not released, is returned alive.
+- Pin H `..._a_release_between_the_orphan_probe_and_its_write_is_not_returned_alive[check_orphans|board-dispatch-
+  stop]`: not alive, not listed as stopping, no stop mode recorded, settled "gone" with exit 5 and `released_attempt`.
+- Row "Sol f5512cf a supervised orphan is returned alive only as its write decides" (the scan's answer in its place):
+  `'s1-grok' not in ['s1-grok']`, and `'stop_requested_runs' not in {...}`.
+
+### The mutation rows on b9ee38f
+
+The full run missed four rows of this module, all of which drop an attempt. Each was caught when written and went
+slack after a later commit. Each was re-applied by hand on its key's files here.
+
+**Two were redundant code: the argument is removed, and so is its row.**
+- **"a stop is bound to the captured attempt"** (`run_attempts.stop(r, how, now, attempt)`). Since Sol's ee36dc1 4,
+  `nodes.request_stop` returns first unless the row is marked AND the stop names exactly its attempt (nodes.py:643).
+  So `run_attempts.stop`'s own STALE check (run_attempts.py:165) can never fire from there. The call is now
+  `run_attempts.stop(r, how, now)`; the inert function keeps its check, pinned in the foundations (RA8 "a stop naming
+  another attempt is stale": caught).
+- ~~"the orphan check probes the captured attempt"~~: WRONG, and reversed by Sol's check of 7bbc7a5 (below). The probe
+  is not only read for its answer: unbound, on a hub row that is no longer the scanned attempt's, it takes main's path
+  and can END that row.
+
+**Sol's check of 7bbc7a5.** The finding held.
+- With the attempt dropped, `nodes.probe` on a hub row with no marker takes main's path. If that row's node is silent,
+  `lost` calls `end_lost`, which writes it `ended` / `node_lost`. So when the scanned record captured attempt A but the
+  row now holds an ordinary run, the orphan scan ENDED that other run; `_supervised_orphan` refuses to settle it, but
+  cannot undo the write.
+- Bound to A, the probe takes the supervised branch, which only reads.
+- The argument is restored (a guard is never dropped to make a row go away), and the row is back: DS10 "the orphan check
+  probes the captured attempt".
+- Pin H `..._the_orphan_probe_never_ends_a_hub_row_that_is_not_the_scanned_attempts` (an ordinary row under the
+  scanned run id, its node silent past NODE_LOST: neither ended nor written; the dispatch record orphaned, unsettled).
+  Under the mutant: `{'state': 'ended'} != {'state': 'assigned'}`, `{'error': 'node_lost'} != {'error': None}`.
+
+**Two were slack pins: the mutant changes behaviour, and a pin now fails.** Since ee36dc1 4 a marked run refuses a
+stop that names no attempt. So a stop that dropped its attempt is LOST, and only a mismatch was pinned (where both
+versions stop nothing). Only the end-to-end file, which the HN10 and DS10 keys do not run, caught one of them.
+- **"a child's stop is bound to its attempt"** (`RemoteChild.terminate`) and **"the orphan timeout's stop is bound to
+  the captured attempt"** (`_reap_orphans`).
+- New pin H `..._every_stop_the_dispatcher_sends_reaches_its_own_attempt[child-terminate-and-kill|dispatcher-timeout|
+  orphan-timeout]`, in the keys' file:
+  - the child's mutant: `None == 'terminate'` and `('assigned', None) == ('assigned', 'terminate')`;
+  - the orphan timeout's mutant: `('assigned', None) == ('assigned', 'terminate')`.
+
+**Neighbours**, every other row of this module that drops an attempt or an identity check, applied by hand on its
+key's files. All were caught:
+- HN10: "only the captured attempt's release is evidence", "an unmarked row is never release evidence", both "Sol
+  ee36dc1 4" rows, "the stop fields go only into a record of this attempt", "a report that does not fit the attempt is
+  refused", "an unmarked run takes no attempt-scoped report".
+- DS10: "a stopping dispatcher's stop is bound", "a record of another attempt meanwhile is left as it is".
+- NR9 and N9: "the GO read requires this very attempt", "a stop naming another attempt is ignored", "a stop in the
+  running report's answer is asked at once", "a release is taken only on its exact acknowledgment".
+- RA8: "a stop naming another attempt is stale".
