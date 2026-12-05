@@ -27101,3 +27101,40 @@ expects the one difference from an ordinary run, the kept code (4 vs None).
   stop]`: not alive, not listed as stopping, no stop mode recorded, settled "gone" with exit 5 and `released_attempt`.
 - Row "Sol f5512cf a supervised orphan is returned alive only as its write decides" (the scan's answer in its place):
   `'s1-grok' not in ['s1-grok']`, and `'stop_requested_runs' not in {...}`.
+
+### The mutation rows on b9ee38f
+
+The full run missed four rows of this module, all of which drop an attempt. Each was caught when written and went
+slack after a later commit. Each was re-applied by hand on its key's files here.
+
+**Two were redundant code: the argument is removed, and so is its row.**
+- **"a stop is bound to the captured attempt"** (`run_attempts.stop(r, how, now, attempt)`). Since Sol's ee36dc1 4,
+  `nodes.request_stop` returns first unless the row is marked AND the stop names exactly its attempt (nodes.py:643).
+  So `run_attempts.stop`'s own STALE check (run_attempts.py:165) can never fire from there. The call is now
+  `run_attempts.stop(r, how, now)`; the inert function keeps its check, pinned in the foundations (RA8 "a stop naming
+  another attempt is stale": caught).
+- **"the orphan check probes the captured attempt"** (`nodes.probe(board, d["run_id"], d.get("attempt"))`). Since Sol's
+  6df4900, a supervised orphan's write and its place in `alive` are decided inside the transaction by
+  `_supervised_orphan` (dispatch.py:~1862), from its exact attempt's release. The scan's probe only feeds `_state` of a
+  still-unreleased entry, where it says 'unknown' with or without the attempt. The call is main's again,
+  `nodes.probe(board, d["run_id"])`.
+
+**Two were slack pins: the mutant changes behaviour, and a pin now fails.** Since ee36dc1 4 a marked run refuses a
+stop that names no attempt. So a stop that dropped its attempt is LOST, and only a mismatch was pinned (where both
+versions stop nothing). Only the end-to-end file, which the HN10 and DS10 keys do not run, caught one of them.
+- **"a child's stop is bound to its attempt"** (`RemoteChild.terminate`) and **"the orphan timeout's stop is bound to
+  the captured attempt"** (`_reap_orphans`).
+- New pin H `..._every_stop_the_dispatcher_sends_reaches_its_own_attempt[child-terminate-and-kill|dispatcher-timeout|
+  orphan-timeout]`, in the keys' file:
+  - the child's mutant: `None == 'terminate'` and `('assigned', None) == ('assigned', 'terminate')`;
+  - the orphan timeout's mutant: `('assigned', None) == ('assigned', 'terminate')`.
+
+**Neighbours**, every other row of this module that drops an attempt or an identity check, applied by hand on its
+key's files. All were caught:
+- HN10: "only the captured attempt's release is evidence", "an unmarked row is never release evidence", both "Sol
+  ee36dc1 4" rows, "the stop fields go only into a record of this attempt", "a report that does not fit the attempt is
+  refused", "an unmarked run takes no attempt-scoped report".
+- DS10: "a stopping dispatcher's stop is bound", "a record of another attempt meanwhile is left as it is".
+- NR9 and N9: "the GO read requires this very attempt", "a stop naming another attempt is ignored", "a stop in the
+  running report's answer is asked at once", "a release is taken only on its exact acknowledgment".
+- RA8: "a stop naming another attempt is stale".

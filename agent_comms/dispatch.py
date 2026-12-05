@@ -1823,8 +1823,9 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
     for d in _active_records(board):
         if d["run_id"] in exclude or (owner_token is not None and d.get("loop") == owner_token):
             continue
-        # (C3-2c-b-3) a supervised node run is 'dead' only once the attempt its record captured is released
-        state = (nodes.probe(board, d["run_id"], d.get("attempt")) if d.get("node")
+        # (C3-2c-b-3) a supervised node run's settlement is decided in the write below (`_supervised_orphan`), from
+        # its exact attempt's release: this probe only says 'unknown' for it while it is unreleased (main's call)
+        state = (nodes.probe(board, d["run_id"]) if d.get("node")
                  else probe(d.get("pid"), d.get("proc_start")))
         if d.get("node") and run_attempts.supervised(d):
             # (Sol's review of 6df4900) its update is DERIVED in the write transaction below, from its record and its

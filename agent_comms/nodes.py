@@ -642,7 +642,7 @@ def request_stop(board: Board, run_id: str, how: str, attempt: Any = None,
         if run_attempts.supervised(r) or attempt is not None:
             if not run_attempts.supervised(r) or attempt is None or attempt != r.get("attempt"):
                 return      # (a mismatch either way: nothing changes)
-            new, _ = run_attempts.stop(r, how, now, attempt)
+            new, _ = run_attempts.stop(r, how, now)     # (its attempt is this row's: checked just above)
             if new is not None:
                 _put(c, RUN_PREFIX + run_id, new, "dispatcher", now)
             _stop_fields(c, also, attempt, now)
