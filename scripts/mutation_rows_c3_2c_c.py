@@ -199,6 +199,8 @@ ROWS = [
     ('DR11', 'Sol 388f31c drain every stored pointer is validated, also for the resolved root',
      '    if pointed is not None:',
      '    if pointed is not None and not any(os.path.realpath(pointed) == os.path.realpath(r) for r in roots):'),
+    ('DR11', 'Sol 403c370 drain a pointer name that is there but unread is no absence',
+     '    if pointed is None and named:', '    if False:'),
     ('DR11', 'Sol 388f31c drain a pointer whose root is relative is malformed',
      '        if not os.path.isabs(pointed):', '        if not pointed:'),
     ('DR11', 'C3-2c-c drain unknown exits apart from no',

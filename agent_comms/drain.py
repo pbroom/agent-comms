@@ -184,6 +184,17 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
     # names the root resolved now: one that is unreadable, malformed or not absolute, or a root it names that is missing
     # or cannot be listed (an unmounted volume, say), is "unknown": that root's state cannot be shown empty
     pointed = supervisor_state._pointer(state.data_dir)
+    # (Sol's review of 403c370) absent means NOTHING at the pointer's name: `_pointer` reads a dangling link as absent
+    # (its open raises FileNotFoundError), so the name itself is looked at; any other failure to look is not absence
+    try:
+        os.lstat(os.path.join(state.data_dir, supervisor_state.POINTER_FILE))
+        named = True
+    except FileNotFoundError:
+        named = False
+    except OSError:
+        named = True
+    if pointed is None and named:
+        pointed = ""        # (there, and no pointer read from it: malformed, "unknown" below)
     if pointed is not None:
         if not os.path.isabs(pointed):
             unknown.append(f"the state root pointer in {state.data_dir!r} is unreadable, malformed or not absolute")

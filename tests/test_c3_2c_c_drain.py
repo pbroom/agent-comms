@@ -471,7 +471,8 @@ def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_
 
 @pytest.mark.parametrize("case", ["outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable",
                                   "pointer-not-json", "pointer-root-not-text",
-                                  "root-missing-with-the-variable-set-to-it", "pointer-relative"])
+                                  "root-missing-with-the-variable-set-to-it", "pointer-relative",
+                                  "pointer-a-dangling-link"])
 def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, monkeypatch, case):
     """(The independent review of 46d9e19, should 1; the orchestrator's ruling) A node last ran with an external root X
     (its data directory's pointer names X), and the check runs WITHOUT the variable: X is read too and said.
@@ -492,6 +493,10 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
         monkeypatch.chdir(tmp_path)
         (tmp_path / "rel" / "x").mkdir(parents=True)
         pointer.write_text(json.dumps({"root": "rel/x"}))
+    elif case == "pointer-a-dangling-link":
+        # (Sol's review of 403c370) the pointer's name is a link to nothing: a pointer that cannot be read, not absence
+        pointer.unlink()
+        pointer.symlink_to(tmp_path / "gone.json")
     if case == "outbox-entry-only-there":
         outbox(ext).prepare(dispo())
     elif case in ("root-there-and-empty", "root-unreadable"):
