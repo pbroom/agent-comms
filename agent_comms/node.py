@@ -245,6 +245,7 @@ class Node:
         self.outbox_unread_said = False
         self.sup_unreadable_attempts: set[str] = set()
         self.outbox_problems = 0                    # (Sol's review of fb13118, 6) unreadable entries at the last read
+        self.outbox_unattributed = False            # (Sol's review of c4a2f05, 4) one of them names no attempt
         self.outbox_said: set[str] = set()          # unreadable entries already said
         self.evidence_said: set[tuple] = set()      # (attempt, phase) of REFUSED and VOIDED entries already said
         self._held_said: dict[str, str] = {}        # run -> the hold last reported for its restored attempt

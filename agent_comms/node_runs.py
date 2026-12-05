@@ -851,6 +851,9 @@ def _view(node: Any, entries: list, problems: list, restored: list) -> dict:
                             d.hub_attempt)
     node.sup_unreadable_attempts = {p.attempt for p in problems if getattr(p, "attempt", None) is not None}
     node.outbox_problems = len(problems)    # (Sol's review of fb13118, finding 6: readiness reads it)
+    # (Sol's review of c4a2f05, finding 4) an unreadable entry whose name gives no attempt fences none: while there is
+    # one, no decision from absence is made (`knows_all`); one with a recognizable name still fences its own attempt
+    node.outbox_unattributed = any(getattr(p, "attempt", None) is None for p in problems)
     node.sup_done_attempts |= {d.hub_attempt for d in entries}
     owed = {d.hub_attempt: d.run_id for d in entries if d.phase in (run_outbox.PREPARED, run_outbox.SENDABLE)}
     node.sup_outbox_runs = set(owed.values()) | {rid for _, rid in restored if rid is not None}
@@ -868,7 +871,7 @@ def knows_all(node: Any) -> bool:
     """(The node's loop) Whether the node may decide from ABSENCE about a marked assignment (start it, or no-GO report
     it): this pass's read of the outbox succeeded (the independent review of 6ba07fa, ruling 1a) AND the launch journal
     was restored whole at this start (Sol's check of 72ec6de), so no released attempt and no started one is unseen."""
-    return node.outbox_read and node.journal_whole
+    return node.outbox_read and node.journal_whole and not node.outbox_unattributed
 
 
 def readiness(node: Any) -> dict:

@@ -1234,6 +1234,62 @@ def test_c3_2c_c_2_sol_c6eea71_3_a_fifo_pointer_with_data_is_not_read(tmp_path, 
     assert state.refusal is not None and not y.exists()
 
 
+# ---------------------------------------------------------------- Sol's review of c4a2f05
+
+
+def test_c3_2c_c_2_sol_c4a2f05_4_an_unreadable_entry_naming_no_attempt_closes_absence_decisions(worlds, tmp_path):
+    """(Finding 4) An unreadable outbox entry whose file name gives no attempt fences none, so while it is there no
+    decision is made from absence (`knows_all`): a marked run listed stopped gets no no-GO and a marked run is not
+    started; one with a recognizable name still fences only its own attempt (absence decisions stay open)."""
+    w = worlds()
+    box = w.node.outbox.directory
+    os.makedirs(box, mode=0o700, exist_ok=True)
+    named, odd = os.path.join(box, "c" * 32 + ".json"), os.path.join(box, "not-an-attempt.json")
+    for p in (named, odd):
+        with open(p, "w") as f:
+            f.write("garbage")
+    w.hub.assign("r1", "out x exit 0", stop="terminate")
+    w.hub.assign("r2", "out y exit 0")
+    for _ in range(3):
+        w.node.tick()
+    assert w.node.outbox_read and not node_runs.knows_all(w.node)
+    assert w.hub.tried == [] and w.seen == [], "no no-GO, no start"
+    os.unlink(odd)
+    w.node.tick()
+    assert node_runs.knows_all(w.node) and "c" * 32 in w.node.sup_unreadable_attempts
+    os.unlink(named)
+
+
+def test_c3_2c_c_2_sol_c4a2f05_5_a_pointer_with_a_nul_is_malformed_and_kept(tmp_path):
+    from agent_comms import supervisor_state as ss
+    data, y = tmp_path / "data", tmp_path / "y"
+    data.mkdir()
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": "/abs/with\x00nul"}))
+    before = (data / ss.POINTER_FILE).read_text()
+    assert ss._pointer(str(data)) == ""
+    for env in ({}, {ss.ENV: str(y)}):
+        state = _take(data, env)
+        assert state.refusal is not None and (data / ss.POINTER_FILE).read_text() == before
+
+
+def test_c3_2c_c_2_sol_c4a2f05_a_data_directory_writable_and_searchable_but_not_readable_still_starts(tmp_path):
+    """(Sol's note on `_lock`) A data directory this user may write and search but not read (mode 0300): its lock is
+    taken as before this PR (the default layout, both keys off)."""
+    from agent_comms import supervisor_state as ss
+    data = tmp_path / "data"
+    data.mkdir()
+    os.chmod(data, 0o300)
+    try:
+        state, own = ss.take(data, {})
+        try:
+            assert len(own.fds) == 1 and state.external is False
+        finally:
+            for fd in own.fds:
+                os.close(fd)
+    finally:
+        os.chmod(data, 0o700)
+
+
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 

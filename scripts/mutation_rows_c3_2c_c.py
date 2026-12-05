@@ -382,8 +382,9 @@ ROWS = [
     ('SS12', 'Sol 874c511 1 a pointer is never waited on',
      'os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC', 'os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC'),
     ('SS12', 'Sol 874c511 1 a relative root is an unreadable pointer',
-     '    return root if isinstance(root, str) and os.path.isabs(root) else ""',
-     '    return root if isinstance(root, str) else ""'),
+     # (re-anchored: Sol c4a2f05 5)
+     '    return root if isinstance(root, str) and os.path.isabs(root) and "\\x00" not in root else ""',
+     '    return root if isinstance(root, str) and "\\x00" not in root else ""'),
     ('SS12', 'Sol 874c511 2 the run outbox entry itself is looked at first',
      '        if not stat.S_ISDIR(os.lstat(path).st_mode):\n            return True', '        if False:\n            return True'),
     ('SS12', 'Sol 874c511 3 a recorded root is locked without being made',     # (re-anchored: Sol c6eea71 1)
@@ -396,6 +397,16 @@ ROWS = [
     ('N12', 'Sol 874c511 5 the root must still be the one the node opened',     # (re-anchored: Sol c6eea71 2)
      '        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity',
      '        return True'),
+    # Sol's review of c4a2f05
+    ('NR12', 'Sol c4a2f05 4 an unreadable entry naming no attempt closes absence decisions',
+     ' and node.journal_whole and not node.outbox_unattributed', ' and node.journal_whole'),
+    ('NR12', 'Sol c4a2f05 4 the read notes an unreadable entry naming no attempt',
+     '    node.outbox_unattributed = any(getattr(p, "attempt", None) is None for p in problems)',
+     '    node.outbox_unattributed = False'),
+    ('SS12', 'Sol c4a2f05 5 a pointer root with a NUL is malformed',
+     'and os.path.isabs(root) and "\\x00" not in root else ""', 'and os.path.isabs(root) else ""'),
+    ('SS12', 'Sol c4a2f05 a write-and-search-only directory is locked as before',
+     '        except PermissionError:\n            dfd = None', '        except PermissionError:\n            raise'),
     # Sol's review of c6eea71
     ('SS12', 'Sol c6eea71 1 the directory locked is the one resolve looked at',
      '            if expect is not None and (st.st_dev, st.st_ino) != expect:', '            if False:'),

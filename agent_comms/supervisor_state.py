@@ -143,7 +143,8 @@ def _pointer(data_dir: str) -> str | None:
         return None
     except (OSError, ValueError, AttributeError):
         return ""           # unreadable: judged as a root that may hold records
-    return root if isinstance(root, str) and os.path.isabs(root) else ""
+    # (Sol's review of c4a2f05, finding 5) a NUL in it names no path: malformed, as a relative one
+    return root if isinstance(root, str) and os.path.isabs(root) and "\x00" not in root else ""
 
 
 def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
@@ -229,14 +230,20 @@ def _lock(directory: str, what: str, create: bool = True, expect: tuple | None =
     try:
         if create:
             os.makedirs(directory, mode=0o700, exist_ok=True)
-        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            st = os.fstat(dfd)
+            dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except PermissionError:
+            dfd = None      # (Sol's review of c4a2f05) a directory this user may write and search, not read: as before
+        try:
+            st = os.fstat(dfd) if dfd is not None else os.lstat(directory)
             if expect is not None and (st.st_dev, st.st_ino) != expect:
                 raise OSError(errno.ESTALE, "replaced since it was looked at")
-            fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = (os.open(LOCK_FILE, flags, 0o600, dir_fd=dfd) if dfd is not None
+                  else os.open(os.path.join(directory, LOCK_FILE), flags, 0o600))
         finally:
-            os.close(dfd)
+            if dfd is not None:
+                os.close(dfd)
         if seen is not None:
             seen.append((st.st_dev, st.st_ino))
     except OSError as e:

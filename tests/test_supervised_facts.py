@@ -1647,7 +1647,11 @@ def test_q5_the_hub_refuses_a_steer_up_front_for_a_supervised_session_whose_cli_
         reported = hosted._session(senv.board.conn, sid).get("modes") or []
         assert "steer" not in reported and "held" not in reported, reported
         r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change", "mode": "steer"})
-        assert hosted_steer.REFUSED["cli"] in r.text, r.text
+        # (C3-2c-c part 2, Part 0 a; restated) this stand-in's `init` names no capability, so its node reports no mode
+        # at all: the hub cannot tell that from "not yet said" and refuses with the sentence whose second half ("if it
+        # is still refused then, its agent CLI cannot steer") is this case. Still refused up front, never offered.
+        assert reported == [], reported
+        assert hosted_steer.REFUSED["cli_unsaid"] in r.text, r.text
     finally:
         hold.write_text("")
 

@@ -28209,3 +28209,27 @@ pointer is renamed into place).
 (`a refused start makes no external root / assert not True`, the same-path [missing] and the first-move pins).
 **Restated:** part 1's drain case `[root-missing-with-the-variable-set-to-it]`: two "unknown" lines now (the
 resolver's refusal and the check's own), as `[root-deleted]` last round.
+
+**Sol's review of c4a2f05 (five findings: 4 and 5 and the note on `_lock` held and fixed; 1 to 3 raised as a
+decision).**
+- **4 An unreadable entry naming no attempt fenced nothing, yet absence decisions went on.** The outbox read notes
+  whether any unreadable entry gives no attempt (`node.outbox_unattributed`); `knows_all` is False while one is there,
+  so no no-GO for a run listed stopped and no marked start. An unreadable entry with an attempt's name still fences
+  only that attempt. Pin P `..._sol_c4a2f05_4_an_unreadable_entry_naming_no_attempt_closes_absence_decisions`. Rows
+  (NR12): `knows_all` reads the flag, and `_view` sets it (each `assert (True and not True)`).
+- **5 A pointer root with a NUL** was absolute and a string, so it reached `os` calls as a `ValueError` outside the
+  pointer's own guard. It is now malformed (`""`): refused, the pointer kept as it was, with or without the variable.
+  Pin P `..._5_a_pointer_with_a_nul_is_malformed_and_kept`. Row (SS12, `'/abs/with\x00nul' == ''`); "Sol 874c511 1 a
+  relative root is an unreadable pointer" re-anchored (still caught, `[relative-root]`).
+- **The note on `_lock`:** opening the directory `O_RDONLY` refused a data directory this user may write and search
+  but not read (mode 0300), which locked before this PR. On `PermissionError` the lock file is opened by path, as
+  before (the identity check then uses `lstat`). Pin P `..._a_data_directory_writable_and_searchable_but_not_readable_
+  still_starts`. Row (SS12, `NodeLocked`, `PermissionError`).
+- **1 to 3 not changed here (raised as a decision):** a same-user process renaming or replacing the node's own state
+  directories while `resolve` and `take` run (1), while the data directory's lock and the pointer are used by path
+  (2), or while a key-off node with restored records runs (3). Closing them binds every step to descriptors across
+  `supervisor_state`, `node`, `node_runs` and `run_outbox`: far more than the orchestrator's "about 40 lines".
+- **Restated:** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`: its stand-in reports no mode at
+  all, so since Part 0 (a) the hub's up-front refusal is `cli_unsaid` (whose second half is this case), not `cli`.
+- Both keys off: 4 needs an outbox; 5 turns an unhandled `ValueError` into a refused start; the `_lock` fallback is
+  main's behaviour.
