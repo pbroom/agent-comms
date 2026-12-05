@@ -28368,7 +28368,11 @@ start waits (`waiting_on_node`), as above.
   (`'…' == None`, 3); "the pointer records the storage id" (`KeyError: 'root_id'`, 3); "a malformed recorded id names
   no storage" (`assert None is not None`, the older-pointer pin). **Restated:** `test_sol_f2_the_data_directory_is_
   locked_before_any_migration_state_is_read` (tests/test_review_fixes_storage.py): two directories synced now, the
-  root's (its id), then the data directory's (the pointer).
+  root's (its id), then the data directory's (the pointer). Older anchors kept by the layout, not re-anchored: the id
+  block sits after the pointer's `tmp =` line ("R3 the external root is recorded for a later change", re-applied:
+  6 pins fail), and `_regular_text` spells its flags in another order ("Sol 874c511 1 a pointer is never opened
+  through a link", re-applied: `[dangling-link]` fails; "... never waited on", re-applied: the FIFO pin blocks, the run
+  stopped through its handle).
 - **2 The notes:** (c) now distinguishes the three layouts a stopped-node unmount leaves (an empty mount point; one
   that was a root itself; either under an older build's pointer, the one not closed); (d) says that open layout
   reaches its worst case; the both-keys-off table gains the two rows (refused; the id written).

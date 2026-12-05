@@ -123,7 +123,7 @@ def _was_locked(root: str) -> bool:
 def _regular_text(path: str) -> str | None:
     """A small regular file's text, never through a link and never waited on; None when it cannot be read so."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)   # (as `_pointer`'s)
         with os.fdopen(fd, encoding="utf-8") as f:
             return f.read(4096) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
     except (OSError, ValueError):
@@ -399,13 +399,13 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
                     f"location, so this node admits no work until it is fixed (the default location is never used "
                     f"instead)"))
         if state.external and state.refusal is None:
+            tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
             # (Sol's review of 80d67ae) the root's storage id: the one it holds (checked against the pointer's by
             # `resolve` when it recorded one), else a new one written there, synced, BEFORE the pointer names it
             rid = _root_id(state.root)
             if rid is None:
                 rid = secrets.token_hex(16)
                 _write_synced(state.root, ROOT_ID_FILE, rid)
-            tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 os.write(fd, json.dumps({"root": state.root, "root_id": rid}).encode("utf-8"))
