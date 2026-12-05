@@ -3320,8 +3320,9 @@ class Dispatcher:
         return run_id
 
     def _launch(self, agent: str, rule: dict, item: dict, now: float, left: int) -> None:
-        """Start a run whose launch is already reserved (`left` launches remain). A failure refunds it. It starts where
-        its launch transaction reserved (`route`, `_destination`) and nowhere else: no routing input is read again.
+        """Start a run whose launch is already reserved (`left` launches remain). A failure refunds it. A reserved
+        launch uses the destination recorded by `_destination()`. `_launch()` rechecks browser requirements and its
+        browser blockers still consult current routing before publication.
         If what that destination was computed from has changed since (an authorised browser requirement added while
         the request was queued, `_route_inputs`), it does not start: the launch is refunded, its claim released and
         the trigger requeued (`requeue`) for a fresh reservation."""
