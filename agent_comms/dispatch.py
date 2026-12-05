@@ -3843,8 +3843,8 @@ def stated_readiness(board: Board, p: Principal) -> dict[str, str]:
     no node states it (every node with its key off)."""
     board._require_human(p, "view dispatcher launches")
     now = board.now()
-    return {i["node"]: nodes.readiness(i, now) or "ready" for i in nodes.nodes(board)
-            if isinstance(i.get("run_attempts"), dict)}
+    return {i["node"]: why or "ready" for i in nodes.nodes(board)
+            if (why := nodes.readiness(i, now)) != nodes.NOT_ADVERTISED}
 
 
 def waiting_runs(board: Board, p: Principal) -> list[dict]:
