@@ -355,7 +355,7 @@ def test_c3_2c_c_both_statements_a_reason_and_the_code_are_required(hub, missing
     kw = {"fence-statement": {"fenced": False}, "workload-statement": {"given_up": False}, "reason": {"reason": None},
           "reason-with-a-newline": {"reason": "two\nlines"}, "reason-too-long": {"reason": "x" * 301},
           "seen-code": {"seen": ""}, "reason-empty": {"reason": ""},
-          "reason-only-whitespace": {"reason": " \t  "}}[missing]
+          "reason-only-whitespace": {"reason": "   "}}[missing]
     with pytest.raises(Invalid):
         let_go(hub, "r1", **kw)
     assert nodes.run(hub.board, "r1") == before

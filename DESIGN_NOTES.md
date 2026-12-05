@@ -27275,7 +27275,13 @@ statement is what rules that out.
   `..._node_exit_codes`. Rows: exit 0 only for yes (CL11); unknown exits apart from no.
 - **The hub.** It opens the database READ-ONLY (`mode=ro`, never through `Board`, which migrates) and reads every
   `node.run.*` and `dispatch.run.*` row in ONE read transaction (SQLite's shared read lock for two SELECTs; under WAL a
-  read mark in the -shm). No token: it reads a file this user can read and changes nothing.
+  read mark in the -shm). No token: it reads a file this user can read and changes no state. (Corrected by the
+  independent review of 46d9e19, nit 2: this said it changes nothing.) The database and its `-wal` are never written,
+  but SQLite itself may CREATE or update the `-shm` (the WAL's shared-memory index) beside them: always while the hub
+  runs (a reader's read mark), and when a `-wal` is there without a `-shm` (after a hub crash, or a copied database).
+  That file only. `immutable=1` would avoid it but ignore the WAL, and could then wrongly answer "yes": not used. D
+  `..._hub_a_wal_without_its_shm_changes_only_the_shm` (the unreleased attempt only the copied `-wal` holds answers
+  "no"; the database and the `-wal` are byte for byte as they were; at most a `-shm` is added).
   - "no": a supervised hub record not released (`may_settle`), with its state or disposition; one released whose
     dispatch record is still active or has not taken that attempt's release (`released_attempt`); or a supervised
     dispatch record not settled that way, even with no hub record.
@@ -27292,7 +27298,11 @@ statement is what rules that out.
 - **The node.** It runs from files only, so it works while the node is stopped. It looks where the node looks:
   `supervisor_state.resolve` with this invocation's environment. A refused location (relative, or records left at the
   other location, from the pointer file too) is "unknown". It reads the journal and the run outbox at the state root
-  AND at the data directory when they differ, and says where it read (`read`).
+  AND at the data directory when they differ, and says where it read (`read`). (The independent review of 46d9e19,
+  should 1) It also reads the root the data directory's pointer (`supervisor-state.json`) names, when that is
+  another: a node that last ran with an external root X can have left a run outbox entry at X and no journal record,
+  which `resolve` alone never looks at. A pointed root that is missing is "unknown" here. An unreadable or malformed
+  pointer, and a pointed root that cannot be listed, `resolve` itself refuses: "unknown" too.
   - "no": a journal record an older build cannot read (version 3 or more; the deployed 6d51950 reads 1 and 2) or that
     names a run or a hub attempt; a run outbox entry in any phase (prepared, sendable, sealed, refused, voided); or a
     temporary outbox file (a write in flight or left by a crash: only a node's start sweeps one).
@@ -27325,6 +27335,10 @@ statement is what rules that out.
    `board drain-check hub` on the hub.
 4. **Only then downgrade.** While any check is not "yes", the installed version stays pinned at or after the floor.
 
+A node gone for good (the reason for a person's release) cannot run its check (the independent review of 46d9e19,
+nit 6). Its state (its data directory and any external state root) must never be opened by a build older than the
+floor. If that machine comes back, wipe that state, or upgrade it to a build at or after the floor before its node runs.
+
 **The floor** is the oldest commit that may open state holding supervised attempts:
 6a8e7cc8381f81fa6b464793b0ffb1df2df1be58 (#153, C3-2c-b-3). It is the first whose hub and dispatcher own an attempt;
 its node reads version-4 records (wired since 3d2d732, #151). A person's release made by this PR is readable there:
@@ -27334,8 +27348,9 @@ misreads moves it.
 
 ### What a production hub, dispatcher and node run
 
-- nodes.py: `release_view`, `release_attempt` and their helpers are called only by the new command. Nothing else in
-  nodes.py changed.
+- nodes.py: `release_view`, `release_attempt` and their helpers are called only by the new command. (The independent
+  review of 46d9e19, nit 4) `report`'s attempt-scoped path answers through `_for_node`, which returns a record without
+  `person_release` as it is. Every record a production hub has is one, so every production answer is main's.
 - run_attempts.py: `by_person`, `person_release` and two constants, called only from those. `apply` and every
   existing function are unchanged.
 - cli.py: two new subcommands and their handlers. `_fmt_run` adds a line only for a dispatch record carrying
@@ -27360,8 +27375,8 @@ misreads moves it.
 
 - The fence itself (above): the hub cannot check it.
 - The hub check's one read transaction is not pinned against a concurrent writer. While the hub runs, its answer can
-  be stale at once; the procedure stops the dispatcher first. With the hub open, only the database and the -wal are
-  pinned unchanged, not the -shm.
+  be stale at once; the procedure stops the dispatcher first. The database and the -wal are pinned unchanged; the -shm
+  may change (above).
 - The node check run with another installation's environment reads another place. An empty place answers "yes"; the
   pointer file turns a moved external root with records into "unknown", and the answer says where it read.
 - Only the stand-in CLI; no power loss; macOS only for the e2e file.
@@ -27497,3 +27512,63 @@ Both held. Rows "Sol f347dfc N ...", each applied by hand, each caught.
     - this attempt's: [another-attempt];
     - still active: [not-active];
     - carries the mark: [unmarked].
+
+### Sol's approval of 07e569d (one should)
+
+An ordinary dispatch record's status must be one the dispatcher writes, `drain.ORDINARY_STATUSES` (each status's
+writer named in its comment, from this build's, main's and 6d51950's code). An empty or unrecognized status is
+"unknown". Pins D `..._hub_a_damaged_or_unmarked_owned_record_answers_unknown[dispatch-run-status-empty|
+dispatch-run-status-unrecognized]`, `..._hub_every_status_an_ordinary_dispatch_record_can_carry_answers_yes`. Row "Sol
+07e569d ..." (`'yes' == 'unknown'`); "an ordinary dispatch record has a status" re-anchored and re-applied (caught).
+
+### The independent review of 46d9e19 (OK to merge; one should, six nits) and Sol's approval of 46d9e19 (one should)
+
+Each finding was verified against the code first; all held. The orchestrator's rulings apply. Rows "Review 46d9e19
+N ...", each applied by hand, each caught (D: the drain pins; R: the release pins; E: the end-to-end file).
+- **1 (should) The pointer's root.** Above ("The node"). Pin D `..._node_the_root_its_pointer_names_is_read_too
+  [outbox-entry-only-there|root-there-and-empty|root-missing|root-unreadable|pointer-not-json|pointer-root-not-text]`:
+  - the reviewer's case (no variable, X holds an outbox entry and no journal record) answers "no", with X in `read`;
+  - an empty X, as a node directory that never ran supervised there, answers "yes";
+  - the rest answer "unknown".
+  Rows: the pointed root is read (4 cases fail); a missing pointed root is "unknown" [root-missing]. "the node is read
+  where it reads its state" re-anchored (`roots = [...]`) and re-applied: the external-root pin fails.
+- **2 (nit) The `-shm`.** Made true, not avoided: the module text, the command's help and the notes now say the
+  database and `-wal` are never written and the `-shm` may be. Pin D `..._hub_a_wal_without_its_shm_changes_only_the_
+  shm`. No code decision, so no row.
+- **3a (nit)** A reason of only whitespace is refused (400). Pin R `..._required[reason-empty|reason-only-whitespace]`.
+  Row (`DID NOT RAISE Invalid` [reason-only-whitespace]). It first SURVIVED: the pin's case held a tab, which `_text`
+  already refuses as a control character; the case is now three spaces, the reviewer's. "a release needs a reason text"
+  re-anchored and re-applied (3 cases).
+- **3b (nit) A node's hello that holds the run.** When the node's latest hello lists this very run in `held_runs`, the
+  view says so on its own line (`held_by_node`, the launches). The release then needs `--despite-recent-contact`,
+  however old that hello, and the stored release says so (`held_by_node: true`). The held launches are in the code
+  themselves: a hello changes `last_seen`, but one at the same instant would not, so they are not left to that.
+  - Pins R `..._a_run_its_nodes_latest_hello_holds_needs_the_recent_contact_statement_whatever_its_age` (a hello an
+    hour old: refused; the command's line; released with the statement), `..._the_code_binds_the_nodes_held_runs_even_
+    at_the_same_hello_time`.
+  - Rows: the refusal; the stored flag; the view; the command's line (CL11); the code (the same-time pin fails).
+  - NOT done (ruled): a hub-side check that the node's token is revoked or the node removed. The next PR may add one
+    as a part of the fence the hub can see.
+- **4 (nit) Nothing of the person's goes to a node.** `nodes.report` answers a node through `_for_node`: the committed
+  record, its disposition (`by: person`) included, never `person_release` (who, why). The listing never carried it,
+  and a released run is not listed. The hub's record and the human's views keep both.
+  - Pins R `..._a_late_report_..._never_unreleases_or_settles_again[*]` (the answer is the committed record without
+    `person_release`, neither the reason nor "human" in it, nor in the listing); E (every answer the returning node gets,
+    hello, listing and reports, holds neither; the node still stops, proves, releases, and its release is taken; both
+    cases pass).
+  - Row: 7 pins fail (5 R, both E).
+- **5 (nit)** The comment on `ORDINARY_STATUSES` names `workstreams.reserve_delivery` (it stores `_launch`'s record:
+  starting) and `reset_delivery` (it adds `reset_by_human` only), and says why the set is still every status.
+- **6 (nit)** The rollback procedure: a node gone for good (above).
+- **7a (nit)** Any exception in either `drain-check` command, inside drain.* or not (the settings, the node's default
+  location), is "unknown", exit 3, saying the exception's type only. Pin D `..._a_check_that_cannot_run_exits_3_unknown
+  [hub-settings|hub-check|node-location|node-check]`. Row (CL11): all 4 fail.
+- **7b (nit)** The pin count. "a stale confirmation is refused" failed 10 pins at 630d2fc. Since f347dfc,
+  `[attempt-changed]` is refused by the dispatch-record check before the code, so it was 9 at 46d9e19, as the reviewer
+  counted. Re-applied now: 10, with the same-hello-time pin of 3b.
+- **Sol's (should)** The accepted-status pin takes its cases from a list written in the test
+  (`EXPECTED_ORDINARY_STATUSES`), apart from `drain.ORDINARY_STATUSES`, so a status dropped there fails its own case.
+  `..._the_ordinary_statuses_are_exactly_the_expected_ones` fails on one added or dropped. Test only.
+- **Production:** `nodes.report` returns `_for_node(new)`, the same object for every record without `person_release`
+  (every production record). The rest is the release command, the drain command and drain.py, which a production hub,
+  dispatcher and node run only when a person runs those commands.
