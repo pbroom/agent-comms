@@ -28012,3 +28012,26 @@ All six held against the code. Pins in tests/test_c3_2c_c_2.py ("P") and tests/t
   by `readiness` (key on).
 - **Not proved:** the base-build hub is stood in for by a fake answer (no old build was run); the script's real Codex
   isolation by a fake `codex`, not the real CLI.
+
+### Sol's review of dcfe0d0
+
+All four held against the code. Rows "Sol dcfe0d0 N ..." (3), each applied by hand, each caught; three re-anchored and
+re-applied (caught).
+- **1 (blocker) The Codex check read another configuration.** `codex mcp list` ran with the script's environment,
+  while `dispatch.child_env` (which the node gives a dispatched run) keeps only its allowlist: an inherited CODEX_HOME
+  reached the check and not the run. Now the check runs in `child_env` over the node process's environment, in the
+  run's checkout. Pin `test_the_codex_check_reads_the_configuration_the_dispatched_child_loads` (a fake `codex` whose
+  CODEX_HOME configuration names no server and whose default one names the board; applied by hand with the old
+  environment: `'mcp_servers.agent-comms.enabled=false' in [...]` failed). A script: no row.
+- **2 (blocker) A stopped-before-start release on an unaffirmed listing.** Tick's stop branch now holds a marked run
+  whose listing's hub did not affirm the protocol (`_say_unaffirmed`, shared with `_start`), before either release
+  path. Pin P `..._sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_never_released[key-on|key-off-
+  stateless]`. Row: `[('r1', {...})] == []` (both cases).
+- **3 (blocker) `lexists` read a failed lookup as absence.** `owns_no_run_state` uses `lstat`: only FileNotFoundError is
+  absence; any other failure proves nothing. Pin P `..._sol_dcfe0d0_3_a_failed_lookup_of_the_outbox_proves_nothing
+  [assigned|stopped-before-start]` (a permission error: no refusal, no no-GO). Row: `True is False` (both cases).
+- **4 (should) `true` and `1.0` taken as version 1.** `Node.affirms` requires an exact int. Pin P `..._sol_dcfe0d0_4_
+  only_the_exact_integer_version_is_the_hubs_word[True|1.0|"1"|None]`. Row: `True is False` ([True], [1.0]).
+- Re-anchored: "the hub's word is its affirmation" (5 pins), "a run outbox takes the proof of nothing away"
+  (`'ended' == 'assigned'`), "a stop before start reaches a key-off node" (2 pins).
+- Production with the key off: unchanged (each new check needs a mark).
