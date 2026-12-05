@@ -157,7 +157,8 @@ def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nen
 # (Sol's approval of 46d9e19) The expected set, written out HERE apart from drain.ORDINARY_STATUSES (whose comment
 # names each one's writer), so a status dropped there fails its own case, and one added there fails the set pin below
 EXPECTED_ORDINARY_STATUSES = ("starting", "running", "orphaned", "exited", "timeout", "stopped", "gone", "spawn_failed",
-                              "preflight_failed", "routed")
+                              "preflight_failed", "routed",
+                              "unpublished")    # (C3-2c-c part 2: `_launch`, a node no longer ready at publication)
 
 
 def test_c3_2c_c_drain_the_ordinary_statuses_are_exactly_the_expected_ones():

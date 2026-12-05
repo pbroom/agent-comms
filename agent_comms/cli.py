@@ -901,6 +901,10 @@ def _fmt_run(x: dict) -> str:
     # (C3-2c-c part 1) only a run a person released on the hub carries it
     pr = x.get("released_by_person") if isinstance(x.get("released_by_person"), dict) else None
     err += (f"\n    released by a person ({pr.get('by')}, {_iso(pr.get('at'))}): {pr.get('reason')}" if pr else "")
+    # (C3-2c-c part 2) only a supervised run carries it: its node not ready for it now, and why
+    sa = x.get("supervised_attempt") if isinstance(x.get("supervised_attempt"), dict) else {}
+    err += (f"\n    its node is not ready for supervised runs now: {sa['node_readiness']}"
+            if sa.get("node_readiness") else "")
     return (f"{x['run_id']} [{x['status']}] {x['agent']} thread {x['thread_id']} rule {x['rule_id']} "
             f"post seq {x['post_seq']} pid {x.get('pid')} started {x['started_at']}{end}{code}\n"
             f"    log {x.get('log')}{err}")
@@ -992,9 +996,16 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
         runners = [f"runner {x}: {' '.join(t)}" for x, t in sorted(config.runners.items())] or \
                   ["no runners configured: nothing can be launched"]
         runners.append("(runners are keyed by agent name, else by the agent's runtime)")
-        out({"dispatcher": status, "rules": rules, "inbox_policies": policies, "runs": runs, "runners": config.runners},
+        # (C3-2c-c part 2) launches waiting for a node ready for supervised runs: only while there is one
+        waiting = dispatch.waiting_runs(board, p)
+        out({"dispatcher": status, "rules": rules, "inbox_policies": policies, "runs": runs, "runners": config.runners}
+            | ({"waiting_for_ready_node": waiting} if waiting else {}),
             "\n".join([st] + runners + [_fmt_rule(r) for r in rules + policies]
                       + (["(no approvals)"] if not rules and not policies else [])
+                      + (["waiting for a node ready for supervised runs:"]
+                         + [f"  {w['agent']} thread {w['thread_id']} request {w['post_id']}: "
+                            + ", ".join(f"node {n} {why}" for n, why in sorted(w["nodes"].items())) for w in waiting]
+                         if waiting else [])
                       + (["recent launches:"] + [_fmt_run(x) for x in runs] if runs else ["(no launches yet)"])))
     elif a.dispatch_cmd == "revoke":
         r = board.revoke_dispatch_rule(p, a.rule_id)

@@ -171,6 +171,8 @@ class World:
         self.at: dict = {}
         self.signals: list = []
         seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause, **(seam_kw or {})) if sup else None
+        # (C3-2c-c part 2) a supervised node is one whose `[dispatch.runs] supervisor` is on (the seam gives its parts)
+        self.config.runs.supervisor = sup
         node_kw.setdefault("signal_group", lambda pid, sig: self.signals.append((pid, sig)))
         self.node = Node(self.hub, self.config, self.log_dir, supervised_runs=seam, **node_kw)
         self.node.last_hello = float("inf")      # (no hello: this hub's answer is fixed)
@@ -271,8 +273,10 @@ def started(w: World, rid: str, prompt: str, **over) -> object:
 
 
 def test_c3_2c_a_no_production_construction_point_sets_the_seam():
-    """The ONE way in is `Node(supervised_runs=...)`: no code under agent_comms/ passes it or builds a
-    `RunSupervision`, and `_run` builds its node without it (pinned on its call, as #146 and #147 pinned theirs)."""
+    """(Restated by C3-2c-c part 2: one construction point, one key) The ONE way in is `[dispatch.runs] supervisor`,
+    read by `Node.__init__` from its config: no code under agent_comms/ passes `supervised_runs=` (the test-only hook
+    for the parts), and `RunSupervision` is built only in node_runs.py and at the ONE place in node.py that builds the
+    node's own (`Node.__init__`'s default parts); `_run` builds its node from its config alone, as before."""
     found = []
     for path in (ROOT / "agent_comms").rglob("*.py"):
         tree = ast.parse(path.read_text())
@@ -281,9 +285,12 @@ def test_c3_2c_a_no_production_construction_point_sets_the_seam():
                 if any(k.arg == "supervised_runs" for k in n.keywords):
                     found.append((path.name, n.lineno, "supervised_runs="))
                 if ast.unparse(n.func).endswith("RunSupervision") and path.name != "node_runs.py":
-                    found.append((path.name, n.lineno, "RunSupervision"))
-    assert found == [], found
-    assert "node = Node(client, config, log_dir, state=state)\n" in (ROOT / "agent_comms" / "node.py").read_text()
+                    found.append((path.name, "RunSupervision"))
+    assert found == [("node.py", "RunSupervision")], found
+    text = (ROOT / "agent_comms" / "node.py").read_text()
+    assert "node = Node(client, config, log_dir, state=state)\n" in text
+    assert text.count("self.run_admit = config.runs.supervisor is True\n") == 1
+    assert "supervised_runs or node_runs.RunSupervision()" in text
 
 
 def test_c3_2c_a_with_the_seam_unset_a_run_is_mains_spawn_exactly(worlds):

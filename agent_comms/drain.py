@@ -53,8 +53,10 @@ SETTLED = ("exited", "timeout", "stopped", "gone")
 # preflight_failed; `_route_by_access` routed. (The independent review of 46d9e19, nit 5) Two other writers store
 # dispatch records, and neither adds a status: `workstreams.reserve_delivery` stores the record `_launch` built (status
 # starting), and `workstreams.reset_delivery` only adds `reset_by_human` to an ended one, so the set is still every
-# status. Any other value (empty, unrecognized) is no ordinary run's: "unknown"
-ORDINARY_STATUSES = ("starting", "running", "orphaned") + SETTLED + ("spawn_failed", "preflight_failed", "routed")
+# status. Any other value (empty, unrecognized) is no ordinary run's: "unknown". (C3-2c-c part 2) `_launch` unpublished:
+# a supervised launch whose node stopped being ready before its publication (nothing published; its record unmarked)
+ORDINARY_STATUSES = ("starting", "running", "orphaned") + SETTLED + ("spawn_failed", "preflight_failed", "routed",
+                                                                     "unpublished")
 _TMP = re.compile(r"[0-9a-f]{32}\.json\.[0-9a-f]{16}\.tmp")
 
 

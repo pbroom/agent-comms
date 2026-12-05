@@ -32,16 +32,33 @@ def hub(tmp_path):
     return env
 
 
+def make_ready(env, node: str = "laptop") -> None:
+    """(C3-2c-c part 2) What a node whose `[dispatch.runs] supervisor` is on, and ready, says in its hello: its stored
+    run-attempt capability, ready, as of now (kept beside what its last hello said, or a hello of its own)."""
+    from agent_comms import db
+    now = env.board.now()
+    info = nodes._get(env.board.conn, nodes.NODE_PREFIX + node)
+    if not isinstance(info, dict):
+        nodes.hello(env.board, env.p[node], [], [], 1, run_attempts={"version": nodes.RUN_ATTEMPTS_VERSION,
+                                                                     "ready": True})
+        return
+    with db.write_tx(env.board.conn) as c:
+        nodes._put(c, nodes.NODE_PREFIX + node, info | {"last_seen": now, "run_attempts": {
+            "version": nodes.RUN_ATTEMPTS_VERSION, "ready": True, "at": now}}, node, now)
+
+
 def assign(env, rid: str, attempt: str | None = A, **over) -> None:
     run = {"run_id": rid, "agent": "grok", "runtime": None, "thread_id": 1, "project": PROJECT, "prompt": "p",
            "timeout_seconds": 60, "kill_grace_seconds": 1, "headless_browser": None} | over
     if attempt is not None:
         run |= {"supervised": True, "attempt": attempt}
+        make_ready(env)     # (C3-2c-c part 2: a marked assignment is published only to a ready node)
     nodes.assign(env.board, "laptop", run)
 
 
 def listed(env, node: str = "laptop") -> list[dict]:
-    return nodes.assignments(env.board, env.p[node])["runs"]
+    # (C3-2c-c part 2) as a node with run supervision fetches: stating the protocol (else no marked run is listed)
+    return nodes.assignments(env.board, env.p[node], protocol=nodes.RUN_ATTEMPTS_VERSION)["runs"]
 
 
 def post(env, rid: str, body: dict):
@@ -228,7 +245,9 @@ def published(nenv, supervised: bool = True) -> tuple[str, str | None, dict]:
     nenv.node.hello()
     allow(nenv, agents=["grok"])
     post_ = human_post(nenv, ["grok"])
-    nenv.d.supervised_runs = supervised
+    nenv.d.supervised_runs = supervised     # (C3-2c-c part 2: what `[dispatch.runs] supervisor` sets, at its start)
+    if supervised:
+        make_ready(nenv)    # (... and its node's key on, ready)
     nenv.d.tick()
     rid = f"s{post_['seq']}-grok"
     return rid, (nodes.run(nenv.board, rid) or {}).get("attempt"), post_
@@ -249,8 +268,15 @@ def request_state(nenv, post_) -> str:
 
 
 def test_c3_2c_b_3_no_production_construction_point_sets_the_hub_seam():
-    """(d) The ONE way in is `Dispatcher(supervised_runs=True)` (or setting it on one): no code under agent_comms/
-    passes it, sets it, or builds a dispatcher from `**` keywords."""
+    """(d) (Restated by C3-2c-c part 2) The ONE way in is `[dispatch.runs] supervisor`, which the dispatcher reads at
+    its start: `Dispatcher` takes no such keyword, no code under agent_comms/ builds a dispatcher from `**` keywords or
+    sets the attribute outside dispatch.py, and dispatch.py sets it from the key alone (tests set the attribute as the
+    key would)."""
+    import inspect
+    from agent_comms import dispatch
+    assert "supervised_runs" not in inspect.signature(dispatch.Dispatcher.__init__).parameters
+    assert inspect.getsource(dispatch).count("self.supervised_runs = ") == 1
+    assert "self.supervised_runs = config.runs.supervisor is True\n" in inspect.getsource(dispatch)
     import ast
     from pathlib import Path
     found = []
@@ -334,7 +360,8 @@ def test_c3_2c_b_3_node_silence_never_ends_a_supervised_run_and_the_status_says_
     assert nodes.run(nenv.board, rid)["state"] == "assigned"
     [view] = [r for r in runs(nenv) if r["run_id"] == rid]
     assert view["supervised_attempt"] == {"attempt": a, "stop": None, "disposition": None, "node_silent": True,
-                                          "record_missing": False}
+                                          "record_missing": False,
+                                          "node_readiness": nodes.STALE}     # (C3-2c-c part 2: said too)
     release(nenv, rid, a)
     nenv.d.tick()
     assert drec(nenv, rid)["status"] == "exited" and request_state(nenv, post_) in ("blocked", "queued")

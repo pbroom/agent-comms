@@ -35,7 +35,9 @@ class E2E:
         env.config = DispatchConfig.from_dict({
             "runners": {"codex": ["codex-cli-fake", "exec", "{prompt}"]},
             "nodes": {"laptop": {"projects": [PROJECT], "agents": ["grok"]}},
-            "live_minutes": 2, "timeout_minutes": 30, "kill_grace_seconds": 1, "max_concurrent": 2})
+            "live_minutes": 2, "timeout_minutes": 30, "kill_grace_seconds": 1, "max_concurrent": 2,
+            # (C3-2c-c part 2) through the KEY on both sides now (the seams are gone)
+            "runs": {"supervisor": supervised}})
         env.spawner, env.rec = FakeSpawner(), Recorder()
         env.board.notifier = env.rec
         env.log_dir = tmp / "dispatch-logs"
@@ -59,8 +61,8 @@ class E2E:
         """A node process on the laptop (the same directories each time: a restart)."""
         config = DispatchConfig.from_dict({"runners": {"grok": [sys.executable, STAND_IN, "{prompt}", self.words]},
                                            "worktrees": {PROJECT: str(self.work)}, "max_concurrent": 1,
-                                           "kill_grace_seconds": 1})
-        seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause)
+                                           "kill_grace_seconds": 1, "runs": {"supervisor": self.supervised}})
+        seam = node_runs.RunSupervision(go_timeout=WAIT, pause=self._pause)     # (its parts: test timings only)
         return Node(self.client, config, self.tmp / "laptop" / "node-logs", supervised_runs=seam,
                     signal_group=lambda pid, sig: None)
 
@@ -75,7 +77,7 @@ class E2E:
         self.node.hello()
         allow(self.env, agents=["grok"])
         post = human_post(self.env, ["grok"])
-        self.env.d.supervised_runs = self.supervised
+        assert self.env.d.supervised_runs is self.supervised     # (from the hub's key)
         self.env.d.tick()
         rid = f"s{post['seq']}-grok"
         return rid, (nodes.run(self.env.board, rid) or {}).get("attempt"), post

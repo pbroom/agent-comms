@@ -169,6 +169,7 @@ class Node:
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         self._held_runs_refused = False     # (C3-2c-b-2) ... and the held runs
+        self._run_attempts_refused = False  # (C3-2c-c part 2) ... and the run-attempt capability
         # (Supervisor review fixes, R2 and R5 S1) this hub refused the live held checkouts / the closed admission in a
         # hello: not sent again
         self._checkouts_refused = self._closed_refused = False
@@ -194,11 +195,20 @@ class Node:
         self.last_contact = clock()
         self.unreported: list[str] = []   # runs recover() ended locally, to report once the hub answers
         self.unreported_cwd: dict[str, str] = {}   # their checkouts, from the state file, inspected for that report
-        # (Ownership C3-2c-a) THE seam for supervised dispatched runs (node_runs.py): TEST-ONLY. No production
-        # construction point passes it (`_run` builds `Node(client, config, log_dir, state=state)`), so on every
-        # production node `run_sup` is None, nothing of it is built or started, and every run path is main's
-        self.run_sup = None if supervised_runs is None else node_runs.resolve(
-            supervised_runs, self.state, self.sessions.host.supervision if self.sessions is not None else None)
+        # (C3-2c-c part 2) `[dispatch.runs] supervisor`, read here at the node's start, is the ONE way in: it decides
+        # ADMISSION of new supervised attempts (`run_admit`). The machinery (`run_sup`) is built with the key on, OR when
+        # this node already owns run state (a run's launch record restored at this start, or a run outbox left by an
+        # earlier process), so an attempt admitted under the key is recovered, stopped, released and replayed whatever
+        # the key says now. With the key off and no such state (every node that never ran one) nothing of it is built:
+        # every run path, hello and fetch is main's. `supervised_runs` is a TEST-ONLY hook for its parts (journal,
+        # marker directory, timings); it never admits by itself (C3-2c-a's seam, now the key's helper)
+        self.run_admit = config.runs.supervisor is True
+        from . import run_outbox as _run_outbox
+        owns_runs = (any(getattr(r, "run", None) is not None for r in restored)
+                     or os.path.lexists(os.path.join(self.state.root, _run_outbox.OUTBOX_DIR)))
+        self.run_sup = None if not (self.run_admit or owns_runs or supervised_runs is not None) else node_runs.resolve(
+            supervised_runs or node_runs.RunSupervision(), self.state,
+            self.sessions.host.supervision if self.sessions is not None else None)
         self.run_owner = None if self.run_sup is None else node_runs.RunOwner(self)
         self.sup_parked: dict[str, Any] = {}        # run id -> a supervised attempt that never reached its receiver
         self.sup_unreported: dict[str, dict] = {}   # run id -> a released attempt's ended report, not yet taken
@@ -426,8 +436,14 @@ class Node:
             # cleaner, the one the start-up log line uses too
             said = None if sup.refusal is None else clean_refusal(sup.refusal)
             body["supervisor"] = {"on": True} | ({"refused": said} if said else {})
-        optional = [k for k in ("held_runs", "supervisor", "held_checkouts_cut", "admission_closed", "held_checkouts",
-                                "held_launches", "usage", "homes") if k in body]   # newest first: an older hub's 422
+        # (C3-2c-c part 2) the run-attempt capability, ONLY with `[dispatch.runs] supervisor` on: ready, or not and why
+        # (`node_runs.readiness`: supervision working here, the journal restored whole, the outbox read now). A node
+        # with the key off sends exactly main's body (the hub then counts on it for no supervised run)
+        if self.run_admit and self.run_sup is not None and not self._run_attempts_refused:
+            body["run_attempts"] = node_runs.readiness(self)
+        optional = [k for k in ("run_attempts", "held_runs", "supervisor", "held_checkouts_cut", "admission_closed",
+                                "held_checkouts", "held_launches", "usage", "homes")
+                    if k in body]   # newest first: an older hub's 422
         while True:
             # Its SEND time: an acknowledged hello renews the sessions' write authority from it. Taken for each
             # attempt, so a hello sent again (an older hub refused a field) is dated from the one that got through
@@ -441,7 +457,12 @@ class Node:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
-            if field == "held_runs":
+            if field == "run_attempts":
+                # (C3-2c-c part 2) a hub from before it routes no supervised run here: nothing else changes
+                log.warning("the hub refused this node's run-attempt capability: it runs an older version of "
+                            "agent-comms and sends this node no supervised run")
+                self._run_attempts_refused = True
+            elif field == "held_runs":
                 # (C3-2c-b-2) a hub that does not take it: the held launches are still sent; diagnostic only
                 log.warning("the hub refused this node's held runs: it runs an older version of agent-comms. board "
                             "node-held on this machine shows them")
@@ -497,6 +518,16 @@ class Node:
             self.sessions.hello_took_supervisor("supervisor" in body)
         return out
 
+    def fetch_assignments(self) -> Any:
+        """This node's assignments. (C3-2c-c part 2) A node with run supervision (`run_sup`) states the run-attempt
+        protocol it speaks (`?run_attempts=N`): only such a fetch is served a supervised (marked) run, so an older
+        process polling under the same identity never receives one. Without it (every node with the key off and no
+        run state) the request is main's, byte for byte."""
+        if self.run_sup is None:
+            return self._call("GET", "/api/nodes/assignments")
+        return self._call("GET", "/api/nodes/assignments",
+                          params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
+
     def _report(self, run_id: str, state: str, **fields) -> dict | None:
         try:
             return self._call("POST", f"/api/nodes/runs/{run_id}", json={"state": state, **fields})
@@ -513,7 +544,7 @@ class Node:
             self._flush_unreported()
             if self.clock() - self.last_hello >= HELLO_SECONDS:
                 self.hello()
-            runs = self._call("GET", "/api/nodes/assignments").get("runs", [])
+            runs = self.fetch_assignments().get("runs", [])
             listed = set()
             self.waits_said &= {r.get("run_id") for r in runs if r.get("state") == "assigned"}
             assigned = {r.get("run_id") for r in runs if r.get("state") == "assigned"}
@@ -839,6 +870,18 @@ class Node:
                 log.warning("run %s: a supervised assignment this node cannot run supervised (%s): refused, nothing "
                             "started", rid, "no supervision here" if hub_attempt is not None
                             else "its attempt is missing or malformed")
+            return
+        refusal = node_runs.admits(self) if hub_attempt is not None else None
+        if refusal is not None:
+            # (C3-2c-c part 2) `_start` stays mark-driven; the key decides only ADMISSION. A marked assignment this node
+            # cannot admit (its key off now, or supervision not working here) is refused BEFORE any launch, typed, for
+            # its exact attempt, and only now that the checks above proved no CLI of it started here and nothing of it
+            # is owned here (this pass's outbox read and the whole journal, not fenced, not owned). Said once
+            if rid not in self.waits_said:
+                self.waits_said.add(rid)
+                log.warning("run %s: a supervised assignment this node does not admit (%s): refused before start",
+                            rid, refusal)
+            node_runs.refuse_before_go(self, rid, hub_attempt, refusal)
             return
         made = False        # this start made the run's browser output directory: only then may it remove it
         try:

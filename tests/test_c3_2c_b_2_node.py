@@ -402,20 +402,23 @@ def test_c3_2c_b_2_a_restored_attempt_says_stopping_then_is_released_through_the
 
 
 def test_c3_2c_b_2_a_version_4_record_restored_by_a_node_without_the_seam_is_kept_and_held(worlds, tmp_path):
-    """(Sol's review of 7dc7ffd, finding 2) A node WITHOUT the seam (no outbox) restores a version-4 run record and its
-    supervisor then proves its group gone: the record is NOT removed (it is the only durable link to the hub's
-    attempt, whose release could not be recorded here): kept, its checkout fenced, a person's, nothing reported."""
+    """(Sol's review of 7dc7ffd, finding 2) A version-4 run record is never removed without an outbox to record its
+    release (it is the only durable link to the hub's attempt). (Restated by C3-2c-c part 2) A node whose
+    `[dispatch.runs] supervisor` is OFF now and that restores such a record builds its run supervision all the same
+    (it owns run state): the attempt it admitted earlier is finished under supervision, its release prepared, the
+    record removed, then sent, and the node admits nothing new. tests/test_c3_2c_c_2.py pins the rest."""
     w = worlds()
     sr = started(w, "r1", f"hold {w.tmp / 'never'}")
+    a = w.hub.attempts["r1"]
     w.node.run_owner.end(5)
     u = worlds(sup=False, name="node")
     u.hub.runs, u.hub.attempts = w.hub.runs, w.hub.attempts
-    assert u.node.outbox is None and u.node.restored is not None
+    assert u.node.run_admit is False and u.node.run_sup is not None and u.node.outbox is not None
     sr.launch.handle.close_commands()
-    assert u.tick_until(lambda: sr.attempt in u.node.restored.final)
-    assert u.node.restored.final[sr.attempt] == shimrestore.NO_OUTBOX
-    assert [r.launch_id for r in shimjournal.journal_for(u.node.state.root).load()] == [sr.attempt]
-    assert u.node.groups.blocked(u.work) and u.hub.tried == []
+    assert u.tick_until(lambda: u.hub.ended("r1"))
+    assert shimjournal.journal_for(u.node.state.root).load() == [] and not u.node.groups.blocked(u.work)
+    body = [b for r, b in u.hub.reports if r == "r1" and b["state"] == "ended"][0]
+    assert body["attempt"] == a and body["released_by"] == "proof" and body["exit_code"] is None   # (B9: restored)
 
 
 def test_c3_2c_b_2_a_restored_record_whose_cwd_no_entry_can_hold_is_still_released(tmp_path):
@@ -802,7 +805,8 @@ def test_c3_2c_b_2_the_hello_names_a_held_run_apart_and_a_refusing_hub_is_not_se
     def request(method, path, json=None, **kw):
         if path == "/api/nodes/hello":
             sent.append(dict(json))
-            if "held_runs" in json:
+            # (an older hub: it refuses C3-2c-c part 2's `run_attempts` too, newer still, dropped first)
+            if "held_runs" in json or "run_attempts" in json:
                 return Resp({"detail": "extra"}, 422)
         return real(method, path, json=json, **kw)
     w2.hub.request = request
@@ -810,7 +814,9 @@ def test_c3_2c_b_2_the_hello_names_a_held_run_apart_and_a_refusing_hub_is_not_se
     w2.node.hello()
     assert [set(h) for h in sent[0]["held_launches"]] == [{"launch", "checkout", "session", "reason", "final"}]
     assert sent[0]["held_runs"] == [{"launch": sr.attempt, "run": "r1", "attempt": w.hub.attempts["r1"]}]
-    assert "held_runs" not in sent[1] and "held_runs" not in sent[2] and sent[2]["held_launches"]
+    assert "run_attempts" not in sent[1] and sent[1]["held_runs"]
+    assert "held_runs" not in sent[2] and "held_runs" not in sent[3] and sent[3]["held_launches"]
+    assert len(sent) == 4
     sr.launch.handle.close_commands()
 
 

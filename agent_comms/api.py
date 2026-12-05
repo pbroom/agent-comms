@@ -65,6 +65,7 @@ class NodeHelloIn(Body):
     held_checkouts_cut: Any = None  # (C3-2b-6, P4) how many waiters a held checkout's lists left out (nodes.hello)
     supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
     held_runs: Any = None       # (C3-2c-b-3) diagnostic: the restored runs' {launch, run, attempt} (nodes.hello)
+    run_attempts: Any = None    # (C3-2c-c part 2) {"version", "ready"[, "reason"]}: supervised-run readiness
 
 
 class NodeReportIn(Body):
@@ -918,12 +919,13 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
                            held_launches=body.held_launches, held_checkouts=body.held_checkouts,
                            admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
-                           supervisor=body.supervisor, held_runs=body.held_runs)
+                           supervisor=body.supervisor, held_runs=body.held_runs, run_attempts=body.run_attempts)
 
     @app.get("/api/nodes/assignments")
-    def node_assignments(p: Principal = P):
+    def node_assignments(p: Principal = P, run_attempts: int | None = None):
         from . import nodes
-        return nodes.assignments(board, p)
+        # (C3-2c-c part 2) the run-attempt protocol the fetch states (`?run_attempts=`): only then a marked run
+        return nodes.assignments(board, p, protocol=run_attempts)
 
     @app.post("/api/nodes/runs/{run_id}")
     def node_report(run_id: str, body: NodeReportIn, p: Principal = P):
