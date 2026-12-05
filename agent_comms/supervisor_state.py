@@ -56,6 +56,9 @@ class State:
     refusal: str | None = None
     root_owned: bool = True
     recorded: bool = False      # (Sol's review of 874c511, finding 3) the pointer names this root: it was made before
+    # (Sol's review of c6eea71, finding 1) the root's identity (device, inode) as `resolve` saw it, then as `take`
+    # locked it (one directory, or the start is refused): the node's baseline for "still the same root"
+    root_identity: tuple | None = None
 
 
 def _has_records(journal_dir: str) -> bool:
@@ -91,6 +94,15 @@ def _left_releases(root: str) -> bool:
     return _has_records(path)
 
 
+def _ident(path: str) -> tuple | None:
+    """A directory's identity (device, inode), not through a link; None when it is not there or not a directory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
 def _listable(root: str) -> bool:
     """(Sol's review of e245485) The root itself can be listed: missing (FileNotFoundError included) or unreadable is
     not, so its absence is never taken for an empty location."""
@@ -124,6 +136,8 @@ def _pointer(data_dir: str) -> str | None:
         # (a link, dangling or not: ELOOP; a FIFO: opened without waiting, read empty; a directory: unreadable)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return ""       # (Sol's review of c6eea71, finding 3: what was opened, a FIFO with data included)
             root = json.load(f).get("root")
     except FileNotFoundError:
         return None
@@ -180,7 +194,8 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                            f"last used), but this node's state is at {root!r}: move them here or set {ENV} back")
     recorded = refusal is None and bool(last) and (last == root or _same_dir(last, root))
     return State(data_dir=data, root=root, journal=shimjournal.journal_for(root).directory,
-                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal, recorded=recorded)
+                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal, recorded=recorded,
+                 root_identity=_ident(root))
 
 
 class NodeLocked(RuntimeError):
@@ -206,11 +221,24 @@ CONTENDED_RETRY_SECONDS = 0.5
 CONTENDED_STEP_SECONDS = 0.01
 
 
-def _lock(directory: str, what: str, create: bool = True) -> int:
+def _lock(directory: str, what: str, create: bool = True, expect: tuple | None = None,
+          seen: list | None = None) -> int:
+    """(Sol's review of c6eea71, finding 1) The directory is opened ONCE: its identity checked against `expect` (what
+    `resolve` looked at; another directory in its place since is unusable) and given back in `seen`, and the lock
+    file opened through that descriptor, so what was judged, what is locked and the node's baseline are one."""
     try:
         if create:
             os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd = os.open(os.path.join(directory, LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(dfd)
+            if expect is not None and (st.st_dev, st.st_ino) != expect:
+                raise OSError(errno.ESTALE, "replaced since it was looked at")
+            fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        if seen is not None:
+            seen.append((st.st_dev, st.st_ino))
     except OSError as e:
         raise LockUnusable(_facts(e)) from None
     try:
@@ -277,9 +305,14 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
             # (Sol's reviews of 9861f0a and 874c511, finding 3) only an ACCEPTED first use makes the root: a root the
             # pointer already names, and every refused start, is locked without making it, so one that is not there
             # (a volume not mounted, or gone since `resolve` looked) is never recreated empty: unusable, not owned
+            # (Sol's review of c6eea71, finding 1) the directory locked is the one `resolve` saw (when it saw one), and
+            # its identity is the node's baseline
+            seen: list = []
             try:
                 fds.append(_lock(state.root, "supervisor state directory",
-                                 create=state.refusal is None and not state.recorded))
+                                 create=state.refusal is None and not state.recorded, expect=state.root_identity,
+                                 seen=seen))
+                state = dataclasses.replace(state, root_identity=seen[0])
             except LockUnusable as e:
                 # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
                 # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno

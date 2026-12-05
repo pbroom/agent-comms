@@ -126,7 +126,8 @@ class Node:
         # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
         # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
         self.state = state if state is not None else supervisor_state.resolve(log_dir)
-        self._root_identity = _dir_identity(self.state.root)     # (Sol's review of 874c511, finding 5)
+        # (Sol's reviews of 874c511, finding 5, and c6eea71, finding 1) the root as `take` locked it (else as it is now)
+        self._root_identity = getattr(self.state, "root_identity", None) or _dir_identity(self.state.root)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
         self.session_group_alive = session_group_alive
         from .session_host import group_alive
@@ -576,23 +577,30 @@ class Node:
         from . import run_outbox
         if self.run_sup is not None or not self.journal_whole:
             return False
-        # (Sol's review of 874c511, finding 5) the root must still be the directory this node opened (its identity at
-        # the start, or at the first look when it was not there yet, as only a test's node is): a root gone or
-        # replaced since cannot show the outbox absent
-        now = _dir_identity(self.state.root)
-        if self._root_identity is None:
-            self._root_identity = now
-        if now is None or now != self._root_identity:
-            return False
-        # (Sol's review of dcfe0d0, finding 3) only a lookup that answers "no such file" is absence: any other failure
-        # to look (a permission error, an unmounted root) cannot rule out a disposition there
+        # (Sol's reviews of 874c511, finding 5, and c6eea71, finding 2) the outbox is looked up IN the root through one
+        # descriptor of it, and its absence counts only if that descriptor and the root's path both still name the
+        # directory this node opened (its baseline: as `take` locked it, or at the first look when it was not there
+        # yet, as only a test's node is): a root gone, replaced, or swapped and back meanwhile proves nothing
         try:
-            os.lstat(os.path.join(self.state.root, run_outbox.OUTBOX_DIR))
-        except FileNotFoundError:
-            return True
+            dfd = os.open(self.state.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError:
             return False
-        return False
+        try:
+            try:
+                os.stat(run_outbox.OUTBOX_DIR, dir_fd=dfd, follow_symlinks=False)
+                return False
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # (Sol's review of dcfe0d0, finding 3) only "no such file" is absence
+                return False
+            st = os.fstat(dfd)
+            held = (st.st_dev, st.st_ino)
+        finally:
+            os.close(dfd)
+        if self._root_identity is None:
+            self._root_identity = held
+        return held == self._root_identity and _dir_identity(self.state.root) == self._root_identity
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:
         try:

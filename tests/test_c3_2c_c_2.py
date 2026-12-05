@@ -1086,6 +1086,154 @@ def test_c3_2c_c_2_sol_874c511_5_a_root_lost_after_the_start_proves_nothing(nenv
     assert r.get("disposition") is None and r["state"] == "assigned"
 
 
+# ---------------------------------------------------------------- Sol's review of c6eea71
+
+
+def test_c3_2c_c_2_sol_c6eea71_1_a_root_replaced_between_the_look_and_the_lock_is_never_taken(tmp_path, monkeypatch):
+    """(Finding 1) The recorded root is replaced by ANOTHER (empty) directory after `resolve` looked at it and before
+    `take` locks it: the replacement is not locked or accepted: refused, not owned, no lock file made in it."""
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    real = ss.resolve
+
+    def resolve_then_replaced(*a, **kw):
+        state = real(*a, **kw)
+        x.rename(tmp_path / "x-saved")
+        x.mkdir()
+        return state
+    monkeypatch.setattr(ss, "resolve", resolve_then_replaced)
+    state = _take(data, {ss.ENV: str(x)})
+    assert state.refusal is not None and "ESTALE" in state.refusal and not state.root_owned, state.refusal
+    assert not (x / ss.LOCK_FILE).exists(), "the replacement is never locked"
+
+
+def test_c3_2c_c_2_sol_c6eea71_1_the_nodes_baseline_is_the_root_take_locked(nenv, tmp_path):
+    """(Finding 1) A first use: `take` makes and locks X; X is replaced before the node is built: the node's baseline
+    is the directory `take` locked, so the replacement proves nothing (a key-off node sends no no-GO)."""
+    from agent_comms import supervisor_state as ss
+    from test_shim_restore import fresh_node
+    x = tmp_path / "x"
+    state = _take(nenv.node.log_dir, {ss.ENV: str(x)})
+    assert state.refusal is None and state.root_identity == (os.lstat(x).st_dev, os.lstat(x).st_ino)
+    x.rename(tmp_path / "x-saved")
+    x.mkdir()
+    node = fresh_node(nenv, state=state)
+    assert node.run_sup is None and node.journal_whole and node.owns_no_run_state() is False
+
+
+def _swap_at(monkeypatch, root, lookup=None, identity=None):
+    """Hooks for one interleaving: `lookup` runs once at the outbox's lookup (os.stat or os.lstat naming it),
+    `identity` once at the node's final look at its root's path (`node._dir_identity`)."""
+    from agent_comms import node as node_mod
+    done: set = set()
+    for name in ("stat", "lstat"):
+        real = getattr(os, name)
+
+        def hooked(path, *a, _real=real, **kw):
+            if lookup and "lookup" not in done and str(path).endswith("run-outbox"):
+                done.add("lookup")
+                lookup()
+            return _real(path, *a, **kw)
+        monkeypatch.setattr(os, name, hooked)
+    real_ident = node_mod._dir_identity
+
+    def ident(path):
+        if identity and "identity" not in done:
+            done.add("identity")
+            identity()
+        return real_ident(path)
+    monkeypatch.setattr(node_mod, "_dir_identity", ident)
+
+
+@pytest.mark.parametrize("path", ["refused-before-go", "stopped-before-start"])
+@pytest.mark.parametrize("loss", ["gone", "replaced"])
+def test_c3_2c_c_2_sol_c6eea71_2_a_root_lost_while_the_outbox_is_looked_up_proves_nothing(nenv, monkeypatch, path,
+                                                                                         loss):
+    """(Finding 2) The root goes (or is replaced) between the node opening it and its outbox lookup: no typed refusal,
+    no stopped-before-start release."""
+    rid, a, _ = published(nenv)
+    node = nenv.node
+    assert node.owns_no_run_state()
+    if path == "stopped-before-start":
+        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    root = node.log_dir
+
+    def lose():
+        shutil.rmtree(root)
+        if loss == "replaced":
+            root.mkdir()
+    _swap_at(monkeypatch, root, lookup=lose)
+    node.last_hello = float("-inf")
+    node.tick()
+    r = nodes.run(nenv.board, rid)
+    assert r.get("disposition") is None and r["state"] == "assigned"
+
+
+def test_c3_2c_c_2_sol_c6eea71_2_the_outbox_is_looked_up_in_the_root_itself(nenv, monkeypatch, tmp_path):
+    """(Finding 2) The root A holds a run outbox (made after the start); at the lookup A is swapped for an empty B, and
+    back before the final look at the path: the lookup through A's descriptor sees the outbox: nothing proved."""
+    published(nenv)
+    node = nenv.node
+    assert node.owns_no_run_state()
+    root = node.log_dir
+    (root / "run-outbox").mkdir(mode=0o700)
+    saved = tmp_path / "a-saved"
+
+    def swap_out():
+        root.rename(saved)
+        root.mkdir()
+
+    def swap_back():
+        shutil.rmtree(root)
+        saved.rename(root)
+    _swap_at(monkeypatch, root, lookup=swap_out, identity=swap_back)
+    assert node.owns_no_run_state() is False
+
+
+def test_c3_2c_c_2_sol_c6eea71_2_a_root_replaced_and_restored_by_the_final_look_proves_nothing(nenv, monkeypatch,
+                                                                                               tmp_path):
+    """(Finding 2) The root is replaced by an empty directory before the node opens it, and A is back by the final
+    look at the path: the descriptor's directory is not the baseline: nothing proved."""
+    published(nenv)
+    node = nenv.node
+    assert node.owns_no_run_state()
+    root = node.log_dir
+    saved = tmp_path / "a-saved"
+    root.rename(saved)
+    root.mkdir()
+
+    def swap_back():
+        shutil.rmtree(root)
+        saved.rename(root)
+    _swap_at(monkeypatch, root, identity=swap_back)
+    assert node.owns_no_run_state() is False
+
+
+def test_c3_2c_c_2_sol_c6eea71_3_a_fifo_pointer_with_data_is_not_read(tmp_path, monkeypatch):
+    """(Finding 3) A FIFO at the pointer's name, with valid JSON naming an absolute, empty root written into it (by a
+    writer that closes once the reader has opened it): what was opened is no regular file: unreadable, refused."""
+    from agent_comms import supervisor_state as ss
+    data, x, y = tmp_path / "data", tmp_path / "x", tmp_path / "y"
+    data.mkdir()
+    x.mkdir()
+    fifo = data / ss.POINTER_FILE
+    os.mkfifo(fifo)
+    real_open = ss.os.open
+
+    def opened(path, flags, *a, **kw):
+        fd = real_open(path, flags, *a, **kw)
+        if str(path) == str(fifo):
+            w = real_open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+            os.write(w, json.dumps({"root": str(x)}).encode())
+            os.close(w)
+        return fd
+    monkeypatch.setattr(ss.os, "open", opened)
+    assert ss._pointer(str(data)) == ""
+    state = _take(data, {ss.ENV: str(y)})
+    assert state.refusal is not None and not y.exists()
+
+
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 
@@ -1116,13 +1264,13 @@ def test_c3_2c_c_2_sol_dcfe0d0_3_a_failed_lookup_of_the_outbox_proves_nothing(ne
     rid, a, _ = published(nenv)
     if stopped:
         nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
-    real = os.lstat
+    real = os.stat
 
-    def lstat(path, *args, **kw):
-        if str(path).endswith(os.sep + "run-outbox"):
+    def denied(path, *args, **kw):       # (the lookup through the root's descriptor: Sol's review of c6eea71, 2)
+        if str(path) == "run-outbox" or str(path).endswith(os.sep + "run-outbox"):
             raise PermissionError(13, "denied")
         return real(path, *args, **kw)
-    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", denied)
     node = nenv.node
     assert node.owns_no_run_state() is False
     node.last_hello = float("-inf")
