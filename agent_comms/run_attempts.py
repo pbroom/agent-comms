@@ -21,6 +21,8 @@ Rules:
 - `stop` (B2): a stop of a supervised run is an INTENT kept on the record (`stop`), never an end, even while it is
   `assigned` (it may have passed GO with its `running` report lost); it ends only on a release (a confirmed no-GO
   included).
+- (C3-2c-c part 1) `person_release`: a person's release of an attempt whose node is gone for good, the same release
+  `apply` makes (`by: person`) with who, when and why kept beside it; a late report of that node changes nothing.
 """
 from __future__ import annotations
 
@@ -155,6 +157,45 @@ def apply(r: dict, state: str, now: float, *, attempt: Any = None, disposition: 
                             "by": released_by}}
     if checkout is not None:
         out["checkout"] = checkout
+    return out, None
+
+
+BY_NODE = "released_by_node"    # (C3-2c-c part 1) a person's release of an attempt its node has released already
+PERSON_ERROR = "released by a person on the hub: its node is gone"
+
+
+def by_person(r: Any) -> bool:
+    """(C3-2c-c part 1) The record's attempt was released by a person on the hub (`person_release`), not by its node."""
+    pr = r.get("person_release") if isinstance(r, dict) else None
+    return released(r) and isinstance(pr, dict) and pr.get("attempt") == r.get("attempt")
+
+
+def person_release(r: dict, attempt: Any, now: float, audit: dict) -> tuple[dict, str | None]:
+    """(C3-2c-c part 1) A PERSON's release of a supervised attempt whose node is gone for good: (the record to keep,
+    None); (r, None) unchanged for a duplicate of a person's release of THIS attempt; else (r, why refused). Identity
+    first, as `apply`: an unmarked run, an unusable record or another attempt is refused; an attempt its NODE released is
+    refused (its node's word stands); one ended without its release is a damaged record. The release itself is `apply`'s
+    own (ended, `disposition` released, `by: person`, its exit code unknown), so the dispatcher settles it as after a
+    node's release; `person_release` (who, when, why: `audit`) is kept beside it. The node's last report time is the
+    node's, never the person's (`apply` stamps it; it is put back)."""
+    if not supervised(r):
+        return r, NOT_SUPERVISED
+    if not identity_ok(r):
+        return r, INVALID
+    if attempt != r["attempt"]:
+        return r, STALE
+    if released(r):
+        return r, (None if by_person(r) else BY_NODE)
+    if r.get("state") == "ended":
+        return r, INVALID
+    out, why = apply(r, "ended", now, attempt=attempt, disposition=RELEASED, error=PERSON_ERROR, go=None,
+                     released_by="person")
+    if why is not None:
+        return r, why
+    out.pop("node_reported_at")
+    if "node_reported_at" in r:
+        out["node_reported_at"] = r["node_reported_at"]
+    out["person_release"] = dict(audit) | {"attempt": attempt}
     return out, None
 
 

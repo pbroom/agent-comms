@@ -689,6 +689,112 @@ def released_code(r: Any, attempt: Any) -> int | None:
     return code if type(code) is int else -1
 
 
+# ---------------------------------------------------------------- (C3-2c-c part 1) a person's release on the hub
+
+_PERSON_REFUSED = {
+    run_attempts.NOT_SUPERVISED: "this is an ordinary run: it has no attempt to release (its node, or its node's "
+                                 "silence, ends it as on main)",
+    run_attempts.INVALID: "this run's attempt record is unusable (its identity, or ended without its release): "
+                          "nothing is released",
+    run_attempts.STALE: "this run's attempt is not the one named: nothing is released",
+    run_attempts.BY_NODE: "its node has already released this attempt: the run settles from that, nothing more to do"}
+
+
+def _contact(r: dict, info: Any) -> float | None:
+    """The hub's last word from the run's node: its last hello, or its last report on this run, whichever is later."""
+    seen = info.get("last_seen") if isinstance(info, dict) else None
+    times = [float(v) for v in (seen, r.get("node_reported_at"))
+             if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return max(times) if times else None
+
+
+def _seen_code(run_id: str, r: Any, info: Any) -> str:
+    """What the person's view showed, as a short code: a later commit is refused unless the same facts still hold (the
+    attempt, its state, stop and disposition, the record's last change, the node's last report and hello)."""
+    import hashlib
+    r = r if isinstance(r, dict) else {}
+    facts = [run_id, r.get("attempt"), r.get("node"), r.get("state"), r.get("stop"), r.get("disposition"),
+             r.get("updated_at"), r.get("node_reported_at"), info.get("last_seen") if isinstance(info, dict) else None]
+    return hashlib.sha256(json.dumps(facts, sort_keys=True, default=repr).encode()).hexdigest()[:16]
+
+
+def release_view(board: Board, p: Principal, run_id: str, attempt: Any) -> dict:
+    """(C3-2c-c part 1) What `board dispatch release-attempt` shows a person before a release, and why it would be
+    refused (`refused`, else None); `seen` is the code a release must give back. Only the human (`_require_human`:
+    the token's identity is the human's; an agent's, a hosted session's (an agent's) or a node's is refused)."""
+    board._require_human(p, "release a supervised run's attempt")
+    r = run(board, run_id)
+    info = _get(board.conn, NODE_PREFIX + str(r.get("node"))) if r is not None else None
+    from .dispatch import Dispatcher
+    d = _get(board.conn, Dispatcher.RUN_PREFIX + run_id)
+    now = board.now()
+    if r is None:
+        why = "no such run on the hub"
+    else:
+        _, refusal = run_attempts.person_release(r, attempt, now, {})
+        why = _PERSON_REFUSED.get(refusal, "nothing is released") if refusal is not None else None
+    disp = (r or {}).get("disposition") if isinstance((r or {}).get("disposition"), dict) else None
+    contact = _contact(r, info) if r is not None else None
+    return {"run_id": run_id, "attempt": attempt, "node": (r or {}).get("node"), "state": (r or {}).get("state"),
+            "stop": (r or {}).get("stop"), "disposition": disp,
+            "hold_reason": disp.get("reason") if disp and disp.get("state") == run_attempts.HELD else None,
+            "node_last_contact": contact, "node_silent_seconds": None if contact is None else now - contact,
+            "contact_recent": contact is not None and now - contact <= NODE_LOST_SECONDS,
+            "dispatch_status": d.get("status") if isinstance(d, dict) else None,
+            "request_ids": d.get("request_ids") if isinstance(d, dict) else None,
+            "released_by_person": r.get("person_release") if run_attempts.by_person(r) else None,
+            "refused": why, "seen": _seen_code(run_id, r, info)}
+
+
+def release_attempt(board: Board, p: Principal, run_id: str, attempt: Any, *, seen: Any, reason: Any,
+                    old_node_fenced: bool = False, workload_released: bool = False,
+                    despite_recent_contact: bool = False) -> dict:
+    """(C3-2c-c part 1) A PERSON's release of a supervised run's attempt whose node is gone for good: the hub's record
+    of that exact attempt ended RELEASED `by: person` (`run_attempts.person_release`, `apply`'s own release), with who,
+    when and why kept on it (`person_release`) and merged into the dispatch record while it is active for this attempt.
+    The dispatcher then settles the run ONCE, from that, as after its node's release: no second settlement path.
+
+    Only the human (`_require_human`). The person's two statements are required (`old_node_fenced`: the node can never
+    fetch or resume this attempt; `workload_released`: its CLI and checkout there are given up), and a reason text. All
+    checked INSIDE the write transaction: identity first (no such run 404; an ordinary run, an unusable record, another
+    attempt, an attempt its node released: 409); a duplicate of a person's release of it is answered with the committed
+    record (`outcome` already_released), nothing written; `seen` must be the code of what the person was shown, as it
+    still is (else 409: the attempt changed, was released, or its node reported or said hello since); and while the hub
+    heard from its node within NODE_LOST_SECONDS it is refused unless `despite_recent_contact`. The fence is the
+    person's word: the hub cannot check it. Nothing here is logged (the reason text is stored, never written to a log)."""
+    board._require_human(p, "release a supervised run's attempt")
+    if old_node_fenced is not True or workload_released is not True:
+        raise Invalid("a release needs both statements: the old node is fenced, and its workload is released")
+    if not _text(reason, run_attempts.REASON_LIMIT):
+        raise Invalid(f"give the reason as text of at most {run_attempts.REASON_LIMIT} characters")
+    if not isinstance(seen, str) or not seen:
+        raise Invalid("give the code the view showed (--seen)")
+    now = board.now()
+    with db.write_tx(board.conn) as c:
+        r = _get(c, RUN_PREFIX + run_id)
+        if not isinstance(r, dict):
+            raise NotFound(f"run {run_id} is not on the hub")
+        info = _get(c, NODE_PREFIX + str(r.get("node")))
+        contact = _contact(r, info)
+        audit = {"by": p.name, "at": now, "reason": reason, "node_last_contact": contact,
+                 "despite_recent_contact": despite_recent_contact is True}
+        new, refused = run_attempts.person_release(r, attempt, now, audit)
+        if refused is not None:
+            raise Conflict(_PERSON_REFUSED.get(refused, "nothing is released"))
+        if new is r:
+            return {"outcome": "already_released", "record": r}
+        if seen != _seen_code(run_id, r, info):
+            raise Conflict("what you were shown has changed since (the attempt, its state, or its node's word): "
+                           "nothing is released; look again")
+        if contact is not None and now - contact <= NODE_LOST_SECONDS and despite_recent_contact is not True:
+            raise Conflict(f"the hub heard from its node {int(now - contact)} s ago: nothing is released (pass the "
+                           "recent-contact statement only if you have fenced it all the same)")
+        _put(c, RUN_PREFIX + run_id, new, p.name, now)
+        from .dispatch import Dispatcher
+        _stop_fields(c, (Dispatcher.RUN_PREFIX + run_id, {"released_by_person": new["person_release"]}), attempt, now)
+    return {"outcome": "released", "record": new}
+
+
 class RemoteChild:
     """A run on a node, with the shape of dispatch.Child: poll() is None while it runs, else its exit code (-1 when
     the node reported none, or went silent); terminate() and kill() ask the node to stop it.
