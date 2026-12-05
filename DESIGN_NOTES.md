@@ -28060,3 +28060,19 @@ re-applied (caught).
   there always did, where it answered "no"; never "yes". Its row ("the root the pointer names is read too") re-applied:
   still caught (4 cases).
 - Production with the key off: a node that never ran a supervised run has no run outbox, so `resolve` decides as before.
+
+### Sol's review of e245485
+
+- **(blocker) A missing last-used root was read as an empty one.** Held: `_has_records` and `_left_releases` take
+  FileNotFoundError as "nothing there", so with the pointer naming a root that is gone (an unmounted volume) the move
+  was taken and the pointer replaced, and a key-off node could no-GO an attempt whose release is on that volume. Now
+  the root the pointer names must itself be listable (`_listable`: any OSError, a missing directory included, is not)
+  before the move is judged on what it holds: else the move is refused, naming the pointer file to remove once that
+  root is gone for good and held nothing, and the pointer is kept. An UNREADABLE root was already refused (the journal
+  check's conservative answer). Pin P `..._sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_refused[missing|
+  unreadable][the-variable-set-elsewhere|the-variable-unset]` (refused; the pointer kept; the root back and empty: the
+  move taken). Row SS12 "Sol e245485 ...": `the move is refused, None is not None` ([missing], both).
+- Restated: Part 0 c's drain pin `[root-deleted]`: that case is now also the resolver's refusal (a second "unknown"
+  line, naming the same pointer file); the check's own line, with what to check first, is still there. Its two rows
+  (P0c) still catch it (they look for that line's text).
+- Production: a node whose pointer names a root that exists (or that has no pointer) decides as before.

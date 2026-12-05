@@ -838,6 +838,42 @@ def test_c3_2c_c_2_sol_39ea92c_a_key_off_node_moved_away_from_a_release_never_sa
     assert (kept.hub_attempt, kept.phase, kept.go) == (a, entry.phase, True)
 
 
+@pytest.mark.parametrize("old", ["missing", "unreadable"])
+@pytest.mark.parametrize("now_at", ["the-variable-set-elsewhere", "the-variable-unset"])
+def test_c3_2c_c_2_sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_refused(tmp_path, old, now_at):
+    """(Sol's review of e245485) The pointer names the root this node last used, and that root is gone (an unmounted
+    volume) or cannot be read: what it holds (a run's release, say) cannot be shown empty, so the move is refused,
+    the pointer is kept, and a key-off node there proves nothing (no no-GO); once the root is back, the move is judged
+    on what it holds."""
+    from agent_comms import supervisor_state as ss
+    data, x, y = tmp_path / "node-logs", tmp_path / "old-volume", tmp_path / "new-root"
+    data.mkdir()
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
+    before = (data / ss.POINTER_FILE).read_text()
+    if old == "unreadable":
+        x.mkdir()
+        os.chmod(x, 0o000)
+    env = {ss.ENV: str(y)} if now_at == "the-variable-set-elsewhere" else {}
+    try:
+        state, own = ss.take(data, env)
+        try:
+            assert state.refusal is not None, "the move is refused"
+            if old == "missing":
+                # (the gap: a missing root read as an empty one; an unreadable one was already refused, by the journal
+                # check's conservative answer)
+                assert "cannot be read" in state.refusal and str(data / ss.POINTER_FILE) in state.refusal
+            assert (data / ss.POINTER_FILE).read_text() == before, "the pointer is kept"
+        finally:
+            for fd in own.fds:
+                os.close(fd)
+    finally:
+        if x.exists():
+            os.chmod(x, 0o700)
+    if old == "missing":
+        x.mkdir()
+    assert ss.resolve(data, env).refusal is None, "(back, and empty: the move is taken)"
+
+
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 

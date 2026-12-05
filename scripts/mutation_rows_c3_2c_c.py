@@ -371,6 +371,8 @@ ROWS = [
      '            elif _left_releases(last):', '            elif False:'),
     ('SS12', 'Sol 39ea92c the run outbox is looked for under its own name',
      'OUTBOX_DIR = "run-outbox"', 'OUTBOX_DIR = "run-outbox-elsewhere"'),
+    ('SS12', 'Sol e245485 a move away from a last-used root that cannot be read is refused',
+     '            elif not _listable(last):', '            elif False:'),
     # Sol's review of dcfe0d0
     ('N12', 'Sol dcfe0d0 2 no release of a marked run on a listing whose hub did not affirm the protocol',
      "                            elif not self.hub_speaks:\n                                # (Sol's review of dcfe0d0",

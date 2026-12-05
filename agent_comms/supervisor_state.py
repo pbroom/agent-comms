@@ -79,6 +79,16 @@ def _left_releases(root: str) -> bool:
     return _has_records(os.path.join(root, OUTBOX_DIR))
 
 
+def _listable(root: str) -> bool:
+    """(Sol's review of e245485) The root itself can be listed: missing (FileNotFoundError included) or unreadable is
+    not, so its absence is never taken for an empty location."""
+    try:
+        os.listdir(root)
+    except OSError:
+        return False
+    return True
+
+
 def _same_dir(a: str, b: str) -> bool:
     """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
     matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
@@ -137,6 +147,14 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                 refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "
                            f"this node's journal is at {shimjournal.journal_for(root).directory!r}: move the records "
                            f"here (no CLI of theirs running) or set {ENV} back")
+            elif not _listable(last):
+                # (Sol's review of e245485) the location this node last used cannot be looked at (an unmounted volume,
+                # a deleted or unreadable directory): what it holds cannot be shown empty, so the move is not taken and
+                # the pointer is kept; a person mounts it, or removes the pointer once it is gone for good
+                refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
+                           f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
+                           f"good and held nothing, remove the pointer file "
+                           f"{os.path.join(data, POINTER_FILE)!r}")
             elif _left_releases(last):
                 # (Sol's review of 39ea92c) the same for a release left in the run outbox the pointer's root holds
                 refusal = (f"run releases are kept at {os.path.join(last, OUTBOX_DIR)!r} (the location this node "

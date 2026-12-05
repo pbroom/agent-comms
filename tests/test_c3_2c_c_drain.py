@@ -540,8 +540,10 @@ def test_c3_2c_c_2_p0_c_a_stale_pointer_says_what_clears_it_and_removing_it_does
         pointer.symlink_to(tmp_path / "gone.json")
     before = sorted(str(p) for p in tmp_path.rglob("*"))
     got = drain.node(data, environ={})
-    assert got["drained"] == "unknown" and len(got["unknown"]) == 1
-    said = got["unknown"][0]
+    # (Sol's review of e245485) a pointed root that is gone is also the resolver's refusal (a second line, naming the
+    # same pointer file); the check's own line says what to check first and what clears it
+    assert got["drained"] == "unknown" and got["unknown"]
+    [said] = [u for u in got["unknown"] if "first check" in u]
     assert "first check that root is not merely unmounted, moved or unreadable" in said
     assert f"removing the pointer file {str(pointer)!r} clears this (this check writes nothing)" in said
     assert sorted(str(p) for p in tmp_path.rglob("*")) == before, "the check wrote nothing"
