@@ -29,6 +29,7 @@ import errno
 import fcntl
 import json
 import os
+import secrets
 import stat
 import time
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ ENV = "AGENT_COMMS_SUPERVISOR_STATE"
 MARKER_DIR = "supervisor-markers"
 LOCK_FILE = "node.lock"
 POINTER_FILE = "supervisor-state.json"   # in the data directory, only while the root is external
+ROOT_ID_FILE = "supervisor-root-id"     # (Sol's review of 80d67ae) in an external root: WHICH storage it is
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,50 @@ def _was_locked(root: str) -> bool:
     return os.path.lexists(os.path.join(root, LOCK_FILE))
 
 
+def _regular_text(path: str) -> str | None:
+    """A small regular file's text, never through a link and never waited on; None when it cannot be read so."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, encoding="utf-8") as f:
+            return f.read(4096) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_id(v: Any) -> bool:
+    return isinstance(v, str) and len(v) == 32 and all(c in "0123456789abcdef" for c in v)
+
+
+def _root_id(root: str) -> str | None:
+    """(Sol's review of 80d67ae) The storage id written in `root` at its first use as a state root, else None."""
+    got = _regular_text(os.path.join(root, ROOT_ID_FILE))
+    return got.strip() if got is not None and _is_id(got.strip()) else None
+
+
+def _pointed_id(data_dir: str) -> str | None:
+    """The storage id the pointer records: None when it records none (a pointer an older build wrote: its root is
+    trusted by path once, as there), "" when the one recorded is malformed (no storage has it)."""
+    text = _regular_text(os.path.join(data_dir, POINTER_FILE))
+    try:
+        got = json.loads(text).get("root_id") if text is not None else None
+    except (ValueError, AttributeError):
+        return None     # (the pointer itself unreadable: `_pointer` refuses it)
+    return None if got is None else (got if _is_id(got) else "")
+
+
+def _write_synced(directory: str, name: str, text: str) -> None:
+    """`name` in `directory` replaced whole: written to a temporary name, synced, renamed, the directory synced."""
+    tmp = os.path.join(directory, name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, os.path.join(directory, name))
+    _sync_dir(directory)
+
+
 def _same_dir(a: str, b: str) -> bool:
     """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
     matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
@@ -194,6 +240,14 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             # directory without one (an empty mount point left by an unmount while the node was stopped) is not it
             refusal = (f"the location this node last used, {last!r}, holds no {LOCK_FILE!r}, which every location a "
                        f"node used keeps, so it is not that location (a volume not mounted over it?): mount it, or set "
+                       f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
+                       f"{os.path.join(data, POINTER_FILE)!r}")
+        elif refusal is None and last and (want := _pointed_id(data)) is not None and _root_id(last) != want:
+            # (Sol's review of 80d67ae) a lock file proves only that SOME node used the directory: the pointer records
+            # which storage (the id `take` wrote in it at its first use), and a directory without that id (a mount
+            # point once used as a root itself, its volume not mounted now) is not that storage
+            refusal = (f"the location this node last used, {last!r}, is not the storage it used there (its "
+                       f"{ROOT_ID_FILE!r} is missing or another: a volume not mounted over it?): mount it, or set "
                        f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
                        f"{os.path.join(data, POINTER_FILE)!r}")
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
@@ -345,10 +399,16 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
                     f"location, so this node admits no work until it is fixed (the default location is never used "
                     f"instead)"))
         if state.external and state.refusal is None:
+            # (Sol's review of 80d67ae) the root's storage id: the one it holds (checked against the pointer's by
+            # `resolve` when it recorded one), else a new one written there, synced, BEFORE the pointer names it
+            rid = _root_id(state.root)
+            if rid is None:
+                rid = secrets.token_hex(16)
+                _write_synced(state.root, ROOT_ID_FILE, rid)
             tmp = os.path.join(state.data_dir, POINTER_FILE + ".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                os.write(fd, json.dumps({"root": state.root}).encode("utf-8"))
+                os.write(fd, json.dumps({"root": state.root, "root_id": rid}).encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)

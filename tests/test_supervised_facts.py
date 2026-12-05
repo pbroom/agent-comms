@@ -1642,16 +1642,15 @@ def test_q5_the_hub_refuses_a_steer_up_front_for_a_supervised_session_whose_cli_
     try:
         assert wait_for(lambda: (runner.pass_once(), host.sessions[sid].supervised
                                  and host.sessions[sid].in_flight is not None)[1]), "its turn runs, supervised"
-        for _ in range(2):
-            runner.pass_once()
+        # (C3-2c-c part 2, Part 0 a; restated) before its turn's `init` is read the node reports no mode at all, and the
+        # hub then says "not yet said" (`cli_unsaid`, pinned in tests/test_c3_2c_c_2_part0.py); once it is read the
+        # node reports `restart` without `steer`, its word that this CLI cannot: waited for, so main's sentence is due
+        assert wait_for(lambda: (runner.pass_once(), hosted._session(senv.board.conn, sid).get("modes"))[1]), \
+            "the process said what it can do"
         reported = hosted._session(senv.board.conn, sid).get("modes") or []
         assert "steer" not in reported and "held" not in reported, reported
         r = senv.human.post(f"/api/hosted-sessions/{sid}/messages", json={"message": "change", "mode": "steer"})
-        # (C3-2c-c part 2, Part 0 a; restated) this stand-in's `init` names no capability, so its node reports no mode
-        # at all: the hub cannot tell that from "not yet said" and refuses with the sentence whose second half ("if it
-        # is still refused then, its agent CLI cannot steer") is this case. Still refused up front, never offered.
-        assert reported == [], reported
-        assert hosted_steer.REFUSED["cli_unsaid"] in r.text, r.text
+        assert hosted_steer.REFUSED["cli"] in r.text, r.text
     finally:
         hold.write_text("")
 

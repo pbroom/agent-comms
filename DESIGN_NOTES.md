@@ -28118,7 +28118,8 @@ Row 8's pointer: a node back at its data directory leaves the pointer naming the
 re-checks that root (rows 5 to 7), so a root that later goes missing refuses that node until the pointer is removed.
 Stated, not changed (removing the pointer would be a write the resolver does not make).
 (Sol's review of ccc9624) "Listable" in rows 6 to 10 now also means "holds a lock file": a listable root without one
-(an empty mount point) decides as row 5 (refused, kept, nothing made).
+(an empty mount point) decides as row 5 (refused, kept, nothing made). (Sol's review of 80d67ae) And, when the pointer
+records a storage id, "holds that id": another or none decides as row 5 too.
 
 **The order in `take` (ruling 2).** 1. the data directory's lock (made); 2. `resolve`; 3. an external root's lock
 ONLY when accepted or already present (`_lock` makes it: `makedirs`, then the lock file); 4. accepted and external: the
@@ -28272,11 +28273,17 @@ life: the lock file in the data directory and, for an external root, the lock fi
 `_run` keeping them, and no test unmounts a volume. macOS refuses an ordinary unmount of a volume with an open file
 (busy); a FORCED unmount is not refused. It then leaves the mount point, another directory, at the root's path: the
 node's identity checks catch that where they look (`..._sol_c6eea71_2_...`: a replaced root proves nothing).
-An unmount WHILE THE NODE IS STOPPED holds no descriptor at all, and can leave an empty, listable mount point at the
-recorded path. That is not the limit: it needs no concurrent change. Closed since Sol's review of ccc9624 (below):
-`resolve` needs positive evidence that the pointer's root is the location used (its lock file).
+An unmount WHILE THE NODE IS STOPPED holds no descriptor at all. That is not the limit (no concurrent change), and it
+leaves one of three layouts at the recorded path:
+- an EMPTY mount point: refused since Sol's review of ccc9624 (no lock file);
+- a mount point that was once a state root ITSELF (its old lock file seen again): refused since Sol's review of
+  80d67ae, where the pointer records which storage it named (the id in the root's `supervisor-root-id`) and the
+  mount point holds another id or none;
+- either of them while the pointer was written by an OLDER build (no id recorded), before this build's first start
+  over it: NOT closed. That first start trusts the root by path, as main does, and then records its id.
 
-**(d) The worst case when the limit is crossed.**
+**(d) The worst case when the limit is crossed** (or in (c)'s one open layout: an older build's pointer over a
+mount point, at this build's first start, which reaches the same state without a concurrent change).
 - A dispatched run: a key-off node with no run supervision takes its run state as absent while an attempt of a marked
   run DID start (by an earlier node process, UNDER SUPERVISION; its CLI may still run, now unwatched).
   - Asked to start it: the typed refusal `refused_key_off`. The hub releases the attempt (`go` False, the reason
@@ -28306,6 +28313,8 @@ start waits (`waiting_on_node`), as above.
 | Pointer root relative, or with a NUL | relative: read from the cwd; NUL: an unhandled `ValueError` ends the start | refused, pointer kept | a hand-edited pointer only (the node writes absolute, resolved roots) | `..._sol_874c511_1_...[relative-root]`, `..._sol_c4a2f05_5_...` |
 | Last-used root missing or not listable (row 5) | the variable naming it: recreated empty and admitted; a missing one moved away from: the move taken | refused, nothing made | an external root on an unmounted volume, deleted, or without read permission (mode 0300 included) | `..._sol_9861f0a_a_restart_over_the_same_root_...`, `..._sol_e245485_...` |
 | Last-used root listable but without its lock file | admitted (the empty directory taken as the root, or a move away from it taken) | refused, pointer kept, nothing made there | an external volume unmounted while the node was stopped, its empty mount point left; a lock file removed by hand | `..._sol_ccc9624_...`; drain `[root-an-empty-mount-point]` |
+| Last-used root not the storage the pointer recorded | admitted (main records no storage) | refused, pointer kept | a volume unmounted while the node was stopped over a mount point that was once a root itself; a recorded id that is malformed | `..._sol_80d67ae_a_mount_point_once_a_root_itself_...`, `..._sol_80d67ae_a_pointer_an_older_build_wrote_...` |
+| The storage id written | the pointer `{"root"}` only | an accepted external start writes `supervisor-root-id` in the root (once, synced, before the pointer) and `root_id` in the pointer; an older build ignores both (its reader takes `root` only) | every node with an external root (the LaunchAgent sets the variable) | `..._sol_80d67ae_a_pointer_an_older_build_wrote_...`; `test_sol_f2_...` (restated: the root synced, then the data directory) |
 | A run outbox entry left by a move (rows 3, 7) | taken | refused | only where run supervision was built: the key on, or the test-only `supervised_runs` hook (tests and the end-to-end scripts, each on its own temporary data directory); no production path of an earlier build builds it | `..._sol_39ea92c_...` |
 | Non-creating lock | the root and its lock file made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory and no lock file (its refusal unchanged; a root without one is then not owned, as an unusable one) | a volume unmounted at the instant of the start; any refused start over an external root | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...`, `..._sol_ccc9624_...` |
 | Identity check in `_lock` | none | a root replaced since `resolve`: refused (ESTALE) | a same-user replacement (the limit above); a volume mounted at the root's path at that instant | `..._sol_c6eea71_1_...` |
@@ -28342,3 +28351,29 @@ start waits (`waiting_on_node`), as above.
 - **4 The rollback** gains step 6: remove the `[dispatch.runs]` table before starting an older build (main's parser
   refuses it: `unknown setting [dispatch] runs`, checked in main's `DispatchConfig.from_dict`).
 - Both keys off: finding 1 refuses a start over a listable pointer root with no lock file (the table's new row).
+
+### Sol's review of 80d67ae (two findings, both held)
+
+- **1 A lock file proves only that SOME node used the directory.** A mount point once used as a state root keeps its
+  lock file; the volume unmounted while the node is stopped, that file passed `_was_locked`. Now the pointer is bound
+  to the storage: an accepted external start keeps the id in the root's `supervisor-root-id` (writing a new one,
+  synced, before the pointer names it, when there is none) and records it in the pointer (`root_id`). `resolve`
+  refuses a pointer root whose id is missing or another (`_pointed_id`, `_root_id`); a malformed recorded id names no
+  storage. A pointer an older build wrote records none: its root is trusted by path at this build's first start, as
+  on main, and bound from then on (stated in (c) above). Pins P `..._sol_80d67ae_a_mount_point_once_a_root_itself_is_
+  not_the_volume_it_hid[used-by-an-older-build|used-by-this-build]` (refused with and without the variable, the
+  pointer kept, no disposition, nothing spawned; mounted again: taken), `..._sol_80d67ae_a_pointer_an_older_build_
+  wrote_is_bound_at_the_first_start`. Rows (SS12, each applied by hand, each caught): "the pointer root must be the
+  storage the pointer recorded" (`assert None is not None`, 3 pins); "a root first used gets its storage id"
+  (`'…' == None`, 3); "the pointer records the storage id" (`KeyError: 'root_id'`, 3); "a malformed recorded id names
+  no storage" (`assert None is not None`, the older-pointer pin). **Restated:** `test_sol_f2_the_data_directory_is_
+  locked_before_any_migration_state_is_read` (tests/test_review_fixes_storage.py): two directories synced now, the
+  root's (its id), then the data directory's (the pointer).
+- **2 The notes:** (c) now distinguishes the three layouts a stopped-node unmount leaves (an empty mount point; one
+  that was a root itself; either under an older build's pointer, the one not closed); (d) says that open layout
+  reaches its worst case; the both-keys-off table gains the two rows (refused; the id written).
+- Both keys off: every node with an external root writes the id once and records it in the pointer; an older build
+  reads the pointer as before.
+- **Restated again:** tests/test_supervised_facts.py `test_q5_..._whose_cli_cannot_steer`. Its c4a2f05 restatement
+  (`reported == []`, `cli_unsaid`) raced the stand-in's `init` (alone it read `['restart']`). It now waits until the
+  node reports modes, then expects main's `cli` sentence; `cli_unsaid` stays pinned in tests/test_c3_2c_c_2_part0.py.

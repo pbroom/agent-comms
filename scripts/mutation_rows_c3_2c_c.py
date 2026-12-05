@@ -412,6 +412,17 @@ ROWS = [
      '        elif refusal is None and last and not _was_locked(last):', '        elif False:'),
     ('SS12', 'Sol ccc9624 a root not made here gets no lock file',
      '(os.O_CREAT if create else 0)', 'os.O_CREAT'),
+    # Sol's review of 80d67ae
+    ('SS12', 'Sol 80d67ae the pointer root must be the storage the pointer recorded',
+     '        elif refusal is None and last and (want := _pointed_id(data)) is not None and _root_id(last) != want:',
+     '        elif False:'),
+    ('SS12', 'Sol 80d67ae a root first used gets its storage id',
+     '                _write_synced(state.root, ROOT_ID_FILE, rid)', '                pass'),
+    ('SS12', 'Sol 80d67ae the pointer records the storage id',
+     'json.dumps({"root": state.root, "root_id": rid})', 'json.dumps({"root": state.root})'),
+    ('SS12', 'Sol 80d67ae a malformed recorded id names no storage',
+     'return None if got is None else (got if _is_id(got) else "")',
+     'return None if got is None else (got if _is_id(got) else None)'),
     # Sol's review of c6eea71
     ('SS12', 'Sol c6eea71 1 the directory locked is the one resolve looked at',
      '            if expect is not None and (st.st_dev, st.st_ino) != expect:', '            if False:'),

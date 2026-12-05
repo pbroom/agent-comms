@@ -953,6 +953,65 @@ def test_c3_2c_c_2_sol_ccc9624_a_restart_over_an_empty_mount_point_is_refused_an
     assert _take(data, {ss.ENV: str(x)}).refusal is None
 
 
+@pytest.mark.parametrize("under", ["used-by-an-older-build", "used-by-this-build"])
+def test_c3_2c_c_2_sol_80d67ae_a_mount_point_once_a_root_itself_is_not_the_volume_it_hid(nenv, tmp_path, under):
+    """(Sol's review of 80d67ae) The mount point X was a state root itself (its lock file left there), then a volume
+    was mounted over it and used as the root; the volume is unmounted while the node is stopped, and X's old lock file
+    is seen again. The pointer records WHICH storage it named (the volume's id): X is refused, with or without the
+    variable, the pointer kept, and a key-off node there proves nothing. Mounted again: taken."""
+    from agent_comms import supervisor_state as ss
+    from test_shim_restore import fresh_node
+    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
+    hidden, volume = tmp_path / "hidden", tmp_path / "volume"
+    if under == "used-by-an-older-build":
+        x.mkdir(parents=True)
+        (x / ss.LOCK_FILE).write_text("")
+    else:
+        assert _take(data, {ss.ENV: str(x)}).refusal is None and ss._root_id(str(x))
+        (data / ss.POINTER_FILE).unlink()          # (a person moved the node off it)
+    os.rename(x, hidden)
+    x.mkdir()                                       # (the volume mounted over X)
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    assert json.loads((data / ss.POINTER_FILE).read_text())["root_id"] == ss._root_id(str(x))
+    os.rename(x, volume)
+    os.rename(hidden, x)                            # (unmounted, the node stopped: X's lock file seen again)
+    assert (x / ss.LOCK_FILE).exists()
+    before = (data / ss.POINTER_FILE).read_text()
+    for env in ({ss.ENV: str(x)}, {}):
+        state = _take(data, env)
+        assert state.refusal is not None and ss.ROOT_ID_FILE in state.refusal, state.refusal
+        assert (data / ss.POINTER_FILE).read_text() == before
+    rid, a, _ = published(nenv)
+    node = fresh_node(nenv, state=state)
+    assert node.run_sup is None and not node.owns_no_run_state()
+    for _ in range(2):
+        node.last_hello = float("-inf")
+        node.tick()
+    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    node.tick()
+    assert nodes.run(nenv.board, rid).get("disposition") is None and nenv.node_spawner.calls == []
+    os.rename(x, hidden)
+    os.rename(volume, x)                            # (mounted again)
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+
+
+def test_c3_2c_c_2_sol_80d67ae_a_pointer_an_older_build_wrote_is_bound_at_the_first_start(tmp_path):
+    """A pointer with no recorded id (an older build's) is trusted by path once, as there: the start writes the root's
+    id (or keeps the one it holds) and records it in the pointer. A recorded id that is malformed names no storage."""
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    data.mkdir()
+    x.mkdir()
+    (x / ss.LOCK_FILE).write_text("")
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x)}))
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    rid = ss._root_id(str(x))
+    assert rid and json.loads((data / ss.POINTER_FILE).read_text())["root_id"] == rid
+    assert _take(data, {ss.ENV: str(x)}).refusal is None and ss._root_id(str(x)) == rid, "kept"
+    (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(x), "root_id": "not-an-id"}))
+    assert _take(data, {ss.ENV: str(x)}).refusal is not None
+
+
 def test_c3_2c_c_2_sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept(tmp_path):
     from agent_comms import supervisor_state as ss
     data, y = tmp_path / "data", tmp_path / "y"

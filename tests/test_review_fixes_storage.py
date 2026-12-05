@@ -463,7 +463,9 @@ def test_sol_f2_the_data_directory_is_locked_before_any_migration_state_is_read(
     try:
         assert seen and all(locked for _, locked in seen), seen
         assert ("pointer", True) in seen and ("records", True) in seen
-        assert synced == [os.path.realpath(data)], "the pointer's directory synced before take returned"
+        # (restated, C3-2c-c part 2, Sol's review of 80d67ae: the root's storage id is written and its directory synced
+        # first, at the root's first use, then the pointer's)
+        assert synced == [os.path.realpath(ext), os.path.realpath(data)], "the pointer's directory synced before take returned"
         assert (data / supervisor_state.POINTER_FILE).exists() and state.external
     finally:
         for fd in own.fds:
