@@ -154,9 +154,23 @@ def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nen
     assert got["drained"] == "unknown" and got["unknown"] and all(rid in u for u in got["unknown"])
 
 
+@pytest.mark.parametrize("status", drain.ORDINARY_STATUSES)
+def test_c3_2c_c_drain_hub_every_status_an_ordinary_dispatch_record_can_carry_answers_yes(tmp_path, status):
+    """(Sol's approval of 07e569d) Each status this build, main and the deployed build write for an ordinary run
+    (drain.ORDINARY_STATUSES, sourced there from the code) leaves an ordinary record ordinary: "yes"."""
+    shutil.copyfile(MAIN_DB, tmp_path / "main.sqlite3")
+    conn = sqlite3.connect(tmp_path / "main.sqlite3")
+    with conn:
+        conn.execute("INSERT INTO board_state(key, value, updated_by, updated_at) VALUES (?, ?, 't', 0)",
+                     ("dispatch.run.x1", json.dumps({"run_id": "x1", "agent": "grok", "status": status})))
+    conn.close()
+    assert drain.hub(tmp_path / "main.sqlite3")["drained"] == "yes"
+
+
 @pytest.mark.parametrize("case", ["node-run-empty", "node-run-without-a-state", "node-run-of-another-key",
                                   "node-run-unmarked-with-an-attempt", "node-run-marked-false-with-an-attempt",
-                                  "dispatch-run-empty", "dispatch-run-without-a-status",
+                                  "dispatch-run-empty", "dispatch-run-without-a-status", "dispatch-run-status-empty",
+                                  "dispatch-run-status-unrecognized",
                                   "dispatch-run-unmarked-with-an-attempt", "dispatch-run-unmarked-with-a-release"])
 def test_c3_2c_c_drain_hub_a_damaged_or_unmarked_owned_record_answers_unknown(nenv, case):
     """(Sol's review of f347dfc, finding 1) An unmarked record is ordinary only in an ordinary run's shape (its own run
@@ -175,6 +189,8 @@ def test_c3_2c_c_drain_hub_a_damaged_or_unmarked_owned_record_answers_unknown(ne
         "node-run-marked-false-with-an-attempt": ("node.run.x1", ordinary | {"supervised": False, "attempt": A1}),
         "dispatch-run-empty": ("dispatch.run.x1", {}),
         "dispatch-run-without-a-status": ("dispatch.run.x1", {"run_id": "x1", "agent": "grok"}),
+        "dispatch-run-status-empty": ("dispatch.run.x1", {"run_id": "x1", "status": ""}),
+        "dispatch-run-status-unrecognized": ("dispatch.run.x1", {"run_id": "x1", "status": "finished-somehow"}),
         "dispatch-run-unmarked-with-an-attempt": ("dispatch.run.x1", {"run_id": "x1", "status": "exited",
                                                                       "attempt": A1}),
         "dispatch-run-unmarked-with-a-release": ("dispatch.run.x1", {"run_id": "x1", "status": "exited",

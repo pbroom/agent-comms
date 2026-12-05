@@ -41,6 +41,13 @@ NODE_RUN, DISPATCH_RUN = "node.run.", "dispatch.run."
 # (Sol's review of 630d2fc, finding 2) the statuses a SETTLED supervised run's dispatch record has (`_finish`: exited,
 # timeout, stopped; `_supervised_orphan`: stopped, gone, timeout). Any other status outside ACTIVE is "unknown"
 SETTLED = ("exited", "timeout", "stopped", "gone")
+# (Sol's approval of 07e569d) Every status an ORDINARY dispatch record can carry, from the code of this build, of main
+# (6a8e7cc: the same dispatch.py statuses) and of the deployed build (6d51950, read with `git show`): `_launch` starting,
+# running, spawn_failed; `check_orphans` orphaned, gone, stopped (its stop mode or `ended_as`), timeout (`_reap_orphans`'
+# `ended_as`); `_finish` exited, timeout (`_reap`, `_ended_status`), stopped (`stop_children`); `_launch_due`
+# preflight_failed; `_route_by_access` routed. No other module writes a dispatch record's status. Any other value
+# (empty, unrecognized) is no ordinary run's: "unknown"
+ORDINARY_STATUSES = ("starting", "running", "orphaned") + SETTLED + ("spawn_failed", "preflight_failed", "routed")
 _TMP = re.compile(r"[0-9a-f]{32}\.json\.[0-9a-f]{16}\.tmp")
 
 
@@ -126,7 +133,7 @@ def _ordinary(rec: dict, rid: str, hub_side: bool) -> bool:
         return False
     if hub_side:
         return isinstance(rec.get("node"), str) and rec.get("state") in ("assigned", "running", "ended")
-    return isinstance(rec.get("status"), str)
+    return rec.get("status") in ORDINARY_STATUSES
 
 
 def _settled(rid: str, attempt: str, d: Any, pending: dict, unknown: list, active: tuple, released: str) -> None:

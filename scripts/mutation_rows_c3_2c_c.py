@@ -103,6 +103,8 @@ ROWS = [
      '        return True'),
     ('DR11', 'Sol f347dfc 1 drain an ordinary dispatch record has a status',
      '    return isinstance(rec.get("status"), str)', '    return True'),
+    ('DR11', "Sol 07e569d drain an ordinary dispatch record's status is one the dispatcher writes",
+     '    return rec.get("status") in ORDINARY_STATUSES', '    return isinstance(rec.get("status"), str)'),
     ('DS11', "Sol 630d2fc 1 _finish marks a supervised run's requests settled",
      '        if run_attempts.supervised(rec):\n            self._requests_settled(run.run_id)',
      '        if False:\n            self._requests_settled(run.run_id)'),
