@@ -27463,3 +27463,37 @@ dispatch.py), each applied by hand, each caught.
 - **Not proved:** `_requests_settled`'s own guard (settled, release taken) is reached only after a settlement, so
   no row isolates it. A request whose settlement is left to someone else (`_request_failure` skips it) counts as
   settled for this run, as reconciliation counts it.
+
+### Sol's review of f347dfc
+
+Both held. Rows "Sol f347dfc N ...", each applied by hand, each caught.
+- **1 (blocker) Ordinary only in an ordinary run's shape.** The hub check took any unmarked object as an ordinary
+  run's, so `{}`, or an unmarked row carrying an attempt, could answer "yes". Now an unmarked record is ordinary only
+  with:
+  - its own run id (its key's);
+  - on the hub's side, its node and a state (`nodes.assign`'s shape); at the dispatcher, a text status (every
+    `_record` writes one);
+  - none of the fields only a supervised run's records carry (attempt, disposition, person_release,
+    released_attempt, requests_settled, released_by_person).
+
+  Anything else is "unknown" (`drain._ordinary`). Main's database fixture still answers "yes".
+  - Pin: D `..._hub_a_damaged_or_unmarked_owned_record_answers_unknown[9]`. Each case is "unknown", then "yes" once
+    the same record is ordinary.
+  - Rows, each `'yes' == 'unknown'` on its cases: the shape gate [9]; the supervised-only fields [4]; its own run id
+    [node-run-of-another-key]; the hub record's node and state [node-run-without-a-state]; the dispatch record's
+    status [dispatch-run-without-a-status].
+  - `..._contradictory_settlement_evidence_...[hub-record-unmarked]` now strips the hub record to an ordinary shape,
+    so it still reaches the pairing check. Its row and "this very attempt's supervised one" were re-applied: both
+    caught.
+- **2 (should) A new release needs the active dispatch record of its attempt.** In the release's write transaction,
+  after the duplicate's answer (so a duplicate stays idempotent once settled), the dispatch record must be a
+  supervised one of this very attempt, still active (`nodes._dispatch_owns`). Else 409, nothing written, and the view
+  says why (`_NO_DISPATCH`). The hub fixture's pins now publish both records (`owned`), as the seam does.
+  - Pins: R `..._a_new_release_needs_the_active_dispatch_record_of_this_attempt[missing|another-attempt|unmarked|
+    not-active]`, `..._a_duplicate_stays_idempotent_once_the_dispatch_record_is_settled`.
+  - Rows:
+    - the check: `DID NOT RAISE Conflict` [4];
+    - the view: `refused` None [4];
+    - this attempt's: [another-attempt];
+    - still active: [not-active];
+    - carries the mark: [unmarked].
