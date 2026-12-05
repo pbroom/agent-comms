@@ -133,6 +133,17 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--confirm-loss", action="store_true",
                    help="you accept that the events in this report are given up. A statement, not authentication: "
                         "nothing checks that a person passed it")
+    s = sub.add_parser("drain-check", help="before a DOWNGRADE: whether this hub's database (hub) or this machine's "
+                                           "node state (node) still holds a supervised run's attempt that older code "
+                                           "cannot own. Exit 0 only for 'drained: yes'; 1 for no (the runs and "
+                                           "attempts are listed); 3 when something cannot be read, or the check cannot "
+                                           "run (unknown). Reads only: no state is changed, and the hub's database and "
+                                           "its -wal are never written; SQLite may create or update the -shm (its "
+                                           "shared-memory index) beside them")
+    s.add_argument("side", choices=("hub", "node"))
+    s.add_argument("--db", help="(hub) the hub's database (default: this installation's)")
+    s.add_argument("--data-dir", help="(node) the node's data directory (default: this installation's node logs)")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print the answer as JSON")
     s = sub.add_parser("mcp", help="run the MCP server on stdio (token from $AGENT_COMMS_TOKEN or --agent)")
     s.add_argument("--agent", help="load ~/.config/agent-comms/<agent>.token when $AGENT_COMMS_TOKEN is unset")
     s.add_argument("--channel", action="store_true",
@@ -283,6 +294,28 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("--requeue", action="store_true",
                    help="maintenance restart: requeue the stopped runs' unsettled requests once (not while paused; "
                         "needs tasks.auto_recover_stalled_work) so the next dispatcher relaunches them; prints their ids")
+    d = dsub.add_parser("release-attempt", help="release ONE supervised run's attempt on the hub whose node is GONE FOR "
+                                                "GOOD (its machine powered off, or its node process stopped for good), "
+                                                "so the dispatcher settles the run. Without every statement below it "
+                                                "only shows the attempt, its node's last contact and a code; human only")
+    d.add_argument("run_id", help="the run id, as board dispatch list shows it")
+    d.add_argument("attempt", help="the run's attempt id, exactly as board dispatch list shows it")
+    d.add_argument("--seen", metavar="CODE", help="the code this command showed you for that attempt: refused if "
+                                                  "anything about it changed since")
+    d.add_argument("--reason", help="why you release it (stored on the attempt's record and shown by board dispatch "
+                                    "list)")
+    d.add_argument("--i-fenced-the-old-node", dest="old_node_fenced", action="store_true",
+                   help="you made sure the node that holds this attempt can never fetch or resume it: its machine is "
+                        "powered off, or its node process is stopped and will not be started again on this state. A "
+                        "statement: the hub cannot check it")
+    d.add_argument("--i-confirm-its-workload-is-safe-to-release", dest="workload_safe", action="store_true",
+                   help="you checked that its workload and checkout on that node are SAFE to release: no process of "
+                        "this attempt still runs or writes there (its CLI is gone, or its machine is off), and its "
+                        "requests may be settled and, where their policy says so, retried elsewhere. Stopping the "
+                        "node process alone does not show this. A statement: the hub cannot check it")
+    d.add_argument("--despite-recent-contact", action="store_true",
+                   help="the hub heard from that node within the last few minutes, or its latest hello says it holds "
+                        "this run, and you fenced it all the same")
 
     s = sub.add_parser("session", help="hosted sessions: a long-lived agent conversation on a node that takes your "
                                        "messages as turns (needs `board serve` running; human only)")
@@ -692,6 +725,55 @@ def _report_held(a, data_dir=None) -> None:
           "next pass; the session's later events then go, in order. board report-held no longer lists it once done")
 
 
+def _drain_check(a, out) -> None:
+    """(C3-2c-c part 1) `board drain-check hub|node`: drain.py's read-only answer, its exit code 0 only for "yes". No
+    token: it reads files this user can read anyway, and changes nothing (no `Board` is opened: that would migrate).
+    (Sol's review of 388f31c) Whatever fails, from the import to the printing of the answer, is "unknown", exit 3:
+    said if it still can be (the exception's type only), never "yes" or "no" by accident. Only literals here, so a
+    failed import cannot stop it."""
+    try:
+        code = _drain_answer(a, out)
+    except Exception as e:
+        why = f"the check could not run ({type(e).__name__})"
+        try:
+            print(json.dumps({"drained": "unknown", "pending": [], "unknown": [why]}) if getattr(a, "json", False)
+                  else f"drained: unknown\n  cannot tell: {why}")
+        except Exception:
+            pass
+        raise SystemExit(3)
+    if code:
+        raise SystemExit(code)
+
+
+def _drain_answer(a, out) -> int:
+    """`_drain_check`'s answer, printed; returns its exit code (0 only for "yes")."""
+    from . import drain, node_release
+    try:
+        if a.side == "hub":
+            r = drain.hub(a.db if a.db else Settings.load().db_path)
+        else:
+            r = drain.node(a.data_dir if a.data_dir else node_release.log_dir())
+    except Exception as e:
+        # (The independent review of 46d9e19, nit 7a) a check that could not run (settings that cannot be loaded, or
+        # anything else, inside drain.* or not) is "unknown", exit 3: never "no", never "yes". The type only
+        r = {"drained": drain.UNKNOWN, "pending": [], "unknown": [f"the check could not run ({type(e).__name__})"],
+             "floor": drain.FLOOR}
+    lines = [f"drained: {r['drained']}"]
+    lines += [f"  run {x.get('run_id')} attempt {x.get('attempt')}"
+              + (f" launch {x['launch']}" if x.get("launch") else "") + f": {x['why']}" for x in r["pending"]]
+    lines += [f"  cannot tell: {x}" for x in r["unknown"]]
+    if r.get("node_running"):
+        lines.append("  (a node runs on this data directory: its state can change at any moment)")
+    if r.get("read"):
+        lines.append(f"  read: {', '.join(r['read'])} (a node of another installation is not seen from here: run "
+                     "this with that node's AGENT_COMMS_HOME and AGENT_COMMS_SUPERVISOR_STATE)")
+    if r["drained"] != drain.YES:
+        lines.append(f"keep the installed version at or after {r['floor'][:12]} (the floor) until both checks say "
+                     "yes: older code cannot own a supervised attempt")
+    out(r, "\n".join(lines))
+    return drain.EXIT[r["drained"]]
+
+
 def _brief(a, out) -> None:
     key = a.state_key or (_stdin_session_id() if a.session_from_stdin else None)
     if not key and not a.seed and (a.state_key is not None or a.session_from_stdin):
@@ -816,9 +898,56 @@ def _fmt_run(x: dict) -> str:
     end = f", ended {x['ended_at']}" if x.get("ended_at") else ""
     code = f", exit {x['exit_code']}" if x.get("exit_code") is not None else ""
     err = f"\n    {x['error']}" if x.get("error") else ""
+    # (C3-2c-c part 1) only a run a person released on the hub carries it
+    pr = x.get("released_by_person") if isinstance(x.get("released_by_person"), dict) else None
+    err += (f"\n    released by a person ({pr.get('by')}, {_iso(pr.get('at'))}): {pr.get('reason')}" if pr else "")
     return (f"{x['run_id']} [{x['status']}] {x['agent']} thread {x['thread_id']} rule {x['rule_id']} "
             f"post seq {x['post_seq']} pid {x.get('pid')} started {x['started_at']}{end}{code}\n"
             f"    log {x.get('log')}{err}")
+
+
+def _iso(ts: Any) -> str | None:
+    from .core import iso
+    return iso(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+
+
+def _release_attempt(a, out, board: Board, p) -> None:
+    """(C3-2c-c part 1) `board dispatch release-attempt`: on the hub, through `nodes.release_view` and
+    `nodes.release_attempt`, as the human (`_human`: the token must be the human's; the core refuses any other
+    identity again). Shows the attempt first; releases only with the code shown, a reason and both statements."""
+    from . import nodes
+    v = nodes.release_view(board, p, a.run_id, a.attempt)
+    silent = v["node_silent_seconds"]
+    text = "\n".join([
+        f"run {v['run_id']}  attempt {v['attempt']}  node {v['node']}",
+        f"  node's last contact: {_iso(v['node_last_contact']) or 'never'}"
+        + (f" ({int(silent)} s ago{', RECENT' if v['contact_recent'] else ''})" if silent is not None else ""),
+        f"  attempt: {v['state']}, stop {v['stop']}, disposition "
+        + (v["disposition"].get("state") if v["disposition"] else "none")
+        + (f" (held: {v['hold_reason']})" if v["hold_reason"] else ""),
+        *([f"  its node's latest hello says it HOLDS this run (launch {', '.join(v['held_by_node'])}): it was alive "
+           "and holding it then"] if v["held_by_node"] else []),
+        f"  dispatch record: {v['dispatch_status']}, requests {v['request_ids']}, stop mode {v['stop_mode']}",
+        f"  code: {v['seen']}"])
+    pr = v["released_by_person"]
+    if pr is not None:
+        out(v, text + f"\nalready released by a person ({pr.get('by')}, {_iso(pr.get('at'))}): nothing more to do")
+        return
+    if v["refused"] is not None:
+        out(v, text)
+        raise SystemExit(f"not released: {v['refused']}")
+    missing = [f for f, given in (("--seen <the code above>", a.seen), ("--reason <why>", a.reason),
+                                  ("--i-fenced-the-old-node", a.old_node_fenced),
+                                  ("--i-confirm-its-workload-is-safe-to-release", a.workload_safe)) if not given]
+    if missing:
+        out(v, text)
+        raise SystemExit("not released: once its node can never come back for it, run this again with "
+                         + ", ".join(missing))
+    r = nodes.release_attempt(board, p, a.run_id, a.attempt, seen=a.seen, reason=a.reason,
+                              old_node_fenced=a.old_node_fenced, workload_safe=a.workload_safe,
+                              despite_recent_contact=a.despite_recent_contact)
+    out(r, text + ("\nreleased: the dispatcher settles the run once, as after its node's release"
+                   if r["outcome"] == "released" else "\nalready released by a person: nothing more to do"))
 
 
 def _dispatch_cmd(a, out, board: Board, p) -> None:
@@ -894,6 +1023,8 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
         elif not a.requeue and (r["stopped"] or r.get("terminated_runs")):
             text += "\nthe stopped runs' requests stay blocked (use --requeue for a maintenance restart)"
         out(r, text)
+    elif a.dispatch_cmd == "release-attempt":
+        _release_attempt(a, out, board, p)
     elif a.dispatch_cmd == "run":
         import logging
         import signal
@@ -941,6 +1072,8 @@ def _run(a, out) -> None:
         return _node_held(a, out)
     if a.cmd in ("report-held", "report-discard"):
         return _report_held(a)
+    if a.cmd == "drain-check":
+        return _drain_check(a, out)
     if a.cmd == "mcp":
         from .mcp_server import run_stdio
         if a.agent and not os.environ.get("AGENT_COMMS_TOKEN"):

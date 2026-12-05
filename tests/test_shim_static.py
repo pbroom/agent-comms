@@ -37,7 +37,10 @@ GUARDED = {"shimchild": {"shimlaunch.py", "session_host.py", "node_runs.py"},
            # (C3-2c-b) run_outbox borrows the journal's durability helpers and checks ids with its shapes; it reads a
            # record's presence and completes a removal's directory sync, never commits, loads or restores one
            # (`test_the_run_outbox_uses_nothing_of_the_journal_but_its_helpers`)
-           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py", "run_outbox.py"}}
+           # (C3-2c-c part 1) drain.py, the read-only drain check, loads the journal and nothing else
+           # (`test_the_drain_check_uses_nothing_of_the_journal_but_its_reader`)
+           "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py", "run_outbox.py",
+                           "drain.py"}}
 
 
 def _modules():
@@ -150,7 +153,20 @@ def test_nothing_in_the_product_can_start_a_shim_in_this_pr():
                          "shimlaunch": {"session_host.py", "shimrestore.py", "node_runs.py"},
                          "groupshim": {"shimchild.py", "shimrestore.py"},
                          "shimjournal": {"node.py", "shimlaunch.py", "shimrestore.py", "supervisor_state.py",
-                                         "run_outbox.py"}}, importers
+                                         "run_outbox.py", "drain.py"}}, importers
+
+
+def test_the_drain_check_uses_nothing_of_the_journal_but_its_reader():
+    """(C3-2c-c part 1) drain.py names of shimjournal only its location, its reader's error, the session record's version
+    and the call `load` on the journal it gets: it never commits, removes or restores a record."""
+    src = (PACKAGE / "drain.py").read_text()
+    tree = ast.parse(src)
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "shimjournal"}
+    assert used == {"journal_for", "JournalUnreadable", "RECORD_VERSION"}, used
+    called = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+              and isinstance(n.func.value, ast.Name) and n.func.value.id == "journal"}
+    assert called == {"load"}, called
 
 
 def test_the_run_outbox_uses_nothing_of_the_journal_but_its_helpers():

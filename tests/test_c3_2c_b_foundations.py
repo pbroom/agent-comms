@@ -34,6 +34,9 @@ def record(lid: str = L1, version: int = shimjournal.HUB_RECORD_VERSION, hub: st
 
 NODE_SIDE = {"node.py", "node_runs.py", "shimrestore.py"}   # (C3-2c-b-2) the only modules wired to the outbox
 HUB_SIDE = {"nodes.py", "dispatch.py"}      # (C3-2c-b-3) the only modules wired to the hub's attempt decisions
+# (C3-2c-c part 1) the read-only drain checks read both sides' state; they change none (tests/test_c3_2c_c_drain.py)
+NODE_SIDE |= {"drain.py"}
+HUB_SIDE |= {"drain.py"}
 
 
 def test_c3_2c_b_the_foundations_are_inert_no_production_code_imports_them():

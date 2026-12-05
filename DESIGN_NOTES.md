@@ -27200,3 +27200,459 @@ and DS10 files plus tests/test_c3_2c_b_3_e2e.py, 201). The `[dispatcher-timeout]
 does not steer" from "the node has not yet said": before a Claude process's first `init`, `ClaudeSession.steers` is
 False only because verification is still pending (agent_comms/providers/claude.py:439). In that window the CLI is not
 known to be unable, and a later steer into the same turn can succeed. The sentence is false as worded.
+
+## Ownership C3-2c-c part 1: a person's release of a supervised attempt whose node is gone, and a fail-closed drain check (dark)
+
+From main 6a8e7cc (#153 merged). The two things an operator needs before the next PR's default-off key
+(`[dispatch.runs] supervisor`, the capability handshake, routing readiness, the typed pre-GO refusal: none of it here)
+can ever be turned on. Still dark: no config key; an attempt is minted only by the dispatcher's test seam, and a node
+runs a marked assignment supervised only with its own. Tested against seam-made state. Sol's conditions on the plan are
+the owner's rulings, folded in below. Pins: tests/test_c3_2c_c_release.py ("R"), tests/test_c3_2c_c_drain.py ("D"),
+tests/test_c3_2c_c_e2e.py ("E", both seams, a real supervisor and the stand-in CLI).
+
+### What is true
+
+- `board dispatch release-attempt RUN ATTEMPT` lets the human release, on the hub, a supervised attempt whose node is
+  gone for good. It goes through the existing settlement path: the hub's record of that attempt is released `by:
+  person`, the dispatcher settles the run once from it, and a late word from the old node changes nothing.
+- `board drain-check hub` and `board drain-check node` answer whether the hub's database, or a node's own state, still
+  holds anything of a supervised attempt: "yes" (exit 0), "no" (exit 1, listed by ids) or "unknown" (exit 3). Both only
+  read.
+- Neither command changes anything when no supervised attempt exists anywhere (every production case): the release is
+  refused ("an ordinary run"), and both checks say "yes" (D: a database main's code made, and a node directory a node
+  without the seam used).
+
+### Part 1: a person's release (agent_comms/nodes.py `release_view`, `release_attempt`; run_attempts.py `person_release`)
+
+**The name.** `board dispatch release-attempt`: it is a `board dispatch` command because it acts on the dispatcher's
+runs in the hub's database as the human, like `board dispatch stop` and `list`. "release-attempt" names what it
+releases: the hub's ATTEMPT of a run. `board node-release` is different: it runs on the node's machine and releases a
+local launch.
+
+**Its shape** is `board node-release`'s and `board report-discard`'s. Without everything below it only SHOWS the
+attempt: the run, the attempt, its node, the node's last contact (its last hello or its last report on this run) and how
+long ago, RECENT when that is within NODE_LOST_SECONDS, the attempt's state, stop and disposition (and the hold reason),
+the dispatch record's status and requests, and a CODE. Then it exits 1 and says what to add. To release, the person
+gives all of these:
+- `--seen CODE`: the code that view showed;
+- `--reason TEXT`: why (at most 300 characters, no control characters);
+- `--i-fenced-the-old-node`: the node can never fetch or resume this attempt (its machine is powered off, or its node
+  process is stopped for good);
+- `--i-confirm-its-workload-is-safe-to-release` (Sol's review of 630d2fc, finding 3; it was "give up its workload"):
+  the workload and checkout are SAFE to release: no process of the attempt still runs or writes there, and its
+  requests may be settled and retried elsewhere. Stopping the node process alone does not show this.
+
+Decisions, each with its pin and row (rows: scripts/mutation_rows_c3_2c_c.py; table below):
+- **Only a person.** The CLI signs in with the human token (`_human`: BOARD_TOKEN or `board init`'s file; a token whose
+  identity is not the human's is refused, "token belongs to agent ..."). The core checks again (`_require_human`: the
+  token's row in the agents table is the human's). An agent's token is refused, a hosted session's too (its process
+  holds its agent's token), and a node's (runtime `node`, never human). This is what every human-only command uses. The
+  same-user limit is unchanged: a process of this user that can read the human token file can run any human command.
+  R `..._only_the_human_may_view_or_release_an_attempt[grok|claude|laptop]`,
+  `..._the_command_refuses_any_token_but_the_humans[grok|laptop]`. Rows: view, release.
+- **A stale confirmation is refused, inside the write transaction.** The code is a hash of what the view showed: the
+  run, the attempt, its node, state, stop and disposition, the record's last change, the node's last report and its
+  last hello. The release reads the record and the node's hello again INSIDE its write transaction and refuses (409)
+  unless the code still matches. So it is refused when the attempt changed, was released, or the node reported or said
+  hello after the view. R `..._a_stale_confirmation_is_refused[node-reported-running|node-reported-held|node-said-hello|
+  stop-added|released-by-its-node|another-attempt]`, `..._the_confirmation_is_checked_inside_the_write_transaction`
+  (the node's report lands after the command starts and before its transaction). Rows: stale; the hello in the facts;
+  inside the transaction.
+- **Recent contact.** Decided: refused while the hub heard from the node within NODE_LOST_SECONDS (180 s), unless the
+  person adds `--despite-recent-contact`. That statement is stored. R `..._recent_contact_is_refused_unless_...`. Row.
+- **Both statements, a reason and the code are required** (400 otherwise, nothing written). R `..._both_statements_a_
+  reason_and_the_code_are_required[6]`. Rows: both statements; the reason; the command (CL11).
+- **The release is the existing one.** `person_release` calls `apply`'s own release: the record ends, its disposition
+  is `{state: released, reason: null, exit_code: null, go: null, by: person}`, and its error is a fixed text. The node's
+  last report time stays the node's (`apply` stamps it; it is put back). `person_release: {by, at, reason,
+  node_last_contact, despite_recent_contact, attempt}` is kept on the hub's record. In the same transaction it is merged
+  into the dispatch record as `released_by_person`, only while that record is active for this attempt
+  (`_stop_fields`' guard). From there it is main's settlement. `released_code` gives -1 (no exit code observed), and
+  `_finish` (a tracked child) or `_supervised_orphan` (an orphan) settles the run once, under the request and stop
+  policies, as after a node's release. There is no second settlement path: dispatch.py is not changed.
+  R `..._a_person_releases_a_gone_nodes_attempt_and_the_dispatcher_settles_it_once` (one settlement in three ticks; the
+  run no longer listed for its node). Rows: who, when and why kept; the node's last report; merged into the dispatch
+  record.
+- **A duplicate** (the same attempt released by a person already) is answered with the committed record (`outcome:
+  already_released`). Nothing is written, nothing is settled twice. R `..._a_duplicate_release_is_answered_...`. Row.
+- **Refused outright**, each saying why in the view: another attempt (before or after a person released the record's
+  own: identity comes before the duplicate's answer, so another attempt is never answered as released); an ordinary
+  run ("an ordinary run"); an attempt its node released ("its node has already released this attempt"); a record ended
+  without its release (`apply`'s P0-3); no such run (404); a marked record whose attempt is unusable. R `..._what_a_
+  person_may_not_release_is_refused[7]`. Rows: names the record's own attempt; refuses an ordinary run as one; an
+  attempt its node released.
+- **The audit.** Who (the board identity), when, why. It is stored on the hub's record and the dispatch record. It is
+  shown by `board dispatch list`: JSON `released_by_person`, and the text line "released by a person (human, <time>):
+  <reason>". It is never written to a log line: nodes.py and run_attempts.py log nothing, and the dispatcher's lines
+  carry ids and a status. R `..._the_reason_is_stored_and_shown_and_never_written_to_a_log_line` (every record at
+  DEBUG). Row: the list shows it.
+- **A late report of the old node.** Every attempt-scoped kind (running; running with held or stopping; ended,
+  released by its proof or by a person there; and an outbox replay after a restart) is answered 200 with the COMMITTED
+  record: ended, released by a person. It never un-releases and never settles again. An unscoped report is 409, kept
+  REFUSED by a node. After the person's release the run is no longer listed for that node (`assignments` lists only
+  unended runs). What a returning node then does, from the code:
+  - **Its node process never died** (cut off, then back). After SELF_STOP_SECONDS without hub contact it has already
+    asked its own attempt to stop. On its next pass the run is not listed, so tick asks the attempt's owner to
+    terminate. A `running` report answered with an ended record is a terminate too (node_runs `_post`'s answer). The
+    supervisor stops the group (TERM, KILL after the grace). The proof worker removes the journal record and releases
+    the attempt through the outbox. The release is sent and answered with the person's record, which names the attempt
+    and says released, so `_acknowledged` takes it. It is never sent again.
+  - **Its node process died.** Its supervisor saw EOF on its command pipe and stopped the CLI's group by itself
+    (groupshim: TERM at once, KILL after the grace). The restarted node restores the journal record HELD, the restore
+    watch proves it from the marker, and the release goes through the outbox, answered and taken the same way. A
+    restored record that cannot be proved stays held for a person on that machine (`board node-held` /
+    `board node-release`), as any. Its held report is answered with the committed record and changes nothing. Since
+    the run is not listed, it is not reported again.
+  - R `..._a_late_report_of_the_old_node_never_unreleases_or_settles_again[running|running-held|running-stopping|ended-
+    released-by-proof|ended-released-by-a-person-there|ended-unscoped]`. E `..._a_persons_release_stands_when_the_old_
+    node_comes_back[the-node-returns|its-release-replayed-after-a-restart]`: the CLI still running, the node not ticked
+    past NODE_LOST, the person's release, one settlement. Then the node is ticked again (live, or restarted after its
+    release's answer was lost): the attempt is stopped and proved gone, its release is sent once and answered with the
+    committed record, the outbox is empty, the hub's and dispatch records are unchanged, and there is still one
+    settlement. Rows: not listed after the release; a late report is answered with the person's committed release.
+
+**What the hub can and cannot check about the fence.** The fence is the person's statement. The hub can check that the
+attempt is still the one shown, and when it last heard from the node. It refuses while that is recent unless told
+otherwise, and it stores who said what. It cannot check that the machine is off, that the node process will never run
+again on that state, or that the CLI and the checkout are safe to release. If the node was not in fact fenced and comes
+back, the release stands. The node is told the run ended and stops its own attempt (above). Until then its CLI may have
+run on, and the settled run's requests may already have been retried elsewhere under the request policy. The person's
+statement is what rules that out.
+
+### Part 2: the drain checks (agent_comms/drain.py; `board drain-check hub|node [--json]`)
+
+- **Exit codes**: 0 only for "drained: yes"; 1 for "no" (each run and attempt listed, ids only, with why); 3 for
+  "unknown" (2 is argparse's own usage error). "unknown" wins over "no". `--json` prints the answer as an object:
+  drained, pending, unknown, the floor and, for the node, `node_running` and `read`. D `..._hub_exit_codes`,
+  `..._node_exit_codes`. Rows: exit 0 only for yes (CL11); unknown exits apart from no.
+- **The hub.** It opens the database READ-ONLY (`mode=ro`, never through `Board`, which migrates) and reads every
+  `node.run.*` and `dispatch.run.*` row in ONE read transaction (SQLite's shared read lock for two SELECTs; under WAL a
+  read mark in the -shm). No token: it reads a file this user can read and changes no state. (Corrected by the
+  independent review of 46d9e19, nit 2: this said it changes nothing.) The database and its `-wal` are never written,
+  but SQLite itself may CREATE or update the `-shm` (the WAL's shared-memory index) beside them: always while the hub
+  runs (a reader's read mark), and when a `-wal` is there without a `-shm` (after a hub crash, or a copied database).
+  That file only. `immutable=1` would avoid it but ignore the WAL, and could then wrongly answer "yes": not used. D
+  `..._hub_a_wal_without_its_shm_changes_only_the_shm` (the unreleased attempt only the copied `-wal` holds answers
+  "no"; the database and the `-wal` are byte for byte as they were; at most a `-shm` is added).
+  - "no": a supervised hub record not released (`may_settle`), with its state or disposition; one released whose
+    dispatch record is still active or has not taken that attempt's release (`released_attempt`); or a supervised
+    dispatch record not settled that way, even with no hub record.
+  - "unknown": a record that is not JSON or not an object; a supervised record whose attempt cannot be told; a database
+    that is missing, not SQLite, or has no `board_state`.
+  - Ordinary runs are ignored. `node.info.*`'s `held_runs` is a diagnostic and is not read: the run records are the
+    ownership.
+  - D `..._hub_an_unreleased_attempt_answers_no_until_released_and_settled` (assigned, held, released and unsettled,
+    then settled: yes), `..._hub_a_supervised_dispatch_record_not_settled_answers_no[2]`, `..._hub_ordinary_runs_and_a_
+    main_made_database_answer_yes` (tests/fixtures/c3_2c_b_3_forward/main.sqlite3, made by main's code),
+    `..._hub_a_malformed_record_answers_unknown[5]`, `..._hub_an_unreadable_database_answers_unknown[4]` (no file is
+    created), `..._hub_writes_nothing[hub closed|hub open]` (the files byte for byte; with the hub open the -shm,
+    shared memory, is left out).
+- **The node.** It runs from files only, so it works while the node is stopped. It looks where the node looks:
+  `supervisor_state.resolve` with this invocation's environment. A refused location (relative, or records left at the
+  other location, from the pointer file too) is "unknown". It reads the journal and the run outbox at the state root
+  AND at the data directory when they differ, and says where it read (`read`). (The independent review of 46d9e19,
+  should 1) It also reads the root the data directory's pointer (`supervisor-state.json`) names, when that is
+  another: a node that last ran with an external root X can have left a run outbox entry at X and no journal record,
+  which `resolve` alone never looks at. A pointed root that is missing is "unknown" here. An unreadable or malformed
+  pointer, and a pointed root that cannot be listed, `resolve` itself refuses: "unknown" too.
+  - "no": a journal record an older build cannot read (version 3 or more; the deployed 6d51950 reads 1 and 2) or that
+    names a run or a hub attempt; a run outbox entry in any phase (prepared, sendable, sealed, refused, voided); or a
+    temporary outbox file (a write in flight or left by a crash: only a node's start sweeps one).
+  - "unknown": an unreadable journal (any entry that does not load, an unknown version, a directory not private or not
+    readable); an unreadable outbox entry or directory.
+  - A session's record (version 2) is readable by older builds: "yes".
+  - Locks: none but the instant's shared flock `node_release.node_running` takes on `<data dir>/node.lock` to say
+    whether a node runs there (said; the answer is the same). It never writes, sweeps, promotes or repairs: it calls
+    `Journal.load` and `Outbox.load` only (tests/test_shim_static.py `test_the_drain_check_uses_nothing_of_the_journal_
+    but_its_reader`; D `..._drain_module_never_writes`, static).
+  - D `..._node_an_absent_or_session_only_state_answers_yes`, `..._node_a_main_made_node_directory_answers_yes`,
+    `..._node_a_runs_launch_record_answers_no[3|4]`, `..._node_a_run_outbox_entry_in_any_phase_answers_no[6]`,
+    `..._node_unreadable_state_answers_unknown[7]`, `..._node_a_state_with_no_single_location_answers_unknown[2]`,
+    `..._node_an_external_root_is_read_where_the_node_reads_it`, `..._node_writes_nothing_and_says_when_a_node_runs`
+    (the whole tree compared after each call). E: both checks say "no" while the attempt runs and "yes" once all of it
+    is gone.
+- The inertness pin (tests/test_c3_2c_b_foundations.py) is restated: drain.py may import run_attempts and run_outbox,
+  read-only.
+
+### The rollback procedure
+
+1. **Stop minting.** In the next PR: the dispatcher's key off, and the dispatcher restarted. Today nothing in
+   production mints.
+2. **Wait, or release.** Every supervised attempt is released by its node and settled by the dispatcher. For a node
+   gone for good, `board dispatch release-attempt`. For a launch a node holds for a person, `board node-held` and
+   `board node-release` on that machine. A REFUSED or VOIDED outbox entry is settled by a person and its file deleted,
+   as C3-2c-b-2 says.
+3. **Run both checks.** Stop each node and run `board drain-check node` on its machine, with the node's own
+   AGENT_COMMS_HOME and AGENT_COMMS_SUPERVISOR_STATE (the answer says where it read). With the dispatcher stopped, run
+   `board drain-check hub` on the hub.
+4. **Only then downgrade.** While any check is not "yes", the installed version stays pinned at or after the floor.
+
+A node gone for good (the reason for a person's release) cannot run its check (the independent review of 46d9e19,
+nit 6). Its state (its data directory and any external state root) must never be opened by a build older than the
+floor. If that machine comes back, wipe that state, or upgrade it to a build at or after the floor before its node runs.
+
+**The floor** is the oldest commit that may open state holding supervised attempts:
+6a8e7cc8381f81fa6b464793b0ffb1df2df1be58 (#153, C3-2c-b-3). It is the first whose hub and dispatcher own an attempt;
+its node reads version-4 records (wired since 3d2d732, #151). A person's release made by this PR is readable there:
+`person_release` is an additive field, and the floor's `may_settle` takes a release `by: person` as any. The floor is
+written in `drain.FLOOR` (printed by both checks when not "yes") and here. A later PR that adds state older code
+misreads moves it.
+
+### What a production hub, dispatcher and node run
+
+- nodes.py: `release_view`, `release_attempt` and their helpers are called only by the new command. (The independent
+  review of 46d9e19, nit 4) `report`'s attempt-scoped path answers through `_for_node`, which returns a record without
+  `person_release` as it is. Every record a production hub has is one, so every production answer is main's.
+- run_attempts.py: `by_person`, `person_release` and two constants, called only from those. `apply` and every
+  existing function are unchanged.
+- cli.py: two new subcommands and their handlers. `_fmt_run` adds a line only for a dispatch record carrying
+  `released_by_person`, which only the new command writes, and only for a supervised attempt, which only the seam
+  mints. So every production `board dispatch list` prints as on main.
+- drain.py: new, imported only by its command.
+- dispatch.py (Sol's review of 630d2fc, finding 1): `_finish` and `_reconcile_ended_requests` call
+  `_requests_settled` only for a record carrying the supervised mark, which no production dispatcher writes: every
+  production record takes main's path, and nothing new is written.
+- Unchanged: api.py, node.py, node_runs.py and every wire field. A production hub, dispatcher and node behave and speak
+  as on 6a8e7cc byte for byte.
+
+### What the next PR needs from this one
+
+- The procedure above in its operator notes, and its key turned on only on a build at or after the floor.
+- The release command is the way out for a node that never comes back: once routing sends work to supervising nodes,
+  a hub with the key on must point a person at it (the status view already shows `supervised_attempt` with the
+  node's silence).
+- `drain.FLOOR` moved if that PR adds a record version or a field the floor misreads.
+
+### Not proved
+
+- The fence itself (above): the hub cannot check it.
+- The hub check's one read transaction is not pinned against a concurrent writer. While the hub runs, its answer can
+  be stale at once; the procedure stops the dispatcher first. The database and the -wal are pinned unchanged; the -shm
+  may change (above).
+- The node check run with another installation's environment reads another place. An empty place answers "yes"; the
+  pointer file turns a moved external root with records into "unknown", and the answer says where it read.
+- Only the stand-in CLI; no power loss; macOS only for the e2e file.
+
+### Rows (scripts/mutation_rows_c3_2c_c.py; anchor tests/test_c3_2c_c_rows.py; registered in steering-mutation-check.py)
+
+Keys: HN11 nodes.py, RA11 run_attempts.py, CL11 cli.py, DR11 drain.py. Each was applied by hand on its key's files,
+then restored (`git diff` empty). All 40 were caught. One first SURVIVED: "a person's release names the record's own
+attempt" (`apply` checks the attempt again). The pin gained `[wrong-attempt-after-a-persons-release]`, the view then
+showed the person's release for any attempt named and was fixed, and the row is now caught. Two rows were re-anchored
+after `person_release`'s identity lines were reworded so that C3-2c-b's RA8 anchors stay unique. Both were re-applied
+and caught.
+
+| Row (`C3-2c-c ...`) | Failing assertion |
+|---|---|
+| only the human may view an attempt for release | `DID NOT RAISE Forbidden` [grok, claude, laptop] |
+| only the human may release an attempt | `DID NOT RAISE Forbidden` [3] |
+| a release needs both statements | `DID NOT RAISE Invalid` [fence-statement, workload-statement] |
+| a release needs a reason text | `DID NOT RAISE Invalid` [reason-with-a-newline, reason-too-long] |
+| a stale confirmation is refused | `DID NOT RAISE Conflict` (four stale cases and the in-transaction pin) |
+| the confirmation's facts include the node's hello | `DID NOT RAISE Conflict` [node-said-hello] |
+| the confirmation is checked inside the write transaction | `DID NOT RAISE Conflict` |
+| recent contact is refused unless the person says so | `DID NOT RAISE Conflict` |
+| the audit is merged into the active dispatch record | `KeyError`, and `'released by a person (human, ' in ...` (3 pins) |
+| after a person's release the run is no longer listed for its node | 9 pins: the late reports and both E cases (`taken, never sent for ever`) |
+| a duplicate of a person's release is answered with the committed record | `Conflict: its node has already released this attempt` |
+| an attempt its node released is refused | `DID NOT RAISE Conflict` [released-by-its-node] (2 pins) |
+| a person's release names the record's own attempt | `TypeError: argument of type 'NoneType' is not iterable` (the view's `refused` None) |
+| a person's release refuses an ordinary run as one | `'ordinary run' in "this run's attempt record is unusable ..."` |
+| the node's last report is never the person's | `the node's last report is the node's, never the person's` |
+| who, when and why are kept on the attempt's record | 5 pins (the audit compared) |
+| a late report of the old node is answered with the person's committed release | 409 for every scoped kind; both E cases |
+| the command releases nothing without everything given | `'not released' in 'error (invalid): a release needs both statements ...'` |
+| the dispatch list shows a person's release | `'released by a person (human, ' in ...` (2 pins) |
+| drain an unreleased attempt answers no, as unreleased | `[{... 'not settled'}] == [{... '(assigned)'}]` |
+| drain a released attempt answers no until settled | `[...'not settled'] == [...'released, not settled']` (2 pins) |
+| drain settled means its release taken | the same [settled-without-taking-the-release] |
+| drain an unsettled supervised dispatch record answers no | `[] == [{... 'not settled'}]` |
+| drain a record that cannot be parsed answers unknown | `'yes' == 'unknown'` [3] |
+| drain a supervised record whose attempt cannot be told answers unknown | `'yes' == 'unknown'` |
+| drain an unreadable database answers unknown | `0 == 3` and 4 cases |
+| drain unknown is never yes | 21 pins |
+| drain the database is opened read-only | [missing]: the tree changed (a database created); the static pin |
+| drain a run's launch record answers no | `'yes' == 'no'` [3, 4], the exit codes |
+| drain a version-3 record answers no too | `'yes' == 'no'` [3] |
+| drain an outbox entry in any phase answers no | `'yes' == 'no'` [5 phases], the external root |
+| drain a temporary outbox file answers no | `'yes' == 'no'` [temporary] |
+| drain an unreadable journal answers unknown | 4 journal cases and the exit codes |
+| drain an unreadable outbox answers unknown | [outbox-unreadable, outbox-open-to-others] |
+| drain an unreadable outbox entry answers unknown | [outbox-entry-garbage], the no-write pin |
+| drain a state with no single location answers unknown | [relative-location, records-left-at-the-data-directory] |
+| drain the node is read where it reads its state | `'yes' == 'no'` (the external root) |
+| drain a check never sweeps or promotes the outbox | the no-write pin (compared after its first call: added when this row was first applied), [temporary], the static pin |
+| drain exit 0 only for yes | `0 == 1` (both exit-code pins) |
+| drain unknown exits apart from no | `1 == 3` (both exit-code pins) |
+
+### Sol's review of 630d2fc
+
+All four held against the code. Rows "Sol 630d2fc N ..." in scripts/mutation_rows_c3_2c_c.py (new key DS11,
+dispatch.py), each applied by hand, each caught.
+- **1 (blocker) Settled is not requests settled.** `_finish` writes the settled status with `released_attempt`, then
+  settles each request in its own transaction. A dispatcher that died between them left the check answering "yes"
+  while `_reconcile_ended_requests` still had work to do.
+  - Now `Dispatcher._requests_settled` marks a supervised dispatch record `requests_settled: <attempt>`, durably,
+    once every `_request_failure` for it has returned. It writes only while the record is settled with that attempt's
+    release taken.
+  - Two callers: `_finish` (so a stopping dispatcher's settlement, which no reconciliation follows, is marked) and
+    `_reconcile_ended_requests` (the recovery, every tick).
+  - The hub check requires the marker.
+  - Pins: D `..._hub_a_dispatcher_dying_before_its_requests_are_settled_answers_no` ("released, its requests not
+    settled"; the next dispatcher settles the request once and marks it: "yes"), `..._hub_a_run_settled_by_a_stopping_
+    dispatcher_is_marked_settled`.
+  - Rows: `_finish` marks (`KeyError: 'requests_settled'`); the reconciliation marks (`KeyError: 'requests_settled'`);
+    drain settled needs every request settled (`[] == [{... 'its requests not settled'}]`).
+- **2 (blocker) Settlement evidence validated.** A released attempt's dispatch record must be a supervised one of THAT
+  attempt (`identity_ok`, same attempt) in a SETTLED status (exited, timeout, stopped, gone: what `_finish` and
+  `_supervised_orphan` write). It must also carry `released_attempt` and `requests_settled` for that attempt.
+  - "unknown": a missing or unrecognized status; another attempt; no mark; no dispatch record; a marked dispatch record
+    beside an unmarked hub record.
+  - Pin: D `..._hub_contradictory_settlement_evidence_answers_unknown[status-missing|status-unrecognized|dispatch-
+    names-another-attempt|dispatch-record-unmarked|dispatch-record-missing|hub-record-unmarked]`.
+  - Rows, each caught by its cases (`'yes' == 'unknown'`): a status neither active nor settled; this very attempt's
+    supervised one; no dispatch record; an unmarked hub record.
+  - Re-anchored and re-applied (caught): "a released attempt answers no until settled", "settled means its release
+    taken" (its why text), "an unsettled supervised dispatch record answers no" (`[] == [...]`).
+- **3 (blocker) Safe to release.** The flag is now `--i-confirm-its-workload-is-safe-to-release` (above), and the
+  keyword is `workload_safe`.
+  - Pin: R `..._the_command_shows_first_...` (the refusal names it).
+  - Re-anchored (caught): "both statements" (`DID NOT RAISE Invalid` [fence-statement, workload-statement]); "the
+    command releases nothing without everything given".
+- **4 (should) The code binds the dispatch record.** Its attempt, status, requests and stop mode are hashed into the
+  code. The record is read in the release's write transaction, and the view shows the stop mode.
+  - Pins: R `..._a_dispatch_only_change_makes_the_confirmation_stale[stop-mode-set|status-orphaned|requests-changed|
+    attempt-changed]`, `..._the_confirmation_is_checked_inside_the_write_transaction[dispatch-stop-mode]`.
+  - Rows: binds the dispatch record (5 pins, `DID NOT RAISE Conflict`); read inside the transaction (`DID NOT RAISE
+    Conflict` [dispatch-stop-mode]).
+  - Re-anchored (caught): "a stale confirmation is refused" (10 pins), "the confirmation's facts include the node's
+    hello" [node-said-hello].
+- **Not proved:** `_requests_settled`'s own guard (settled, release taken) is reached only after a settlement, so
+  no row isolates it. A request whose settlement is left to someone else (`_request_failure` skips it) counts as
+  settled for this run, as reconciliation counts it.
+
+### Sol's review of f347dfc
+
+Both held. Rows "Sol f347dfc N ...", each applied by hand, each caught.
+- **1 (blocker) Ordinary only in an ordinary run's shape.** The hub check took any unmarked object as an ordinary
+  run's, so `{}`, or an unmarked row carrying an attempt, could answer "yes". Now an unmarked record is ordinary only
+  with:
+  - its own run id (its key's);
+  - on the hub's side, its node and a state (`nodes.assign`'s shape); at the dispatcher, a text status (every
+    `_record` writes one);
+  - none of the fields only a supervised run's records carry (attempt, disposition, person_release,
+    released_attempt, requests_settled, released_by_person).
+
+  Anything else is "unknown" (`drain._ordinary`). Main's database fixture still answers "yes".
+  - Pin: D `..._hub_a_damaged_or_unmarked_owned_record_answers_unknown[9]`. Each case is "unknown", then "yes" once
+    the same record is ordinary.
+  - Rows, each `'yes' == 'unknown'` on its cases: the shape gate [9]; the supervised-only fields [4]; its own run id
+    [node-run-of-another-key]; the hub record's node and state [node-run-without-a-state]; the dispatch record's
+    status [dispatch-run-without-a-status].
+  - `..._contradictory_settlement_evidence_...[hub-record-unmarked]` now strips the hub record to an ordinary shape,
+    so it still reaches the pairing check. Its row and "this very attempt's supervised one" were re-applied: both
+    caught.
+- **2 (should) A new release needs the active dispatch record of its attempt.** In the release's write transaction,
+  after the duplicate's answer (so a duplicate stays idempotent once settled), the dispatch record must be a
+  supervised one of this very attempt, still active (`nodes._dispatch_owns`). Else 409, nothing written, and the view
+  says why (`_NO_DISPATCH`). The hub fixture's pins now publish both records (`owned`), as the seam does.
+  - Pins: R `..._a_new_release_needs_the_active_dispatch_record_of_this_attempt[missing|another-attempt|unmarked|
+    not-active]`, `..._a_duplicate_stays_idempotent_once_the_dispatch_record_is_settled`.
+  - Rows:
+    - the check: `DID NOT RAISE Conflict` [4];
+    - the view: `refused` None [4];
+    - this attempt's: [another-attempt];
+    - still active: [not-active];
+    - carries the mark: [unmarked].
+
+### Sol's approval of 07e569d (one should)
+
+An ordinary dispatch record's status must be one the dispatcher writes, `drain.ORDINARY_STATUSES` (each status's
+writer named in its comment, from this build's, main's and 6d51950's code). An empty or unrecognized status is
+"unknown". Pins D `..._hub_a_damaged_or_unmarked_owned_record_answers_unknown[dispatch-run-status-empty|
+dispatch-run-status-unrecognized]`, `..._hub_every_status_an_ordinary_dispatch_record_can_carry_answers_yes`. Row "Sol
+07e569d ..." (`'yes' == 'unknown'`); "an ordinary dispatch record has a status" re-anchored and re-applied (caught).
+
+### The independent review of 46d9e19 (OK to merge; one should, six nits) and Sol's approval of 46d9e19 (one should)
+
+Each finding was verified against the code first; all held. The orchestrator's rulings apply. Rows "Review 46d9e19
+N ...", each applied by hand, each caught (D: the drain pins; R: the release pins; E: the end-to-end file).
+- **1 (should) The pointer's root.** Above ("The node"). Pin D `..._node_the_root_its_pointer_names_is_read_too
+  [outbox-entry-only-there|root-there-and-empty|root-missing|root-unreadable|pointer-not-json|pointer-root-not-text]`:
+  - the reviewer's case (no variable, X holds an outbox entry and no journal record) answers "no", with X in `read`;
+  - an empty X, as a node directory that never ran supervised there, answers "yes";
+  - the rest answer "unknown".
+  Rows: the pointed root is read (4 cases fail); a missing pointed root is "unknown" [root-missing]. "the node is read
+  where it reads its state" re-anchored (`roots = [...]`) and re-applied: the external-root pin fails.
+- **2 (nit) The `-shm`.** Made true, not avoided: the module text, the command's help and the notes now say the
+  database and `-wal` are never written and the `-shm` may be. Pin D `..._hub_a_wal_without_its_shm_changes_only_the_
+  shm`. No code decision, so no row.
+- **3a (nit)** A reason of only whitespace is refused (400). Pin R `..._required[reason-empty|reason-only-whitespace]`.
+  Row (`DID NOT RAISE Invalid` [reason-only-whitespace]). It first SURVIVED: the pin's case held a tab, which `_text`
+  already refuses as a control character; the case is now three spaces, the reviewer's. "a release needs a reason text"
+  re-anchored and re-applied (3 cases).
+- **3b (nit) A node's hello that holds the run.** When the node's latest hello lists this very run in `held_runs`, the
+  view says so on its own line (`held_by_node`, the launches). The release then needs `--despite-recent-contact`,
+  however old that hello, and the stored release says so (`held_by_node: true`). The held launches are in the code
+  themselves: a hello changes `last_seen`, but one at the same instant would not, so they are not left to that.
+  - Pins R `..._a_run_its_nodes_latest_hello_holds_needs_the_recent_contact_statement_whatever_its_age` (a hello an
+    hour old: refused; the command's line; released with the statement), `..._the_code_binds_the_nodes_held_runs_even_
+    at_the_same_hello_time`.
+  - Rows: the refusal; the stored flag; the view; the command's line (CL11); the code (the same-time pin fails).
+  - NOT done (ruled): a hub-side check that the node's token is revoked or the node removed. The next PR may add one
+    as a part of the fence the hub can see.
+- **4 (nit) Nothing of the person's goes to a node.** `nodes.report` answers a node through `_for_node`: the committed
+  record, its disposition (`by: person`) included, never `person_release` (who, why). The listing never carried it,
+  and a released run is not listed. The hub's record and the human's views keep both.
+  - Pins R `..._a_late_report_..._never_unreleases_or_settles_again[*]` (the answer is the committed record without
+    `person_release`, neither the reason nor "human" in it, nor in the listing); E (every answer the returning node gets,
+    hello, listing and reports, holds neither; the node still stops, proves, releases, and its release is taken; both
+    cases pass).
+  - Row: 7 pins fail (5 R, both E).
+- **5 (nit)** The comment on `ORDINARY_STATUSES` names `workstreams.reserve_delivery` (it stores `_launch`'s record:
+  starting) and `reset_delivery` (it adds `reset_by_human` only), and says why the set is still every status.
+- **6 (nit)** The rollback procedure: a node gone for good (above).
+- **7a (nit)** Any exception in either `drain-check` command, inside drain.* or not (the settings, the node's default
+  location), is "unknown", exit 3, saying the exception's type only. Pin D `..._a_check_that_cannot_run_exits_3_unknown
+  [hub-settings|hub-check|node-location|node-check]`. Row (CL11): all 4 fail.
+- **7b (nit)** The pin count. "a stale confirmation is refused" failed 10 pins at 630d2fc. Since f347dfc,
+  `[attempt-changed]` is refused by the dispatch-record check before the code, so it was 9 at 46d9e19, as the reviewer
+  counted. Re-applied now: 10, with the same-hello-time pin of 3b.
+- **Sol's (should)** The accepted-status pin takes its cases from a list written in the test
+  (`EXPECTED_ORDINARY_STATUSES`), apart from `drain.ORDINARY_STATUSES`, so a status dropped there fails its own case.
+  `..._the_ordinary_statuses_are_exactly_the_expected_ones` fails on one added or dropped. Test only.
+- **Production:** `nodes.report` returns `_for_node(new)`, the same object for every record without `person_release`
+  (every production record). The rest is the release command, the drain command and drain.py, which a production hub,
+  dispatcher and node run only when a person runs those commands.
+
+### Sol's review of 388f31c
+
+Both held. Rows "Sol 388f31c ...", each applied by hand, each caught.
+- **(blocker) Every stored pointer is validated.** The pointer was checked only when it named a root other than the
+  resolved ones, so with `AGENT_COMMS_SUPERVISOR_STATE` naming the same MISSING root (an unmounted volume, say),
+  `resolve` accepted it, the check was skipped, and the loaders read the missing directories as empty: "yes". Now
+  every stored pointer is validated BEFORE the roots are deduplicated:
+  - one whose root is not absolute (an unreadable or malformed pointer included) is "unknown";
+  - a root it names that is missing or cannot be listed is "unknown".
+  - Pin D `..._node_the_root_its_pointer_names_is_read_too[root-missing-with-the-variable-set-to-it|pointer-
+    relative]`. The relative case runs where a directory of that relative name exists and is empty, so only the check
+    refuses it.
+  - Rows: every pointer validated (the old skip back: [root-missing-with-the-variable-set-to-it] answers "yes"); a
+    relative root is malformed ([pointer-relative] answers "yes"). "the root the pointer names is read too" and "a
+    missing pointed root is unknown" re-applied: caught (4 and 2 cases).
+- **(should) The whole command is guarded.** `_drain_check` now wraps all of it (`_drain_answer`: the import, the
+  check, the formatting and the printing). Any exception is said as "unknown" if it still can be (the exception's
+  type only; JSON with `--json`) and exits 3. The fallback uses literals only, so a failed import cannot stop it.
+  - Pin D `..._a_failure_importing_formatting_or_printing_the_answer_exits_3[import|format|print-json]`.
+  - Rows: the guard (all 3 cases); "drain exit 0 only for yes" re-anchored (`if code:`) and re-applied (6 pins fail).
+
+### Sol's review of 403c370
+
+- **(blocker) A dangling pointer link is no absence.** Held. `supervisor_state._pointer` opens the pointer and reads
+  `FileNotFoundError` as "no pointer", which a dangling symlink raises, so the check took it as absent and could
+  answer "yes" from the other roots.
+  - Now the node check looks at the pointer's NAME itself (`lstat`). Only nothing there is absence; any other failure
+    to look counts as "there". A name that is there with no pointer read from it is malformed: "unknown".
+  - In drain.py only: `_pointer`, which the node's own `resolve` uses, is unchanged.
+  - Pin D `..._node_the_root_its_pointer_names_is_read_too[pointer-a-dangling-link]`.
+  - Row "Sol 403c370 drain a pointer name that is there but unread is no absence": that case answers "yes".
