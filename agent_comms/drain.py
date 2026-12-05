@@ -81,7 +81,12 @@ def hub(db_path: Any) -> dict:
         if not isinstance(rec, dict):
             unknown.append(f"record {key} cannot be parsed")
             continue
-        (node_runs if key.startswith(NODE_RUN) else dispatch_runs)[key.split(".", 2)[2]] = rec
+        rid = key.split(".", 2)[2]
+        if not run_attempts.supervised(rec) and not _ordinary(rec, rid, key.startswith(NODE_RUN)):
+            # (Sol's review of f347dfc, finding 1) neither marked nor shaped as an ordinary run's: never taken as one
+            unknown.append(f"record {key} is neither an ordinary run's nor marked supervised")
+            continue
+        (node_runs if key.startswith(NODE_RUN) else dispatch_runs)[rid] = rec
     pending: dict[str, dict] = {}
     judged = set()
     for rid, r in node_runs.items():
@@ -106,6 +111,22 @@ def hub(db_path: Any) -> dict:
             continue
         _settled(rid, d["attempt"], d, pending, unknown, ACTIVE, "")
     return _answer(sorted(pending.values(), key=lambda x: x["run_id"]), unknown)
+
+
+# the fields only a supervised run's records carry: on an unmarked record, contradictory ownership evidence
+_OWNED = ("attempt", "disposition", "person_release", "released_attempt", "requests_settled", "released_by_person")
+
+
+def _ordinary(rec: dict, rid: str, hub_side: bool) -> bool:
+    """(Sol's review of f347dfc, finding 1) An unmarked record is taken as an ORDINARY run's only when it has the shape
+    every writer gives one: its own run id (its key's), and on the hub's side its node and a state (nodes.assign), on
+    the dispatcher's a status (every `_record`); and none of the fields only a supervised run's records carry. A
+    damaged record (`{}`), or an unmarked one carrying an attempt, is "unknown"."""
+    if rec.get("run_id") != rid or any(k in rec for k in _OWNED):
+        return False
+    if hub_side:
+        return isinstance(rec.get("node"), str) and rec.get("state") in ("assigned", "running", "ended")
+    return isinstance(rec.get("status"), str)
 
 
 def _settled(rid: str, attempt: str, d: Any, pending: dict, unknown: list, active: tuple, released: str) -> None:

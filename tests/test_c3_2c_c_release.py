@@ -30,6 +30,13 @@ def let_go(env, rid: str, attempt: str = A, seen: str | None = None, reason: obj
                                  workload_safe=given_up, despite_recent_contact=despite)
 
 
+def owned(env, attempt: str = A) -> None:
+    """A marked run `r1` assigned on the hub with the dispatcher's active record of that attempt, as the seam publishes
+    both (a new release needs the latter: Sol's review of f347dfc, finding 2)."""
+    assign(env, "r1", attempt=attempt)
+    put_drec(env, DREC | {"attempt": attempt})
+
+
 def counted(env, monkeypatch) -> list:
     """The dispatcher's settlement of a run's requests, counted (and still done)."""
     calls, real = [], env.d._request_failure
@@ -60,7 +67,7 @@ def test_c3_2c_c_only_the_human_may_view_or_release_an_attempt(hub, who):
     """An agent identity (a hosted session runs as one: its process holds its agent's token) and a node token are
     refused by the core (`_require_human`: the token's identity in the agents table is not the human's), for the view
     and for the release; nothing changes."""
-    assign(hub, "r1")
+    owned(hub)
     before = nodes.run(hub.board, "r1")
     code = view(hub, "r1")["seen"]
     with pytest.raises(Forbidden):
@@ -129,7 +136,7 @@ def test_c3_2c_c_a_stale_confirmation_is_refused(hub, meanwhile):
     """What the person was shown changed before the commit: the node reported (running, held), said hello, a stop was
     added, the node released the attempt, or the run's record now names another attempt. Refused; nothing of the
     person's is written."""
-    assign(hub, "r1")
+    owned(hub)
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     code = view(hub, "r1")["seen"]
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
@@ -166,7 +173,7 @@ def test_c3_2c_c_the_confirmation_is_checked_inside_the_write_transaction(hub, m
     """The node's report, or (Sol's review of 630d2fc, finding 4) a stop mode on the dispatch record, lands after the
     person's command began and before its transaction: the check reads the records INSIDE the transaction, so the
     release is refused and what landed stands."""
-    assign(hub, "r1")
+    owned(hub)
     put_drec(hub, DREC)
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     code = view(hub, "r1")["seen"]
@@ -208,6 +215,37 @@ def test_c3_2c_c_a_dispatch_only_change_makes_the_confirmation_stale(nenv, meanw
     assert nodes.run(nenv.board, rid) == before
 
 
+@pytest.mark.parametrize("case", ["missing", "another-attempt", "unmarked", "not-active"])
+def test_c3_2c_c_a_new_release_needs_the_active_dispatch_record_of_this_attempt(hub, case):
+    """(Sol's review of f347dfc, finding 2) A dispatch record missing, of another attempt, without the mark, or no
+    longer active AT THE VIEW (so the code matches): no dispatcher would settle the release and the audit would not
+    reach it. The view says so and the release is refused (409) inside its transaction; nothing is written."""
+    assign(hub, "r1")
+    if case != "missing":
+        put_drec(hub, {"another-attempt": DREC | {"attempt": B},
+                       "unmarked": {k: v for k, v in DREC.items() if k != "supervised"},
+                       "not-active": DREC | {"status": "exited"}}[case])
+    hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+    before = nodes.run(hub.board, "r1")
+    v = view(hub, "r1")
+    assert v["refused"] == nodes._NO_DISPATCH
+    with pytest.raises(Conflict) as e:
+        let_go(hub, "r1", seen=v["seen"])
+    assert str(e.value) == nodes._NO_DISPATCH or nodes._NO_DISPATCH in str(e.value)
+    assert nodes.run(hub.board, "r1") == before
+
+
+def test_c3_2c_c_a_duplicate_stays_idempotent_once_the_dispatch_record_is_settled(nenv):
+    """(Sol's review of f347dfc, finding 2) The dispatch-record requirement is for a NEW release only: once the person's
+    release is settled (its dispatch record no longer active), the same release is still answered as committed."""
+    rid, a = gone(nenv)
+    first = let_go(nenv, rid, a)["record"]
+    nenv.d.tick()
+    assert drec(nenv, rid)["status"] not in dispatch.ACTIVE
+    assert let_go(nenv, rid, a) == {"outcome": "already_released", "record": first}
+    assert view(nenv, rid, a)["refused"] is None
+
+
 # ---------------------------------------------------------------- refused outright
 
 
@@ -222,10 +260,10 @@ def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
     if case == "ordinary-run":
         assign(hub, "r1", attempt=None)
     elif case == "malformed-attempt":
-        assign(hub, "r1", attempt="NOT-AN-ATTEMPT")
+        owned(hub, attempt="NOT-AN-ATTEMPT")
         attempt = "NOT-AN-ATTEMPT"
     elif case != "no-such-run":
-        assign(hub, "r1")
+        owned(hub)
     if case == "wrong-attempt":
         attempt = B
     elif case == "wrong-attempt-after-a-persons-release":
@@ -254,7 +292,7 @@ def test_c3_2c_c_what_a_person_may_not_release_is_refused(hub, case):
 def test_c3_2c_c_recent_contact_is_refused_unless_the_person_says_they_fenced_it_anyway(hub):
     """The hub heard from the node within NODE_LOST_SECONDS: refused (the node may still be running); with the
     person's recent-contact statement it is released, and the record says the statement was given."""
-    assign(hub, "r1")
+    owned(hub)
     nodes.hello(hub.board, hub.p["laptop"], [], ["grok"], 1)
     hub.clock.advance(30)
     v = view(hub, "r1")
@@ -269,7 +307,7 @@ def test_c3_2c_c_recent_contact_is_refused_unless_the_person_says_they_fenced_it
 @pytest.mark.parametrize("missing", ["fence-statement", "workload-statement", "reason", "reason-with-a-newline",
                                      "reason-too-long", "seen-code"])
 def test_c3_2c_c_both_statements_a_reason_and_the_code_are_required(hub, missing):
-    assign(hub, "r1")
+    owned(hub)
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     before = nodes.run(hub.board, "r1")
     kw = {"fence-statement": {"fenced": False}, "workload-statement": {"given_up": False}, "reason": {"reason": None},

@@ -147,10 +147,46 @@ def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nen
             nodes._put(c, "dispatch.run." + rid, {k: v for k, v in d.items() if k != "supervised"}, "t", 0)
         elif case == "dispatch-record-missing":
             c.execute("DELETE FROM board_state WHERE key = ?", ("dispatch.run." + rid,))
-        else:
-            nodes._put(c, nodes.RUN_PREFIX + rid, {k: v for k, v in r.items() if k != "supervised"}, "t", 0)
+        else:       # (the hub record stripped to an ordinary run's shape: the PAIRING is what is contradictory)
+            nodes._put(c, nodes.RUN_PREFIX + rid, {k: v for k, v in r.items()
+                                                   if k not in ("supervised", "attempt", "disposition")}, "t", 0)
     got = drain.hub(path)
-    assert got["drained"] == "unknown" and len(got["unknown"]) == 1 and rid in got["unknown"][0]
+    assert got["drained"] == "unknown" and got["unknown"] and all(rid in u for u in got["unknown"])
+
+
+@pytest.mark.parametrize("case", ["node-run-empty", "node-run-without-a-state", "node-run-of-another-key",
+                                  "node-run-unmarked-with-an-attempt", "node-run-marked-false-with-an-attempt",
+                                  "dispatch-run-empty", "dispatch-run-without-a-status",
+                                  "dispatch-run-unmarked-with-an-attempt", "dispatch-run-unmarked-with-a-release"])
+def test_c3_2c_c_drain_hub_a_damaged_or_unmarked_owned_record_answers_unknown(nenv, case):
+    """(Sol's review of f347dfc, finding 1) An unmarked record is ordinary only in an ordinary run's shape (its own run
+    id; on the hub its node and state, at the dispatcher its status) and without a field only a supervised run's records
+    carry. A damaged one (`{}`, no state or status, another run's id), or an unmarked one carrying an attempt or a
+    release, with no counterpart: "unknown". Ordinary records beside them are untouched."""
+    published(nenv, supervised=False)
+    nenv.d.tick()
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+    ordinary = {"run_id": "x1", "node": "laptop", "state": "ended"}
+    key, value = {
+        "node-run-empty": ("node.run.x1", {}),
+        "node-run-without-a-state": ("node.run.x1", {"run_id": "x1", "node": "laptop"}),
+        "node-run-of-another-key": ("node.run.x1", ordinary | {"run_id": "x2"}),
+        "node-run-unmarked-with-an-attempt": ("node.run.x1", ordinary | {"attempt": A1}),
+        "node-run-marked-false-with-an-attempt": ("node.run.x1", ordinary | {"supervised": False, "attempt": A1}),
+        "dispatch-run-empty": ("dispatch.run.x1", {}),
+        "dispatch-run-without-a-status": ("dispatch.run.x1", {"run_id": "x1", "agent": "grok"}),
+        "dispatch-run-unmarked-with-an-attempt": ("dispatch.run.x1", {"run_id": "x1", "status": "exited",
+                                                                      "attempt": A1}),
+        "dispatch-run-unmarked-with-a-release": ("dispatch.run.x1", {"run_id": "x1", "status": "exited",
+                                                                     "released_attempt": A1})}[case]
+    with db.write_tx(nenv.board.conn) as c:
+        nodes._put(c, key, value, "t", 0)
+    got = drain.hub(nenv.settings.db_path)
+    assert got["drained"] == "unknown" and got["unknown"] == [
+        f"record {key} is neither an ordinary run's nor marked supervised"]
+    with db.write_tx(nenv.board.conn) as c:
+        nodes._put(c, key, ordinary if key.startswith("node.") else {"run_id": "x1", "status": "exited"}, "t", 0)
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes", "(the same record, ordinary: yes)"
 
 
 def test_c3_2c_c_drain_hub_ordinary_runs_and_a_main_made_database_answer_yes(nenv, tmp_path):

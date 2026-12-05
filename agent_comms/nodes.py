@@ -722,6 +722,17 @@ def _seen_code(run_id: str, r: Any, info: Any, d: Any) -> str:
     return hashlib.sha256(json.dumps(facts, sort_keys=True, default=repr).encode()).hexdigest()[:16]
 
 
+_NO_DISPATCH = ("its dispatch record is missing, not this attempt's, or no longer active: no dispatcher would settle "
+                "this release; nothing is released")
+
+
+def _dispatch_owns(d: Any, attempt: Any) -> bool:
+    """(Sol's review of f347dfc, finding 2) The dispatch record a NEW release needs: a supervised one of this very
+    attempt, still active, so the dispatcher settles the run from the release and the audit is merged into it."""
+    from .dispatch import ACTIVE
+    return run_attempts.identity_ok(d) and d["attempt"] == attempt and d.get("status") in ACTIVE
+
+
 def release_view(board: Board, p: Principal, run_id: str, attempt: Any) -> dict:
     """(C3-2c-c part 1) What `board dispatch release-attempt` shows a person before a release, and why it would be
     refused (`refused`, else None); `seen` is the code a release must give back. Only the human (`_require_human`:
@@ -735,8 +746,10 @@ def release_view(board: Board, p: Principal, run_id: str, attempt: Any) -> dict:
     if r is None:
         why = "no such run on the hub"
     else:
-        _, refusal = run_attempts.person_release(r, attempt, now, {})
+        new, refusal = run_attempts.person_release(r, attempt, now, {})
         why = _PERSON_REFUSED.get(refusal, "nothing is released") if refusal is not None else None
+        if why is None and new is not r and not _dispatch_owns(d, attempt):
+            why = _NO_DISPATCH
     disp = (r or {}).get("disposition") if isinstance((r or {}).get("disposition"), dict) else None
     contact = _contact(r, info) if r is not None else None
     return {"run_id": run_id, "attempt": attempt, "node": (r or {}).get("node"), "state": (r or {}).get("state"),
@@ -793,6 +806,8 @@ def release_attempt(board: Board, p: Principal, run_id: str, attempt: Any, *, se
             raise Conflict(_PERSON_REFUSED.get(refused, "nothing is released"))
         if new is r:
             return {"outcome": "already_released", "record": r}
+        if not _dispatch_owns(d, attempt):
+            raise Conflict(_NO_DISPATCH)
         if seen != _seen_code(run_id, r, info, d):
             raise Conflict("what you were shown has changed since (the attempt, its state, its node's word, or its "
                            "dispatch record): nothing is released; look again")
