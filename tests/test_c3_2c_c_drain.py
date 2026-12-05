@@ -1,0 +1,311 @@
+"""Ownership C3-2c-c part 1: the fail-closed drain checks run before a downgrade (`board drain-check hub|node`,
+agent_comms/drain.py). DESIGN_NOTES "Ownership C3-2c-c part 1". "yes" (exit 0) only when nothing of a supervised attempt
+is left; "no" (exit 1) lists it by its ids; "unknown" (exit 3) for anything that cannot be read or parsed. Both read
+only. Hub state is made by the real dispatcher through its seam; node state through the journal's and the outbox's own
+writers, as a seam-set node writes them; main-made state by main's code paths (and main's database fixture)."""
+from __future__ import annotations
+
+import ast
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agent_comms import cli, db, drain, nodes, run_outbox, shimjournal, supervisor_state
+from agent_comms.run_outbox import Outbox
+
+from test_c3_2c_b_3_hub import drec, published, release  # noqa: F401
+from test_c3_2c_b_foundations import A1, L1, dispo, record
+from test_nodes import nenv  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN_DB = ROOT / "tests" / "fixtures" / "c3_2c_b_3_forward" / "main.sqlite3"
+
+
+def tree(d: Path) -> dict:
+    """Every file and directory under `d`: its mode, size, modification time and bytes (what a write would change)."""
+    out = {}
+    for p in sorted(Path(d).rglob("*")):
+        st = os.lstat(p)
+        data = p.read_bytes() if p.is_file() and st.st_mode & 0o400 else None
+        out[str(p.relative_to(d))] = (st.st_mode, st.st_size, st.st_mtime_ns, data)
+    return out
+
+
+def cli_answer(monkeypatch, capsys, *args: str) -> tuple[int, dict]:
+    try:
+        cli.main(["drain-check", *args, "--json"])
+        code = 0
+    except SystemExit as e:
+        code = e.code
+    return code, json.loads(capsys.readouterr().out)
+
+
+# ---------------------------------------------------------------- the hub
+
+
+def test_c3_2c_c_drain_hub_an_unreleased_attempt_answers_no_until_released_and_settled(nenv):
+    """Published supervised through the dispatcher's seam: "no" (its run and attempt) while it is assigned, held, or
+    released and not yet settled; "yes" once the dispatcher has settled it."""
+    rid, a, _ = published(nenv)
+    path = nenv.settings.db_path
+    got = drain.hub(path)
+    assert got["drained"] == "no" and got["unknown"] == []
+    assert got["pending"] == [{"run_id": rid, "attempt": a, "why": "not released (assigned)"}]
+    nodes.report(nenv.board, nenv.p["laptop"], rid, "running", attempt=a, disposition="held", reason="a person's")
+    assert drain.hub(path)["pending"] == [{"run_id": rid, "attempt": a, "why": "not released (held)"}]
+    release(nenv, rid, a)
+    assert drain.hub(path)["pending"] == [{"run_id": rid, "attempt": a, "why": "released, not settled"}]
+    nenv.d.tick()
+    assert drec(nenv, rid)["released_attempt"] == a
+    assert drain.hub(path) == {"drained": "yes", "pending": [], "unknown": [], "floor": drain.FLOOR}
+
+
+def test_c3_2c_c_drain_hub_an_active_supervised_dispatch_record_alone_answers_no(nenv):
+    """A supervised dispatch record still active (or settled without taking its attempt's release) answers no, even
+    with the hub's record of the run gone."""
+    rid, a, _ = published(nenv)
+    with db.write_tx(nenv.board.conn) as c:
+        c.execute("DELETE FROM board_state WHERE key = ?", (nodes.RUN_PREFIX + rid,))
+    assert drain.hub(nenv.settings.db_path)["pending"] == [{"run_id": rid, "attempt": a, "why": "not settled"}]
+
+
+def test_c3_2c_c_drain_hub_ordinary_runs_and_a_main_made_database_answer_yes(nenv, tmp_path):
+    published(nenv, supervised=False)
+    nenv.d.tick()
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+    copy = tmp_path / "main.sqlite3"
+    shutil.copyfile(MAIN_DB, copy)
+    assert drain.hub(copy) == {"drained": "yes", "pending": [], "unknown": [], "floor": drain.FLOOR}
+
+
+@pytest.mark.parametrize("case", ["node-run-not-json", "node-run-not-an-object", "dispatch-run-not-json",
+                                  "supervised-with-an-unusable-attempt", "supervised-dispatch-record-unusable"])
+def test_c3_2c_c_drain_hub_a_malformed_record_answers_unknown(nenv, case):
+    rid, a, _ = published(nenv, supervised=False)
+    nenv.d.tick()
+    key, value = {
+        "node-run-not-json": ("node.run.x1", "{not json"),
+        "node-run-not-an-object": ("node.run.x1", "[1, 2]"),
+        "dispatch-run-not-json": ("dispatch.run.x1", "{"),
+        "supervised-with-an-unusable-attempt": ("node.run.x1", json.dumps({"supervised": True, "attempt": "XYZ",
+                                                                           "state": "ended"})),
+        "supervised-dispatch-record-unusable": ("dispatch.run.x1", json.dumps({"supervised": "yes", "attempt": a,
+                                                                               "status": "exited"}))}[case]
+    with db.write_tx(nenv.board.conn) as c:
+        c.execute("INSERT INTO board_state(key, value, updated_by, updated_at) VALUES (?, ?, 't', 0)", (key, value))
+    got = drain.hub(nenv.settings.db_path)
+    assert got["drained"] == "unknown" and len(got["unknown"]) == 1 and "x1" in got["unknown"][0]
+
+
+@pytest.mark.parametrize("case", ["missing", "not-a-database", "no-board-state", "a-directory"])
+def test_c3_2c_c_drain_hub_an_unreadable_database_answers_unknown(tmp_path, case):
+    path = tmp_path / "board.db"
+    if case == "not-a-database":
+        path.write_bytes(b"this is not sqlite" * 100)
+    elif case == "no-board-state":
+        sqlite3.connect(path).close()
+    elif case == "a-directory":
+        path.mkdir()
+    before = tree(tmp_path)
+    got = drain.hub(path)
+    assert got["drained"] == "unknown" and got["pending"] == [] and len(got["unknown"]) == 1
+    assert tree(tmp_path) == before, "nothing is created, even for a database that is not there"
+
+
+@pytest.mark.parametrize("hub_open", [False, True])
+def test_c3_2c_c_drain_hub_writes_nothing(nenv, hub_open):
+    """The database's files are byte for byte as they were (and no file is created): the hub's connection closed (no
+    -wal or -shm left), or open (its -wal unchanged; the -shm is shared memory a reader's read mark lives in)."""
+    rid, a, _ = published(nenv)
+    if not hub_open:
+        nenv.board.conn.close()
+    d = nenv.settings.db_path.parent
+    before = tree(d)
+    for _ in range(2):
+        assert drain.hub(nenv.settings.db_path)["drained"] == "no"
+    after = tree(d)
+    if hub_open:
+        before = {k: v for k, v in before.items() if not k.endswith("-shm")}
+        after = {k: v for k, v in after.items() if not k.endswith("-shm")}
+    assert after == before
+
+
+def test_c3_2c_c_drain_hub_exit_codes(nenv, monkeypatch, capsys, tmp_path):
+    rid, a, _ = published(nenv)
+    path = str(nenv.settings.db_path)
+    assert cli_answer(monkeypatch, capsys, "hub", "--db", path)[0] == 1
+    release(nenv, rid, a)
+    nenv.d.tick()
+    code, body = cli_answer(monkeypatch, capsys, "hub", "--db", path)
+    assert (code, body["drained"]) == (0, "yes")
+    assert cli_answer(monkeypatch, capsys, "hub", "--db", str(tmp_path / "nothing-here.db"))[0] == 3
+    with pytest.raises(SystemExit) as e:
+        cli.main(["drain-check", "hub", "--db", str(tmp_path / "nothing-here.db")])
+    assert e.value.code == 3 and "drained: unknown" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- the node
+
+
+def journal(data: Path) -> shimjournal.Journal:
+    return shimjournal.journal_for(data)
+
+
+def outbox(data: Path) -> Outbox:
+    return run_outbox.outbox_for(data)
+
+
+def test_c3_2c_c_drain_node_an_absent_or_session_only_state_answers_yes(tmp_path):
+    data = tmp_path / "node-logs"
+    assert drain.node(data, environ={})["drained"] == "yes"
+    data.mkdir()
+    journal(data).commit(record(version=shimjournal.RECORD_VERSION, hub=None, run=None))     # a session's (v2)
+    assert drain.node(data, environ={}) == {"drained": "yes", "pending": [], "unknown": [], "floor": drain.FLOOR,
+                                            "node_running": False}
+
+
+def test_c3_2c_c_drain_node_a_main_made_node_directory_answers_yes(nenv):
+    """A node without the seam (main's) that ran an ordinary run: its data directory answers yes."""
+    rid, _, _ = published(nenv, supervised=False)
+    for _ in range(2):
+        nenv.node.tick()
+    assert nenv.node_spawner.calls, "the ordinary run started on the node"
+    assert drain.node(nenv.node.log_dir, environ={})["drained"] == "yes"
+
+
+@pytest.mark.parametrize("version", [shimjournal.RUN_RECORD_VERSION, shimjournal.RECORD_VERSION + 2])
+def test_c3_2c_c_drain_node_a_runs_launch_record_answers_no(tmp_path, version):
+    data = tmp_path / "node-logs"
+    hub = A1 if version > shimjournal.RUN_RECORD_VERSION else None
+    journal(data).commit(record(version=version, hub=hub))
+    got = drain.node(data, environ={})
+    assert got["drained"] == "no" and got["unknown"] == []
+    assert [(p["launch"], p["run_id"], p["attempt"]) for p in got["pending"]] == [(L1, "r1", hub)]
+
+
+@pytest.mark.parametrize("phase", ["prepared", "sendable", "sealed", "refused", "voided", "temporary"])
+def test_c3_2c_c_drain_node_a_run_outbox_entry_in_any_phase_answers_no(tmp_path, phase):
+    data = tmp_path / "node-logs"
+    box = outbox(data)
+    if phase == "temporary":
+        box._make()
+        (Path(box.directory) / f"{A1}.json.{'0' * 16}.tmp").write_text("partial")
+    else:
+        box.prepare(dispo())
+        if phase in ("sendable", "sealed", "refused"):
+            box._sendable(A1)
+        if phase == "sealed":
+            box.seal(A1, None, None)
+        if phase == "refused":
+            box.refused(A1, 409)
+        if phase == "voided":
+            box.void(A1)
+    got = drain.node(data, environ={})
+    assert got["drained"] == "no" and got["unknown"] == [] and len(got["pending"]) == 1
+    assert got["pending"][0]["attempt"] == A1
+
+
+@pytest.mark.parametrize("case", ["journal-entry-garbage", "journal-entry-future-version", "journal-open-to-others",
+                                  "journal-unreadable", "outbox-entry-garbage", "outbox-unreadable",
+                                  "outbox-open-to-others"])
+def test_c3_2c_c_drain_node_unreadable_state_answers_unknown(tmp_path, case):
+    data = tmp_path / "node-logs"
+    j, box = journal(data), outbox(data)
+    j.make()
+    box._make()
+    if case == "journal-entry-garbage":
+        (Path(j.directory) / f"{L1}.json").write_text("{\n")
+    elif case == "journal-entry-future-version":
+        rec = record().to_json() | {"v": 9}
+        (Path(j.directory) / f"{L1}.json").write_text(json.dumps(rec) + "\n")
+    elif case == "journal-open-to-others":
+        os.chmod(j.directory, 0o755)
+    elif case == "journal-unreadable":
+        os.chmod(j.directory, 0o000)
+    elif case == "outbox-entry-garbage":
+        (Path(box.directory) / f"{A1}.json").write_text("nope\n")
+    elif case == "outbox-unreadable":
+        os.chmod(box.directory, 0o000)
+    else:
+        os.chmod(box.directory, 0o755)
+    try:
+        got = drain.node(data, environ={})
+    finally:
+        os.chmod(j.directory, 0o700)
+        os.chmod(box.directory, 0o700)
+    assert got["drained"] == "unknown" and got["unknown"]
+
+
+@pytest.mark.parametrize("case", ["relative-location", "records-left-at-the-data-directory"])
+def test_c3_2c_c_drain_node_a_state_with_no_single_location_answers_unknown(tmp_path, case):
+    data = tmp_path / "node-logs"
+    if case == "relative-location":
+        environ = {supervisor_state.ENV: "relative/place"}
+    else:
+        journal(data).commit(record())
+        environ = {supervisor_state.ENV: str(tmp_path / "elsewhere")}
+    got = drain.node(data, environ=environ)
+    assert got["drained"] == "unknown" and "no single location" in got["unknown"][0]
+
+
+def test_c3_2c_c_drain_node_an_external_root_is_read_where_the_node_reads_it(tmp_path):
+    data, ext = tmp_path / "node-logs", tmp_path / "ext"
+    data.mkdir()
+    outbox(ext).prepare(dispo())
+    environ = {supervisor_state.ENV: str(ext)}
+    assert drain.node(data, environ=environ)["drained"] == "no"
+    assert drain.node(data, environ={})["drained"] == "yes", "(at the data directory alone, nothing)"
+
+
+def test_c3_2c_c_drain_node_writes_nothing_and_says_when_a_node_runs(tmp_path):
+    """Records, outbox entries, a temporary file and an unreadable entry: the whole tree is as it was after the check
+    (nothing written, swept, repaired or created). A node holding its data directory's lock is said; the answer is
+    the same."""
+    data = tmp_path / "node-logs"
+    journal(data).commit(record())
+    box = outbox(data)
+    box.prepare(dispo())
+    (Path(box.directory) / f"{A1}.json.{'1' * 16}.tmp").write_text("partial")
+    before = tree(tmp_path)
+    assert drain.node(data, environ={})["drained"] == "no"
+    (Path(box.directory) / f"{'e' * 32}.json").write_text("bad\n")
+    before = tree(tmp_path)
+    got = drain.node(data, environ={})
+    assert got["drained"] == "unknown" and got["node_running"] is False
+    assert tree(tmp_path) == before
+    fd = os.open(data / supervisor_state.LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = tree(tmp_path)
+        again = drain.node(data, environ={})
+        assert again["node_running"] is True and again["drained"] == "unknown" and tree(tmp_path) == before
+    finally:
+        os.close(fd)
+
+
+def test_c3_2c_c_drain_node_exit_codes(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "node-logs"
+    monkeypatch.delenv(supervisor_state.ENV, raising=False)
+    assert cli_answer(monkeypatch, capsys, "node", "--data-dir", str(data)) == (0, drain.node(data))
+    journal(data).commit(record())
+    assert cli_answer(monkeypatch, capsys, "node", "--data-dir", str(data))[0] == 1
+    (Path(journal(data).directory) / f"{'d' * 32}.json").write_text("{\n")
+    code, body = cli_answer(monkeypatch, capsys, "node", "--data-dir", str(data))
+    assert (code, body["drained"]) == (3, "unknown")
+
+
+def test_c3_2c_c_drain_module_never_writes():
+    """Static: drain.py calls no writer (no open for writing, no unlink, rename, mkdir, chmod, sync, and none of the
+    outbox's or the journal's mutators), and opens the database read-only only."""
+    src = (ROOT / "agent_comms" / "drain.py").read_text()
+    called = {ast.unparse(n.func).split(".")[-1] for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+    writers = {"open", "unlink", "remove", "replace", "rename", "mkdir", "makedirs", "chmod", "write", "write_text",
+               "commit", "prepare", "release", "taken", "seal", "void", "refused", "resume", "reconcile",
+               "sweep_temporaries", "_make", "_store", "_sendable", "make", "fsync", "_sync_dir", "take", "publish"}
+    assert called & writers == set()
+    assert "?mode=ro" in src and src.count("sqlite3.connect(") == 1
