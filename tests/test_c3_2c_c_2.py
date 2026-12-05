@@ -765,3 +765,69 @@ def test_c3_2c_c_2_sol_fb13118_6_an_unreadable_outbox_entry_makes_the_node_not_r
     finally:
         os.unlink(entry)
     assert node_runs.readiness(w.node) == {"version": V, "ready": True}
+
+
+# ---------------------------------------------------------------- Sol's review of dcfe0d0
+
+
+@pytest.mark.parametrize("node_kind", ["key-on", "key-off-stateless"])
+def test_c3_2c_c_2_sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_never_released(worlds, node_kind):
+    """(Finding 2) A base-build hub lists a marked run with a stop already set and does not affirm the protocol: the
+    node sends no release of it (no "stopped before start"), key on or off; with the hub's word, it does."""
+    w = worlds() if node_kind == "key-on" else worlds(sup=False)
+    if node_kind == "key-off-stateless":
+        assert w.node.run_sup is None and w.node.owns_no_run_state()
+        w.node.hub_marked = True        # (its hub's hello answer said so: it fetches stating the protocol)
+    no_echo(w)
+    a = w.hub.assign("r1", "out x", supervised=True, stop="terminate")
+    for _ in range(3):
+        w.node.tick()
+    assert w.hub.tried == [] and w.seen == []
+    w.hub.word_back()
+    w.node.tick()
+    assert [(b["state"], b["go"], b["attempt"], b["error"]) for _r, b in w.hub.tried] == [
+        ("ended", False, a, "stopped before start")]
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["assigned", "stopped-before-start"])
+def test_c3_2c_c_2_sol_dcfe0d0_3_a_failed_lookup_of_the_outbox_proves_nothing(nenv, monkeypatch, stopped):
+    """(Finding 3) A key-off node with no run supervision whose look at its run outbox fails (not "no such file": a
+    permission error) cannot rule out a disposition there: no typed refusal, no "stopped before start"; held."""
+    rid, a, _ = published(nenv)
+    if stopped:
+        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    real = os.lstat
+
+    def lstat(path, *args, **kw):
+        if str(path).endswith(os.sep + "run-outbox"):
+            raise PermissionError(13, "denied")
+        return real(path, *args, **kw)
+    monkeypatch.setattr(os, "lstat", lstat)
+    node = nenv.node
+    assert node.owns_no_run_state() is False
+    node.last_hello = float("-inf")
+    node.tick()
+    node.tick()
+    r = nodes.run(nenv.board, rid)
+    assert r["state"] == "assigned" and r.get("disposition") is None and nenv.node_spawner.calls == []
+
+
+@pytest.mark.parametrize("word", [True, 1.0, "1", None])
+def test_c3_2c_c_2_sol_dcfe0d0_4_only_the_exact_integer_version_is_the_hubs_word(worlds, word):
+    """(Finding 4) `true` and `1.0` equal 1 in Python: no version 1. A hub answering them is no hub that affirmed the
+    protocol: nothing starts."""
+    from agent_comms.node import Node as _Node
+    assert _Node.affirms({"run_attempts": 1}) is True and _Node.affirms({"run_attempts": word}) is False
+    w = worlds()
+    real = w.hub.request
+
+    def request(method, path, json=None, **kw):
+        out = real(method, path, json=json, **kw)
+        if path == "/api/nodes/assignments" and "run_attempts" in out.body:
+            out.body["run_attempts"] = word
+        return out
+    w.hub.request = request
+    w.hub.assign("r1", "out x exit 0")
+    for _ in range(3):
+        w.node.tick()
+    assert w.seen == [] and w.hub.tried == []

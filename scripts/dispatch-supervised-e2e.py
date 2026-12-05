@@ -124,16 +124,27 @@ class Run:
             out["codex-long"] = ("codex-cli", codex)
         return out
 
+    def child_environ(self) -> dict[str, str]:
+        """The environment the node gives a dispatched Codex run: `dispatch.child_env` over the node process's own
+        environment (this run's, with the node's AGENT_COMMS_HOME), as `Node._start` builds it."""
+        from agent_comms.dispatch import DispatchConfig, child_env
+        node_env = self.env | {"AGENT_COMMS_HOME": str(self.node_home)}
+        return child_env("codex-ok", DispatchConfig(), environ=node_env, runtime="codex-cli")
+
     def codex_quiet(self) -> list[str]:
         """`-c` overrides that disable every MCP server the user's Codex configuration names, for this run's Codex
         processes only (scripts/session-host-e2e.py's `codex_quiet`): the names come from `codex mcp list --json`, and
         the list is asked again WITH the overrides; any server still enabled, or a name no override can carry, stops the
         run before anything is launched."""
         base = [self.args.codex_bin, "mcp", "list", "--json", "--disable", "plugins", "--disable", "apps"]
+        env = self.child_environ()
 
         def listed(extra: list[str]) -> list[dict]:
-            r = subprocess.run(base + extra, cwd=str(self.tmp), capture_output=True, text=True, timeout=60,
-                               env=self.env)
+            # (Sol's review of dcfe0d0, finding 1) in the environment and the directory the dispatched Codex itself
+            # gets (the node's `child_env`, which keeps only its allowlist: an inherited CODEX_HOME is dropped), so the
+            # configuration checked is the one the run loads
+            r = subprocess.run(base + extra, cwd=str(self.checkout), capture_output=True, text=True, timeout=60,
+                               env=env)
             if r.returncode != 0:
                 raise SystemExit(f"FAIL: `codex mcp list` failed:\n{r.stderr[-800:]}")
             return [x for x in json.loads(r.stdout) if isinstance(x, dict)]

@@ -61,6 +61,42 @@ def test_the_real_codex_runner_disables_every_configured_mcp_server_before_anyth
         shutil.rmtree(run.tmp, ignore_errors=True)
 
 
+FAKE_CODEX_HOMED = """#!{python}
+import json, os, sys
+args = sys.argv[1:]
+open({where!r}, "a").write(json.dumps([os.getcwd(), os.environ.get("CODEX_HOME")]) + "\\n")
+off = {{a.split("=")[0][len("mcp_servers."):-len(".enabled")] for a in args if a.endswith(".enabled=false")}}
+if args[:2] == ["mcp", "list"]:
+    # another configuration (CODEX_HOME) names no server; the default one, the one a dispatched child loads, names one
+    names = [] if os.environ.get("CODEX_HOME") else ["agent-comms"]
+    print(json.dumps([{{"name": n, "enabled": n not in off}} for n in names]))
+"""
+
+
+def test_the_codex_check_reads_the_configuration_the_dispatched_child_loads(tmp_path, monkeypatch):
+    """(Sol's review of dcfe0d0, finding 1) An inherited CODEX_HOME names ANOTHER configuration. The node's child
+    environment (`dispatch.child_env`) drops it, so the run loads the default one: the check is made in that same
+    environment and in the run's checkout, and disables the default configuration's server."""
+    import shutil
+    import types
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-codex-home"))
+    where = tmp_path / "calls.jsonl"
+    fake = tmp_path / "codex"
+    fake.write_text(FAKE_CODEX_HOMED.format(python=sys.executable, where=str(where)))
+    fake.chmod(0o700)
+    mod = script()
+    run = mod.Run(types.SimpleNamespace(claude_bin=None, codex_bin=str(fake), keep=False))
+    try:
+        assert run.env.get("CODEX_HOME"), "(the run's own environment inherits it)"
+        runner = run.agents()["codex-ok"][1]
+        assert "mcp_servers.agent-comms.enabled=false" in runner
+        import json as _json
+        calls = [_json.loads(x) for x in where.read_text().splitlines()]
+        assert calls and all(c == [str(run.checkout), None] for c in calls), calls
+    finally:
+        shutil.rmtree(run.tmp, ignore_errors=True)
+
+
 def test_the_supervised_dispatch_end_to_end_script_passes_with_the_stand_in(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_COMMS_", "BOARD_"))}
     proc = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "dispatch-supervised-e2e.py")],

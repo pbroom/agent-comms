@@ -542,15 +542,34 @@ class Node:
     @staticmethod
     def affirms(got: Any) -> bool:
         """(Sol's review of fb13118, finding 2) The hub's answer to a stating fetch affirms the run-attempt protocol."""
-        return isinstance(got, dict) and got.get("run_attempts") == node_runs.RUN_ATTEMPTS_VERSION
+        # (Sol's review of dcfe0d0, finding 4) an exact integer: JSON true and 1.0 are no version 1
+        v = got.get("run_attempts") if isinstance(got, dict) else None
+        return type(v) is int and v == node_runs.RUN_ATTEMPTS_VERSION
+
+    def _say_unaffirmed(self, rid: str) -> None:
+        """(Sol's reviews of fb13118 and dcfe0d0, finding 2) A marked run held because its listing's hub did not affirm
+        the run-attempt protocol: said once (a fixed text, the run id only)."""
+        if rid not in self.waits_said:
+            self.waits_said.add(rid)
+            log.warning("run %s: a supervised assignment from a hub that did not affirm the run-attempt protocol: "
+                        "held, nothing started", rid)
 
     def owns_no_run_state(self) -> bool:
         """(Sol's review of fb13118, finding 3) A node with no run supervision (its key off, and no run state at its
         start) that can PROVE no attempt of a run is started or owned here: its journal was restored whole at its one
         location, with no run's record (else `run_sup` would be built), and no run outbox exists there now."""
         from . import run_outbox
-        return (self.run_sup is None and self.journal_whole
-                and not os.path.lexists(os.path.join(self.state.root, run_outbox.OUTBOX_DIR)))
+        if self.run_sup is not None or not self.journal_whole:
+            return False
+        # (Sol's review of dcfe0d0, finding 3) only a lookup that answers "no such file" is absence: any other failure
+        # to look (a permission error, an unmounted root) cannot rule out a disposition there
+        try:
+            os.lstat(os.path.join(self.state.root, run_outbox.OUTBOX_DIR))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
 
     def _report(self, run_id: str, state: str, **fields) -> dict | None:
         try:
@@ -590,6 +609,10 @@ class Node:
                         if not self._sup_owns(rid):     # (C3-2c-a: an attempt still owned is reported at its release)
                             if not marked:
                                 self._report(rid, "ended", error="stopped before start")
+                            elif not self.hub_speaks:
+                                # (Sol's review of dcfe0d0, finding 2) no release of a marked run on a listing
+                                # whose hub did not affirm the protocol: held, said once, as `_start` holds it
+                                self._say_unaffirmed(rid)
                             elif (self.run_sup is not None and node_runs.hub_attempt_of(r) is not None
                                   and node_runs.knows_all(self)
                                   and not node_runs.fenced(self, node_runs.hub_attempt_of(r))):
@@ -597,8 +620,7 @@ class Node:
                             elif self.run_sup is not None and node_runs.hub_attempt_of(r) is not None:
                                 # (C3-2c-b-3, P0-2) not reported: said once, as `_start` says it
                                 self._say_journal_wait()
-                            elif (node_runs.hub_attempt_of(r) is not None and self.hub_speaks
-                                  and self.owns_no_run_state()):
+                            elif node_runs.hub_attempt_of(r) is not None and self.owns_no_run_state():
                                 # (Sol's review of fb13118, finding 3) a key-off node with provably nothing of it
                                 attempt = node_runs.hub_attempt_of(r)
                                 node_runs.no_go(self, rid, attempt, "stopped before start")
@@ -883,10 +905,7 @@ class Node:
             # (Sol's review of fb13118, finding 2) a marked run on a listing whose hub did not affirm the run-attempt
             # protocol (a hub that lists marks without enforcing it: the base build): nothing starts and nothing is
             # refused; held, said once
-            if rid not in self.waits_said:
-                self.waits_said.add(rid)
-                log.warning("run %s: a supervised assignment from a hub that did not affirm the run-attempt protocol: "
-                            "held, nothing started", rid)
+            self._say_unaffirmed(rid)
             return
         if hub_attempt is not None and self.run_sup is None and self.owns_no_run_state():
             # (Sol's review of fb13118, finding 3) its key off and no run state here, provably: no CLI of it started
