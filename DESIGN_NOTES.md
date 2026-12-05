@@ -27891,7 +27891,10 @@ Read when each process starts; a change needs a restart.
    dispatchers_key`). The canary proceeds with the DISPATCHER's key off.
 4. NOT with this build: the dispatcher's key stays off until the follow-up PR "one readiness decision per pass" ships
    ("Known limits of the key-on dispatcher" below). Then, on the owner's separate yes: the dispatcher's key on,
-   dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said.
+   dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said. (C3-2c-d is that
+   follow-up PR: its four windows are closed, "Ownership C3-2c-d" at the end. The dispatcher's key still needs the
+   owner's separate yes, after the canary node of step 3; S, the storage-binding prerequisite for a state root off
+   the data directory's device, still stands. No file turns any key on.)
 5. Rollback: part 1's procedure, where "stop minting" now means the DISPATCHER's key off (and the dispatcher
    restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
    owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
@@ -28426,6 +28429,10 @@ more, carried as activation blockers for the dispatcher's key (next subsection).
 The orchestrator's ruling on Sol's delta review of 5fae418 (option L, agreed in a structure consult). One dispatch
 pass reads readiness at several moments; a hello landing between two of them makes the pass disagree with itself.
 The bot's three guards above stay, with their pins and rows; the rest of the family is carried, not fixed here.
+(C3-2c-d: all four windows below are CLOSED by "one routing decision per pass", the prerequisite (a) names; the
+bot's three guards are replaced by that decision, their pins kept and their rows re-anchored. See "Ownership C3-2c-d"
+at the end. The rule in (a) now reads: the dispatcher's key may be turned on only on the owner's separate yes, after
+the canary node, and S still applies.)
 
 **(a) The rule.** The DISPATCHER's `[dispatch.runs] supervisor` stays OFF everywhere until a follow-up PR, "one
 readiness decision per pass", ships. The node key's canary does not need it: with the dispatcher's key off nothing is
@@ -28512,4 +28519,150 @@ Each was caught on part 1's head; a part 2 change made it miss. Tests only; each
   wait comes FIRST: routing by access and the preflight are not asked for a run that waits. The pin `..._with_no_ready_
   node_the_run_gets_no_assignment_and_the_status_says_why` now spies on both (`['_route_by_access', '_preflight', ...]
   == []` under the row, 4 cases). (C3-2c-d part 0 d) Its neighbour in the rows table, "a run for a node waits when no
-  node it could go to is ready", said "the same 6": wrong; applied by hand on c648b33 it fails 14 pins, listed there.
+  node it could go to is ready", said "the same 6": wrong; applied by hand on c648b33 it fails 14 pins, listed there
+  (13 on C3-2c-d's head: the bot's preflight pin no longer reaches it).
+
+## Ownership C3-2c-d: one routing decision per pass
+
+From c648b33 (main with #156). The follow-up PR "Known limits of the key-on dispatcher" named as the prerequisite for
+the dispatcher's key. One PR, as Sol asked: the decision and both commit-time checks belong together. Pins:
+tests/test_c3_2c_d.py ("D"), the kept pins of tests/test_c3_2c_c_2.py ("P"). Rows: scripts/mutation_rows_c3_2c_c.py,
+keys DS13, HN13, AC13 (new), and five DS12 rows re-anchored; each applied by hand, each caught (the table at the end).
+No SQL migration, no record version, nothing a node runs (node.py, node_runs.py, supervisor_state.py untouched), and
+no file turns any key on.
+
+### What is true
+
+- With the dispatcher's key on, each pending item that is neither an inbox delivery nor a managed continuation gets
+  ONE routing decision per pass (`dispatch.Decision`, `Dispatcher._decide`), built from one read snapshot (a read
+  transaction: WAL gives every table as it stood at one moment). Its kind is exactly one of LOCAL, REMOTE (its node),
+  WAIT (typed: `node_not_ready` with each node's readiness reason, `browser_node_full`, `signed_in_node_full`,
+  `signed_in_busy`), HANDOFF (signed-in work whose agent genuinely holds no route, with the holders it may go to), or
+  FAILED (no route at all, or the preflight's genuine error). It carries the request and agent, the node and this
+  machine's runner, the project and checkout, the bound browser origins (signed-in and headless), the node's access and
+  capability, its freshness (last hello, readiness time) and its projected capacity (runs now, max_concurrent). It is
+  computed with main's own helpers in main's order, so it answers what the steps would have answered at that moment.
+- It is transient: never stored. Only a readiness wait's reasons are kept on the pending item (`ready_wait`, as
+  before); the route handed to `_launch` (`item["route"]`) is taken off the item whenever the reservation refuses or
+  the launch returns.
+- Every later step of the pass takes its routing answers from it and asks the hub's tables for no other: `_preflight`
+  (signed-in route, node), `_route_by_access` (only a HANDOFF decision is handed off, to the holders it named),
+  `_browser_blocker` / `_headless_blocker` (whether a node can attach a browser; each signed-in origin's route),
+  `_destination` (the route itself), `_launch_check` and `_launch` (through `item["route"]`). The request's own gates
+  (a denial, its bound target, its declared outputs) and this machine's checks are read as before: genuine errors and
+  authorization denials are kept as they are today.
+- A later check may only INVALIDATE the decision. Then the item defers: its trigger stays pending, nothing is charged
+  net (refused inside the reservation, or the launch refunded), its claim is released, no replacement route is
+  chosen in the same pass, and a missing remote candidate is never taken for "run it here".
+  - **The reservation** (`_launch_check`, inside its transaction): `_route_check` asks `nodes.fits` whether the
+    decision's node still takes exactly that route (the hub's grant, its runner and project, its signed-in access or
+    headless browser, its liveness, its readiness, its room). A readiness reason refuses with NODE_NOT_READY and keeps
+    `ready_wait` = {node: reason}, saved in that pass, so `board dispatch list` says it on the FIRST refused pass
+    (carried item c); a route gone or a full node refuses with ROUTE_CHANGED and says no readiness wait.
+  - **The handoff** (`access.route_successor(revalidate=)`): asked FIRST inside its own write transaction
+    (`_handoff_check`): (i) the original still qualifies: its request unchanged (recipient, state, version, agent), its
+    bound origins the same, and its agent genuinely without a route: none here and no node holding that sign-in, ready
+    or not (one merely unready or full is a WAIT, never a handoff); (ii) the exact successor route still holds: its
+    approval and the hub's opt-in list now, and its route ("local", or that node, ready) the same. Drift raises
+    `HandoffDeferred` (a typed word, logged by name only): no successor, the original not blocked, its trigger kept, and
+    `_route_by_access` answers DEFERRED, which ENDS this item's pass (never the preflight). The preflight retry decides
+    the same way with the key on (a request whose node waits stays blocked; a handoff from there is revalidated too).
+  - **The publication** (`nodes.assign(check=)`, a marked run only): after its own readiness recheck and before any
+    write, the same `_route_check` in the same transaction; drift is `RouteChanged` (a `NotReady`): nothing published,
+    the launch refunded, the record `unpublished` with its own note, the claim released, the trigger kept.
+- `_node_wait` (the bot's three rechecks of 312e9dc) is removed: with the key on every step takes the decision; with
+  the key off it answered None at once, always.
+
+### The four windows, each closed
+
+| Window | Closed by | Pin |
+|---|---|---|
+| 1 the generic-node fallback for headless work | the reservation checks the decision's node (the capable one), never a recomputed one: deferred, never the generic node | D `..._w1_the_only_capable_node_lost_at_the_reservation_never_falls_back_to_a_generic_one` |
+| 2 a browser blocker failing after the reservation | `_launch`'s blockers take routing from the decision; the publication checks the route's needs and readiness in its transaction | D `..._w2_eligibility_changing_after_the_reservation_defers_never_fails[signed-in-access-dropped|headless-browser-dropped|readiness-lost]` |
+| 3 a stale preflight error | the preflight takes where the run goes from the decision: no error from a later read | D `..._w3_readiness_lost_and_regained_around_the_preflight_never_fails_the_run[before-the-reservation|after-the-pass]` |
+| 4 the access handoff after its guard | the handoff revalidates both routes in its own transaction; a deferral ends the pass | D `..._w4_the_originals_route_restored_just_before_the_handoff_commits_nothing[ready|unready]`, `..._w4_the_successor_invalidated_...`, `..._w4_the_original_request_changed_...` |
+
+Each asserts the original queued (or, when the human changed it, as the human left it), no successor, no assignment,
+nothing charged net, then ONE correct launch on a later pass ([before-the-reservation]: in that pass, never failed).
+Also: D `..._the_reservation_launches_on_the_decisions_node_never_a_newer_answer` (a node newer than the decision is
+not taken in its place), `..._a_node_full_by_the_reservation_defers_the_item` (projected capacity),
+`..._a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait`, `..._the_waiting_reason_shows_on_the_first_
+refused_pass` (item c), `..._the_preflight_retry_with_the_key_on_never_hands_off_a_request_whose_node_waits`.
+
+### Kept pins, restated
+
+- The publication's `NotReady` pins stand and fail for their own reason: P `..._assign_rechecks_readiness_inside_its_
+  transaction`, `..._sol_fb13118_5_...`, `..._readiness_changing_between_the_choice_and_the_commit` (its hook passes
+  `check` through, two lines), `..._an_unpublished_record_gives_an_older_dispatcher_nothing_to_settle` (the same).
+- The bot's pins stand unchanged but one: `..._before_routing_by_access_never_reroutes` injects the loss after the
+  pass's decision (it hooked `_browser_node_busy`, which a key-on pass no longer asks; its answer is the decision's).
+- The key-off pins of #156 stand unchanged (`..._key_off_the_node_sends_mains_requests_...`, the forward database,
+  the dispatcher-local and hosted-session pins).
+
+### What a key-off dispatcher runs, and why it is unchanged
+
+`supervised_runs` False: `_decide` is never called (the gate in `_launch_due` and the preflight retry is the key);
+`decision` is None everywhere. Each touched function then runs main's code: the decision is passed only when there
+is one (`_given`), so every call has main's shape; `_preflight`, `_route_by_access`, `_browser_blocker`,
+`_headless_blocker` and `_destination` take their `decision is None` branch, which is main's text; `_launch_check`'s
+route check needs a decision; the removed `_node_wait` calls answered None with the key off; `routed == DEFERRED` is
+never true (DEFERRED needs a decision); the new NODE_NOT_READY / ROUTE_CHANGED branch needs a decision's refusal;
+`route_successor` gets no `revalidate` and `nodes.assign` no `check` (both None: main's); the `route` pops need a
+decision. Pin D `..._key_off_every_touched_path_is_called_and_writes_as_on_main` (no decision made; no `decision`,
+`revalidate` or `check` keyword reaches any step; a handoff and a node run as main's, unmarked), with the existing
+key-off suites (test_dispatch, test_nodes, test_access_routing, test_preflight_retry, test_hosted_spawn's monkeypatched
+blockers with main's signatures).
+
+### Not proved
+
+- The snapshot's isolation against a hello from another process is stood in for in-process (the tests' hooks write
+  between steps, never inside the snapshot); WAL's read isolation itself is SQLite's.
+- `_headless_blocker`'s decision answers are not caught on their own: `_browser_blocker` asks the same thing first, so
+  no row there; the capacity waits of `_decide` (`browser_node_full`, `signed_in_*`) are main's waits moved, pinned by
+  main's key-off tests only.
+- The handoff's origins and approval drift checks have no pin of their own (the request, original and successor
+  checks do).
+- Real CLIs and the end-to-end script's real modes (the orchestrator runs them); power loss; Linux.
+
+### Rows (scripts/mutation_rows_c3_2c_c.py)
+
+Each applied by hand on tests/test_c3_2c_d.py and tests/test_c3_2c_c_2.py (DS12: with test_c3_2c_b_3_hub.py and
+test_c3_2c_b_3_e2e.py), then restored (`git diff` empty). All 25 caught.
+
+| Row | Failing assertion |
+|---|---|
+| DS13 the reservation and the launch take the decision's route | the decision's-node pin (`'desk' == 'laptop'`) |
+| DS13 the route check asks what the route needs | W2 [signed-in-access-dropped], [headless-browser-dropped] (published: pending `[] == [1]`) |
+| DS13 a route gone or full defers, not a readiness wait | the capacity pin (`'ready_wait' not in ...`) |
+| DS13 a refused reservation is said from that pass | the first-pass pin (no waiting run); P bot preflight (`KeyError: 'ready_wait'`) |
+| DS13 a handoff only for an agent genuinely without a route | W2 [signed-in-access-dropped], W4 [ready|unready], the retry pin, P bot routing |
+| DS13 the browser blocker takes the decision's browser node | W2 [headless-browser-dropped] (`'blocked' == 'queued'`) |
+| DS13 the browser blocker takes the decision's signed-in routes | W2 [signed-in-access-dropped|readiness-lost] (`'blocked' == 'queued'`), P bot routing |
+| DS13 the publication checks the decision's route | W2 [signed-in-access-dropped|headless-browser-dropped] (published) |
+| DS13 the key-on handoff is revalidated in its transaction | the four W4 pins (`'blocked' == 'queued'`) |
+| DS13 a handoff deferral is caught as one | the four W4 pins |
+| DS13 a deferred handoff ends the item's pass | W4 [ready|unready], successor (trigger lost: `[] == [1]`) |
+| DS13 the handoff's original request must be unchanged | W4 request-changed (a successor committed) |
+| DS13 the handoff's original must still lack its route | W4 [ready] (`'blocked' == 'queued'`) |
+| DS13 the handoff's successor route must still hold | W4 successor (`'blocked' == 'queued'`) |
+| DS13 the preflight retry decides with the key on | the retry pin (a successor committed) |
+| AC13 the handoff revalidates first inside its transaction | the four W4 pins |
+| HN13 the publication asks the route check inside its transaction | W2 [signed-in-access-dropped|headless-browser-dropped] |
+| HN13 a node no longer offering the route does not fit it | first SURVIVED (readiness(None) refuses too); caught by the route-gone pin added for it (`[] == []`: a readiness wait said) |
+| HN13 a node no longer ready does not fit the route | W1, the first-pass pin, P bot reservation [key-off-hello], P bot routing |
+| HN13 a full node does not fit the route | the capacity pin (a run made) |
+| DS12 with no ready node the run waits (re-anchored on `_decide`'s first step) | 14 pins: the 4 wait cases, both bot reservation cases, W1, W4 [unready], ... |
+| DS12 Bot 312e9dc the reservation never takes no ready node for a local run (re-anchored on `_launch_check`'s route check) | 8 pins: both bot reservation cases, the bot preflight and routing pins, W1, capacity, route gone, first pass |
+| DS12 Bot 312e9dc a failed preflight is no failure while the node is not ready (re-anchored: the preflight's node is the decision's) | P bot preflight, both W3 cases |
+| DS12 Bot 312e9dc routing by access never reroutes while the node is not ready (re-anchored on the handoff's unready clause) | W4 [unready] (`'blocked' == 'queued'`) |
+| DS12 Bot 312e9dc the recheck is the key on only (re-anchored on the decision's key gate) | 29 key-off pins (test_nodes, the key-off parity pin, the dispatcher-death pin, ...) |
+
+**Older rows in the functions changed, re-applied by hand (all still caught, none re-pinned):** DS10 "C3-2b-3 d the
+seam publishes marked" (8 pins of test_c3_2c_b_3_hub.py), "... a failure after publication keeps the reservation"
+(its pin), "... a launch never published is recorded unmarked" (both-records pin); DS12 "a node no longer ready at
+publication" (6, W2 among them), "an unpublished record settles nothing" (6); HN12 "a marked assignment is published
+only while its node is ready, read in its transaction" (the direct assign pin, fb13118 5, W2 [readiness-lost]: the
+race pin no longer catches it alone, the new check refusing too), "Sol fb13118 5 ..." (its pin); and, for outcomes
+the new reservation check could also produce, DS12 "the dispatcher's / headless check's / signed-in route's node
+choice asks readiness" (the static pin; the dispatcher's also the two-node pin, the signed-in route's also W4
+successor) and "a run for a node waits when no node it could go to is ready" (13).
