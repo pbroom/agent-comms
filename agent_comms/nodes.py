@@ -67,7 +67,11 @@ NODE_REASONS = ("supervision_not_working", "journal_not_whole", "outbox_unreadab
 
 class NotReady(Conflict):
     """(C3-2c-c part 2) A supervised assignment's node is not ready inside the publication transaction: nothing is
-    published (the dispatcher's launch waits for a ready node)."""
+    published (the dispatcher's launch waits for a ready node). (C3-2c-d) `why`: the typed reason, for the status."""
+
+    def __init__(self, message: str = "", why: str | None = None):
+        super().__init__(message)
+        self.why = why
 
 
 # (C3-2c-d) Why a node chosen for a route no longer fits it (`fits`), beside the readiness reasons above
@@ -82,8 +86,7 @@ class RouteChanged(NotReady):
     dispatcher's launch is given back for a fresh decision on a later pass."""
 
     def __init__(self, node: str, why: str):
-        super().__init__(f"node {node} no longer fits this run's route ({why}): nothing is published")
-        self.why = why
+        super().__init__(f"node {node} no longer fits this run's route ({why}): nothing is published", why)
 
 
 MAX_ITEMS = 200
@@ -636,7 +639,7 @@ def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = No
         # (Sol's review of fb13118, finding 5) judged at a time read INSIDE the transaction: a wait for the write lock
         # that crosses the freshness deadline must not publish on the earlier time
         if run_attempts.supervised(run) and (why := readiness(_get(c, NODE_PREFIX + node), board.now())) is not None:
-            raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published")
+            raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published", why)
         if check is not None and run_attempts.supervised(run) and (why := check()) is not None:
             raise RouteChanged(node, why)
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)

@@ -999,8 +999,10 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
         # (C3-2c-c part 2) launches waiting for a node ready for supervised runs: only while there is one
         waiting = dispatch.waiting_runs(board, p)
         stated = dispatch.stated_readiness(board, p)    # (only nodes whose key is on say anything)
+        deferred = dispatch.deferred_runs(board, p)     # (C3-2c-d: the key-on dispatcher's other deferrals)
         out({"dispatcher": status, "rules": rules, "inbox_policies": policies, "runs": runs, "runners": config.runners}
             | ({"waiting_for_ready_node": waiting} if waiting else {})
+            | ({"deferred_last_pass": deferred} if deferred else {})
             | ({"supervised_run_readiness": stated} if stated else {}),
             "\n".join([st] + runners
                       + [f"node {n}: supervised runs {why}" for n, why in sorted(stated.items())]
@@ -1010,6 +1012,10 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
                          + [f"  {w['agent']} thread {w['thread_id']} request {w['post_id']}: "
                             + ", ".join(f"node {n} {why}" for n, why in sorted(w["nodes"].items())) for w in waiting]
                          if waiting else [])
+                      + (["deferred at the dispatcher's last pass:"]
+                         + [f"  {w['agent']} thread {w['thread_id']} request {w['post_id']}: {w['reason']}"
+                            + (f" (node {w['node']})" if w.get("node") else "") for w in deferred]
+                         if deferred else [])
                       + (["recent launches:"] + [_fmt_run(x) for x in runs] if runs else ["(no launches yet)"])))
     elif a.dispatch_cmd == "revoke":
         r = board.revoke_dispatch_rule(p, a.rule_id)

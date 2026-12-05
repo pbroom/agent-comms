@@ -88,6 +88,28 @@ def held(env, post, charged_before) -> None:
     assert left(env) == charged_before, "nothing charged net"
 
 
+def deferred(env) -> list[tuple]:
+    """(Sol's review of fc91a63, finding 5) What the status says was deferred at the last pass: (request, reason, node)."""
+    return [(d["post_id"], d["reason"], d["node"]) for d in dispatch.deferred_runs(env.board, env.p["human"])]
+
+
+def link(env, wrapper_id: int, source_id: int, recipient="grok") -> None:
+    """A server-made recovery lineage: `wrapper_id` inherits `source_id`'s execution requirements (recovery.py)."""
+    import json
+    from agent_comms import recovery
+    env.board.conn.execute("INSERT INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)",
+                           (recovery.PREFIX + f"{wrapper_id}.1",
+                            json.dumps({"sources": [{"post_id": source_id, "recipient": recipient}]}), "human",
+                            env.board.now()))
+
+
+def block(env, post, recipient="grok") -> None:
+    from agent_comms import requests
+    [row] = [r for r in env.board.get_post(env.p["human"], post["id"])["requests"] if r["recipient"] == recipient]
+    requests.progress(env.board, env.p["human"], env.sid["human"], post["id"], recipient, "blocked",
+                      reason="held by the human", expected_version=row["version"])
+
+
 def one_launch(env, agent="grok", where="laptop") -> dict:
     [r] = [r for r in runs(env) if r["status"] not in ("unpublished",)]
     assert r["agent"] == agent and r["node"] == where and r.get("supervised") is True, r
@@ -154,6 +176,7 @@ def test_c3_2c_d_a_node_full_by_the_reservation_defers_the_item(nenv, monkeypatc
     nenv.d.tick()
     assert runs(nenv) == [] and request_state(nenv, post) == "queued" and left(nenv) == charged
     assert [i["post_id"] for i in pending(nenv)] == [post["id"]] and "ready_wait" not in pending(nenv)[0]
+    assert deferred(nenv) == [(post["id"], nodes.NODE_FULL, "laptop")], "said from the first deferred pass"
     nodes.report(nenv.board, nenv.p["laptop"], "busy", "ended", exit_code=0)
     nenv.clock.advance(1)
     nenv.d.tick()
@@ -161,7 +184,7 @@ def test_c3_2c_d_a_node_full_by_the_reservation_defers_the_item(nenv, monkeypatc
     assert r["node"] == "laptop" and r.get("supervised") is True
 
 
-def test_c3_2c_d_a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait(nenv, monkeypatch):
+def test_c3_2c_d_a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait(nenv, monkeypatch, capsys):
     """The laptop, still ready, stops offering the signed-in access the decision chose it for, just before the
     reservation: the item defers (nothing charged, no record, no assignment), and it is NOT said to wait for a ready
     node (the laptop is ready; its route is what changed). Restored: launched there once."""
@@ -176,6 +199,12 @@ def test_c3_2c_d_a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait
     held(nenv, post, charged)
     assert runs(nenv) == [] and "ready_wait" not in pending(nenv)[0]
     assert dispatch.waiting_runs(nenv.board, nenv.p["human"]) == []
+    assert deferred(nenv) == [(post["id"], nodes.ROUTE_GONE, "laptop")], "said from the first deferred pass"
+    from agent_comms import cli
+    from test_c3_2c_c_release import _cli
+    _cli(nenv, monkeypatch, nenv.tokens["human"])
+    cli.main(["dispatch", "list"])
+    assert f"request {post['id']}: route_gone (node laptop)" in capsys.readouterr().out
     hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
     nenv.clock.advance(1)
     nenv.d.tick()
@@ -208,6 +237,11 @@ def test_c3_2c_d_w2_eligibility_changing_after_the_reservation_defers_never_fail
     [d] = runs(nenv)
     assert d["status"] == "unpublished" and not d.get("error"), d
     assert ("what its route needs no longer held" in d["note"]) is (change != "readiness-lost"), d["note"]
+    # (Sol's review of fc91a63, finding 5) the publication's deferral is said from this pass on, typed
+    if change == "readiness-lost":
+        assert dispatch.waiting_runs(nenv.board, nenv.p["human"])[0]["nodes"] == {"laptop": nodes.NOT_ADVERTISED}
+    else:
+        assert deferred(nenv) == [(post["id"], nodes.ROUTE_GONE, "laptop")]
     assert nenv.board.conn.execute("SELECT COUNT(*) FROM board_state WHERE key LIKE ?",
                                    (dispatch.CLAIM_PREFIX + "%",)).fetchone()[0] == 0, "the claim released"
     hi(nenv, "laptop", cap=ready(), **route)
@@ -282,6 +316,7 @@ def test_c3_2c_d_w4_the_originals_route_restored_just_before_the_handoff_commits
     nenv.d.tick()
     held(nenv, post, charged)
     assert runs(nenv) == [], "no record: deferred before the preflight"
+    assert deferred(nenv) == [(post["id"], "original_has_a_route", None)]
     if restored == "unready":
         nenv.d.tick()
         held(nenv, post, charged)
@@ -305,6 +340,7 @@ def test_c3_2c_d_w4_the_successor_invalidated_just_before_the_handoff_commits_no
     before(monkeypatch, access, "route_successor", lambda: codex(None))
     nenv.d.tick()
     held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], "successor_route_changed", None)]
     codex(ready())
     nenv.clock.advance(1)
     nenv.d.tick()
@@ -336,6 +372,7 @@ def test_c3_2c_d_w4_the_original_request_changed_just_before_the_handoff_commits
     assert routed(nenv) == [] and assigned(nenv) == [] and runs(nenv) == []
     [row] = nenv.board.get_post(nenv.p["human"], post["id"])["requests"]
     assert row["state"] == "blocked" and row["reason"] == "held by the human"
+    assert deferred(nenv) == [(post["id"], "request_changed", None)]
     nenv.d.tick()
     assert routed(nenv) == [] and pending(nenv) == []
 
@@ -364,6 +401,195 @@ def test_c3_2c_d_the_preflight_retry_with_the_key_on_never_hands_off_a_request_w
     assert routed(nenv) == []
     [r] = [r for r in runs(nenv) if r["status"] != "preflight_failed"]
     assert r["agent"] == "grok" and r["node"] == "laptop" and r.get("supervised") is True
+
+
+def test_c3_2c_d_w4_the_originals_origins_changed_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
+    """The original's bound origins change before the handoff's transaction (a recovery lineage now carries a second
+    signed-in origin): the handoff, decided for the old origins, writes nothing, said `origins_changed`."""
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+
+    def another_origin():
+        other = human_post(nenv, ["grok"], body="Another", browser_requirement={
+            "recipient": "grok", "target_url": "https://other.example/x", "execution_context": "desktop"})
+        block(nenv, other)
+        link(nenv, post["id"], other["id"])
+    before(monkeypatch, access, "route_successor", another_origin)
+    nenv.d.tick()
+    assert routed(nenv) == [] and assigned(nenv) == [] and request_state(nenv, post) == "queued"
+    assert deferred(nenv) == [(post["id"], "origins_changed", None)]
+
+
+def test_c3_2c_d_w4_the_successors_approval_withdrawn_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
+    """codex's approval for the thread is revoked between the selection and the handoff's transaction: no successor is
+    written, said `successor_not_approved`; the original stays queued."""
+    grok, codex = handoff_world(nenv)        # (its approval covers both; a second, codex's own, is revoked)
+    nenv.board.revoke_dispatch_rule(nenv.p["human"], nenv.board.active_dispatch_rules(nenv.p["human"])[0]["id"])
+    allow(nenv, agents=["grok"])
+    rule_c = allow(nenv, agents=["codex"])
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+    before(monkeypatch, access, "route_successor",
+           lambda: nenv.board.revoke_dispatch_rule(nenv.p["human"], rule_c["id"]))
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued"
+    assert deferred(nenv) == [(post["id"], "successor_not_approved", None)]
+
+
+def test_c3_2c_d_sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_pass(nenv, monkeypatch):
+    """Two holders, claude then codex (name order). claude passes every check at selection, then is refused inside the
+    handoff's transaction (its authorization withdrawn meanwhile): nothing is written and codex is NOT taken in its
+    place that pass (deferred, `handoff_refused`). On the next pass claude, still refused, is passed over at selection
+    and codex takes it: one handoff."""
+    from agent_comms.core import Conflict
+    grok, codex = handoff_world(nenv)
+    nenv.d.config.nodes["desk"]["agents"] = ["codex", "claude"]
+    allow(nenv, agents=["claude"])
+    grok(ready(), held=False)
+    hi(nenv, "desk", ["codex", "claude"], cap=ready(), access={"codex": SIGNED_IN, "claude": SIGNED_IN})
+    post = signed_in_request(nenv, "grok")
+    real, seen = access._eligible, {"claude": 0}
+
+    def eligible(board, human, sid, post_id, recipient, to_agent):
+        if to_agent == "claude":
+            seen["claude"] += 1
+            if seen["claude"] >= 2:     # (passed at its selection; withdrawn from then on)
+                raise Conflict("withdrawn")
+        return real(board, human, sid, post_id, recipient, to_agent)
+    monkeypatch.setattr(access, "_eligible", eligible)
+    nenv.d.tick()
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued"
+    assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_REFUSED, None)]
+    hi(nenv, "desk", ["codex", "claude"], cap=ready(), access={"codex": SIGNED_IN, "claude": SIGNED_IN})
+    grok(ready(), held=False)
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    assert [r["routed_to"] for r in runs(nenv) if r["status"] == "routed"] == ["codex"]
+
+
+def test_c3_2c_d_sol_1_the_output_check_takes_the_decisions_checkout(nenv, tmp_path, monkeypatch):
+    """Signed-in work the decision sends to the laptop; the hub has its own checkout of the project. The laptop loses
+    readiness after the decision and before the output check: the output check still judges the node's checkout (the
+    project path), as decided, so an output the hub's checkout could not hold fails nothing; the reservation then
+    defers it, and it is launched on the laptop once it is ready."""
+    proj, hub_dir = tmp_path / "proj", tmp_path / "hub-checkout"
+    proj.mkdir()
+    hub_dir.mkdir()
+    tid = nenv.board.create_thread(nenv.p["human"], nenv.sid["human"], "t2", str(proj))["id"]
+    nenv.d.config.worktrees = {str(proj): str(hub_dir)}
+    nenv.d.config.nodes = {"laptop": {"projects": [str(proj)], "agents": ["grok"], "access": [access.browser(ORIGIN)]}}
+    hello = lambda cap: nodes.hello(nenv.board, nenv.p["laptop"], [str(proj)], ["grok"], 2,   # noqa: E731
+                                    access={"grok": SIGNED_IN}, run_attempts=cap)
+    hello(ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"], thread_id=tid)
+    from test_access_routing import URL
+    post = nenv.post("human", tid, "Install the preview package", "request", to=["grok"],
+                     refs=[{"kind": "output", "path": str(proj / "out.txt")}],
+                     browser_requirement={"recipient": "grok", "target_url": URL, "execution_context": "desktop"})
+    real = nenv.d._preflight
+
+    def racing(*a, **k):
+        out = real(*a, **k)
+        hello(None)
+        return out
+    monkeypatch.setattr(nenv.d, "_preflight", racing)
+    nenv.d.tick()
+    assert not [r for r in runs(nenv) if r["status"] == "preflight_failed"], runs(nenv)
+    assert request_state(nenv, post) == "queued" and [i["post_id"] for i in pending(nenv)] == [post["id"]]
+    monkeypatch.setattr(nenv.d, "_preflight", real)
+    hello(ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["node"] == "laptop" and r.get("supervised") is True
+
+
+def test_c3_2c_d_sol_2_a_requirement_bound_before_the_publication_lock_publishes_nothing(nenv, monkeypatch):
+    """A browser requirement is bound to the request after `_launch` compared its requirements and before the
+    publication transaction: inside it the route is checked against the request's CURRENT requirements, so the old
+    route (no browser) is not published (`requirements_changed`); the next pass decides afresh and the run is published
+    with its headless browser."""
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = human_post(nenv, ["grok"], body="Browser audit of the About dialog")
+    charged = left(nenv)
+    from test_dispatch_headless_browser import URL as HEADLESS
+    before(monkeypatch, nodes, "assign", lambda: br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"],
+                                                                post["id"], "grok", HEADLESS))
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")]
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["headless_browser"] and nodes.run(nenv.board, r["run_id"])["headless_browser"]
+
+
+def test_c3_2c_d_sol_4_a_node_crossing_its_freshness_deadline_within_the_decision_is_judged_once(nenv, monkeypatch):
+    """One evaluation time: the only headless-capable node is fresh when the decision starts and would cross its
+    freshness deadline between two lookups of that decision. It is judged once (fresh): the decision is the laptop,
+    never the generic desk; the reservation, later, finds it gone and defers; it is launched on the laptop when it
+    says it is ready again."""
+    node(nenv, "desk")
+    nenv.d.config.nodes = {"laptop": GRANT, "desk": GRANT}
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = bound(nenv)
+    nenv.clock.advance(nodes.NODE_STALE_SECONDS - 1)
+    hi(nenv, "desk", cap=ready())
+    real = nenv.d._ready_wait
+
+    def racing(*a, **k):
+        out = real(*a, **k)
+        nenv.clock.advance(2)       # (the laptop's hello is past NODE_STALE_SECONDS from here on)
+        return out
+    monkeypatch.setattr(nenv.d, "_ready_wait", racing)
+    nenv.d.tick()
+    assert not [r for r in runs(nenv) if r.get("node") == "desk" or r["status"] in ("spawn_failed", "preflight_failed")]
+    assert request_state(nenv, post) == "queued" and assigned(nenv) == []
+    assert deferred(nenv) == [(post["id"], nodes.ROUTE_GONE, "laptop")]
+    monkeypatch.setattr(nenv.d, "_ready_wait", real)
+    nenv.d.tick()           # (the next pass decides afresh: it waits for the laptop, and says that instead)
+    assert deferred(nenv) == [] and dispatch.waiting_runs(nenv.board, nenv.p["human"])[0]["nodes"] == {
+        "laptop": nodes.STALE}
+    hi(nenv, "laptop", cap=ready(), headless_browser=["grok"])
+    hi(nenv, "desk", cap=ready())
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["headless_browser"]
+
+
+def test_c3_2c_d_sol_the_headless_blocker_takes_the_decisions_routes_where_the_browser_blocker_sees_nothing(
+        nenv, monkeypatch):
+    """A recovery wrapper (no browser requirement of its own) inherits a signed-in requirement from its source, so
+    `_browser_blocker` (which reads the wrapper's own rows) has nothing to say and only `_headless_blocker` judges it.
+    The laptop drops that sign-in after the reservation: the headless blocker takes the decision's route (it does not
+    fail the run on a later read); the publication finds the route gone and defers; restored, it is launched there."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    wrapper = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, wrapper["id"], source["id"])
+    charged = left(nenv)
+    after_reservation(monkeypatch, nenv, lambda: hi(nenv, "laptop", cap=ready()))
+    nenv.d.tick()
+    held(nenv, wrapper, charged)
+    [d] = runs(nenv)
+    assert d["status"] == "unpublished" and not d.get("error"), d
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    one_launch(nenv)
 
 
 # ---------------------------------------------------------------- the waiting reason on the first refused pass

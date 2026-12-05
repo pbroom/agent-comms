@@ -1033,6 +1033,8 @@ NODE_NOT_READY = "node_not_ready"   # ... and (the key on) when the run's node i
 ROUTE_CHANGED = "route_changed"     # ... and (C3-2c-d, the key on) when its decision's route no longer holds: deferred
 DEFERRED = "deferred"     # (C3-2c-d) `_route_by_access`'s answer when its handoff was deferred: the item's pass ends
 LOCAL, REMOTE, WAIT, HANDOFF, FAILED = "local", "remote", "wait", "handoff", "failed"    # (C3-2c-d) `Decision.kind`
+REQUIREMENTS_CHANGED = "requirements_changed"   # (C3-2c-d) the request's bound browser requirements changed since
+HANDOFF_REFUSED = "handoff_refused"     # (C3-2c-d) the chosen successor refused inside the handoff's transaction
 
 
 @dataclass
@@ -2293,7 +2295,8 @@ class Dispatcher:
                          or self._browser_blocker(post["id"], agent, **_given(decision))
                          or self._headless_blocker(agent, post["thread_id"], ids, **_given(decision))
                          or self._output_blocker(agent, rule, ids, self._run_dir_for(agent, rule["project"],
-                                                                                      post["thread_id"], item, False)))
+                                                                                      post["thread_id"], item, False,
+                                                                                      **_given(decision))))
                 if error is None:
                     self._requeue_preflight_block(row, agent, now)
         except Exception:
@@ -2510,8 +2513,10 @@ class Dispatcher:
                 # (C3-2c-d, closing the bot's finding on 312e9dc and window 1) the decision's route no longer holds
                 # (its node unready, gone from this route, or full): refused before anything is charged, and the
                 # trigger defers; no other route this pass, never "here" for want of a node. A readiness reason is
-                # shown from this pass on (`waiting_runs`)
-                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL):
+                # shown from this pass on (`waiting_runs`); any other reason is kept as this pass's deferral (`deferred`,
+                # `deferred_runs`: Sol's review of fc91a63, finding 5)
+                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED):
+                    item["deferred"] = {"reason": why, "node": decision.node}
                     return ROUTE_CHANGED
                 item["ready_wait"] = {decision.node: why}
                 return NODE_NOT_READY
@@ -2748,6 +2753,8 @@ class Dispatcher:
                 # status says why for each (`waiting_runs`); never rerouted, never sent unmarked, never failed for it.
                 # (C3-2c-d) ONE decision for this item this pass, from one read; every later step takes it
                 decision = self._decide(agent, rule['project'], thread_id, item)
+                if item.pop("deferred", None) is not None:
+                    changed = True      # (the last pass's deferral: this pass decides afresh, and says its own)
                 if decision.kind == WAIT:
                     if decision.waits is not None and item.get("ready_wait") != decision.waits:
                         item["ready_wait"] = decision.waits
@@ -2762,6 +2769,7 @@ class Dispatcher:
                 continue   # the node that can attach a browser is full: wait for it, as behind max_concurrent
             routed = self._route_by_access(item, agent, rule, now, rules, **_given(decision)) if not inbox else False
             if routed == DEFERRED:
+                changed = True  # (its typed reason, `deferred`, kept from this pass on)
                 continue    # (C3-2c-d) the handoff no longer held at its write: nothing written, the trigger kept
             if routed:
                 del pending[key]
@@ -2782,7 +2790,8 @@ class Dispatcher:
                 error = error or self._headless_blocker(agent, thread_id, [item['post_id']] if item.get('post_id') else [],
                                                         **_given(decision))
                 error = error or self._output_blocker(agent, rule, [item['post_id']] if item.get('post_id') else [],
-                                                      self._run_dir_for(agent, rule['project'], thread_id, item, inbox))
+                                                      self._run_dir_for(agent, rule['project'], thread_id, item, inbox,
+                                                                        **_given(decision)))
             if delivery is not None:
                 configured_cwd = self.config.run_dir(rule['project'])
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
@@ -2805,7 +2814,8 @@ class Dispatcher:
             res = self.board.reserve_dispatch_launch(
                 self.human, rule["id"], agent, fence=self._fence(),
                 **self._launch_check(agent, item, now, rule["project"],
-                                     self._run_dir_for(agent, rule["project"], thread_id, item, inbox),
+                                     self._run_dir_for(agent, rule["project"], thread_id, item, inbox,
+                                                       **_given(decision)),
                                      thread_id=thread_id, inbox=inbox, **_given(decision)))
             if not res["ok"]:
                 if decision is not None:
@@ -2983,17 +2993,25 @@ class Dispatcher:
     @contextlib.contextmanager
     def _snapshot(self):
         """(C3-2c-d) One read snapshot of the board for a decision: a read transaction (WAL), so every table the
-        decision reads is as it stood at one moment. Writes nothing; nested in a transaction already open, that one's."""
-        conn = self.board.conn
-        if conn.in_transaction:
-            yield
-            return
-        conn.execute("BEGIN")
+        decision reads is as it stood at one moment, and ONE evaluation time (Sol's review of fc91a63, finding 4): the
+        board's clock reads the same instant throughout, so a node's freshness and readiness are judged once, never
+        crossing a deadline between two lookups. Writes nothing; nested in a transaction already open, that one's.
+        (The dispatcher's process has no other thread on its board.)"""
+        conn, clock = self.board.conn, self.board.clock
+        at = clock()
+        self.board.clock = lambda: at
         try:
-            yield
-        finally:
             if conn.in_transaction:
-                conn.execute("ROLLBACK")    # (read-only: nothing to keep)
+                yield
+                return
+            conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")    # (read-only: nothing to keep)
+        finally:
+            self.board.clock = clock
 
     def _decide(self, agent: str, project: str, thread_id: int, item: dict) -> Decision:
         """(C3-2c-d) The ONE routing decision for this pending item in this pass (the key on, neither inbox nor managed),
@@ -3063,7 +3081,12 @@ class Dispatcher:
         """(C3-2c-d) Whether this pass's decision still holds NOW (in the reservation's transaction, and again in the
         publication's: `nodes.assign`'s `check`): for a REMOTE one, its node still takes exactly that route (the hub's
         grant, its runner and project, its signed-in access or headless browser, its liveness, its readiness, its room:
-        `nodes.fits`). None, or why not (typed). A LOCAL one depends on this machine's configuration only: None."""
+        `nodes.fits`). None, or why not (typed). (Sol's review of fc91a63, finding 2) First, for any decision: the
+        request's bound browser requirements are still the ones it was decided on (`_route_inputs`, read here, so in
+        the publication's transaction before either marked record is written): else REQUIREMENTS_CHANGED. Beyond that
+        a LOCAL one depends on this machine's configuration only: None."""
+        if self._route_inputs(d.agent, d.thread_id, {"post_id": d.post_id}) != d.route()["inputs"]:
+            return REQUIREMENTS_CHANGED
         if d.kind != REMOTE or d.node is None:
             return None
         return nodes.fits(self.board, d.node, d.project, d.agent, d.runtime, self.config.nodes, **d.needs())
@@ -3167,6 +3190,9 @@ class Dispatcher:
                 continue   # it would never be launched: try the next holder
             if self._account_blocker(to_agent, item):
                 continue   # the hub's opt-in list bars it from the thread's project (agent_accounts.py): the next
+            if decision is not None and access.handoff_refusal(self.board, self.human, post_id, rows[0]['recipient'],
+                                                               to_agent) is not None:
+                continue   # (C3-2c-d) a genuine denial, seen at selection: passed over, as main passes it over
             try:
                 successor = access.route_successor(self.board, self.human, post_id, rows[0]['recipient'], to_agent,
                                                    origins, where, **({} if decision is None else {
@@ -3175,8 +3201,17 @@ class Dispatcher:
             except access.HandoffDeferred as e:
                 log.info("not routing request %s from %s to %s by access this pass: %s; it stays pending", post_id,
                          agent, to_agent, e.why)
+                item["deferred"] = {"reason": e.why, "node": None}
                 return DEFERRED
             except Exception as e:
+                if decision is not None:
+                    # (Sol's review of fc91a63, finding 3) the selected successor passed every check at selection, so a
+                    # refusal inside the transaction is drift since then: nothing written, and no other holder is
+                    # chosen this pass (the next pass selects afresh, passing over one still refused). The type only
+                    log.info("not routing request %s from %s to %s by access this pass: refused inside the handoff "
+                             "(%s); it stays pending", post_id, agent, to_agent, type(e).__name__)
+                    item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}
+                    return DEFERRED
                 log.warning("could not route request %s by access to %s: %s", post_id, to_agent, e)
                 continue
             self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
@@ -3498,11 +3533,17 @@ class Dispatcher:
         dirs.discard(None)
         return dirs
 
-    def _run_dir_for(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool) -> str:
+    def _run_dir_for(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool,
+                     decision: Decision | None = None) -> str:
         """The directory this launch would run in here: with [dispatch] parallel_worktrees, the (agent, thread) run
         worktree of the project's local Git checkout; otherwise (and for inbox, managed and node runs) the checkout.
-        Signed-in work that goes to a node (access.py) runs in that node's checkout: the project path, as recorded."""
-        if not inbox and not item.get("managed") and item.get("post_id"):
+        Signed-in work that goes to a node (access.py) runs in that node's checkout: the project path, as recorded.
+        (Sol's review of fc91a63, finding 1) With a decision (the key on), whether signed-in work goes to a node is the
+        decision's answer, never read again."""
+        if decision is not None:
+            if decision.signed_in and decision.where_any not in (None, "local"):
+                return project   # runs on that node, recorded with cwd=project like any node run
+        elif not inbox and not item.get("managed") and item.get("post_id"):
             origins = self._signed_in_origins(agent, thread_id, [item["post_id"]])
             if origins and self._signed_in_route(agent, project, origins, room=False) not in (None, "local"):
                 return project   # runs on that node, recorded with cwd=project like any node run
@@ -3799,6 +3840,11 @@ class Dispatcher:
                                       + "); it waits for a fresh decision")
                 self._record(record)
                 item["requeue"] = True
+                if decision is not None:    # (Sol's review of fc91a63, finding 5: said from this pass on)
+                    if isinstance(e, nodes.RouteChanged):
+                        item["deferred"] = {"reason": e.why, "node": node}
+                    elif e.why is not None:
+                        item["ready_wait"] = {node: e.why}
                 log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
@@ -4134,6 +4180,22 @@ def waiting_runs(board: Board, p: Principal) -> list[dict]:
     return [{"agent": i.get("agent"), "thread_id": i.get("thread_id"), "post_id": i.get("post_id"),
              "nodes": dict(i["ready_wait"])} for i in (pending.values() if isinstance(pending, dict) else ())
             if isinstance(i, dict) and isinstance(i.get("ready_wait"), dict)]
+
+
+def deferred_runs(board: Board, p: Principal) -> list[dict]:
+    """(C3-2c-d; Sol's review of fc91a63, finding 5) The launches the key-on dispatcher deferred at its last pass for a
+    reason other than readiness (`waiting_runs` has those): each trigger's agent, thread and request, the typed reason
+    (`route_gone`, `node_full`, `requirements_changed`, a handoff's word) and the node, if any. Empty with the key off."""
+    board._require_human(p, "view dispatcher launches")
+    row = board.conn.execute("SELECT value FROM board_state WHERE key = ?", (Dispatcher.PENDING_KEY,)).fetchone()
+    try:
+        pending = json.loads(row[0]) if row is not None else {}
+    except ValueError:
+        pending = {}
+    return [{"agent": i.get("agent"), "thread_id": i.get("thread_id"), "post_id": i.get("post_id"),
+             "reason": i["deferred"].get("reason"), "node": i["deferred"].get("node")}
+            for i in (pending.values() if isinstance(pending, dict) else ())
+            if isinstance(i, dict) and isinstance(i.get("deferred"), dict)]
 
 
 def loop_status(board: Board, config: DispatchConfig) -> dict:

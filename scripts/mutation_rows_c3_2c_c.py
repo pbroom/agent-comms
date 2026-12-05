@@ -26,8 +26,9 @@ ONLY |= {"HN12": _P2_HUB, "N12": _P2_NODE, "NR12": _P2_NODE, "DS12": _P2_DISPATC
          "HA12": _PART2, "CL12": _PART2}
 # (C3-2c-d) one routing decision per pending item per pass (key on); the revalidation at both writes
 _D = ["tests/test_c3_2c_d.py", "tests/test_c3_2c_c_2.py"]
-FILES |= {"DS13": "agent_comms/dispatch.py", "HN13": "agent_comms/nodes.py", "AC13": "agent_comms/access.py"}
-ONLY |= {"DS13": _D, "HN13": _D, "AC13": _D}
+FILES |= {"DS13": "agent_comms/dispatch.py", "HN13": "agent_comms/nodes.py", "AC13": "agent_comms/access.py",
+          "CL13": "agent_comms/cli.py"}
+ONLY |= {"DS13": _D, "HN13": _D, "AC13": _D, "CL13": _D}
 FILES |= {"SS12": "agent_comms/supervisor_state.py"}     # (Sol's review of 39ea92c)
 ONLY |= {"SS12": _PART2 + ["tests/test_supervisor_layout.py"]}
 
@@ -467,9 +468,9 @@ ROWS = [
      '        if False:\n            item["route"] = route = decision.route()'),
     ('DS13', 'C3-2c-d the route check asks what the route needs',
      'self.config.nodes, **d.needs())', 'self.config.nodes)'),
-    ('DS13', 'C3-2c-d a route gone or full defers, not a readiness wait',
-     '                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL):\n                    return ROUTE_CHANGED',
-     '                if False:\n                    return ROUTE_CHANGED'),
+    ('DS13', 'C3-2c-d a route gone or full defers, not a readiness wait',     # (re-anchored: Sol fc91a63 2 and 5)
+     '                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED):',
+     '                if False:'),
     ('DS13', 'C3-2c-d a refused reservation is said from that pass',
      '                if res["reason"] in (NODE_NOT_READY, ROUTE_CHANGED):', '                if False:'),
     ('DS13', 'C3-2c-d a handoff only for an agent genuinely without a route',
@@ -488,8 +489,8 @@ ROWS = [
      'origins, where, **({} if decision is None else {', 'origins, where, **({} if True else {'),
     ('DS13', 'C3-2c-d a handoff deferral is caught as one',
      '            except access.HandoffDeferred as e:', '            except ZeroDivisionError as e:'),
-    ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',
-     '            if routed == DEFERRED:\n                continue', '            if False:\n                continue'),
+    ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',     # (re-anchored: Sol fc91a63 5)
+     '            if routed == DEFERRED:\n                changed = True', '            if False:\n                changed = True'),
     ('DS13', "C3-2c-d the handoff's original request must be unchanged",
      "            if now_row is None or any(now_row[k] != row[k] for k in ('state', 'version', 'assigned_agent')):",
      '            if now_row is None:'),
@@ -511,6 +512,46 @@ ROWS = [
     ('HN13', 'C3-2c-d a node no longer ready does not fit the route',
      '    if ready and (why := readiness(info, now)) is not None:\n        return why',
      '    if False:\n        return why'),
+    # Sol's review of fc91a63
+    ('DS13', 'Sol fc91a63 1 the run directory of signed-in work is the decision\'s',
+     '        if decision is not None:\n            if decision.signed_in and decision.where_any not in (None, "local"):\n'
+     '                return project',
+     '        if False:\n            if decision.signed_in and decision.where_any not in (None, "local"):\n'
+     '                return project'),
+    ('DS13', 'Sol fc91a63 2 the route check compares the request\'s current requirements',
+     '        if self._route_inputs(d.agent, d.thread_id, {"post_id": d.post_id}) != d.route()["inputs"]:',
+     '        if False:'),
+    ('DS13', 'Sol fc91a63 3 a refusal inside the handoff picks no other holder that pass',
+     '                if decision is not None:\n                    # (Sol\'s review of fc91a63, finding 3)',
+     '                if False:\n                    # (Sol\'s review of fc91a63, finding 3)'),
+    ('DS13', 'Sol fc91a63 3 a successor refused at selection is passed over',
+     '            if decision is not None and access.handoff_refusal(', '            if False and access.handoff_refusal('),
+    ('DS13', 'Sol fc91a63 4 one evaluation time for the decision',
+     '        self.board.clock = lambda: at', '        self.board.clock = clock'),
+    ('DS13', 'Sol fc91a63 5 a refused reservation keeps its typed deferral',
+     '                    item["deferred"] = {"reason": why, "node": decision.node}', '                    pass'),
+    ('DS13', 'Sol fc91a63 5 a publication deferral keeps its typed reason',
+     '                        item["deferred"] = {"reason": e.why, "node": node}', '                        pass'),
+    ('DS13', 'Sol fc91a63 5 a publication refused for readiness says its node\'s reason',
+     '                    elif e.why is not None:', '                    elif False:'),
+    ('DS13', 'Sol fc91a63 5 a deferred handoff keeps its typed reason',
+     '                item["deferred"] = {"reason": e.why, "node": None}', '                pass'),
+    ('DS13', 'Sol fc91a63 5 a deferred handoff is saved in its pass',
+     '                changed = True  # (its typed reason, `deferred`, kept from this pass on)', '                pass'),
+    ('DS13', 'Sol fc91a63 5 a new decision replaces the last pass\'s deferral',
+     '                if item.pop("deferred", None) is not None:', '                if item.get("deferred") is None:'),
+    ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",
+     '            if list(self._signed_in_origins(agent, thread_id, [post_id])) != list(origins):', '            if False:'),
+    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
+     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):',
+     '            if False:'),
+    ('DS13', "Sol fc91a63 the headless blocker takes the decision's signed-in routes",
+     "                if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
+     "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:",
+     "                if (decision.origin_routes.get(req['origin']) if False else\n"
+     "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:"),
+    ('CL13', 'Sol fc91a63 5 board dispatch list says what was deferred',
+     '                         if deferred else [])', '                         if False else [])'),
     ('HN13', 'C3-2c-d a full node does not fit the route',
      '    if room and _active_runs(board.conn, node) >= int(info.get("max_concurrent") or 1):\n        return NODE_FULL',
      '    if False:\n        return NODE_FULL'),
