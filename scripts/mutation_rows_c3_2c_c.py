@@ -6,8 +6,8 @@ _RELEASE = ["tests/test_c3_2c_c_release.py", "tests/test_c3_2c_c_e2e.py"]
 _DRAIN = ["tests/test_c3_2c_c_drain.py"]
 
 FILES = {"HN11": "agent_comms/nodes.py", "RA11": "agent_comms/run_attempts.py", "CL11": "agent_comms/cli.py",
-         "DR11": "agent_comms/drain.py"}
-ONLY = {"HN11": _RELEASE, "RA11": _RELEASE, "CL11": _RELEASE + _DRAIN, "DR11": _DRAIN}
+         "DR11": "agent_comms/drain.py", "DS11": "agent_comms/dispatch.py"}
+ONLY = {"HN11": _RELEASE, "RA11": _RELEASE, "CL11": _RELEASE + _DRAIN, "DR11": _DRAIN, "DS11": _DRAIN}
 
 ROWS = [
     # Part 1: a person's release of a supervised attempt whose node is gone
@@ -18,14 +18,14 @@ ROWS = [
      '    board._require_human(p, "release a supervised run\'s attempt")\n    if old_node_fenced',
      '    pass\n    if old_node_fenced'),
     ('HN11', 'C3-2c-c a release needs both statements',
-     '    if old_node_fenced is not True or workload_released is not True:', '    if False:'),
+     '    if old_node_fenced is not True or workload_safe is not True:', '    if False:'),     # (re-anchored: Sol 3)
     ('HN11', 'C3-2c-c a release needs a reason text',
      '    if not _text(reason, run_attempts.REASON_LIMIT):', '    if not reason:'),
     ('HN11', 'C3-2c-c a stale confirmation is refused',
-     '        if seen != _seen_code(run_id, r, info):', '        if False:'),
-    ('HN11', "C3-2c-c the confirmation's facts include the node's hello",
-     'r.get("node_reported_at"), info.get("last_seen") if isinstance(info, dict) else None]',
-     'r.get("node_reported_at"), None]'),
+     '        if seen != _seen_code(run_id, r, info, d):', '        if False:'),     # (re-anchored: Sol 630d2fc 4)
+    ('HN11', "C3-2c-c the confirmation's facts include the node's hello",     # (re-anchored: Sol 630d2fc 4)
+     'r.get("node_reported_at"), info.get("last_seen") if isinstance(info, dict) else None,',
+     'r.get("node_reported_at"), None,'),
     ('HN11', 'C3-2c-c the confirmation is checked inside the write transaction',
      '    with db.write_tx(board.conn) as c:\n        r = _get(c, RUN_PREFIX + run_id)\n        if not isinstance(r, dict):\n'
      '            raise NotFound(f"run {run_id} is not on the hub")\n        info = _get(c, NODE_PREFIX + str(r.get("node")))',
@@ -61,22 +61,50 @@ ROWS = [
     ('RA11', "C3-2c-c a late report of the old node is answered with the person's committed release",
      '    if released(r):\n        return r, None          # (a duplicate terminal report',
      '    if released(r) and not by_person(r):\n        return r, None          # (a duplicate terminal report'),
-    ('CL11', 'C3-2c-c the command releases nothing without everything given',
-     '                                  ("--i-give-up-its-workload", a.workload_released)) if not given]',
-     '                                  ("--i-give-up-its-workload", a.workload_released)) if not given and False]'),
+    ('CL11', 'C3-2c-c the command releases nothing without everything given',     # (re-anchored: Sol 630d2fc 3)
+     '("--i-confirm-its-workload-is-safe-to-release", a.workload_safe)) if not given]',
+     '("--i-confirm-its-workload-is-safe-to-release", a.workload_safe)) if not given and False]'),
+    # Sol's review of 630d2fc
+    ('HN11', 'Sol 630d2fc 4 the confirmation binds the dispatch record',
+     '             [d.get(k) for k in ("supervised", "attempt", "status", "request_ids", "stop_mode")]]', '             []]'),
+    ('HN11', 'Sol 630d2fc 4 the dispatch record is read inside the write transaction',
+     '    now = board.now()\n    with db.write_tx(board.conn) as c:\n        r = _get(c, RUN_PREFIX + run_id)\n'
+     '        if not isinstance(r, dict):\n            raise NotFound(f"run {run_id} is not on the hub")\n'
+     '        info = _get(c, NODE_PREFIX + str(r.get("node")))\n        from .dispatch import Dispatcher\n'
+     '        d = _get(c, Dispatcher.RUN_PREFIX + run_id)',
+     '    now = board.now()\n    from .dispatch import Dispatcher\n    early_d = _get(board.conn, Dispatcher.RUN_PREFIX + run_id)\n'
+     '    with db.write_tx(board.conn) as c:\n        r = _get(c, RUN_PREFIX + run_id)\n'
+     '        if not isinstance(r, dict):\n            raise NotFound(f"run {run_id} is not on the hub")\n'
+     '        info = _get(c, NODE_PREFIX + str(r.get("node")))\n        d = early_d'),
+    ('DS11', "Sol 630d2fc 1 _finish marks a supervised run's requests settled",
+     '        if run_attempts.supervised(rec):\n            self._requests_settled(run.run_id)',
+     '        if False:\n            self._requests_settled(run.run_id)'),
+    ('DS11', "Sol 630d2fc 1 the reconciliation marks a supervised run's requests settled",
+     '                self._requests_settled(record["run_id"])    # (C3-2c-c part 1: the recovery marks it too)',
+     '                pass'),
     ('CL11', "C3-2c-c the dispatch list shows a person's release",
      '    err += (f"\\n    released by a person ({pr.get(\'by\')}, {_iso(pr.get(\'at\'))}): {pr.get(\'reason\')}" if pr else "")',
      '    err += ""'),
     # Part 2: the drain checks
     ('DR11', 'C3-2c-c drain an unreleased attempt answers no, as unreleased',
      '        if not run_attempts.may_settle(r):', '        if False:'),
-    ('DR11', 'C3-2c-c drain a released attempt answers no until settled',
-     '        elif not (isinstance(d, dict) and d.get("status") not in ACTIVE and d.get("released_attempt") == r["attempt"]):',
-     '        elif False:'),
-    ('DR11', 'C3-2c-c drain settled means its release taken',
-     'd.get("status") not in ACTIVE and d.get("released_attempt") == r["attempt"]):', 'd.get("status") not in ACTIVE):'),
-    ('DR11', 'C3-2c-c drain an unsettled supervised dispatch record answers no',
-     '        elif d.get("status") in ACTIVE or d.get("released_attempt") != d["attempt"]:', '        elif False:'),
+    ('DR11', 'C3-2c-c drain a released attempt answers no until settled',      # (re-anchored: Sol 630d2fc 2)
+     '    if status in active:\n        why = "not settled"', '    if False:\n        why = "not settled"'),
+    ('DR11', 'C3-2c-c drain settled means its release taken',      # (re-anchored: Sol 630d2fc 2)
+     '    elif d.get("released_attempt") != attempt:\n        why = "settled without its release taken"',
+     '    elif False:\n        why = "settled without its release taken"'),
+    ('DR11', 'C3-2c-c drain an unsettled supervised dispatch record answers no',      # (re-anchored: Sol 630d2fc 2)
+     '        _settled(rid, d["attempt"], d, pending, unknown, ACTIVE, "")', '        pass'),
+    ('DR11', 'Sol 630d2fc 1 drain settled needs every request settled',
+     '    elif d.get("requests_settled") != attempt:', '    elif False:'),
+    ('DR11', 'Sol 630d2fc 2 drain a status neither active nor settled is unknown',
+     '    elif status not in SETTLED:', '    elif False:'),
+    ('DR11', "Sol 630d2fc 2 drain the dispatch record is this very attempt's supervised one",
+     '    if not run_attempts.identity_ok(d) or d["attempt"] != attempt:', '    if False:'),
+    ('DR11', 'Sol 630d2fc 2 drain a released attempt with no dispatch record is unknown',
+     '        unknown.append(f"run {rid}: no dispatch record for its released attempt")', '        pass'),
+    ('DR11', 'Sol 630d2fc 2 drain a marked dispatch record beside an unmarked hub record is unknown',
+     '        if not run_attempts.identity_ok(d) or rid in node_runs:', '        if not run_attempts.identity_ok(d):'),
     ('DR11', 'C3-2c-c drain a record that cannot be parsed answers unknown',
      '            unknown.append(f"record {key} cannot be parsed")', '            pass'),
     ('DR11', 'C3-2c-c drain a supervised record whose attempt cannot be told answers unknown',

@@ -18,7 +18,8 @@ import pytest
 from agent_comms import cli, db, drain, nodes, run_outbox, shimjournal, supervisor_state
 from agent_comms.run_outbox import Outbox
 
-from test_c3_2c_b_3_hub import drec, published, release  # noqa: F401
+from test_c3_2c_b_3_hub import B, drec, published, release, request_state  # noqa: F401
+from test_dispatch import new_dispatcher
 from test_c3_2c_b_foundations import A1, L1, dispo, record
 from test_nodes import nenv  # noqa: F401
 
@@ -78,8 +79,78 @@ def test_c3_2c_c_drain_hub_a_supervised_dispatch_record_not_settled_answers_no(n
         release(nenv, rid, a)
         nenv.d.running.pop(rid)
         nenv.d._record(drec(nenv, rid) | {"status": "exited"})
-        why = "released, not settled"
+        why = "released, settled without its release taken"
     assert drain.hub(nenv.settings.db_path)["pending"] == [{"run_id": rid, "attempt": a, "why": why}]
+
+
+class Death(BaseException):
+    """A dispatcher process dying at that very point."""
+
+
+def test_c3_2c_c_drain_hub_a_dispatcher_dying_before_its_requests_are_settled_answers_no(nenv, monkeypatch):
+    """(Sol's review of 630d2fc, finding 1) The dispatcher writes the settled status with the release taken, then dies
+    before settling the run's requests: "no" (its requests not settled), the request still open. The next dispatcher's
+    reconciliation settles them and marks it (`requests_settled`): "yes"."""
+    rid, a, post_ = published(nenv)
+    release(nenv, rid, a)
+
+    def die(*a_, **k):
+        raise Death()
+    monkeypatch.setattr(nenv.d, "_request_failure", die)
+    with pytest.raises(Death):
+        nenv.d.tick()
+    rec = drec(nenv, rid)
+    assert (rec["status"], rec["released_attempt"]) == ("exited", a) and "requests_settled" not in rec
+    assert drain.hub(nenv.settings.db_path)["pending"] == [
+        {"run_id": rid, "attempt": a, "why": "released, its requests not settled"}]
+    nenv.d.release_loop()
+    d2 = new_dispatcher(nenv)
+    settled, real = [], d2._request_failure
+    monkeypatch.setattr(d2, "_request_failure", lambda *a_, **k: settled.append(a_[3]) or real(*a_, **k))
+    d2.tick()
+    assert settled == [rid], "its request settled by the next dispatcher's reconciliation"
+    assert request_state(nenv, post_) in ("blocked", "queued") and drec(nenv, rid)["requests_settled"] == a
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+
+
+def test_c3_2c_c_drain_hub_a_run_settled_by_a_stopping_dispatcher_is_marked_settled(nenv):
+    """A dispatcher stopping settles a released run through `_finish` with no reconciliation after it: `_finish` marks
+    its requests settled itself, so the check says "yes" with the dispatcher gone."""
+    rid, a, _ = published(nenv)
+    release(nenv, rid, a)
+    nenv.d.stop_children(sleep=lambda s: nenv.clock.advance(s))
+    assert drec(nenv, rid)["requests_settled"] == a
+    assert drain.hub(nenv.settings.db_path)["drained"] == "yes"
+
+
+@pytest.mark.parametrize("case", ["status-missing", "status-unrecognized", "dispatch-names-another-attempt",
+                                  "dispatch-record-unmarked", "dispatch-record-missing", "hub-record-unmarked"])
+def test_c3_2c_c_drain_hub_contradictory_settlement_evidence_answers_unknown(nenv, case):
+    """(Sol's review of 630d2fc, finding 2) A released and settled run (yes), then its evidence made malformed or
+    contradictory: a dispatch status missing or not one a settled run has, a dispatch record of another attempt or
+    without the mark or missing, a hub record without the mark beside a marked dispatch record. Each is "unknown"."""
+    rid, a, _ = published(nenv)
+    release(nenv, rid, a)
+    nenv.d.tick()
+    path = nenv.settings.db_path
+    assert drain.hub(path)["drained"] == "yes"
+    d, r = drec(nenv, rid), nodes.run(nenv.board, rid)
+    with db.write_tx(nenv.board.conn) as c:
+        if case == "status-missing":
+            nodes._put(c, "dispatch.run." + rid, {k: v for k, v in d.items() if k != "status"}, "t", 0)
+        elif case == "status-unrecognized":
+            nodes._put(c, "dispatch.run." + rid, d | {"status": "weird"}, "t", 0)
+        elif case == "dispatch-names-another-attempt":
+            nodes._put(c, "dispatch.run." + rid, d | {"attempt": B, "released_attempt": B, "requests_settled": B},
+                       "t", 0)
+        elif case == "dispatch-record-unmarked":
+            nodes._put(c, "dispatch.run." + rid, {k: v for k, v in d.items() if k != "supervised"}, "t", 0)
+        elif case == "dispatch-record-missing":
+            c.execute("DELETE FROM board_state WHERE key = ?", ("dispatch.run." + rid,))
+        else:
+            nodes._put(c, nodes.RUN_PREFIX + rid, {k: v for k, v in r.items() if k != "supervised"}, "t", 0)
+    got = drain.hub(path)
+    assert got["drained"] == "unknown" and len(got["unknown"]) == 1 and rid in got["unknown"][0]
 
 
 def test_c3_2c_c_drain_hub_ordinary_runs_and_a_main_made_database_answer_yes(nenv, tmp_path):

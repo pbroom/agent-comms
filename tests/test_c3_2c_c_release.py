@@ -27,7 +27,7 @@ def let_go(env, rid: str, attempt: str = A, seen: str | None = None, reason: obj
            fenced: bool = True, given_up: bool = True, despite: bool = False) -> dict:
     seen = view(env, rid, attempt)["seen"] if seen is None else seen
     return nodes.release_attempt(env.board, env.p[who], rid, attempt, seen=seen, reason=reason, old_node_fenced=fenced,
-                                 workload_released=given_up, despite_recent_contact=despite)
+                                 workload_safe=given_up, despite_recent_contact=despite)
 
 
 def counted(env, monkeypatch) -> list:
@@ -153,29 +153,59 @@ def test_c3_2c_c_a_stale_confirmation_is_refused(hub, meanwhile):
     assert nodes.run(hub.board, "r1") == before and "person_release" not in before
 
 
-def test_c3_2c_c_the_confirmation_is_checked_inside_the_write_transaction(hub, monkeypatch):
-    """The node's report lands after the person's command began and before its transaction: the check reads the record
-    INSIDE the transaction, so the release is refused and the node's report stands."""
+DREC = {"run_id": "r1", "agent": "grok", "supervised": True, "attempt": A, "status": "running", "request_ids": [7]}
+
+
+def put_drec(env, value: dict) -> None:
+    with db.write_tx(env.board.conn) as c:
+        nodes._put(c, "dispatch.run.r1", value, "dispatcher", 0)
+
+
+@pytest.mark.parametrize("meanwhile", ["node-report", "dispatch-stop-mode"])
+def test_c3_2c_c_the_confirmation_is_checked_inside_the_write_transaction(hub, monkeypatch, meanwhile):
+    """The node's report, or (Sol's review of 630d2fc, finding 4) a stop mode on the dispatch record, lands after the
+    person's command began and before its transaction: the check reads the records INSIDE the transaction, so the
+    release is refused and what landed stands."""
     assign(hub, "r1")
+    put_drec(hub, DREC)
     hub.clock.advance(nodes.NODE_LOST_SECONDS + 60)
     code = view(hub, "r1")["seen"]
     real = db.write_tx
     landed = []
 
     @contextlib.contextmanager
-    def first_the_node(conn):
+    def first_the_change(conn):
         if not landed:
-            landed.append(True)     # (before the report, whose own transaction comes through here too)
-            nodes.report(hub.board, hub.p["laptop"], "r1", "running", attempt=A, disposition="held",
-                         reason="a person's")
+            landed.append(True)     # (before the change, whose own transaction comes through here too)
+            if meanwhile == "node-report":
+                nodes.report(hub.board, hub.p["laptop"], "r1", "running", attempt=A, disposition="held",
+                             reason="a person's")
+            else:
+                put_drec(hub, DREC | {"stop_mode": "halt"})
         with real(conn) as c:
             yield c
-    monkeypatch.setattr(nodes.db, "write_tx", first_the_node)
+    monkeypatch.setattr(nodes.db, "write_tx", first_the_change)
     with pytest.raises(Conflict):
         let_go(hub, "r1", seen=code, despite=True)
     monkeypatch.setattr(nodes.db, "write_tx", real)
     r = nodes.run(hub.board, "r1")
-    assert r["disposition"]["state"] == "held" and "person_release" not in r and r["state"] == "running"
+    assert "person_release" not in r and "released_by_person" not in nodes._get(hub.board.conn, "dispatch.run.r1")
+
+
+@pytest.mark.parametrize("meanwhile", ["stop-mode-set", "status-orphaned", "requests-changed", "attempt-changed"])
+def test_c3_2c_c_a_dispatch_only_change_makes_the_confirmation_stale(nenv, meanwhile):
+    """(Sol's review of 630d2fc, finding 4) The code binds the dispatch record the view showed (its attempt, status,
+    requests and stop mode, which decide how the run settles and whether its requests are retried): a change there
+    alone, the hub's record untouched, refuses the release."""
+    rid, a = gone(nenv)
+    code = view(nenv, rid, a)["seen"]
+    change = {"stop-mode-set": {"stop_mode": "requeue"}, "status-orphaned": {"status": "orphaned"},
+              "requests-changed": {"request_ids": [1, 2, 3]}, "attempt-changed": {"attempt": B}}[meanwhile]
+    nenv.d._record(drec(nenv, rid) | change)
+    before = nodes.run(nenv.board, rid)
+    with pytest.raises(Conflict):
+        let_go(nenv, rid, a, seen=code)
+    assert nodes.run(nenv.board, rid) == before
 
 
 # ---------------------------------------------------------------- refused outright
@@ -325,12 +355,15 @@ def test_c3_2c_c_the_command_shows_first_and_releases_only_with_everything_given
     assert f"attempt {a}" in text and "node laptop" in text and "attempt: running" in text
     code = text.split("code: ")[1].split()[0]
     assert "person_release" not in nodes.run(nenv.board, rid)
-    with pytest.raises(SystemExit):
+    assert "stop mode None" in text
+    with pytest.raises(SystemExit) as e:
         cli.main(["dispatch", "release-attempt", rid, a, "--seen", code, "--reason", REASON,
                   "--i-fenced-the-old-node"])
+    # (Sol's review of 630d2fc, finding 3) the workload statement is that it is SAFE to release, named as such
+    assert str(e.value.code).endswith("--i-confirm-its-workload-is-safe-to-release")
     assert "person_release" not in nodes.run(nenv.board, rid)
     cli.main(["dispatch", "release-attempt", rid, a, "--seen", code, "--reason", REASON, "--i-fenced-the-old-node",
-              "--i-give-up-its-workload"])
+              "--i-confirm-its-workload-is-safe-to-release"])
     assert "released: the dispatcher settles the run once" in capsys.readouterr().out
     assert run_attempts.by_person(nodes.run(nenv.board, rid))
     cli.main(["--json", "dispatch", "release-attempt", rid, a])
@@ -347,6 +380,6 @@ def test_c3_2c_c_the_command_refuses_any_token_but_the_humans(nenv, monkeypatch,
     _cli(nenv, monkeypatch, token)
     with pytest.raises(SystemExit) as e:
         cli.main(["dispatch", "release-attempt", rid, a, "--seen", "x", "--reason", REASON,
-                  "--i-fenced-the-old-node", "--i-give-up-its-workload"])
+                  "--i-fenced-the-old-node", "--i-confirm-its-workload-is-safe-to-release"])
     assert "not the human" in str(e.value.code)
     assert "person_release" not in nodes.run(nenv.board, rid)

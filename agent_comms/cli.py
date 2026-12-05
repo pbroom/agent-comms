@@ -306,9 +306,11 @@ def main(argv: list[str] | None = None) -> None:
                    help="you made sure the node that holds this attempt can never fetch or resume it: its machine is "
                         "powered off, or its node process is stopped and will not be started again on this state. A "
                         "statement: the hub cannot check it")
-    d.add_argument("--i-give-up-its-workload", dest="workload_released", action="store_true",
-                   help="you accept that its CLI and its checkout on that node are released without any proof that "
-                        "its processes are gone")
+    d.add_argument("--i-confirm-its-workload-is-safe-to-release", dest="workload_safe", action="store_true",
+                   help="you checked that its workload and checkout on that node are SAFE to release: no process of "
+                        "this attempt still runs or writes there (its CLI is gone, or its machine is off), and its "
+                        "requests may be settled and, where their policy says so, retried elsewhere. Stopping the "
+                        "node process alone does not show this. A statement: the hub cannot check it")
     d.add_argument("--despite-recent-contact", action="store_true",
                    help="the hub heard from that node within the last few minutes and you fenced it all the same")
 
@@ -896,7 +898,7 @@ def _release_attempt(a, out, board: Board, p) -> None:
         f"  attempt: {v['state']}, stop {v['stop']}, disposition "
         + (v["disposition"].get("state") if v["disposition"] else "none")
         + (f" (held: {v['hold_reason']})" if v["hold_reason"] else ""),
-        f"  dispatch record: {v['dispatch_status']}, requests {v['request_ids']}",
+        f"  dispatch record: {v['dispatch_status']}, requests {v['request_ids']}, stop mode {v['stop_mode']}",
         f"  code: {v['seen']}"])
     pr = v["released_by_person"]
     if pr is not None:
@@ -907,13 +909,13 @@ def _release_attempt(a, out, board: Board, p) -> None:
         raise SystemExit(f"not released: {v['refused']}")
     missing = [f for f, given in (("--seen <the code above>", a.seen), ("--reason <why>", a.reason),
                                   ("--i-fenced-the-old-node", a.old_node_fenced),
-                                  ("--i-give-up-its-workload", a.workload_released)) if not given]
+                                  ("--i-confirm-its-workload-is-safe-to-release", a.workload_safe)) if not given]
     if missing:
         out(v, text)
         raise SystemExit("not released: once its node can never come back for it, run this again with "
                          + ", ".join(missing))
     r = nodes.release_attempt(board, p, a.run_id, a.attempt, seen=a.seen, reason=a.reason,
-                              old_node_fenced=a.old_node_fenced, workload_released=a.workload_released,
+                              old_node_fenced=a.old_node_fenced, workload_safe=a.workload_safe,
                               despite_recent_contact=a.despite_recent_contact)
     out(r, text + ("\nreleased: the dispatcher settles the run once, as after its node's release"
                    if r["outcome"] == "released" else "\nalready released by a person: nothing more to do"))

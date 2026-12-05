@@ -9,8 +9,8 @@ the protection is these checks, each answering "yes" (drained: nothing of a supe
 exit 3).
 
 - `hub(db_path)`: every attempt in the hub's `node.run.*` and `dispatch.run.*` records released AND settled (the
-  dispatch record no longer active and carrying that attempt as `released_attempt`); nothing held, stopping, unreleased
-  or unsettled. The database is opened READ-ONLY (`mode=ro`) and read in ONE read transaction (SQLite's shared read
+  dispatch record of that very attempt in a settled status, carrying it as `released_attempt` and `requests_settled`);
+  nothing held, stopping, unreleased or unsettled; contradictory or malformed settlement evidence is "unknown". The database is opened READ-ONLY (`mode=ro`) and read in ONE read transaction (SQLite's shared read
   lock, held for two SELECTs); nothing is migrated, written or repaired.
 - `node(data_dir)`: the node's supervision state at the location `supervisor_state.resolve` decides (and its data
   directory's own, when they differ): no launch journal record an older build cannot read (version 3 or more) or that
@@ -38,6 +38,9 @@ FLOOR = "6a8e7cc8381f81fa6b464793b0ffb1df2df1be58"
 YES, NO, UNKNOWN = "yes", "no", "unknown"
 EXIT = {YES: 0, NO: 1, UNKNOWN: 3}      # (2 is argparse's own usage error)
 NODE_RUN, DISPATCH_RUN = "node.run.", "dispatch.run."
+# (Sol's review of 630d2fc, finding 2) the statuses a SETTLED supervised run's dispatch record has (`_finish`: exited,
+# timeout, stopped; `_supervised_orphan`: stopped, gone, timeout). Any other status outside ACTIVE is "unknown"
+SETTLED = ("exited", "timeout", "stopped", "gone")
 _TMP = re.compile(r"[0-9a-f]{32}\.json\.[0-9a-f]{16}\.tmp")
 
 
@@ -80,27 +83,56 @@ def hub(db_path: Any) -> dict:
             continue
         (node_runs if key.startswith(NODE_RUN) else dispatch_runs)[key.split(".", 2)[2]] = rec
     pending: dict[str, dict] = {}
+    judged = set()
     for rid, r in node_runs.items():
         if not run_attempts.supervised(r):
             continue
+        judged.add(rid)
         if not run_attempts.identity_ok(r):
             unknown.append(f"run {rid}: a supervised record whose attempt cannot be told")
             continue
-        d = dispatch_runs.get(rid)
         if not run_attempts.may_settle(r):
             disp = r.get("disposition") if isinstance(r.get("disposition"), dict) else {}
             pending[rid] = {"run_id": rid, "attempt": r["attempt"],
                             "why": f"not released ({disp.get('state') or r.get('state')})"}
-        elif not (isinstance(d, dict) and d.get("status") not in ACTIVE and d.get("released_attempt") == r["attempt"]):
-            pending[rid] = {"run_id": rid, "attempt": r["attempt"], "why": "released, not settled"}
-    for rid, d in dispatch_runs.items():
-        if not run_attempts.supervised(d) or rid in pending:
             continue
-        if not run_attempts.identity_ok(d):
-            unknown.append(f"run {rid}: a supervised dispatch record whose attempt cannot be told")
-        elif d.get("status") in ACTIVE or d.get("released_attempt") != d["attempt"]:
-            pending[rid] = {"run_id": rid, "attempt": d["attempt"], "why": "not settled"}
+        _settled(rid, r["attempt"], dispatch_runs.get(rid), pending, unknown, ACTIVE, "released, ")
+    for rid, d in dispatch_runs.items():
+        if rid in judged or not run_attempts.supervised(d):
+            continue
+        if not run_attempts.identity_ok(d) or rid in node_runs:
+            # (Sol's review of 630d2fc, finding 2) an unusable identity, or a hub record of the run WITHOUT the mark
+            unknown.append(f"run {rid}: a supervised dispatch record whose attempt or pairing cannot be told")
+            continue
+        _settled(rid, d["attempt"], d, pending, unknown, ACTIVE, "")
     return _answer(sorted(pending.values(), key=lambda x: x["run_id"]), unknown)
+
+
+def _settled(rid: str, attempt: str, d: Any, pending: dict, unknown: list, active: tuple, released: str) -> None:
+    """(Sol's review of 630d2fc, findings 1 and 2) Whether a released attempt's dispatch record proves it SETTLED: the
+    record is a supervised one of this very attempt, its status one a settled supervised run has (SETTLED), the release
+    taken (`released_attempt`) and every request settled (`requests_settled`, which the dispatcher writes only once all
+    of them returned: a dispatcher that died between the settled status and its requests has not written it). A
+    missing record, another attempt, no mark, or a status that is neither active nor settled is "unknown"."""
+    if not isinstance(d, dict):
+        unknown.append(f"run {rid}: no dispatch record for its released attempt")
+        return
+    if not run_attempts.identity_ok(d) or d["attempt"] != attempt:
+        unknown.append(f"run {rid}: its dispatch record names no supervised attempt, or another")
+        return
+    status = d.get("status")
+    if status in active:
+        why = "not settled"
+    elif status not in SETTLED:
+        unknown.append(f"run {rid}: its dispatch status is not one a settled run has")
+        return
+    elif d.get("released_attempt") != attempt:
+        why = "settled without its release taken"
+    elif d.get("requests_settled") != attempt:
+        why = "its requests not settled"
+    else:
+        return
+    pending[rid] = {"run_id": rid, "attempt": attempt, "why": released + why}
 
 
 def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:

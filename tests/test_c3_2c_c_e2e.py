@@ -45,7 +45,7 @@ def test_c3_2c_c_e2e_a_persons_release_stands_when_the_old_node_comes_back(e2e, 
     v = nodes.release_view(w.env.board, human, rid, a)
     assert v["refused"] is None and v["contact_recent"] is False
     nodes.release_attempt(w.env.board, human, rid, a, seen=v["seen"], reason="the laptop is gone",
-                          old_node_fenced=True, workload_released=True)
+                          old_node_fenced=True, workload_safe=True)
     committed = w.hub_run(rid)
     for _ in range(2):
         w.env.d.tick()

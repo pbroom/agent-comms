@@ -708,13 +708,17 @@ def _contact(r: dict, info: Any) -> float | None:
     return max(times) if times else None
 
 
-def _seen_code(run_id: str, r: Any, info: Any) -> str:
+def _seen_code(run_id: str, r: Any, info: Any, d: Any) -> str:
     """What the person's view showed, as a short code: a later commit is refused unless the same facts still hold (the
-    attempt, its state, stop and disposition, the record's last change, the node's last report and hello)."""
+    attempt, its state, stop and disposition, the record's last change, the node's last report and hello; and (Sol's
+    review of 630d2fc, finding 4) the dispatch record's attempt, status, requests and stop mode, which decide how the
+    run is settled and whether its requests are retried)."""
     import hashlib
     r = r if isinstance(r, dict) else {}
+    d = d if isinstance(d, dict) else {}
     facts = [run_id, r.get("attempt"), r.get("node"), r.get("state"), r.get("stop"), r.get("disposition"),
-             r.get("updated_at"), r.get("node_reported_at"), info.get("last_seen") if isinstance(info, dict) else None]
+             r.get("updated_at"), r.get("node_reported_at"), info.get("last_seen") if isinstance(info, dict) else None,
+             [d.get(k) for k in ("supervised", "attempt", "status", "request_ids", "stop_mode")]]
     return hashlib.sha256(json.dumps(facts, sort_keys=True, default=repr).encode()).hexdigest()[:16]
 
 
@@ -743,11 +747,12 @@ def release_view(board: Board, p: Principal, run_id: str, attempt: Any) -> dict:
             "dispatch_status": d.get("status") if isinstance(d, dict) else None,
             "request_ids": d.get("request_ids") if isinstance(d, dict) else None,
             "released_by_person": r.get("person_release") if why is None and run_attempts.by_person(r) else None,
-            "refused": why, "seen": _seen_code(run_id, r, info)}
+            "stop_mode": d.get("stop_mode") if isinstance(d, dict) else None,
+            "refused": why, "seen": _seen_code(run_id, r, info, d)}
 
 
 def release_attempt(board: Board, p: Principal, run_id: str, attempt: Any, *, seen: Any, reason: Any,
-                    old_node_fenced: bool = False, workload_released: bool = False,
+                    old_node_fenced: bool = False, workload_safe: bool = False,
                     despite_recent_contact: bool = False) -> dict:
     """(C3-2c-c part 1) A PERSON's release of a supervised run's attempt whose node is gone for good: the hub's record
     of that exact attempt ended RELEASED `by: person` (`run_attempts.person_release`, `apply`'s own release), with who,
@@ -755,16 +760,19 @@ def release_attempt(board: Board, p: Principal, run_id: str, attempt: Any, *, se
     The dispatcher then settles the run ONCE, from that, as after its node's release: no second settlement path.
 
     Only the human (`_require_human`). The person's two statements are required (`old_node_fenced`: the node can never
-    fetch or resume this attempt; `workload_released`: its CLI and checkout there are given up), and a reason text. All
-    checked INSIDE the write transaction: identity first (no such run 404; an ordinary run, an unusable record, another
-    attempt, an attempt its node released: 409); a duplicate of a person's release of it is answered with the committed
-    record (`outcome` already_released), nothing written; `seen` must be the code of what the person was shown, as it
-    still is (else 409: the attempt changed, was released, or its node reported or said hello since); and while the hub
+    fetch or resume this attempt; `workload_safe` (Sol's review of 630d2fc, finding 3): its workload and checkout are
+    SAFE to release, no process of it still runs or writes there, and its requests may be settled and retried
+    elsewhere), and a reason text. All checked INSIDE the write transaction: identity first (no such run 404; an
+    ordinary run, an unusable record, another attempt, an attempt its node released: 409); a duplicate of a person's
+    release of it is answered with the committed record (`outcome` already_released), nothing written; `seen` must be
+    the code of what the person was shown, as it still is (else 409: the attempt changed, was released, its node
+    reported or said hello, or its dispatch record changed since, all read in this transaction); and while the hub
     heard from its node within NODE_LOST_SECONDS it is refused unless `despite_recent_contact`. The fence is the
     person's word: the hub cannot check it. Nothing here is logged (the reason text is stored, never written to a log)."""
     board._require_human(p, "release a supervised run's attempt")
-    if old_node_fenced is not True or workload_released is not True:
-        raise Invalid("a release needs both statements: the old node is fenced, and its workload is released")
+    if old_node_fenced is not True or workload_safe is not True:
+        raise Invalid("a release needs both statements: the old node is fenced, and its workload and checkout are safe "
+                      "to release")
     if not _text(reason, run_attempts.REASON_LIMIT):
         raise Invalid(f"give the reason as text of at most {run_attempts.REASON_LIMIT} characters")
     if not isinstance(seen, str) or not seen:
@@ -775,22 +783,23 @@ def release_attempt(board: Board, p: Principal, run_id: str, attempt: Any, *, se
         if not isinstance(r, dict):
             raise NotFound(f"run {run_id} is not on the hub")
         info = _get(c, NODE_PREFIX + str(r.get("node")))
+        from .dispatch import Dispatcher
+        d = _get(c, Dispatcher.RUN_PREFIX + run_id)     # (finding 4: in this transaction too)
         contact = _contact(r, info)
-        audit = {"by": p.name, "at": now, "reason": reason, "node_last_contact": contact,
+        audit ={"by": p.name, "at": now, "reason": reason, "node_last_contact": contact,
                  "despite_recent_contact": despite_recent_contact is True}
         new, refused = run_attempts.person_release(r, attempt, now, audit)
         if refused is not None:
             raise Conflict(_PERSON_REFUSED.get(refused, "nothing is released"))
         if new is r:
             return {"outcome": "already_released", "record": r}
-        if seen != _seen_code(run_id, r, info):
-            raise Conflict("what you were shown has changed since (the attempt, its state, or its node's word): "
-                           "nothing is released; look again")
+        if seen != _seen_code(run_id, r, info, d):
+            raise Conflict("what you were shown has changed since (the attempt, its state, its node's word, or its "
+                           "dispatch record): nothing is released; look again")
         if contact is not None and now - contact <= NODE_LOST_SECONDS and despite_recent_contact is not True:
             raise Conflict(f"the hub heard from its node {int(now - contact)} s ago: nothing is released (pass the "
                            "recent-contact statement only if you have fenced it all the same)")
         _put(c, RUN_PREFIX + run_id, new, p.name, now)
-        from .dispatch import Dispatcher
         _stop_fields(c, (Dispatcher.RUN_PREFIX + run_id, {"released_by_person": new["person_release"]}), attempt, now)
     return {"outcome": "released", "record": new}
 

@@ -3472,7 +3472,22 @@ class Dispatcher:
             self._request_failure(post_id, run.agent, "Runner ended without explicit request completion: "
                                   + status + " (exit " + str(code) + ")" + (": " + rec["error"] if rec.get("error") else ""), run.run_id,
                                   stopped=requeue.requeue_stop(rec))
+        if run_attempts.supervised(rec):
+            self._requests_settled(run.run_id)
         log.info("%s run %s ended: %s (exit %s)", run.agent, run.run_id, status, code)
+
+    def _requests_settled(self, run_id: str) -> None:
+        """(C3-2c-c part 1; Sol's review of 630d2fc, finding 1) Every request of a supervised run settled (each
+        `_request_failure` for them returned), said durably on its dispatch record as `requests_settled` (its attempt),
+        only while that record is settled with that attempt's release taken: the drain check (drain.py) can then tell
+        a dispatcher that died between the settled status and its requests, which the next one's reconciliation
+        completes and marks."""
+        with db.write_tx(self.board.conn) as c:
+            rec = self._get(self.RUN_PREFIX + run_id)
+            if (run_attempts.supervised(rec) and run_attempts.is_attempt(rec.get("attempt"))
+                    and rec.get("released_attempt") == rec.get("attempt") and rec.get("status") not in ACTIVE
+                    and rec.get("requests_settled") != rec.get("attempt")):
+                self._put(c, self.RUN_PREFIX + run_id, rec | {"requests_settled": rec["attempt"]})
 
     def _reap(self, now: float) -> None:
         timeout = self.config.timeout_minutes * 60
@@ -3505,6 +3520,8 @@ class Dispatcher:
                 self._request_failure(post_id, record["agent"],
                     "Runner ended without explicit request completion: " + record.get("status", "unknown"),
                     record["run_id"], stopped=stopped)
+            if run_attempts.supervised(record) and record.get("requests_settled") != record.get("attempt"):
+                self._requests_settled(record["run_id"])    # (C3-2c-c part 1: the recovery marks it too)
 
     def _reap_orphans(self, now: float) -> list[dict]:
         """Runs an earlier dispatcher left: closed when gone, counted while alive, and held to the timeout when
