@@ -371,6 +371,51 @@ def test_c3_2c_c_2_a_typed_refusal_fails_once_settles_once_and_cannot_spin(nenv)
     assert [x["run_id"] for x in runs(nenv)] == [rid]
 
 
+def test_c3_2c_c_2_a_typed_refusal_found_by_the_next_dispatcher_is_a_failed_start_too(nenv):
+    """Refused while no dispatcher watched: the next one settles the orphan from the release, keeps the typed reason
+    on its record, and its reconciliation blocks the request (never requeues it)."""
+    from test_dispatch import new_dispatcher
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    say(nenv, None)
+    refuse(nenv, rid, a, node_runs.REFUSED_SUPERVISION)
+    d2 = new_dispatcher(nenv)
+    rec = d2._get(d2.RUN_PREFIX + rid)
+    assert rec["status"] == "gone" and rec["refused_before_go"] == node_runs.REFUSED_SUPERVISION
+    d2.tick()
+    assert request_state(nenv, post_) == "blocked"
+
+
+def test_c3_2c_c_2_every_node_choice_the_dispatcher_makes_asks_readiness():
+    """Every `nodes.node_for` call in the dispatcher passes `ready` (the key, or True where it asks for a ready node
+    on purpose): ordinary, headless-browser and signed-in routing alike."""
+    import ast
+    tree = ast.parse(inspect.getsource(dispatch))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "nodes.node_for"]
+    assert len(calls) >= 6 and all(any(k.arg == "ready" for k in n.keywords) for n in calls), \
+        [n.lineno for n in calls if not any(k.arg == "ready" for k in n.keywords)]
+
+
+def test_c3_2c_c_2_among_several_nodes_only_a_ready_one_is_chosen(nenv):
+    """Two nodes that could take the run: the one seen last is not ready, the other is. With the key on the ready one
+    gets it, marked; with the key off (main's choice) the one seen last would have."""
+    from agent_comms.config import create_agent
+    token = create_agent(nenv.settings.agents_path, "other", "node")
+    nenv.p["other"] = nenv.board.authenticate(token)
+    nenv.config.nodes["other"] = dict(nenv.config.nodes["laptop"])
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    say(nenv, None, node="other")
+    args = (nenv.board, PROJECT, "grok", None, nenv.config.nodes)
+    assert nodes.node_for(*args) == "other" and nodes.node_for(*args, ready=True) == "laptop"
+    nenv.d.supervised_runs = True
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    r = nodes.run(nenv.board, f"s{post_['seq']}-grok")
+    assert r["node"] == "laptop" and r["supervised"] is True
+
+
 def test_c3_2c_c_2_a_no_go_without_a_typed_reason_is_settled_as_before(nenv):
     """The control: a no-GO release with no typed reason (stopped before start) is requeued as an ended run, as
     before this PR; only a typed refusal is a failed start."""
@@ -422,6 +467,7 @@ def test_c3_2c_c_2_a_node_whose_supervision_does_not_work_refuses_typed(worlds, 
     w.tick_until(lambda: any(r == "r1" for r, _ in w.hub.reports))
     [body] = [b for r, b in w.hub.reports if r == "r1"]
     assert body["reason"] == node_runs.REFUSED_SUPERVISION and body["go"] is False and body["attempt"] == a
+    assert body["error"] == "refused before start: supervision does not work on this node", "(before any launch step)"
     assert w.seen == []
     assert node_runs.readiness(w.node) == {"version": V, "ready": False, "reason": node_runs.NOT_READY_SUPERVISION}
 
