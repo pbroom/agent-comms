@@ -27113,11 +27113,21 @@ slack after a later commit. Each was re-applied by hand on its key's files here.
   So `run_attempts.stop`'s own STALE check (run_attempts.py:165) can never fire from there. The call is now
   `run_attempts.stop(r, how, now)`; the inert function keeps its check, pinned in the foundations (RA8 "a stop naming
   another attempt is stale": caught).
-- **"the orphan check probes the captured attempt"** (`nodes.probe(board, d["run_id"], d.get("attempt"))`). Since Sol's
-  6df4900, a supervised orphan's write and its place in `alive` are decided inside the transaction by
-  `_supervised_orphan` (dispatch.py:~1862), from its exact attempt's release. The scan's probe only feeds `_state` of a
-  still-unreleased entry, where it says 'unknown' with or without the attempt. The call is main's again,
-  `nodes.probe(board, d["run_id"])`.
+- ~~"the orphan check probes the captured attempt"~~: WRONG, and reversed by Sol's check of 7bbc7a5 (below). The probe
+  is not only read for its answer: unbound, on a hub row that is no longer the scanned attempt's, it takes main's path
+  and can END that row.
+
+**Sol's check of 7bbc7a5.** The finding held.
+- With the attempt dropped, `nodes.probe` on a hub row with no marker takes main's path. If that row's node is silent,
+  `lost` calls `end_lost`, which writes it `ended` / `node_lost`. So when the scanned record captured attempt A but the
+  row now holds an ordinary run, the orphan scan ENDED that other run; `_supervised_orphan` refuses to settle it, but
+  cannot undo the write.
+- Bound to A, the probe takes the supervised branch, which only reads.
+- The argument is restored (a guard is never dropped to make a row go away), and the row is back: DS10 "the orphan check
+  probes the captured attempt".
+- Pin H `..._the_orphan_probe_never_ends_a_hub_row_that_is_not_the_scanned_attempts` (an ordinary row under the
+  scanned run id, its node silent past NODE_LOST: neither ended nor written; the dispatch record orphaned, unsettled).
+  Under the mutant: `{'state': 'ended'} != {'state': 'assigned'}`, `{'error': 'node_lost'} != {'error': None}`.
 
 **Two were slack pins: the mutant changes behaviour, and a pin now fails.** Since ee36dc1 4 a marked run refuses a
 stop that names no attempt. So a stop that dropped its attempt is LOST, and only a mismatch was pinned (where both
