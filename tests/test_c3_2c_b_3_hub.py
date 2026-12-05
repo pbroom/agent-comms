@@ -460,6 +460,50 @@ def test_c3_2c_b_3_every_stop_the_dispatcher_sends_is_bound_to_its_captured_atte
     assert nodes.run(nenv.board, rid)["stop"] is None
 
 
+@pytest.mark.parametrize("how", ["child-terminate-and-kill", "dispatcher-timeout", "orphan-timeout"])
+def test_c3_2c_b_3_every_stop_the_dispatcher_sends_reaches_its_own_attempt(nenv, how):
+    """(The mutation rows on b9ee38f) The other half of the binding: a stop that names the CAPTURED attempt reaches
+    the run, from the dispatcher's child (terminate, then kill), from its own timeout (`_reap`), and from the orphan
+    timeout of a later dispatcher (`_reap_orphans`). (A stop naming none is refused for a marked run: so a stop that
+    dropped its attempt would be lost.)"""
+    rid, a, post_ = published(nenv)
+    if how == "child-terminate-and-kill":
+        child = nenv.d.running[rid].child
+        child.terminate()
+        assert nodes.run(nenv.board, rid)["stop"] == "terminate"
+        child.kill()
+        assert nodes.run(nenv.board, rid)["stop"] == "kill"
+        return
+    nenv.clock.advance(nenv.config.timeout_minutes * 60 + 1)
+    if how == "dispatcher-timeout":
+        nenv.d.tick()
+    else:
+        nenv.d.running.pop(rid)
+        nenv.d.release_loop()
+        new_dispatcher(nenv).tick()
+    r = nodes.run(nenv.board, rid)
+    assert (r["state"], r["stop"]) == ("assigned", "terminate"), "stopped as intent, through its own attempt"
+
+
+def test_c3_2c_b_3_the_orphan_probe_never_ends_a_hub_row_that_is_not_the_scanned_attempts(nenv):
+    """(Sol's check of 7bbc7a5) The dispatch record captured supervised attempt A, but the hub's row of that run now
+    holds an ORDINARY run (no marker), its node silent past NODE_LOST. The orphan check's probe is bound to A, so it
+    only reads: that other row is not ended (`node_lost`) and not written; nothing is settled from it."""
+    import json
+    from agent_comms import dispatch
+    rid, a, post_ = published(nenv)
+    nenv.d.running.pop(rid)
+    nenv.d.release_loop()
+    other = {k: v for k, v in nodes.run(nenv.board, rid).items() if k not in ("supervised", "attempt")}
+    with nenv.board.conn:
+        nenv.board.conn.execute("UPDATE board_state SET value = ? WHERE key = ?",
+                                (json.dumps(other), nodes.RUN_PREFIX + rid))
+    nenv.clock.advance(nodes.NODE_LOST_SECONDS + 60)
+    dispatch.check_orphans(nenv.board, nenv.procs.probe, respect_owner=False)
+    assert nodes.run(nenv.board, rid) == other, "the other row neither ended nor written"
+    assert drec(nenv, rid)["status"] == "orphaned" and "released_attempt" not in drec(nenv, rid)
+
+
 def test_c3_2c_b_3_an_ordinary_ended_record_is_pruned_after_a_day_as_mains(nenv):
     rid, a, post_ = published(nenv, supervised=False)
     nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=0)

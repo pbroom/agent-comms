@@ -428,8 +428,6 @@ ROWS = [
     ('HN10', 'C3-2c-b-3 a a marked run\'s stop is intent, never an end',     # (re-anchored: Sol ee36dc1 4)
      '        if run_attempts.supervised(r) or attempt is not None:\n',
      '        if False:\n'),
-    ('HN10', 'C3-2c-b-3 a a stop is bound to the captured attempt',
-     'run_attempts.stop(r, how, now, attempt)', 'run_attempts.stop(r, how, now)'),
     ('HN10', 'C3-2c-b-3 a malformed held runs are dropped',
      '    held_runs = _held_runs(held_runs)', '    held_runs = held_runs if isinstance(held_runs, list) else []'),
     ('HA10', 'C3-2c-b-3 a no coercion of a malformed attempt by validation',
@@ -453,7 +451,9 @@ ROWS = [
     ('HN10', 'C3-2c-b-3 b a child\'s stop is bound to its attempt',
      'request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)',
      'request_stop(self.board, self.run_id, "terminate")'),
-    ('DS10', 'C3-2c-b-3 b the orphan check probes the captured attempt',
+    # (Removed for the mutation rows on b9ee38f: "a stop is bound to the captured attempt" (`run_attempts.stop`'s own
+    # attempt, redundant once request_stop checks identity both ways first): the argument is gone, see DESIGN_NOTES)
+    ('DS10', 'C3-2c-b-3 b the orphan check probes the captured attempt',     # (restored: Sol's check of 7bbc7a5)
      'nodes.probe(board, d["run_id"], d.get("attempt"))', 'nodes.probe(board, d["run_id"])'),
     ('DS10', 'C3-2c-b-3 b the settlement boundary re-checks the release',
      '        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):\n            return',

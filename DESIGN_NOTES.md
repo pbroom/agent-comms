@@ -27101,3 +27101,50 @@ expects the one difference from an ordinary run, the kept code (4 vs None).
   stop]`: not alive, not listed as stopping, no stop mode recorded, settled "gone" with exit 5 and `released_attempt`.
 - Row "Sol f5512cf a supervised orphan is returned alive only as its write decides" (the scan's answer in its place):
   `'s1-grok' not in ['s1-grok']`, and `'stop_requested_runs' not in {...}`.
+
+### The mutation rows on b9ee38f
+
+The full run missed four rows of this module, all of which drop an attempt. Each was caught when written and went
+slack after a later commit. Each was re-applied by hand on its key's files here.
+
+**Two were redundant code: the argument is removed, and so is its row.**
+- **"a stop is bound to the captured attempt"** (`run_attempts.stop(r, how, now, attempt)`). Since Sol's ee36dc1 4,
+  `nodes.request_stop` returns first unless the row is marked AND the stop names exactly its attempt (nodes.py:643).
+  So `run_attempts.stop`'s own STALE check (run_attempts.py:165) can never fire from there. The call is now
+  `run_attempts.stop(r, how, now)`; the inert function keeps its check, pinned in the foundations (RA8 "a stop naming
+  another attempt is stale": caught).
+- ~~"the orphan check probes the captured attempt"~~: WRONG, and reversed by Sol's check of 7bbc7a5 (below). The probe
+  is not only read for its answer: unbound, on a hub row that is no longer the scanned attempt's, it takes main's path
+  and can END that row.
+
+**Sol's check of 7bbc7a5.** The finding held.
+- With the attempt dropped, `nodes.probe` on a hub row with no marker takes main's path. If that row's node is silent,
+  `lost` calls `end_lost`, which writes it `ended` / `node_lost`. So when the scanned record captured attempt A but the
+  row now holds an ordinary run, the orphan scan ENDED that other run; `_supervised_orphan` refuses to settle it, but
+  cannot undo the write.
+- Bound to A, the probe takes the supervised branch, which only reads.
+- The argument is restored (a guard is never dropped to make a row go away), and the row is back: DS10 "the orphan check
+  probes the captured attempt".
+- Pin H `..._the_orphan_probe_never_ends_a_hub_row_that_is_not_the_scanned_attempts` (an ordinary row under the
+  scanned run id, its node silent past NODE_LOST: neither ended nor written; the dispatch record orphaned, unsettled).
+  Under the mutant: `{'state': 'ended'} != {'state': 'assigned'}`, `{'error': 'node_lost'} != {'error': None}`.
+
+**Two were slack pins: the mutant changes behaviour, and a pin now fails.** Since ee36dc1 4 a marked run refuses a
+stop that names no attempt. So a stop that dropped its attempt is LOST, and only a mismatch was pinned (where both
+versions stop nothing). Only the end-to-end file, which the HN10 and DS10 keys do not run, caught one of them.
+- **"a child's stop is bound to its attempt"** (`RemoteChild.terminate`) and **"the orphan timeout's stop is bound to
+  the captured attempt"** (`_reap_orphans`).
+- New pin H `..._every_stop_the_dispatcher_sends_reaches_its_own_attempt[child-terminate-and-kill|dispatcher-timeout|
+  orphan-timeout]`, in the keys' file:
+  - the child's mutant: `None == 'terminate'` and `('assigned', None) == ('assigned', 'terminate')`;
+  - the orphan timeout's mutant: `('assigned', None) == ('assigned', 'terminate')`.
+
+**Neighbours**, every other row of this module that drops an attempt or an identity check, applied by hand on its
+key's files. All were caught:
+- HN10: "only the captured attempt's release is evidence", "an unmarked row is never release evidence", both "Sol
+  ee36dc1 4" rows, "the stop fields go only into a record of this attempt", "a report that does not fit the attempt is
+  refused", "an unmarked run takes no attempt-scoped report".
+- DS10: "a stopping dispatcher's stop is bound", "a record of another attempt meanwhile is left as it is".
+- NR9 and N9: "the GO read requires this very attempt", "a stop naming another attempt is ignored", "a stop in the
+  running report's answer is asked at once", "a release is taken only on its exact acknowledgment".
+- RA8: "a stop naming another attempt is stale".
