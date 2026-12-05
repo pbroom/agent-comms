@@ -161,6 +161,27 @@ def test_c3_2c_d_a_node_full_by_the_reservation_defers_the_item(nenv, monkeypatc
     assert r["node"] == "laptop" and r.get("supervised") is True
 
 
+def test_c3_2c_d_a_route_gone_by_the_reservation_defers_and_is_no_readiness_wait(nenv, monkeypatch):
+    """The laptop, still ready, stops offering the signed-in access the decision chose it for, just before the
+    reservation: the item defers (nothing charged, no record, no assignment), and it is NOT said to wait for a ready
+    node (the laptop is ready; its route is what changed). Restored: launched there once."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    charged = left(nenv)
+    before(monkeypatch, nenv.board, "reserve_dispatch_launch", lambda: hi(nenv, "laptop", cap=ready()))
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert runs(nenv) == [] and "ready_wait" not in pending(nenv)[0]
+    assert dispatch.waiting_runs(nenv.board, nenv.p["human"]) == []
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    one_launch(nenv)
+
+
 # ---------------------------------------------------------------- window 2: a browser blocker after the reservation
 
 
@@ -294,6 +315,29 @@ def test_c3_2c_d_w4_the_successor_invalidated_just_before_the_handoff_commits_no
     [r] = [r for r in runs(nenv) if r["status"] != "routed"]
     assert r["agent"] == "codex" and r["node"] == "desk" and r.get("supervised") is True
     assert [a["node"] for a in assigned(nenv)] == ["desk"]
+
+
+def test_c3_2c_d_w4_the_original_request_changed_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
+    """The original request changes between the decision and the handoff's transaction (the human blocks it: a new
+    version). The handoff, deciding on the request as the decision read it, writes nothing: no successor; the block is
+    the human's (its reason kept), and the trigger is then dropped as for any request no longer due."""
+    from agent_comms import requests
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+
+    def human_blocks():
+        [row] = nenv.board.get_post(nenv.p["human"], post["id"])["requests"]
+        requests.progress(nenv.board, nenv.p["human"], nenv.sid["human"], post["id"], "grok", "blocked",
+                          reason="held by the human", expected_version=row["version"])
+    before(monkeypatch, access, "route_successor", human_blocks)
+    nenv.d.tick()
+    assert routed(nenv) == [] and assigned(nenv) == [] and runs(nenv) == []
+    [row] = nenv.board.get_post(nenv.p["human"], post["id"])["requests"]
+    assert row["state"] == "blocked" and row["reason"] == "held by the human"
+    nenv.d.tick()
+    assert routed(nenv) == [] and pending(nenv) == []
 
 
 def test_c3_2c_d_the_preflight_retry_with_the_key_on_never_hands_off_a_request_whose_node_waits(nenv):

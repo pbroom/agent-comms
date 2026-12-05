@@ -24,6 +24,10 @@ FILES |= {"HN12": "agent_comms/nodes.py", "N12": "agent_comms/node.py", "NR12": 
           "CL12": "agent_comms/cli.py"}
 ONLY |= {"HN12": _P2_HUB, "N12": _P2_NODE, "NR12": _P2_NODE, "DS12": _P2_DISPATCH, "RA12": _PART2,
          "HA12": _PART2, "CL12": _PART2}
+# (C3-2c-d) one routing decision per pending item per pass (key on); the revalidation at both writes
+_D = ["tests/test_c3_2c_d.py", "tests/test_c3_2c_c_2.py"]
+FILES |= {"DS13": "agent_comms/dispatch.py", "HN13": "agent_comms/nodes.py", "AC13": "agent_comms/access.py"}
+ONLY |= {"DS13": _D, "HN13": _D, "AC13": _D}
 FILES |= {"SS12": "agent_comms/supervisor_state.py"}     # (Sol's review of 39ea92c)
 ONLY |= {"SS12": _PART2 + ["tests/test_supervisor_layout.py"]}
 
@@ -457,4 +461,57 @@ ROWS = [
      "                # (C3-2c-c part 2) the key on: a run for a node waits",
      "            if not inbox and not item.get('managed'):\n"
      "                # (C3-2c-c part 2) the key on: a run for a node waits"),
+    # C3-2c-d: one routing decision per pass, and the revalidation at the handoff's and the publication's writes
+    ('DS13', 'C3-2c-d the reservation and the launch take the decision\'s route',
+     '        if decision is not None:\n            item["route"] = route = decision.route()',
+     '        if False:\n            item["route"] = route = decision.route()'),
+    ('DS13', 'C3-2c-d the route check asks what the route needs',
+     'self.config.nodes, **d.needs())', 'self.config.nodes)'),
+    ('DS13', 'C3-2c-d a route gone or full defers, not a readiness wait',
+     '                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL):\n                    return ROUTE_CHANGED',
+     '                if False:\n                    return ROUTE_CHANGED'),
+    ('DS13', 'C3-2c-d a refused reservation is said from that pass',
+     '                if res["reason"] in (NODE_NOT_READY, ROUTE_CHANGED):', '                if False:'),
+    ('DS13', 'C3-2c-d a handoff only for an agent genuinely without a route',
+     '            if d.signed_in and d.post_id and d.where_any is None:', '            if d.signed_in and d.post_id:'),
+    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s browser node',
+     "        on_node = (decision.on_node if decision is not None\n"
+     "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))",
+     "        on_node = (decision.on_node if False\n"
+     "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))"),
+    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s signed-in routes',
+     "                        if (decision.origin_routes.get(req['origin']) if decision is not None else",
+     "                        if (decision.origin_routes.get(req['origin']) if False else"),
+    ('DS13', 'C3-2c-d the publication checks the decision\'s route',
+     '**({} if decision is None else {"check": lambda: self._route_check(decision)})', '**({})'),
+    ('DS13', 'C3-2c-d the key-on handoff is revalidated in its transaction',
+     'origins, where, **({} if decision is None else {', 'origins, where, **({} if True else {'),
+    ('DS13', 'C3-2c-d a handoff deferral is caught as one',
+     '            except access.HandoffDeferred as e:', '            except ZeroDivisionError as e:'),
+    ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',
+     '            if routed == DEFERRED:\n                continue', '            if False:\n                continue'),
+    ('DS13', "C3-2c-d the handoff's original request must be unchanged",
+     "            if now_row is None or any(now_row[k] != row[k] for k in ('state', 'version', 'assigned_agent')):",
+     '            if now_row is None:'),
+    ('DS13', "C3-2c-d the handoff's original must still lack its route",
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(',
+     '            if False or nodes.unready('),
+    ('DS13', "C3-2c-d the handoff's successor route must still hold",
+     '            if self._signed_in_route(to_agent, project, origins, room=False) != route:', '            if False:'),
+    ('DS13', 'C3-2c-d the preflight retry decides with the key on',
+     'decision = self._decide(agent, rule["project"], post["thread_id"], item) if self.supervised_runs else None',
+     'decision = None'),
+    ('AC13', 'C3-2c-d the handoff revalidates first inside its transaction',
+     '        if revalidate is not None and (why := revalidate()) is not None:', '        if False:'),
+    ('HN13', 'C3-2c-d the publication asks the route check inside its transaction',
+     '        if check is not None and run_attempts.supervised(run) and (why := check()) is not None:',
+     '        if False:'),
+    ('HN13', 'C3-2c-d a node no longer offering the route does not fit it',
+     '    if info is None:\n        return ROUTE_GONE', '    if False:\n        return ROUTE_GONE'),
+    ('HN13', 'C3-2c-d a node no longer ready does not fit the route',
+     '    if ready and (why := readiness(info, now)) is not None:\n        return why',
+     '    if False:\n        return why'),
+    ('HN13', 'C3-2c-d a full node does not fit the route',
+     '    if room and _active_runs(board.conn, node) >= int(info.get("max_concurrent") or 1):\n        return NODE_FULL',
+     '    if False:\n        return NODE_FULL'),
 ]
