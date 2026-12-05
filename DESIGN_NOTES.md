@@ -28794,3 +28794,32 @@ Both held. Pins D `test_c3_2c_209_*`; rows "Sol 20980fe ..." (DS13), each applie
   also 209_2), "the route check compares the request's current requirements", "the handoff's successor route must
   still hold".
 - **Key off:** none of it runs (selection, `_hand_off` and the route check need a decision).
+
+### The Codex review bot on #157 (P2, held)
+
+`_browser_blocker` and `_headless_blocker`, with a decision, read the request's CURRENT requirements and looked each
+desktop origin up in the decision's cached `origin_routes`: an origin bound (or linked) after `_decide` was missing
+there and read as "no machine holds it", a genuine preflight failure (blocked) before the reservation's route check
+could say `requirements_changed`. Reproduced on 9376661 (`'blocked' == 'queued'`, all four cases).
+- **The fix, at the one point the two meet:** each cached lookup first asks whether the decision saw that origin; one
+  it never saw answers `requirements_changed` instead. `_launch_due` defers that item (trigger kept, nothing charged,
+  said that pass); `_launch` gives it back as `RouteChanged` (refunded, `unpublished`, never a failed start; its local
+  `node` now defaults to the decision's, so that branch can name it). Why not one comparison before the blockers: the
+  blockers read the requirements live, outside any transaction, so a binding after such a comparison would still meet
+  a cached route; the guard sits AT the read, so a requirement it sees is either one the decision knew or deferred.
+  A requirement removed since cannot make a false failure (fewer origins; the reservation's and publication's
+  route checks then defer on the changed inputs).
+- **Sites checked:** `_browser_blocker` and `_headless_blocker`, in the preflight and in `_launch` (the only reads of
+  current requirements answered from cached routes: fixed); `_preflight`, `_run_dir_for`, `_destination`,
+  `_route_by_access`/`_hand_off` (the decision only, no current read); `_route_check` and `_handoff_check` (compare
+  in their transactions); `_launch`'s own requirements check (compares, defers); `_output_blocker` (declared outputs,
+  not this family); the preflight retry (a drift answer is an error there: not requeued, nothing written). The
+  `on_node` answers are the node's browser capability, not origin-bound: unchanged.
+- Pins D `test_c3_2c_bot157_a_requirement_first_bound_before_the_browser_blocker_defers[preflight|launch]` (then one
+  launch on the laptop, with the sign-in), `..._an_origin_added_before_the_headless_blocker_defers[preflight|launch]`
+  (then ONE genuine failure: the new origin is held nowhere), `..._an_unchanged_requirement_with_no_route_still_fails_
+  as_now`. Rows "Bot 157 ..." (6), each applied by hand, each caught; stale rows re-applied (the blockers' decision
+  answers, DS12 NotReady branch, DS10 never-published, DS12 key gate): all caught.
+- **Not covered (both keys, as main):** a local run spawns with the origins of its reservation; a requirement bound
+  between `_launch`'s requirements check and a local spawn is not in that run's scope (no publication transaction on
+  this machine).
