@@ -101,8 +101,8 @@ ROWS = [
     ('DR11', 'Sol f347dfc 1 drain an ordinary hub record has its node and a state',
      '        return isinstance(rec.get("node"), str) and rec.get("state") in ("assigned", "running", "ended")',
      '        return True'),
-    ('DR11', 'Sol f347dfc 1 drain an ordinary dispatch record has a status',
-     '    return isinstance(rec.get("status"), str)', '    return True'),
+    ('DR11', 'Sol f347dfc 1 drain an ordinary dispatch record has a status',     # (re-anchored: Sol 07e569d)
+     '    return rec.get("status") in ORDINARY_STATUSES', '    return True'),
     ('DR11', "Sol 07e569d drain an ordinary dispatch record's status is one the dispatcher writes",
      '    return rec.get("status") in ORDINARY_STATUSES', '    return isinstance(rec.get("status"), str)'),
     ('DS11', "Sol 630d2fc 1 _finish marks a supervised run's requests settled",
