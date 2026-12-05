@@ -794,6 +794,7 @@ def test_c3_2c_c_2_sol_39ea92c_a_move_never_leaves_a_release_behind(tmp_path, wh
         env = {ss.ENV: str(ext)}
     else:
         (data / ss.POINTER_FILE).write_text(json.dumps({"root": str(ext)}))
+        (ext / ss.LOCK_FILE).write_text("")    # (the root a node used, as `take` leaves it: Sol's review of ccc9624)
         _release_at(ext, "r1", "a" * 32)
         env = {}
     before = (data / ss.POINTER_FILE).read_text() if (data / ss.POINTER_FILE).exists() else None
@@ -872,6 +873,10 @@ def test_c3_2c_c_2_sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_re
             os.chmod(x, 0o700)
     if old == "missing":
         x.mkdir()
+    # (Sol's review of ccc9624) the volume back holds what a node used leaves there, its lock file: an empty directory
+    # alone at that path (a mount point) is refused
+    assert ss.resolve(data, env).refusal is not None
+    (x / ss.LOCK_FILE).write_text("")
     assert ss.resolve(data, env).refusal is None, "(back, and empty: the move is taken)"
 
 
@@ -913,6 +918,39 @@ def test_c3_2c_c_2_sol_9861f0a_a_restart_over_the_same_root_that_is_gone_is_refu
     finally:
         if x.exists():
             os.chmod(x, 0o700)
+
+
+@pytest.mark.parametrize("env_names", ["the-variable-naming-it", "the-variable-unset"])
+def test_c3_2c_c_2_sol_ccc9624_a_restart_over_an_empty_mount_point_is_refused_and_proves_nothing(nenv, tmp_path,
+                                                                                                env_names):
+    """(Sol's review of ccc9624) The node used X; while it was stopped X's volume was unmounted, leaving an EMPTY
+    directory at X's path (a mount point): listable, but not the location used. Refused (positive evidence missing:
+    no lock file), the pointer kept, nothing made in the mount point (a second restart is refused the same), and a
+    key-off node there proves nothing: no `refused_key_off`, no "stopped before start". The volume back: taken."""
+    from agent_comms import supervisor_state as ss
+    from test_shim_restore import fresh_node
+    data, x = nenv.node.log_dir, tmp_path / "mnt" / "state"
+    assert _take(data, {ss.ENV: str(x)}).refusal is None and (x / ss.LOCK_FILE).is_file()
+    before = (data / ss.POINTER_FILE).read_text()
+    os.rename(tmp_path / "mnt", tmp_path / "volume-away")        # (the unmount, the node stopped)
+    x.mkdir(parents=True)                                       # (the mount point left behind)
+    env = {ss.ENV: str(x)} if env_names == "the-variable-naming-it" else {}
+    for _ in range(2):
+        state = _take(data, env)
+        assert state.refusal is not None and ss.LOCK_FILE in state.refusal, state.refusal
+        assert (data / ss.POINTER_FILE).read_text() == before and os.listdir(x) == [], "nothing made there"
+    rid, a, _ = published(nenv)
+    node = fresh_node(nenv, state=state)
+    assert node.run_sup is None and not node.owns_no_run_state()
+    for _ in range(2):
+        node.last_hello = float("-inf")
+        node.tick()
+    nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    node.tick()
+    assert nodes.run(nenv.board, rid).get("disposition") is None and nenv.node_spawner.calls == []
+    os.rmdir(x)
+    os.rename(tmp_path / "volume-away", tmp_path / "mnt")       # (mounted again)
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
 
 
 def test_c3_2c_c_2_sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept(tmp_path):

@@ -113,6 +113,11 @@ def _listable(root: str) -> bool:
     return True
 
 
+def _was_locked(root: str) -> bool:
+    """(Sol's review of ccc9624) A node's lock file is in `root` (anything else at its name fails `_lock` after)."""
+    return os.path.lexists(os.path.join(root, LOCK_FILE))
+
+
 def _same_dir(a: str, b: str) -> bool:
     """(Sol's third review, on 87a5b96) Whether two differently spelled resolved paths name one directory: ONLY by
     matching file-system identity (a case-insensitive volume keeps the casing it is given). (Sol's review of 89c17db)
@@ -183,6 +188,14 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
                        f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
                        f"good and held nothing, remove the pointer file {os.path.join(data, POINTER_FILE)!r}")
+        elif refusal is None and last and not _was_locked(last):
+            # (Sol's review of ccc9624) POSITIVE evidence that it is the location used: every root a pointer names was
+            # locked before the pointer was written (here and on main), and its lock file is never removed. A listable
+            # directory without one (an empty mount point left by an unmount while the node was stopped) is not it
+            refusal = (f"the location this node last used, {last!r}, holds no {LOCK_FILE!r}, which every location a "
+                       f"node used keeps, so it is not that location (a volume not mounted over it?): mount it, or set "
+                       f"{ENV} back; if it is gone for good and held nothing, remove the pointer file "
+                       f"{os.path.join(data, POINTER_FILE)!r}")
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
             if not last or _has_records(old):
@@ -238,7 +251,9 @@ def _lock(directory: str, what: str, create: bool = True, expect: tuple | None =
             st = os.fstat(dfd) if dfd is not None else os.lstat(directory)
             if expect is not None and (st.st_dev, st.st_ino) != expect:
                 raise OSError(errno.ESTALE, "replaced since it was looked at")
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+            # (Sol's review of ccc9624) a root not made here gets no lock file either: a recorded root has one (checked
+            # by `resolve`), and a refused start never leaves the evidence a later start would take for "used here"
+            flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC
             fd = (os.open(LOCK_FILE, flags, 0o600, dir_fd=dfd) if dfd is not None
                   else os.open(os.path.join(directory, LOCK_FILE), flags, 0o600))
         finally:

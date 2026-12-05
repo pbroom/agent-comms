@@ -407,6 +407,11 @@ ROWS = [
      'and os.path.isabs(root) and "\\x00" not in root else ""', 'and os.path.isabs(root) else ""'),
     ('SS12', 'Sol c4a2f05 a write-and-search-only directory is locked as before',
      '        except PermissionError:\n            dfd = None', '        except PermissionError:\n            raise'),
+    # Sol's review of ccc9624
+    ('SS12', 'Sol ccc9624 a root without the lock file every used root keeps is not the one used',
+     '        elif refusal is None and last and not _was_locked(last):', '        elif False:'),
+    ('SS12', 'Sol ccc9624 a root not made here gets no lock file',
+     '(os.O_CREAT if create else 0)', 'os.O_CREAT'),
     # Sol's review of c6eea71
     ('SS12', 'Sol c6eea71 1 the directory locked is the one resolve looked at',
      '            if expect is not None and (st.st_dev, st.st_ino) != expect:', '            if False:'),

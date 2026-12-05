@@ -27880,6 +27880,10 @@ Read when each process starts; a change needs a restart.
    restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
    owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
    admitted); then both drain checks before any downgrade below the floor.
+6. Before starting any build that predates this PR (hub, dispatcher or node), REMOVE the `[dispatch.runs]` table from
+   that machine's board.toml and board.local.toml, even with `supervisor = false`: an older build's `[dispatch]` parser
+   refuses the table ("unknown setting [dispatch] runs") and does not start. Setting the key false stops minting on
+   THIS build only.
 
 The floor (`drain.FLOOR`) does not move: this PR adds no record version; its new fields (`run_attempts` in node.info,
 `disposition.reason`, `refused_before_go`, the `unpublished` status on an UNMARKED record) are additive, and the floor's
@@ -27902,8 +27906,12 @@ older drain check answers "unknown" for an `unpublished` record, never "yes").
 - **Node:** `run_admit` False and, with no run state, `run_sup` None: `fetch_assignments` is main's call exactly (no
   params), the hello carries no capability (and the optional-field order is main's, the capability prepended only when
   present), `_start`'s admission check needs a mark; `no_go`'s body adds `reason` only when given.
-- **hosted_steer (Part 0 a):** a session whose node reported no modes gets the new sentence in place of main's; the
-  only behavior change of this PR with the key off, and only in a refusal's text.
+- **hosted_steer (Part 0 a):** a session whose node reported no modes gets the new sentence in place of main's: a
+  refusal's text only.
+- **The state-root resolver and `take`:** NOT nothing new. Its refusals close a node's admission for every start, a
+  hosted session's included, in layouts main admitted (an external root not mounted, a pointer that is a link, and the
+  rest): the complete list is the table under "Stated limit: the state directories replaced while the node resolves,
+  locks or runs" below. With no external root ever set (no pointer) none of them can be met.
 - **drain.py:** the hint text, and one more ordinary status.
 
 ### Not proved
@@ -28109,6 +28117,8 @@ start to an external root). "Made": a directory created besides the data directo
 Row 8's pointer: a node back at its data directory leaves the pointer naming the old (empty) root; every later start
 re-checks that root (rows 5 to 7), so a root that later goes missing refuses that node until the pointer is removed.
 Stated, not changed (removing the pointer would be a write the resolver does not make).
+(Sol's review of ccc9624) "Listable" in rows 6 to 10 now also means "holds a lock file": a listable root without one
+(an empty mount point) decides as row 5 (refused, kept, nothing made).
 
 **The order in `take` (ruling 2).** 1. the data directory's lock (made); 2. `resolve`; 3. an external root's lock
 ONLY when accepted or already present (`_lock` makes it: `makedirs`, then the lock file); 4. accepted and external: the
@@ -28262,19 +28272,24 @@ life: the lock file in the data directory and, for an external root, the lock fi
 `_run` keeping them, and no test unmounts a volume. macOS refuses an ordinary unmount of a volume with an open file
 (busy); a FORCED unmount is not refused. It then leaves the mount point, another directory, at the root's path: the
 node's identity checks catch that where they look (`..._sol_c6eea71_2_...`: a replaced root proves nothing).
+An unmount WHILE THE NODE IS STOPPED holds no descriptor at all, and can leave an empty, listable mount point at the
+recorded path. That is not the limit: it needs no concurrent change. Closed since Sol's review of ccc9624 (below):
+`resolve` needs positive evidence that the pointer's root is the location used (its lock file).
 
 **(d) The worst case when the limit is crossed.**
 - A dispatched run: a key-off node with no run supervision takes its run state as absent while an attempt of a marked
-  run DID start (by an earlier node process; its CLI may still run, unwatched).
+  run DID start (by an earlier node process, UNDER SUPERVISION; its CLI may still run, now unwatched).
   - Asked to start it: the typed refusal `refused_key_off`. The hub releases the attempt (`go` False, the reason
     kept). The dispatcher records `refused_before_go` with its fixed text, and settles the requests as a failed
     start: blocked, never requeued (`_requeues`). Nothing is launched again without a person. A person who requeues
     may start a second run beside the first.
   - Asked to stop it first (the tick's stop branch): an untyped no-GO, "stopped before start". The dispatcher settles
     the run by its own stop. A halt stop: "stopped", blocked. A `--requeue` stop: requeued (a person asked). A
-    TIMEOUT (the dispatcher's own terminate, `_reap`): "timeout", which `requeue.requeue_stop` requeues. Then the
-    dispatcher launches the request again WITHOUT A PERSON, the run's agent and directory freed by the release, while
-    the first CLI may still run. This is the worst case: one request run twice at once, the first unsupervised.
+    TIMEOUT (the dispatcher's own terminate, `_reap`): "timeout", which `requeue.requeue_stop` requeues. The request
+    is then ELIGIBLE for an automatic launch, with no person, the run's agent and directory freed by the release;
+    whether a second run starts still depends on the ordinary routing and request policy (an approval that covers
+    it, the launch limits, a node to route it to). This is the worst case: one request run twice at once, the first
+    started under supervision and now unwatched.
 - A hosted session: its journal and markers are at the root, opened by path. A node started over a replaced root
   restores no supervised launch: their supervisors and CLIs run on, unwatched. The hub fails the turn in flight as
   lost and never retries it (hosted.py: the human sends again), so nothing is re-sent without a person. A later turn
@@ -28290,11 +28305,40 @@ start waits (`waiting_on_node`), as above.
 | Pointer not a regular file | a link followed; a dangling link read as no pointer; a FIFO blocks the start | refused, pointer kept | a pointer replaced by a link (a sync or restore tool); a FIFO: none known | `..._sol_874c511_1_...`, `..._sol_c6eea71_3_...` |
 | Pointer root relative, or with a NUL | relative: read from the cwd; NUL: an unhandled `ValueError` ends the start | refused, pointer kept | a hand-edited pointer only (the node writes absolute, resolved roots) | `..._sol_874c511_1_...[relative-root]`, `..._sol_c4a2f05_5_...` |
 | Last-used root missing or not listable (row 5) | the variable naming it: recreated empty and admitted; a missing one moved away from: the move taken | refused, nothing made | an external root on an unmounted volume, deleted, or without read permission (mode 0300 included) | `..._sol_9861f0a_a_restart_over_the_same_root_...`, `..._sol_e245485_...` |
-| A run outbox entry left by a move (rows 3, 7) | taken | refused | only a node that once ran supervised runs (key on) | `..._sol_39ea92c_...` |
-| Non-creating lock | the root made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory (its refusal unchanged) | a volume unmounted at the instant of the start | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...` |
+| Last-used root listable but without its lock file | admitted (the empty directory taken as the root, or a move away from it taken) | refused, pointer kept, nothing made there | an external volume unmounted while the node was stopped, its empty mount point left; a lock file removed by hand | `..._sol_ccc9624_...`; drain `[root-an-empty-mount-point]` |
+| A run outbox entry left by a move (rows 3, 7) | taken | refused | only where run supervision was built: the key on, or the test-only `supervised_runs` hook (tests and the end-to-end scripts, each on its own temporary data directory); no production path of an earlier build builds it | `..._sol_39ea92c_...` |
+| Non-creating lock | the root and its lock file made | a recorded root gone since `resolve`: refused (ENOENT); a refused start makes no directory and no lock file (its refusal unchanged; a root without one is then not owned, as an unusable one) | a volume unmounted at the instant of the start; any refused start over an external root | `..._sol_874c511_3_...`, `..._sol_9861f0a_a_refused_first_move_...`, `..._sol_ccc9624_...` |
 | Identity check in `_lock` | none | a root replaced since `resolve`: refused (ESTALE) | a same-user replacement (the limit above); a volume mounted at the root's path at that instant | `..._sol_c6eea71_1_...` |
 | `PermissionError` fallback in `_lock` | the lock file opened by path | the same, for a directory this user may not read (other directories: through a descriptor, the same result) | a 0300 data directory or root | `..._sol_c4a2f05_a_data_directory_writable_...` |
 
 **Not covered.**
 - The state directories replaced or renamed by a same-user process while the node resolves, locks or runs (the stated
   limit above).
+
+### Sol's review of ccc9624 (four findings, all held)
+
+- **1 An empty mount point at the recorded path.** Unmounted while the node was stopped, the volume's mount point is
+  listable and empty, so `resolve` admitted it and a key-off node could no-GO an attempt whose release is on the
+  volume. Now `resolve` needs positive evidence: the pointer's root holds a lock file (`_was_locked`). Every root a
+  pointer names was locked before the pointer was written, here and on main, and the lock file is never removed.
+  Without it the start is refused (the text names `node.lock` and the pointer file), the pointer is kept, and so
+  `owns_no_run_state` is never reached on a proved state. `_lock` creates the lock file only where it makes the root:
+  a refused start would otherwise leave the very evidence a second start takes for "used here". A pointer written by
+  main also passes: main locked the root first. Pins P `..._sol_ccc9624_a_restart_over_an_empty_mount_point_is_
+  refused_and_proves_nothing[the-variable-naming-it|the-variable-unset]` (two restarts refused, the mount point left
+  empty, no disposition on the hub, nothing spawned; the volume back: taken) and the drain check's
+  `[root-an-empty-mount-point]` ("unknown"). Rows (SS12): "Sol ccc9624 a root without the lock file every used root
+  keeps is not the one used" (`assert None is not None`, both pins; the drain case `'yes' == 'unknown'`; with the
+  variable naming it the lock layer's ENOENT still refuses, so the pin's text check fails); "Sol ccc9624 a root not
+  made here gets no lock file" (`AssertionError: nothing made there`, `[the-variable-naming-it]`).
+  **Restated:** fixtures that hand-write a pointer to a root a node used now put its lock file there: `..._sol_39ea92c_
+  a_move_never_leaves_a_release_behind[pointed-root-then-unset]`, `..._sol_e245485_...` (the root back: refused
+  until its lock file is there, then taken), the drain cases `[outbox-entry-only-there]` and `[root-there-and-empty]`.
+- **2 The notes:** (c) now names the stopped-node unmount; (d) says the first run started under supervision and is
+  unwatched, and that a timeout release makes the request eligible for an automatic launch that still depends on
+  routing and request policy.
+- **3 The key-off summary** no longer calls the steering text the only change; it points to the table. The table's
+  run-outbox row names the test-only hook too.
+- **4 The rollback** gains step 6: remove the `[dispatch.runs]` table before starting an older build (main's parser
+  refuses it: `unknown setting [dispatch] runs`, checked in main's `DispatchConfig.from_dict`).
+- Both keys off: finding 1 refuses a start over a listable pointer root with no lock file (the table's new row).
