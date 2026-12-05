@@ -27186,7 +27186,9 @@ gives all of these:
 - `--reason TEXT`: why (at most 300 characters, no control characters);
 - `--i-fenced-the-old-node`: the node can never fetch or resume this attempt (its machine is powered off, or its node
   process is stopped for good);
-- `--i-give-up-its-workload`: its CLI and its checkout are released with no proof that its processes are gone.
+- `--i-confirm-its-workload-is-safe-to-release` (Sol's review of 630d2fc, finding 3; it was "give up its workload"):
+  the workload and checkout are SAFE to release: no process of the attempt still runs or writes there, and its
+  requests may be settled and retried elsewhere. Stopping the node process alone does not show this.
 
 Decisions, each with its pin and row (rows: scripts/mutation_rows_c3_2c_c.py; table below):
 - **Only a person.** The CLI signs in with the human token (`_human`: BOARD_TOKEN or `board init`'s file; a token whose
@@ -27340,8 +27342,11 @@ misreads moves it.
   `released_by_person`, which only the new command writes, and only for a supervised attempt, which only the seam
   mints. So every production `board dispatch list` prints as on main.
 - drain.py: new, imported only by its command.
-- Unchanged: dispatch.py, api.py, node.py, node_runs.py and every wire field. A production hub, dispatcher and node
-  behave and speak as on 6a8e7cc byte for byte.
+- dispatch.py (Sol's review of 630d2fc, finding 1): `_finish` and `_reconcile_ended_requests` call
+  `_requests_settled` only for a record carrying the supervised mark, which no production dispatcher writes: every
+  production record takes main's path, and nothing new is written.
+- Unchanged: api.py, node.py, node_runs.py and every wire field. A production hub, dispatcher and node behave and speak
+  as on 6a8e7cc byte for byte.
 
 ### What the next PR needs from this one
 
@@ -27412,3 +27417,49 @@ and caught.
 | drain a check never sweeps or promotes the outbox | the no-write pin (compared after its first call: added when this row was first applied), [temporary], the static pin |
 | drain exit 0 only for yes | `0 == 1` (both exit-code pins) |
 | drain unknown exits apart from no | `1 == 3` (both exit-code pins) |
+
+### Sol's review of 630d2fc
+
+All four held against the code. Rows "Sol 630d2fc N ..." in scripts/mutation_rows_c3_2c_c.py (new key DS11,
+dispatch.py), each applied by hand, each caught.
+- **1 (blocker) Settled is not requests settled.** `_finish` writes the settled status with `released_attempt`, then
+  settles each request in its own transaction. A dispatcher that died between them left the check answering "yes"
+  while `_reconcile_ended_requests` still had work to do.
+  - Now `Dispatcher._requests_settled` marks a supervised dispatch record `requests_settled: <attempt>`, durably,
+    once every `_request_failure` for it has returned. It writes only while the record is settled with that attempt's
+    release taken.
+  - Two callers: `_finish` (so a stopping dispatcher's settlement, which no reconciliation follows, is marked) and
+    `_reconcile_ended_requests` (the recovery, every tick).
+  - The hub check requires the marker.
+  - Pins: D `..._hub_a_dispatcher_dying_before_its_requests_are_settled_answers_no` ("released, its requests not
+    settled"; the next dispatcher settles the request once and marks it: "yes"), `..._hub_a_run_settled_by_a_stopping_
+    dispatcher_is_marked_settled`.
+  - Rows: `_finish` marks (`KeyError: 'requests_settled'`); the reconciliation marks (`KeyError: 'requests_settled'`);
+    drain settled needs every request settled (`[] == [{... 'its requests not settled'}]`).
+- **2 (blocker) Settlement evidence validated.** A released attempt's dispatch record must be a supervised one of THAT
+  attempt (`identity_ok`, same attempt) in a SETTLED status (exited, timeout, stopped, gone: what `_finish` and
+  `_supervised_orphan` write). It must also carry `released_attempt` and `requests_settled` for that attempt.
+  - "unknown": a missing or unrecognized status; another attempt; no mark; no dispatch record; a marked dispatch record
+    beside an unmarked hub record.
+  - Pin: D `..._hub_contradictory_settlement_evidence_answers_unknown[status-missing|status-unrecognized|dispatch-
+    names-another-attempt|dispatch-record-unmarked|dispatch-record-missing|hub-record-unmarked]`.
+  - Rows, each caught by its cases (`'yes' == 'unknown'`): a status neither active nor settled; this very attempt's
+    supervised one; no dispatch record; an unmarked hub record.
+  - Re-anchored and re-applied (caught): "a released attempt answers no until settled", "settled means its release
+    taken" (its why text), "an unsettled supervised dispatch record answers no" (`[] == [...]`).
+- **3 (blocker) Safe to release.** The flag is now `--i-confirm-its-workload-is-safe-to-release` (above), and the
+  keyword is `workload_safe`.
+  - Pin: R `..._the_command_shows_first_...` (the refusal names it).
+  - Re-anchored (caught): "both statements" (`DID NOT RAISE Invalid` [fence-statement, workload-statement]); "the
+    command releases nothing without everything given".
+- **4 (should) The code binds the dispatch record.** Its attempt, status, requests and stop mode are hashed into the
+  code. The record is read in the release's write transaction, and the view shows the stop mode.
+  - Pins: R `..._a_dispatch_only_change_makes_the_confirmation_stale[stop-mode-set|status-orphaned|requests-changed|
+    attempt-changed]`, `..._the_confirmation_is_checked_inside_the_write_transaction[dispatch-stop-mode]`.
+  - Rows: binds the dispatch record (5 pins, `DID NOT RAISE Conflict`); read inside the transaction (`DID NOT RAISE
+    Conflict` [dispatch-stop-mode]).
+  - Re-anchored (caught): "a stale confirmation is refused" (10 pins), "the confirmation's facts include the node's
+    hello" [node-said-hello].
+- **Not proved:** `_requests_settled`'s own guard (settled, release taken) is reached only after a settlement, so
+  no row isolates it. A request whose settlement is left to someone else (`_request_failure` skips it) counts as
+  settled for this run, as reconciliation counts it.
