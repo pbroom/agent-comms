@@ -1,0 +1,553 @@
+"""Ownership C3-2c-c part 2: the default-off key `[dispatch.runs] supervisor`, the run-attempt handshake, routing
+readiness, the publication gate and the typed refusal before GO. DESIGN_NOTES "Ownership C3-2c-c part 2" has each
+decision, its pin here and its row (scripts/mutation_rows_c3_2c_c.py, keys ending 12).
+
+The hub side runs on the real hub (its board, its API, its dispatcher; `nenv`, `hub`), the node side on a node with a
+fake hub (`worlds`, tests/test_supervised_runs.py) or the real one (`e2e`, tests/test_c3_2c_b_3_e2e.py)."""
+from __future__ import annotations
+
+import inspect
+import os
+import sys
+
+import pytest
+
+from agent_comms import db, dispatch, node_runs, nodes, run_attempts
+from agent_comms.dispatch import DispatchConfig
+from agent_comms.node import Node
+
+from conftest import PROJECT
+from test_c3_2c_b_3_hub import hub, listed, make_ready  # noqa: F401
+if sys.platform == "darwin":
+    from test_c3_2c_b_3_e2e import e2e  # noqa: F401
+from test_dispatch import allow, denv, human_post, runs  # noqa: F401
+from test_nodes import nenv  # noqa: F401
+from test_supervised_runs import World, worlds  # noqa: F401
+
+V = nodes.RUN_ATTEMPTS_VERSION
+
+
+def say(env, cap=None, node="laptop", **kw) -> dict:
+    """A hello from the node, as its own process says it (`cap`: the run-attempt capability it sends, or none)."""
+    return nodes.hello(env.board, env.p[node], [PROJECT], ["grok"], 1, run_attempts=cap, **kw)
+
+
+def ready(**over) -> dict:
+    return {"version": V, "ready": True} | over
+
+
+def info(env, node="laptop") -> dict:
+    return nodes._get(env.board.conn, nodes.NODE_PREFIX + node)
+
+
+def queued_post(env) -> dict:
+    allow(env, agents=["grok"])
+    return human_post(env, ["grok"])
+
+
+def request_state(env, post_) -> str:
+    [req] = env.board.get_post(env.p["human"], post_["id"])["requests"]
+    return req["state"]
+
+
+def pending(env) -> list[dict]:
+    return list((env.d._get(env.d.PENDING_KEY) or {}).values())
+
+
+# ---------------------------------------------------------------- Part 1: the key
+
+
+def test_c3_2c_c_2_the_key_is_off_by_default_and_validated_as_its_neighbours():
+    assert DispatchConfig.from_dict({}).runs.supervisor is False
+    assert DispatchConfig.from_dict({"runs": {}}).runs.supervisor is False
+    assert DispatchConfig.from_dict({"runs": {"supervisor": False}}).runs.supervisor is False
+    assert DispatchConfig.from_dict({"runs": {"supervisor": True}}).runs.supervisor is True
+    for bad, why in (({"supervisor": "yes"}, r"\[dispatch.runs\] supervisor must be true or false"),
+                     ({"supervisor": 1}, r"\[dispatch.runs\] supervisor must be true or false"),
+                     ({"other": True}, r"unknown setting \[dispatch.runs\] other"),
+                     ("on", r"\[dispatch.runs\] must be a table")):
+        with pytest.raises(ValueError, match=why):
+            DispatchConfig.from_dict({"runs": bad})
+
+
+def test_c3_2c_c_2_the_dispatcher_and_the_node_read_the_key_and_nothing_else_admits():
+    """The dispatcher takes it from its config (no keyword); the node's admission is the key alone, whatever parts a
+    test hands it; the ONE production construction point builds its node from its config."""
+    assert "supervised_runs" not in inspect.signature(dispatch.Dispatcher.__init__).parameters
+    src = inspect.getsource(Node.__init__)
+    assert "self.run_admit = config.runs.supervisor is True" in src
+    assert "node = Node(client, config, log_dir, state=state)" in inspect.getsource(sys.modules["agent_comms.node"])
+
+
+# ---------------------------------------------------------------- 1. key off on both sides: main's, byte for byte
+
+
+class Recorded:
+    def __init__(self, client):
+        self.client, self.sent = client, []
+
+    def request(self, method, path, **kw):
+        self.sent.append((method, path, kw))
+        return self.client.request(method, path, **kw)
+
+
+def test_c3_2c_c_2_key_off_the_node_sends_mains_requests_and_the_hub_keeps_mains_records(nenv):
+    """A node with the key off (and no run state): no run supervision built, a hello without the capability, a fetch
+    without the protocol, exactly main's calls; the hub's record of it and its answer carry nothing new; the dispatcher
+    (key off) publishes an ordinary assignment, and the run is listed and started as main's."""
+    rec = Recorded(nenv.node.client)
+    nenv.node.client = rec
+    assert nenv.node.run_sup is None and nenv.node.run_admit is False
+    assert nenv.d.supervised_runs is False
+    answer = nenv.node.hello()
+    assert "run_attempts" not in answer and "run_attempts" not in info(nenv)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    rid = f"s{post_['seq']}-grok"
+    r = nodes.run(nenv.board, rid)
+    assert r["state"] == "assigned" and not {"supervised", "attempt"} & set(r)
+    nenv.node.tick()
+    assert nenv.node_spawner.calls, "started as main's run"
+    hello = [kw for m, p, kw in rec.sent if p == "/api/nodes/hello"]
+    fetches = [kw for m, p, kw in rec.sent if p == "/api/nodes/assignments"]
+    assert hello and all("run_attempts" not in kw["json"] for kw in hello)
+    assert fetches and all(kw == {} for kw in fetches), "main's fetch: no protocol stated"
+    d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
+    assert not {"supervised", "attempt", "refused_before_go"} & set(d)
+
+
+def test_c3_2c_c_2_a_run_on_the_dispatchers_own_machine_is_untouched_by_the_key(denv):
+    """Dispatcher-local runs: with the key on, a run this machine has a run directory for is spawned here, its record
+    unmarked, exactly as with the key off; it never waits for a node."""
+    denv.d.supervised_runs = True
+    allow(denv, agents=["codex"])
+    post_ = human_post(denv, ["codex"])
+    denv.d.tick()
+    [r] = runs(denv)
+    assert denv.spawner.calls and r["status"] == "running" and r["run_id"] == f"s{post_['seq']}-codex"
+    assert not {"supervised", "attempt", "supervised_attempt", "node"} & set(r)
+    assert all("ready_wait" not in i for i in pending(denv)) and dispatch.waiting_runs(denv.board, denv.p["human"]) == []
+
+
+def test_c3_2c_c_2_hosted_sessions_route_without_readiness(nenv):
+    """Hosted sessions: their routing never asks readiness (only the dispatcher's own calls pass `ready`); a node
+    that hosts sessions and states no capability still gets them."""
+    nodes.hello(nenv.board, nenv.p["laptop"], [PROJECT], ["grok"], 1, sessions={"max_live": 2})
+    assert nodes.readiness(info(nenv), nenv.board.now()) == nodes.NOT_ADVERTISED
+    assert nodes.node_for(nenv.board, PROJECT, "grok", None, nenv.config.nodes, room=False, sessions=True) == "laptop"
+    for mod in ("hosted", "hosted_tree", "hosted_spawn"):
+        assert "ready=" not in inspect.getsource(sys.modules[f"agent_comms.{mod}"])
+
+
+# ---------------------------------------------------------------- Part 2: the handshake, readiness
+
+
+def test_c3_2c_c_2_a_hello_keeps_readiness_with_its_time_and_one_without_it_clears_it(nenv):
+    t = nenv.board.now()
+    say(nenv, ready())
+    assert info(nenv)["run_attempts"] == {"version": V, "ready": True, "at": t}
+    assert nodes.readiness(info(nenv), t) is None
+    say(nenv, None)             # (an older build, or its key turned off and the node restarted)
+    assert "run_attempts" not in info(nenv) and nodes.readiness(info(nenv), t) == nodes.NOT_ADVERTISED
+    say(nenv, {"version": V, "ready": False, "reason": "journal_not_whole"})
+    assert nodes.readiness(info(nenv), t) == "journal_not_whole"
+    say(nenv, {"version": V, "ready": False, "reason": "made_up"})
+    assert nodes.readiness(info(nenv), t) == nodes.NOT_READY
+    say(nenv, {"version": V + 1, "ready": True})
+    assert nodes.readiness(info(nenv), t) == nodes.OLDER_PROTOCOL
+    for bad in ({"version": "1", "ready": True}, {"version": V, "ready": 1}, {"version": V, "ready": True, "x": 1},
+                {"version": V, "ready": True, "reason": "supervision_not_working"}, ["ready"], True):
+        say(nenv, ready())
+        say(nenv, bad)
+        assert "run_attempts" not in info(nenv), bad      # (malformed: no capability, never a refusal)
+
+
+def test_c3_2c_c_2_readiness_is_stale_past_the_nodes_liveness_rule(nenv):
+    say(nenv, ready())
+    nenv.clock.advance(nodes.NODE_STALE_SECONDS)
+    assert nodes.readiness(info(nenv), nenv.board.now()) is None
+    assert nodes.node_for(nenv.board, PROJECT, "grok", None, nenv.config.nodes, ready=True) == "laptop"
+    nenv.clock.advance(1)
+    assert nodes.readiness(info(nenv), nenv.board.now()) == nodes.STALE
+    assert nodes.node_for(nenv.board, PROJECT, "grok", None, nenv.config.nodes, ready=True) is None
+    # (the stored time is the hello's, not the record's: another field rewritten later does not freshen it)
+    with db.write_tx(nenv.board.conn) as c:
+        nodes._put(c, nodes.NODE_PREFIX + "laptop", info(nenv) | {"last_seen": nenv.board.now()}, "x",
+                   nenv.board.now())
+    assert nodes.readiness(info(nenv), nenv.board.now()) == nodes.STALE
+
+
+def test_c3_2c_c_2_the_api_takes_the_capability_and_the_fetchs_protocol(hub):
+    got = hub.http.post("/api/nodes/hello", json={"projects": [PROJECT], "runners": ["grok"],
+                                                  "run_attempts": ready()})
+    assert got.status_code == 200 and got.json()["run_attempts"]["ready"] is True
+    from test_c3_2c_b_3_hub import assign
+    assign(hub, "r1")
+    assign(hub, "r0", attempt=None)
+    plain = hub.http.get("/api/nodes/assignments").json()["runs"]
+    stated = hub.http.get("/api/nodes/assignments", params={"run_attempts": V}).json()["runs"]
+    other = hub.http.get("/api/nodes/assignments", params={"run_attempts": V + 1}).json()["runs"]
+    assert [r["run_id"] for r in plain] == ["r0"] and [r["run_id"] for r in other] == ["r0"]
+    assert sorted(r["run_id"] for r in stated) == ["r0", "r1"]
+    assert [r["supervised"] for r in stated if r["run_id"] == "r1"] == [{"attempt": "a" * 32}]
+    assert hub.http.get("/api/nodes/assignments", params={"run_attempts": "x"}).status_code == 422
+
+
+# ---------------------------------------------------------------- 3. stale, revoked, an old client polling
+
+
+def published(nenv) -> tuple[str, str, dict]:
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    rid = f"s{post_['seq']}-grok"
+    r = nodes.run(nenv.board, rid)
+    assert r is not None and r["supervised"] is True
+    return rid, r["attempt"], post_
+
+
+def test_c3_2c_c_2_an_old_process_polling_under_a_formerly_ready_identity_never_gets_marked_work(nenv):
+    """The new process says ready (fresh); the OLD process (main's node: key off here, no protocol on its fetch) polls
+    under the same token: the run is not listed to it, never handed to it unmarked, nothing starts; the run stays
+    assigned, visible, and the new process's fetch lists it marked."""
+    rid, a, _ = published(nenv)
+    old = nenv.node
+    old.last_hello = float("inf")       # (only the fetch: its hello would revoke, as below)
+    old.tick()
+    old.tick()
+    assert nenv.node_spawner.calls == [] and rid not in old.running
+    assert nodes.run(nenv.board, rid)["state"] == "assigned"
+    assert [r["supervised"] for r in listed(nenv) if r["run_id"] == rid] == [{"attempt": a}]
+    [view] = [r for r in runs(nenv) if r["run_id"] == rid]
+    assert view["supervised_attempt"]["attempt"] == a and view["supervised_attempt"]["node_readiness"] is None
+
+
+def test_c3_2c_c_2_revoked_readiness_a_key_turned_off_stops_new_routing_and_the_run_waits(nenv):
+    """Ready, then the node's key turned off and the node restarted (its hello omits the capability): no new run is
+    routed to it; the next one waits, pending, with the reason shown; once ready again it is published marked."""
+    rid, a, _ = published(nenv)
+    nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", exit_code=0, attempt=a, disposition="released", go=True,
+                 released_by="proof")
+    nenv.d.tick()       # (settled: one run per agent, so the next can be launched)
+    say(nenv, None)
+    post2 = human_post(nenv, ["grok"])
+    for _ in range(3):
+        nenv.clock.advance(5 * 60)
+        say(nenv, None)
+        nenv.d.tick()
+    rid2 = f"s{post2['seq']}-grok"
+    assert nodes.run(nenv.board, rid2) is None and request_state(nenv, post2) == "queued"
+    # (the first run's request was requeued at its end and waits too: each said)
+    [w] = [x for x in dispatch.waiting_runs(nenv.board, nenv.p["human"]) if x["post_id"] == post2["id"]]
+    assert w["nodes"] == {"laptop": nodes.NOT_ADVERTISED}
+    assert not [r for r in runs(nenv) if r["run_id"] != rid], "nothing published while it is not ready"
+    say(nenv, ready())
+    nenv.d.tick()
+    [new] = [r for r in runs(nenv) if r["run_id"] != rid]      # (the oldest waiting trigger first, one per agent)
+    assert new["supervised"] is True and nodes.run(nenv.board, new["run_id"])["supervised"] is True
+
+
+@pytest.mark.parametrize("why", ["not-advertised", "stale", "supervision_not_working", "outbox_unreadable"])
+def test_c3_2c_c_2_with_no_ready_node_the_run_gets_no_assignment_and_the_status_says_why(nenv, why, capsys,
+                                                                                          monkeypatch):
+    """The key on, the one node it could go to not ready: NO assignment (no unmarked remote run, no failure, no other
+    route); the trigger waits, and `board dispatch list` says, for that node, the typed reason."""
+    nenv.d.supervised_runs = True
+    say(nenv, None if why == "not-advertised" else ready() if why == "stale"
+        else {"version": V, "ready": False, "reason": why})
+    if why == "stale":
+        nenv.clock.advance(nodes.NODE_STALE_SECONDS + 1)
+        nenv.board.conn.execute("UPDATE board_state SET value = json_set(value, '$.last_seen', ?) WHERE key = ?",
+                                (nenv.board.now(), nodes.NODE_PREFIX + "laptop"))
+    post_ = queued_post(nenv)
+    for _ in range(3):
+        nenv.d.tick()
+    want = {"not-advertised": nodes.NOT_ADVERTISED, "stale": nodes.STALE}.get(why, why)
+    assert nodes.run(nenv.board, f"s{post_['seq']}-grok") is None and runs(nenv) == []
+    assert request_state(nenv, post_) == "queued" and nenv.spawner.calls == []
+    assert dispatch.waiting_runs(nenv.board, nenv.p["human"])[0]["nodes"] == {"laptop": want}
+    from agent_comms import cli
+    from test_c3_2c_c_release import _cli
+    _cli(nenv, monkeypatch, nenv.tokens["human"])
+    cli.main(["dispatch", "list"])
+    assert f"node laptop {want}" in capsys.readouterr().out
+
+
+def test_c3_2c_c_2_browser_aware_routing_counts_only_a_ready_node(nenv):
+    """A headless-browser-capable node that is not ready is no candidate; another ready one without a browser is not
+    taken in its place for browser work (`_ready_wait` waits for the capable one)."""
+    nodes.hello(nenv.board, nenv.p["laptop"], [PROJECT], ["grok"], 1, headless_browser=["grok"])
+    args = (nenv.board, PROJECT, "grok", None, nenv.config.nodes)
+    assert nodes.node_for(*args, headless_browser=True) == "laptop"
+    assert nodes.node_for(*args, headless_browser=True, ready=True) is None
+    assert nodes.unready(*args, headless_browser=True) == {"laptop": nodes.NOT_ADVERTISED}
+    nodes.hello(nenv.board, nenv.p["laptop"], [PROJECT], ["grok"], 1, headless_browser=["grok"],
+                run_attempts=ready())
+    assert nodes.node_for(*args, headless_browser=True, ready=True) == "laptop"
+    assert nodes.unready(*args, headless_browser=True) == {}
+
+
+# ---------------------------------------------------------------- Part 3: the publication gate, the race both ways
+
+
+def test_c3_2c_c_2_assign_rechecks_readiness_inside_its_transaction(hub):
+    from test_c3_2c_b_3_hub import assign
+    run = {"run_id": "r1", "agent": "grok", "runtime": None, "thread_id": 1, "project": PROJECT, "prompt": "p",
+           "timeout_seconds": 60, "kill_grace_seconds": 1, "headless_browser": None}
+    say(hub, None)
+    with pytest.raises(nodes.NotReady):
+        nodes.assign(hub.board, "laptop", run | {"supervised": True, "attempt": "a" * 32})
+    assert nodes.run(hub.board, "r1") is None
+    nodes.assign(hub.board, "laptop", run)          # (an ordinary assignment: main's, readiness never asked)
+    assert nodes.run(hub.board, "r1")["state"] == "assigned"
+    assign(hub, "r2")                               # (ready: published)
+    assert nodes.run(hub.board, "r2")["supervised"] is True
+
+
+@pytest.mark.parametrize("way", ["unready-at-commit", "ready-at-commit"])
+def test_c3_2c_c_2_readiness_changing_between_the_choice_and_the_commit(nenv, monkeypatch, way):
+    """The dispatcher chose a ready node; between that and the publication transaction the node's hello changes. Lost:
+    nothing is published, the launch is given back, the record says `unpublished`, the request stays queued and the
+    trigger waits; ready again, it is published marked on a later pass. Kept: published marked at once."""
+    say(nenv, ready())
+    nenv.d.supervised_runs = True
+    real = nodes.assign
+
+    def racing(board, node, run, also=None):
+        if way == "unready-at-commit":
+            say(nenv, None)
+        return real(board, node, run, also=also)
+    monkeypatch.setattr(nodes, "assign", racing)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    rid = f"s{post_['seq']}-grok"
+    if way == "ready-at-commit":
+        assert nodes.run(nenv.board, rid)["supervised"] is True
+        return
+    assert nodes.run(nenv.board, rid) is None
+    d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
+    assert d["status"] == "unpublished" and not {"supervised", "attempt"} & set(d)
+    assert request_state(nenv, post_) == "queued" and [i["post_id"] for i in pending(nenv)] == [post_["id"]]
+    monkeypatch.setattr(nodes, "assign", real)
+    nenv.d.tick()
+    assert nodes.run(nenv.board, rid) is None, "(it waits: no ready node)"
+    say(nenv, ready())
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    [r] = [r for r in runs(nenv) if r.get("supervised") is True]
+    assert nodes.run(nenv.board, r["run_id"])["supervised"] is True and request_state(nenv, post_) == "queued"
+
+
+# ---------------------------------------------------------------- 4. the typed refusal before GO; the unreadable hold
+
+
+def refuse(env, rid, attempt, why=node_runs.REFUSED_KEY_OFF):
+    return nodes.report(env.board, env.p["laptop"], rid, "ended", attempt=attempt, disposition="released",
+                        go=False, released_by=None, error="refused before start", reason=why)
+
+
+def test_c3_2c_c_2_a_typed_refusal_fails_once_settles_once_and_cannot_spin(nenv):
+    """Its node refused the marked run before GO (typed): the hub keeps the reason on the release; the dispatcher
+    settles it ONCE as a failed start (the request blocked with the reason, never requeued, as requeue.py's rule for a
+    start that failed); its node's hello not ready, nothing is routed there again: no relaunch, no loop."""
+    rid, a, post_ = published(nenv)
+    say(nenv, None)     # (its key is off: that is why it refused)
+    r = refuse(nenv, rid, a)
+    assert r["disposition"] == {"state": "released", "reason": node_runs.REFUSED_KEY_OFF, "exit_code": None,
+                                "go": False, "by": None}
+    for _ in range(4):
+        nenv.d.tick()
+        nenv.clock.advance(60)
+    d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
+    assert d["status"] == "exited" and d["refused_before_go"] == node_runs.REFUSED_KEY_OFF
+    assert d["requests_settled"] == a and d["released_attempt"] == a
+    assert request_state(nenv, post_) == "blocked"
+    [req] = nenv.board.get_post(nenv.p["human"], post_["id"])["requests"]
+    assert "its node refused it before start" in (req.get("reason") or "")
+    assert [x["run_id"] for x in runs(nenv)] == [rid] and pending(nenv) == [], "one run, nothing relaunched"
+    refuse(nenv, rid, a)        # (its node says it again: answered with the committed record, nothing settled again)
+    nenv.d.tick()
+    assert [x["run_id"] for x in runs(nenv)] == [rid]
+
+
+def test_c3_2c_c_2_a_no_go_without_a_typed_reason_is_settled_as_before(nenv):
+    """The control: a no-GO release with no typed reason (stopped before start) is requeued as an ended run, as
+    before this PR; only a typed refusal is a failed start."""
+    rid, a, post_ = published(nenv)
+    nodes.report(nenv.board, nenv.p["laptop"], rid, "ended", attempt=a, disposition="released", go=False,
+                 released_by=None)
+    nenv.d.tick()
+    d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
+    assert d["status"] == "exited" and "refused_before_go" not in d
+    assert request_state(nenv, post_) == "queued", "requeued (requeue.py's rule for an ended run)"
+
+
+def test_c3_2c_c_2_an_untyped_reason_on_a_release_is_not_kept(hub):
+    from test_c3_2c_b_3_hub import assign
+    assign(hub, "r1")
+    r = nodes.report(hub.board, hub.p["laptop"], "r1", "ended", attempt="a" * 32, disposition="released", go=False,
+                     reason="anything else")
+    assert r["disposition"]["reason"] is None and run_attempts.refused_before_go(r) is None
+
+
+def outbox_dir(w_or_dir) -> str:
+    return os.path.join(str(w_or_dir), "run-outbox")
+
+
+def key_off_owning(worlds, tmp_path, name="node") -> World:
+    """A node whose key is OFF and that owns run state (a run outbox left by an earlier process): its run
+    supervision is built (recovery), it admits nothing new."""
+    os.makedirs(outbox_dir(tmp_path / name / "node-logs"), mode=0o700)
+    w = worlds(sup=False, name=name)
+    assert w.node.run_sup is not None and w.node.run_admit is False
+    return w
+
+
+def test_c3_2c_c_2_a_node_with_its_key_off_refuses_a_marked_assignment_before_go_typed(worlds, tmp_path):
+    w = key_off_owning(worlds, tmp_path)
+    a = w.hub.assign("r1", "exit 0", supervised=True)
+    w.tick_until(lambda: any(r == "r1" for r, _ in w.hub.reports))
+    [(_, body)] = [(r, b) for r, b in w.hub.reports if r == "r1"]
+    assert body == {"state": "ended", "attempt": a, "disposition": "released", "exit_code": None, "go": False,
+                    "released_by": None, "reason": node_runs.REFUSED_KEY_OFF,
+                    "error": "refused before start: this node does not admit supervised runs ([dispatch.runs] "
+                             "supervisor is off)"}
+    assert w.seen == [] and w.node.running == {} and not os.path.exists(w.log_dir / "r1.log"), "nothing launched"
+
+
+def test_c3_2c_c_2_a_node_whose_supervision_does_not_work_refuses_typed(worlds, tmp_path):
+    w = worlds(seam_kw={"refusal": "no supervisor on this machine"})
+    a = w.hub.assign("r1", "exit 0")
+    w.tick_until(lambda: any(r == "r1" for r, _ in w.hub.reports))
+    [body] = [b for r, b in w.hub.reports if r == "r1"]
+    assert body["reason"] == node_runs.REFUSED_SUPERVISION and body["go"] is False and body["attempt"] == a
+    assert w.seen == []
+    assert node_runs.readiness(w.node) == {"version": V, "ready": False, "reason": node_runs.NOT_READY_SUPERVISION}
+
+
+@pytest.mark.parametrize("state", ["outbox-unreadable", "journal-not-whole"])
+def test_c3_2c_c_2_an_unreadable_journal_or_outbox_holds_the_attempt_never_refused(worlds, tmp_path, state):
+    """A node that cannot prove "no GO" (its outbox unreadable, or its journal not restored whole) never refuses and
+    never reports the marked assignment: it stays assigned on the hub, and the node's hello says it is not ready."""
+    w = key_off_owning(worlds, tmp_path)
+    if state == "outbox-unreadable":
+        os.chmod(outbox_dir(w.log_dir), 0o000)
+    else:
+        w.node.journal_whole = False
+    try:
+        w.hub.assign("r1", "exit 0", supervised=True)
+        for _ in range(5):
+            w.node.tick()
+        assert w.hub.tried == [] and w.seen == [] and w.node.running == {}
+        w.node.run_admit = True
+        why = node_runs.readiness(w.node)
+        assert why["ready"] is False and why["reason"] == (node_runs.NOT_READY_OUTBOX if state == "outbox-unreadable"
+                                                           else node_runs.NOT_READY_JOURNAL)
+    finally:
+        os.chmod(outbox_dir(w.log_dir), 0o700)
+
+
+def test_c3_2c_c_2_the_hub_and_the_node_name_the_same_typed_refusals():
+    assert run_attempts.REFUSALS == node_runs.REFUSALS
+    assert set(nodes.NODE_REASONS) == {node_runs.NOT_READY_SUPERVISION, node_runs.NOT_READY_JOURNAL,
+                                       node_runs.NOT_READY_OUTBOX}
+    assert nodes.RUN_ATTEMPTS_VERSION == node_runs.RUN_ATTEMPTS_VERSION
+    assert set(dispatch.REFUSED_TEXT) == set(run_attempts.REFUSALS)
+
+
+# ---------------------------------------------------------------- 6. restart and replay, the key turned off after admission
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the shim is macOS-only")
+def test_c3_2c_c_2_e2e_a_node_restarted_with_its_key_off_finishes_what_it_admitted_and_admits_nothing(e2e):
+    """Through the key (real hub, supervisor, stand-in): an attempt admitted with the node's key on; the node dies and
+    is restarted with its key OFF. It still restores the attempt (never starts it again), reports it, proves it,
+    releases it through its outbox, and the dispatcher settles it once; its hello now states no readiness, so the
+    hub routes nothing new to it (the next run waits), and its fetch still states the protocol (it owns run state)."""
+    w = e2e("placeholder")
+    hold = w.tmp / "go-on"
+    w.words = f"out up hold {hold}"
+    w.node = w.make_node()
+    rid, a, post_ = w.publish()
+    assert w.tick_until(lambda: w.hub_run(rid)["state"] == "running")
+    sr = w.node.running[rid].sup
+    w.node.run_owner.end(5)                     # (the node dies; its supervisor and CLI go on)
+    w.supervised = False                        # (its key turned off)
+    w.node = w.make_node()
+    assert w.node.run_admit is False and w.node.run_sup is not None and w.node.outbox is not None
+    w.node.last_hello = float("-inf")
+    for _ in range(3):
+        w.node.tick()
+    assert "run_attempts" not in nodes._get(w.env.board.conn, nodes.NODE_PREFIX + "laptop")
+    assert w.hub_run(rid)["disposition"]["state"] == "stopping" and len(w.seen) == 1
+    hold.write_text("")
+    sr.launch.handle.close_commands()
+    assert w.tick_until(lambda: w.released(rid))
+    w.env.d.tick()
+    assert w.drec(rid)["status"] == "exited" and rid not in w.env.d.running
+    assert w.tick_until(lambda: w.node.outbox.load() == ([], []))
+    post2 = human_post(w.env, ["grok"])
+    w.env.clock.advance(5 * 60)
+    w.node.last_hello = float("-inf")
+    w.node.tick()
+    w.env.d.tick()
+    assert nodes.run(w.env.board, f"s{post2['seq']}-grok") is None
+    assert [x["nodes"] for x in dispatch.waiting_runs(w.env.board, w.env.p["human"])
+            if x["post_id"] == post2["id"]] == [{"laptop": nodes.NOT_ADVERTISED}]
+
+
+# ---------------------------------------------------------------- 2. mixed versions
+
+
+class MainHub:
+    """A hub as main answers: its hello model forbids fields it does not know (422), it ignores a query parameter
+    it does not declare."""
+
+    def __init__(self, client):
+        self.client, self.hellos = client, []
+
+    def request(self, method, path, json=None, params=None, **kw):
+        if path == "/api/nodes/hello":
+            self.hellos.append(dict(json))
+            if "run_attempts" in json:
+                import httpx
+                return httpx.Response(422, json={"detail": "extra"}, request=httpx.Request(method, "http://h" + path))
+        return self.client.request(method, path, json=json, **kw)
+
+
+def test_c3_2c_c_2_this_node_with_its_key_on_and_a_hub_that_answers_as_mains(nenv, tmp_path):
+    """The node (key on) and a hub as main's: the capability is refused once (422), the hello goes again without it and
+    it is not sent again; the hub never marks, so an ordinary assignment runs main's path; the node is never ready
+    there (nothing routes supervised work to it)."""
+    config = DispatchConfig.from_dict({"runners": {"grok": ["grok-fake", "--prompt", "{prompt}"]},
+                                       "worktrees": {PROJECT: nenv.node_dir}, "max_concurrent": 1,
+                                       "runs": {"supervisor": True}})
+    from test_nodes import Clock, fake_os
+    main = MainHub(nenv.node.client)
+    node = Node(main, config, tmp_path / "keyed-logs", spawner=nenv.node_spawner, clock=Clock(nenv),
+                **fake_os(nenv.node_procs))
+    assert node.run_admit is True and node.run_sup is not None
+    node.hello()
+    node.last_hello = float("-inf")
+    node.hello()
+    assert "run_attempts" in main.hellos[0] and "run_attempts" not in main.hellos[1]
+    assert "run_attempts" not in main.hellos[2] and len(main.hellos) == 3 and node._run_attempts_refused
+    assert "run_attempts" not in info(nenv)
+    post_ = queued_post(nenv)
+    nenv.d.tick()
+    node.tick()
+    assert nenv.node_spawner.calls and nodes.run(nenv.board, f"s{post_['seq']}-grok")["state"] == "running"
+
+
+def test_c3_2c_c_2_this_hub_with_a_node_that_speaks_as_mains(nenv):
+    """This hub (key on) and a node that speaks as main's (no capability, no protocol): it is never ready, nothing is
+    published to it, and its fetch lists nothing marked; the run waits, said."""
+    nenv.d.supervised_runs = True
+    nenv.node.hello()
+    post_ = queued_post(nenv)
+    for _ in range(2):
+        nenv.d.tick()
+        nenv.node.tick()
+    assert nodes.run(nenv.board, f"s{post_['seq']}-grok") is None and nenv.node_spawner.calls == []
+    assert dispatch.waiting_runs(nenv.board, nenv.p["human"])[0]["nodes"] == {"laptop": nodes.NOT_ADVERTISED}
