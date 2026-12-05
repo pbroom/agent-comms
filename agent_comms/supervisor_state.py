@@ -141,20 +141,20 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
             refusal = (f"run releases are kept at {os.path.join(data, OUTBOX_DIR)!r}, but {ENV} places this node's "
                        f"state at {root!r}: move them there (with the journal) or unset the variable")
         last = _pointer(data)
+        if refusal is None and last and not _listable(last):
+            # (Sol's reviews of e245485 and 9861f0a) the location this node last used cannot be looked at (an unmounted
+            # volume, a deleted or unreadable directory), WHETHER OR NOT the variable still names it: what it holds
+            # cannot be shown empty, so nothing is taken there or elsewhere and the pointer is kept (and `take` makes
+            # no directory for a refused start); a person mounts it, or removes the pointer once it is gone for good
+            refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
+                       f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
+                       f"good and held nothing, remove the pointer file {os.path.join(data, POINTER_FILE)!r}")
         if refusal is None and last is not None and last != root and not (last and _same_dir(last, root)):
             old = shimjournal.journal_for(last).directory if last else "an unreadable location"
             if not last or _has_records(old):
                 refusal = (f"supervised launches are journalled at {old!r} (the location this node last used), but "
                            f"this node's journal is at {shimjournal.journal_for(root).directory!r}: move the records "
                            f"here (no CLI of theirs running) or set {ENV} back")
-            elif not _listable(last):
-                # (Sol's review of e245485) the location this node last used cannot be looked at (an unmounted volume,
-                # a deleted or unreadable directory): what it holds cannot be shown empty, so the move is not taken and
-                # the pointer is kept; a person mounts it, or removes the pointer once it is gone for good
-                refusal = (f"the location this node last used, {last!r}, cannot be read, so what it holds cannot be "
-                           f"shown empty: make it readable again (mount it), or set {ENV} back; if it is gone for "
-                           f"good and held nothing, remove the pointer file "
-                           f"{os.path.join(data, POINTER_FILE)!r}")
             elif _left_releases(last):
                 # (Sol's review of 39ea92c) the same for a release left in the run outbox the pointer's root holds
                 refusal = (f"run releases are kept at {os.path.join(last, OUTBOX_DIR)!r} (the location this node "
@@ -252,7 +252,11 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
         raise NodeLocked(f"the node's data directory {data} cannot be used ({e}): this one does not start") from None
     try:
         state = resolve(data_dir, environ)
-        if state.external:
+        if state.external and state.refusal is not None and not os.path.isdir(state.root):
+            # (Sol's review of 9861f0a) a REFUSED start makes no directory: an external root that is not there (a
+            # volume not mounted) is never recreated empty in its place; nothing there is owned
+            state = dataclasses.replace(state, root_owned=False)
+        elif state.external:
             try:
                 fds.append(_lock(state.root, "supervisor state directory"))
             except LockUnusable as e:

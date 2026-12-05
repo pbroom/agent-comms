@@ -874,6 +874,80 @@ def test_c3_2c_c_2_sol_e245485_a_move_away_from_a_root_that_cannot_be_read_is_re
     assert ss.resolve(data, env).refusal is None, "(back, and empty: the move is taken)"
 
 
+def _take(data, env):
+    from agent_comms import supervisor_state as ss
+    state, own = ss.take(data, env)
+    for fd in own.fds:
+        os.close(fd)
+    return state
+
+
+@pytest.mark.parametrize("gone", ["missing", "unreadable"])
+def test_c3_2c_c_2_sol_9861f0a_a_restart_over_the_same_root_that_is_gone_is_refused_and_makes_nothing(nenv, tmp_path,
+                                                                                                      gone):
+    """(Sol's review of 9861f0a) The variable still names the root this node last used, and that root is gone (an
+    unmounted volume) or cannot be read: refused, the pointer kept, no directory made in its place, nothing there owned;
+    the node's admission is closed for every start (a hosted session's too: the one registry), its hello says why, and
+    a key-off node there proves nothing (no no-GO)."""
+    from agent_comms import supervisor_state as ss
+    data, x = nenv.node.log_dir, tmp_path / "volume" / "state"
+    env = {ss.ENV: str(x)}
+    assert _take(data, env).refusal is None and x.is_dir()       # (it used X: the pointer names it)
+    before = (data / ss.POINTER_FILE).read_text()
+    if gone == "missing":
+        shutil.rmtree(tmp_path / "volume")
+    else:
+        os.chmod(x, 0o000)
+    try:
+        state = _take(data, env)
+        assert state.refusal is not None and "cannot be read" in state.refusal and not state.root_owned
+        assert (data / ss.POINTER_FILE).read_text() == before
+        assert x.exists() == (gone == "unreadable"), "never recreated empty"
+        from test_shim_restore import fresh_node
+        node = fresh_node(nenv, state=state)
+        assert node.groups.closed == state.refusal and node.journal_whole is False and not node.owns_no_run_state()
+        assert node.groups.start(nenv.node_dir, ("session", "s1"), lambda: object()) == (False, None)
+        node.hello()
+        assert nodes._get(nenv.board.conn, nodes.NODE_PREFIX + "laptop")["admission_closed"] == state.refusal
+    finally:
+        if x.exists():
+            os.chmod(x, 0o700)
+
+
+def test_c3_2c_c_2_sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept(tmp_path):
+    from agent_comms import supervisor_state as ss
+    data, y = tmp_path / "data", tmp_path / "y"
+    data.mkdir()
+    (data / ss.POINTER_FILE).write_text("{not json")
+    for env in ({}, {ss.ENV: str(y)}):
+        state = _take(data, env)
+        assert state.refusal is not None and (data / ss.POINTER_FILE).read_text() == "{not json"
+        assert not y.exists(), "a refused start makes no external root"
+
+
+def test_c3_2c_c_2_sol_9861f0a_a_refused_first_move_makes_no_root_and_an_accepted_one_makes_it_before_the_pointer(
+        tmp_path, monkeypatch):
+    """A first move (no pointer) to an external root that is not there yet: refused (records left at the data
+    directory), it makes no directory; accepted, the root is made BEFORE the pointer naming it is written, so a crash
+    between the steps never leaves a pointer naming a root that was not made."""
+    from agent_comms import supervisor_state as ss
+    from test_review_fixes_storage import journal_of, record_for
+    data, x = tmp_path / "data", tmp_path / "x"
+    journal_of(data).commit(record_for(tmp_path))
+    assert _take(data, {ss.ENV: str(x)}).refusal is not None and not x.exists()
+    data2 = tmp_path / "data2"
+    seen = []
+    real = ss.os.replace
+
+    def replace(src, dst, *a, **kw):
+        if str(dst).endswith(ss.POINTER_FILE):
+            seen.append(os.path.isdir(x))
+        return real(src, dst, *a, **kw)
+    monkeypatch.setattr(ss.os, "replace", replace)
+    assert _take(data2, {ss.ENV: str(x)}).refusal is None
+    assert seen == [True], "the root existed when its pointer was written"
+
+
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 

@@ -521,7 +521,10 @@ def test_c3_2c_c_drain_node_the_root_its_pointer_names_is_read_too(tmp_path, mon
     if case in ("outbox-entry-only-there", "root-there-and-empty", "root-missing", "root-unreadable"):
         assert got["read"] == [os.path.realpath(data), os.path.realpath(ext)]
     if case == "root-missing-with-the-variable-set-to-it":
-        assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 1
+        # (Sol's review of 9861f0a) also the resolver's refusal now (the same missing root, named by the variable too)
+        assert got["read"] == [os.path.realpath(ext), os.path.realpath(data)] and len(got["unknown"]) == 2
+        assert any("first check" in u for u in got["unknown"]) and any("no single location" in u
+                                                                        for u in got["unknown"])
     if case == "outbox-entry-only-there":
         assert "no single location" in got["unknown"][0] and "run-outbox" in got["unknown"][0], got
 

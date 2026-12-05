@@ -28076,3 +28076,67 @@ re-applied (caught).
   line, naming the same pointer file); the check's own line, with what to check first, is still there. Its two rows
   (P0c) still catch it (they look for that line's text).
 - Production: a node whose pointer names a root that exists (or that has no pointer) decides as before.
+
+### Sol's review of 9861f0a, and the family closed (the orchestrator's rulings 1 to 4)
+
+**The finding held.** The check of the last-used root ran only when the configured root differed from it, so with the
+variable still naming a root that is gone, `resolve` admitted, and `take` recreated it EMPTY (`_lock`'s `makedirs`):
+a key-off node there could no-GO an attempt whose release is on the unmounted volume. Now (agent_comms/
+supervisor_state.py, 13 lines in, 9 out): the root the pointer names must be listable whatever the configured root
+(`_listable(last)` runs before the "moved?" checks), and a REFUSED start makes no directory (`take` locks, and so
+makes, an external root only when it is accepted or already there).
+
+**The decision table.** `resolve` (then `take`), in this order; the first that applies decides. "Admitted": supervision
+admitted (no refusal); a refused node admits no work at all, and its journal is not "whole", so a key-off node there
+can send NO no-GO (`owns_no_run_state` needs both). "Pointer": kept or replaced (it is written only by an accepted
+start to an external root). "Made": a directory created besides the data directory (always made and locked first).
+
+| # | Pointer | Root it names | Configured root | Admitted | Pointer | Made | Pin |
+|---|---|---|---|---|---|---|---|
+| 1 | any | — | variable empty or relative | no | kept | none | `test_r3_an_unusable_value_closes_admission_...` |
+| 2 | any | — | external, and the data directory's journal has records | no | kept | none if the root is not there | `test_r3_records_at_the_data_directory_are_not_abandoned_...`; P `..._sol_9861f0a_a_refused_first_move_makes_no_root_...` |
+| 3 | any | — | external, and the data directory's run outbox has an entry | no | kept | as 2 | P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[data-directory-then-the-variable]` |
+| 4 | unreadable pointer file | — | any | no | kept | none if not there | P `..._sol_9861f0a_an_unreadable_pointer_file_refuses_and_is_kept` |
+| 5 | names a root (any spelling, or the configured one itself) | missing or not listable | any | no | kept | none (never recreated) | P `..._sol_9861f0a_a_restart_over_the_same_root_that_is_gone_...[missing\|unreadable]`, `..._sol_e245485_a_move_away_...[missing\|unreadable][set-elsewhere\|unset]`, `test_sol_89c_an_old_root_that_cannot_be_read_keeps_admission_closed` |
+| 6 | names ANOTHER root | listable, journal records | any | no | kept | as 2 | `test_r3_records_at_an_external_root_are_not_abandoned_...`, `test_sol_89c_differently_spelled_roots_are_one_only_by_identity` |
+| 7 | names another root | listable, only a run outbox entry | any | no | kept | as 2 | P `..._sol_39ea92c_a_move_never_leaves_a_release_behind[pointed-root-then-unset]`, `..._sol_39ea92c_a_key_off_node_moved_away_...` |
+| 8 | names another root | listable, empty (an empty run outbox counts as empty) | the data directory | yes | kept (not rewritten; it names the old root) | none | `test_r3_records_at_an_external_root_...` ("nothing journalled there") |
+| 9 | names another root | listable, empty | external | yes | replaced (the new root) | the root, then the pointer | the same; P `..._sol_e245485_...` (the root back and empty: taken) |
+| 10 | names the configured root (same string or another spelling of it) | listable (records or not: they are this node's own) | external | yes | rewritten, the same | none new | `test_sol_87a_another_spelling_of_the_data_directory_is_todays_location`; `test_r3_records_at_an_external_root_...` (last line) |
+| 11 | absent | — | the data directory | yes | none | none | `test_r3_unset_is_todays_location_...` |
+| 12 | absent | — | external, present or not | yes | written | the root (first use), then the pointer | P `..._sol_9861f0a_..._an_accepted_one_makes_it_before_the_pointer` |
+
+Row 8's pointer: a node back at its data directory leaves the pointer naming the old (empty) root; every later start
+re-checks that root (rows 5 to 7), so a root that later goes missing refuses that node until the pointer is removed.
+Stated, not changed (removing the pointer would be a write the resolver does not make).
+
+**The order in `take` (ruling 2).** 1. the data directory's lock (made); 2. `resolve`; 3. an external root's lock
+ONLY when accepted or already present (`_lock` makes it: `makedirs`, then the lock file); 4. accepted and external: the
+pointer written to a temporary name, synced, renamed over the pointer, the data directory synced. So the root exists
+before any pointer names it, and a crash between any two steps leaves the old pointer (or none) naming a root that was
+there. Pin P `..._sol_9861f0a_..._an_accepted_one_makes_it_before_the_pointer` (the root is a directory when the
+pointer is renamed into place).
+
+**What changes with both keys off (ruling 3): live, deliberate differences of this PR's resolver.**
+- Rows 3 and 7 (a run outbox entry left behind): reachable only by a node that once ran supervised runs (only then
+  does a run outbox exist), so never with both keys always off.
+- Row 5 (the last-used root missing or not listable) and the "makes no directory" rule: reachable with both keys off,
+  by ANY node whose state root is or was EXTERNAL (`AGENT_COMMS_SUPERVISOR_STATE` set, as the LaunchAgent sets it: the
+  pointer is written for every accepted external root, whatever the keys). Before this PR such a node, its volume not
+  mounted, recreated the root empty and admitted work (or took a move away from it); now it starts with admission
+  closed, reason in its log, its hello (`admission_closed`) and `board node-held`, until the volume is back or a person
+  removes the pointer. A node that never had an external root has no pointer: unchanged.
+- A hosted session start on a node in that state: refused like every start, through the node's one registry
+  (`Groups.start` answers `(False, None)` while admission is closed; the session waits, and the hub says why
+  (`waiting_on_node`: "its node admits no work: ...")). Pins: P `..._sol_9861f0a_a_restart_over_the_same_root_...`
+  (a session's start refused there, the hello's `admission_closed`), `test_an_unreadable_journal_closes_admission_for_
+  the_whole_node_...` ("every start is refused"), `test_r5_s1_a_closed_admission_is_in_the_hello_the_held_view_and_
+  node_held`.
+- The refusal texts carry paths and fixed words only, never an exception's message (`_listable` and `_has_records`
+  catch OSError and say nothing of it; the only error words, ruling S2's, are the type and errno name).
+
+**Rows** (SS12, each applied by hand, each caught): "Sol e245485 ..." re-anchored onto the moved check (4 pins: both
+[missing] cases of e245485, both cases of the same-path pin); "Sol 9861f0a a refused start makes no directory"
+(`a refused start makes no external root / assert not True`, the same-path [missing] and the first-move pins).
+**Restated:** part 1's drain case `[root-missing-with-the-variable-set-to-it]`: two "unknown" lines now (the
+resolver's refusal and the check's own), as `[root-deleted]` last round.

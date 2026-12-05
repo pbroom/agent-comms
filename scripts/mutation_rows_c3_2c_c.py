@@ -372,7 +372,10 @@ ROWS = [
     ('SS12', 'Sol 39ea92c the run outbox is looked for under its own name',
      'OUTBOX_DIR = "run-outbox"', 'OUTBOX_DIR = "run-outbox-elsewhere"'),
     ('SS12', 'Sol e245485 a move away from a last-used root that cannot be read is refused',
-     '            elif not _listable(last):', '            elif False:'),
+     # (re-anchored: Sol 9861f0a, the check moved before the move's own, so the same path is judged too)
+     '        if refusal is None and last and not _listable(last):', '        if False:'),
+    ('SS12', 'Sol 9861f0a a refused start makes no directory',
+     '        if state.external and state.refusal is not None and not os.path.isdir(state.root):', '        if False:'),
     # Sol's review of dcfe0d0
     ('N12', 'Sol dcfe0d0 2 no release of a marked run on a listing whose hub did not affirm the protocol',
      "                            elif not self.hub_speaks:\n                                # (Sol's review of dcfe0d0",
