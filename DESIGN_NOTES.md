@@ -28687,10 +28687,9 @@ Pins in tests/test_c3_2c_d.py ("D"); rows DS13 and CL13 "Sol fc91a63 ...", each 
   written, the item deferred (`handoff_refused`), no other holder that pass; the next pass passes over one still
   refused. Pin D `..._sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_pass` (claude refused from just
   before the transaction: no handoff that pass; codex the next). Rows: the in-transaction refusal (a successor in that
-  pass, `[<Row>] == []`); the selection's precheck (`[] == ['codex']` on the next pass). **Not changed: `room=False` in
-  the successor check.** Selection is room aside by main's rule (`_access_agents`, `_holders`), so a full successor at
-  the commit is exactly the route the decision chose; its own launch then waits for room under its own decision. Room
-  in the commit check alone would refuse a successor the selection itself accepts, and change which agent gets the work.
+  pass, `[<Row>] == []`); the selection's precheck (`[] == ['codex']` on the next pass). (`room=False` in the
+  successor check was kept here; Sol's review of e21d9c4 ruled room for the key-on handoff at the selection AND in the
+  transaction, below. The key-off loop is main's, room aside.)
 - **4 (held) The snapshot froze rows, not time.** `_snapshot` now also fixes the board's clock to one instant for the
   decision (restored after; the dispatcher's process has no other thread on its board). Pin D `..._sol_4_a_node_
   crossing_its_freshness_deadline_within_the_decision_is_judged_once` (the clock moves past the laptop's freshness
@@ -28730,3 +28729,46 @@ Pins in tests/test_c3_2c_d.py ("D"); rows DS13 and CL13 "Sol fc91a63 ...", each 
 - **Not proved:** a refusal inside the handoff that persists while the selection's precheck passes (a failure of the
   write itself, every pass) keeps the item deferred, said each pass, never failed; the clock fix assumes no other thread
   on the dispatcher's board (true of its process today).
+
+### Sol's review of e21d9c4 (three blockers, two shoulds)
+
+All five held against the code. Pins D `test_c3_2c_e21_*`; rows "Sol e21d9c4 ..." (DS13, AC13, CL13), each applied by
+hand, each caught; five rows re-anchored and re-applied.
+- **1 The successor was chosen by live reads after the decision.** The key-on handoff is now `_hand_off`: the decision
+  selects ONE successor inside its snapshot (`_select_successor`: the first holder, in name order, that is approved,
+  listed, eligible by `route_successor`'s own checks and has room), and that handoff commits or the item defers; no
+  loop, no other holder that pass. The key-off loop in `_route_by_access` is main's text again (less the removed
+  `_node_wait` guard, None with the key off). Pin D `..._e21_1_the_successor_is_selected_in_the_snapshot_and_none_other_
+  that_pass` (claude withdrawn just after the snapshot: no codex that pass, codex the next). Rows: the first eligible
+  holder is the one selected (`continue` for `return`: e21_1, sol_3, e21_4 fail); "Sol fc91a63 3 ..." re-anchored
+  (`return False` for `return DEFERRED`; `if False` for the selection's `refused`): e21_1 and sol_3.
+- **2 Room.** Sol ruled room for the key-on handoff: at the selection (a holder without room now is passed over;
+  holders eligible but all full make a WAIT, `successor_full`, said, never a failure, never `route_successor`) and in
+  the handoff's transaction (`_signed_in_route` with room; `successor_full` if only room changed, else
+  `successor_route_changed`). Pin D `..._e21_2_a_full_successor_is_never_handed_the_request[at-the-selection|before-the-
+  commit]`. Rows: a holder without room is not selected (first SURVIVED: the transaction's own room check gave the same
+  word; the pin now also requires that a holder full at the selection is never tried, `tried == []`); every eligible
+  holder full is a wait (`[] == [(1, 'successor_full', None)]`); the transaction checks the successor's room
+  ([before-the-commit]); a handoff's wait is said. The trade-off, stated: with the first holder full and the next with
+  room, the key-on dispatcher hands to the next (main would hand to the first, which waits).
+- **3 A browser denial at publication.** `_route_check` (both transactions) asks `browser_readiness.request_blocker`
+  of each requirement the run would carry: `browser_denied`; the next pass's preflight fails it as any denied request.
+  Pin D `..._e21_3_a_denial_recorded_before_the_publication_lock_publishes_nothing` (never assigned; then
+  `preflight_failed`, blocked). Row (`'queued' == 'queued'`... published).
+- **4 The probe wrote.** `access._eligible(probe=True)` reads the request as `_context` would for the human, without
+  validating (touching) a session; `handoff_refusal` returns only a `BoardError`'s type (a denial) and raises anything
+  else, which the selection takes as a WAIT (`handoff_check_failed`, said). Pins D `..._e21_4_selecting_a_successor_
+  writes_nothing` (`total_changes` unchanged across `_decide`), `..._e21_4_an_unexpected_error_in_the_eligibility_check_
+  is_no_denial`. Rows: the probe writes nothing (with `human_session` back: the W4 pins' words become
+  `handoff_check_failed`, e21_4 fails), only a board refusal passes a holder over, an unexpected error is a wait.
+- **5** The early requirements check in `_launch` keeps `requirements_changed` (pin D `..._e21_5_...`, row); `board
+  dispatch list` shows deferrals only while this machine's `[dispatch.runs] supervisor` is on (the route-gone pin's
+  key-off listing; row CL13).
+- **Re-applied, all caught:** "a handoff only for an agent genuinely without a route", the handoff's request /
+  original / requirements checks, AC13 revalidate, CL13's deferred line, and the five re-anchored rows above.
+- **Key off:** no decision: `_route_by_access`'s loop is main's; `_select_successor`, `_hand_off`, the probe and the
+  new checks run only for a decision; `board dispatch list` reads no deferral with the key off.
+- **The windows, now:** 1 to 4 closed as pinned (W1 D `..._w1_...`; W2 the three W2 cases and e21_3; W3 both W3 cases
+  and sol_1; W4 the W4 pins, sol_3 and e21_1, e21_2). Not proved beyond the pins: a hello from another process inside
+  the snapshot (stood in for in-process), a refusal inside the handoff that recurs every pass while the selection's
+  probe keeps passing (deferred each pass, said, never failed).

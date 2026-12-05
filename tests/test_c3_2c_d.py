@@ -654,13 +654,17 @@ def test_c3_2c_e21_2_a_full_successor_is_never_handed_the_request(nenv, monkeypa
     grok, desk = two_holders(nenv, desk_room=1)
     busy = lambda: nodes.assign(nenv.board, "desk", {"run_id": "busy", "agent": "codex", "thread_id": nenv.tid,  # noqa
                                                      "project": PROJECT, "prompt": "x"})
+    tried = []
     if when == "at-the-selection":
         busy()
+        real_route = access.route_successor
+        monkeypatch.setattr(access, "route_successor", lambda *a, **k: (tried.append(a[4]), real_route(*a, **k))[1])
     else:
         before(monkeypatch, access, "route_successor", busy)
     post = signed_in_request(nenv, "grok")
     nenv.d.tick()
     assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
+    assert tried == [], "a holder full at the selection is never tried"
     assert deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_FULL, None)]
     nodes.report(nenv.board, nenv.p["desk"], "busy", "ended", exit_code=0)
     nenv.clock.advance(1)
