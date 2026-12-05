@@ -22,6 +22,8 @@ P3. A run refused before GO: assigned while the node was ready; the node is rest
     keeps the reason; the dispatcher settles the run ONCE as a failed start (`refused_before_go`, its request
     blocked, never requeued); nothing launched it.
 P4. Everything stopped: both drain checks "yes" (exit 0).
+"Settled" is waited for as the dispatch record's status AND its `requests_settled`, which the dispatcher writes in a
+later transaction than the status (`Run.settled`).
 With --claude-bin and/or --codex-bin, for each CLI given: P1 (a successful run of the real CLI, which answers the
 hub's prompt and exits) and P2 (a live stop of the real CLI while its turn runs a long `sleep`), with P0 and P4; the
 stand-in's P3 is not repeated. Real CLIs run with no user settings or MCP servers (Claude: `--setting-sources=
@@ -301,6 +303,14 @@ supervisor = {"true" if key else "false"}
     def run(self, rid: str) -> dict:
         return self.runs().get(rid) or {}
 
+    def settled(self, rid: str, status: str) -> dict | None:
+        """The run's dispatch record once its dispatcher has SETTLED it: `status` and `requests_settled` both there.
+        `_finish` writes the status (with `released_attempt`) first and `requests_settled` in a LATER transaction, after
+        each request is settled, so a record read on first sight of the status may not have it yet; the drain checks
+        answer "yes" only once it is there."""
+        x = self.run(rid)
+        return x if x.get("status") == status and x.get("requests_settled") is not None else None
+
     def request(self, agent: str) -> str:
         p = self.jboard("post", f"please do the next step ({agent})", "--thread", str(self.thread), "--type", "request",
                         "--to", agent)
@@ -327,8 +337,8 @@ supervisor = {"true" if key else "false"}
         rid = self.request(agent)
         self.wait_for(f"{rid} to be published marked", lambda: self.run(rid).get("supervised") is True)
         a = self.run(rid)["attempt"]
-        r = self.wait_for(f"{rid} to be settled", lambda: (lambda x: x if x.get("status") == "exited" else None)(
-            self.run(rid)), 600 if self.real else 90)
+        r = self.wait_for(f"{rid} to be settled (status exited and requests_settled written)",
+                          lambda: self.settled(rid, "exited"), 600 if self.real else 90)
         self.check(r.get("released_attempt") == a and r.get("requests_settled") == a,
                    f"{rid}: settled once from its attempt's release (attempt {a})")
         self.check(r.get("exit_code") == 0, f"{rid}: its CLI's exit code 0 (got {r.get('exit_code')})")
@@ -360,9 +370,9 @@ supervisor = {"true" if key else "false"}
         if member is not None:
             self.check(not alive(member), "the group's member that ignores SIGTERM is gone (the supervisor's KILL)")
         self.start_dispatcher()
-        r = self.wait_for(f"{rid} to be settled stopped", lambda: (lambda x: x if x.get("status") == "stopped"
-                                                                   else None)(self.run(rid)), 60)
-        self.check(r.get("released_attempt") == a and r.get("stop_mode") == "halt",
+        r = self.wait_for(f"{rid} to be settled stopped (status stopped and requests_settled written)",
+                          lambda: self.settled(rid, "stopped"), 60)
+        self.check(r.get("released_attempt") == a and r.get("requests_settled") == a and r.get("stop_mode") == "halt",
                    f"{rid}: settled once, stopped (halt), from its attempt's release")
         disp = (r.get("supervised_attempt") or {}).get("disposition") or {}
         self.check(disp.get("by") in (None, "proof"), f"{rid}: released by its supervisor's proof")
@@ -384,9 +394,10 @@ supervisor = {"true" if key else "false"}
         a = self.run(rid)["attempt"]
         self.write_node_settings(False)
         self.start_node()
-        r = self.wait_for(f"{rid} to be settled", lambda: (lambda x: x if x.get("status") == "exited" else None)(
-            self.run(rid)), 60)
-        self.check(r.get("refused_before_go") == "refused_key_off" and r.get("released_attempt") == a,
+        r = self.wait_for(f"{rid} to be settled (status exited and requests_settled written)",
+                          lambda: self.settled(rid, "exited"), 60)
+        self.check(r.get("refused_before_go") == "refused_key_off" and r.get("released_attempt") == a
+                   and r.get("requests_settled") == a,
                    f"{rid}: settled once as a failed start, typed refused_key_off")
         self.check("never-run" not in (self.tmp / "node" / "data" / "node-logs" / f"{rid}.log").read_text()
                    if (self.tmp / "node" / "data" / "node-logs" / f"{rid}.log").exists() else True,
