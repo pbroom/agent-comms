@@ -174,7 +174,7 @@ def test_c3_2c_c_drain_node_an_absent_or_session_only_state_answers_yes(tmp_path
     data.mkdir()
     journal(data).commit(record(version=shimjournal.RECORD_VERSION, hub=None, run=None))     # a session's (v2)
     assert drain.node(data, environ={}) == {"drained": "yes", "pending": [], "unknown": [], "floor": drain.FLOOR,
-                                            "node_running": False}
+                                            "node_running": False, "read": [os.path.realpath(data)]}
 
 
 def test_c3_2c_c_drain_node_a_main_made_node_directory_answers_yes(nenv):
@@ -266,7 +266,8 @@ def test_c3_2c_c_drain_node_an_external_root_is_read_where_the_node_reads_it(tmp
     data.mkdir()
     outbox(ext).prepare(dispo())
     environ = {supervisor_state.ENV: str(ext)}
-    assert drain.node(data, environ=environ)["drained"] == "no"
+    got = drain.node(data, environ=environ)
+    assert got["drained"] == "no" and got["read"] == [os.path.realpath(ext), os.path.realpath(data)]
     assert drain.node(data, environ={})["drained"] == "yes", "(at the data directory alone, nothing)"
 
 

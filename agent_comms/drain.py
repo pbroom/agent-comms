@@ -108,9 +108,11 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
     from . import node_release
     state = supervisor_state.resolve(data_dir, environ)
     running = node_release.node_running(state.data_dir)
+    # where it read (an installation other than the node's reads another, possibly empty, place: said, never guessed)
+    read = list(dict.fromkeys((state.root, state.data_dir)))
     if state.refusal is not None:
         return _answer([], [f"the node's supervision state has no single location: {state.refusal}"],
-                       node_running=running)
+                       node_running=running, read=read)
     pending, unknown = [], []
     for root in dict.fromkeys((state.root, state.data_dir)):
         journal = shimjournal.journal_for(root)
@@ -137,4 +139,4 @@ def node(data_dir: Any, environ: Mapping[str, str] | None = None) -> dict:
         for name in sorted(n for n in names if _TMP.fullmatch(n)):
             pending.append({"launch": None, "run_id": None, "attempt": name[:32],
                             "why": f"a run outbox write left or in flight ({name}) in {outbox.directory}"})
-    return _answer(pending, unknown, node_running=running)
+    return _answer(pending, unknown, node_running=running, read=read)

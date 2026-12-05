@@ -734,6 +734,9 @@ def _drain_check(a, out) -> None:
     lines += [f"  cannot tell: {x}" for x in r["unknown"]]
     if r.get("node_running"):
         lines.append("  (a node runs on this data directory: its state can change at any moment)")
+    if r.get("read"):
+        lines.append(f"  read: {', '.join(r['read'])} (a node of another installation is not seen from here: run "
+                     "this with that node's AGENT_COMMS_HOME and AGENT_COMMS_SUPERVISOR_STATE)")
     if r["drained"] != drain.YES:
         lines.append(f"keep the installed version at or after {r['floor'][:12]} (the floor) until both checks say "
                      "yes: older code cannot own a supervised attempt")
