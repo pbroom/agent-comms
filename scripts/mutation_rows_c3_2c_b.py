@@ -452,8 +452,9 @@ ROWS = [
      'request_stop(self.board, self.run_id, "terminate", attempt=self.attempt)',
      'request_stop(self.board, self.run_id, "terminate")'),
     # (Removed for the mutation rows on b9ee38f: "a stop is bound to the captured attempt" (`run_attempts.stop`'s own
-    # attempt, redundant once request_stop checks identity both ways first) and "the orphan check probes the captured
-    # attempt" (the supervised write is derived in `_supervised_orphan`): the argument is gone, see DESIGN_NOTES)
+    # attempt, redundant once request_stop checks identity both ways first): the argument is gone, see DESIGN_NOTES)
+    ('DS10', 'C3-2c-b-3 b the orphan check probes the captured attempt',     # (restored: Sol's check of 7bbc7a5)
+     'nodes.probe(board, d["run_id"], d.get("attempt"))', 'nodes.probe(board, d["run_id"])'),
     ('DS10', 'C3-2c-b-3 b the settlement boundary re-checks the release',
      '        if self._unreleased(self._get(self.RUN_PREFIX + run.run_id)):\n            return',
      '        if False:\n            return'),
