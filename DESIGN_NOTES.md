@@ -28171,6 +28171,39 @@ pointer is renamed into place).
   supervision or a marked run. A node with a valid layout and no run state is unchanged.
 - **Not proved:** a crash inside `_lock` between opening and locking (unchanged); power loss.
 
+**Sol's review of c6eea71 (three findings, all held).**
+- **1 One directory judged, locked and taken as the baseline.** `resolve` records the root's identity (`State.
+  root_identity`, device and inode, not through a link). `_lock` opens the directory ONCE (`O_DIRECTORY |
+  O_NOFOLLOW`), checks its identity against that (another directory in its place: `OSError ESTALE`, so `LockUnusable`:
+  refused, not owned), opens the lock file through that descriptor (`dir_fd`), and gives the identity back; `take` puts
+  it on the state, and `Node` takes it as its baseline (`root_identity`, else the root as it is at the node's start).
+  Pins P `..._sol_c6eea71_1_a_root_replaced_between_the_look_and_the_lock_is_never_taken` (refused, ESTALE, no lock
+  file made in the replacement), `..._1_the_nodes_baseline_is_the_root_take_locked` (a first use, the root replaced
+  before the node is built: nothing proved). Rows: the identity check (`None is not None`), `take` passes what
+  `resolve` saw (the same), the locked identity is put on the state (`None == (dev, ino)`), the node takes it (`True is
+  False`).
+- **2 The outbox looked up in the root itself.** `owns_no_run_state` opens the root once, looks the outbox up through
+  that descriptor (`os.stat(..., dir_fd=, follow_symlinks=False)`), and counts its absence only while that
+  descriptor's directory AND the root's path both name the baseline. Pins P `..._2_a_root_lost_while_the_outbox_is_
+  looked_up_proves_nothing[gone|replaced][refused-before-go|stopped-before-start]` (through `tick`: no disposition on
+  the hub), `..._2_the_outbox_is_looked_up_in_the_root_itself` (swapped for an empty directory at the lookup and back
+  by the final look: the descriptor's lookup sees the outbox), `..._2_a_root_replaced_and_restored_by_the_final_look_
+  proves_nothing`. Rows: the lookup through the descriptor (`assert True is False`, the swap pin and the failed-lookup
+  pin), the path still names the baseline (4 cases), the descriptor's directory is the baseline (the restored pin).
+  `..._sol_dcfe0d0_3_...` now injects its permission error at the new lookup.
+- **3 The pointer: what was opened must be a regular file** (`fstat` of the descriptor, before parsing). Pin P `..._3_a_
+  fifo_pointer_with_data_is_not_read` (a writer puts valid JSON naming an absolute, empty root into the FIFO once the
+  reader has opened it, then closes: "" and refused). Row (`'/…/x' == ''`).
+- Re-anchored and re-applied (each caught): "Sol 9861f0a a refused start makes no directory" (6 pins), "Sol 874c511 3 a
+  recorded root is locked without being made" (`[a-recorded-root]`), "Sol 874c511 5 the root must still be the one the
+  node opened" (6 pins), "Sol fb13118 3 a run outbox takes the proof of nothing away" (2), "Sol dcfe0d0 3 only a lookup
+  answering no such file is absence" (2), and C3-2b-5 review fixes' "R5 S3 an external root is locked too" (6 pins of
+  tests/test_review_fixes_storage.py).
+- Both keys off: the lock's identity check refuses only a root replaced between `resolve` and `take` (a refused start,
+  as above); the node's checks need a marked run. A stable layout is unchanged.
+- Not proved: a replacement after `take` returns and before the node is built is caught by the node's baseline, but
+  hosted sessions' journal is opened by path afterwards (as before this PR).
+
 **Rows** (SS12, each applied by hand, each caught): "Sol e245485 ..." re-anchored onto the moved check (4 pins: both
 [missing] cases of e245485, both cases of the same-path pin); "Sol 9861f0a a refused start makes no directory"
 (`a refused start makes no external root / assert not True`, the same-path [missing] and the first-move pins).
