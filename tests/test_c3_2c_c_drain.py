@@ -311,6 +311,15 @@ def test_c3_2c_c_drain_a_check_that_cannot_run_exits_3_unknown(monkeypatch, caps
         cli.main(["drain-check", side.split("-")[0]])
     out = capsys.readouterr().out
     assert e.value.code == 3 and "drained: unknown" in out and "ValueError" in out and "SECRET-BOOM-TEXT" not in out
+    # (C3-2c-c part 2: the full mutation run found this pin could not tell the two handlers apart) a failure INSIDE the
+    # check is answered by `_drain_answer`'s own handler, through its ordinary formatting: the text says the floor, and
+    # the JSON answer carries it; `_drain_check`'s outer handler (failures importing, formatting or printing) does not
+    assert f"keep the installed version at or after {drain.FLOOR[:12]} (the floor)" in out, out
+    with pytest.raises(SystemExit) as e:
+        cli.main(["drain-check", side.split("-")[0], "--json"])
+    got = json.loads(capsys.readouterr().out)
+    assert e.value.code == 3 and got["drained"] == "unknown" and got["floor"] == drain.FLOOR, got
+    assert got["unknown"] == ["the check could not run (ValueError)"]
 
 
 @pytest.mark.parametrize("where", ["import", "format", "print-json"])

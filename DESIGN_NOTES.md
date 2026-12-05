@@ -28307,6 +28307,11 @@ the binding: a same-device comparison sees only the directories visible now, and
 - Root selection A to B to A: the node moves its state root from A to B and back to A; each start takes the storage
   it used, never another directory that now answers at that path.
 
+**Part 1's row CL11 "Review 46d9e19 7a a drain check that cannot run exits 3"** survived the full mutation run (the
+outer handler of Sol's 388f31c answers the same "unknown", exit 3): its pin now also requires what only the inner
+handler prints, the floor (the text's "keep the installed version at or after ... (the floor)" line and the JSON
+`floor`), and the row is caught in all four cases; the outer row is still caught.
+
 **What changes with both keys off, at this head** (the resolver and `take`, against main; these reach hosted sessions:
 every refusal is a refused start, admission closed for every start, a hosted session's included, with the reason in
 the log, the hello (`admission_closed`) and `board node-held`; a hosted session waits, `waiting_on_node`). With no
