@@ -29,6 +29,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -54,6 +55,7 @@ class State:
     external: bool
     refusal: str | None = None
     root_owned: bool = True
+    recorded: bool = False      # (Sol's review of 874c511, finding 3) the pointer names this root: it was made before
 
 
 def _has_records(journal_dir: str) -> bool:
@@ -76,7 +78,17 @@ def _left_releases(root: str) -> bool:
     """(Sol's review of 39ea92c) Whether a run outbox at `root` holds anything (a release prepared or owed, a refused or
     voided one, an unreadable one, a write in flight): state a move must not leave behind, as a journal record. Its
     launch record may be gone already (removed after the disposition was prepared), so the journal alone cannot say."""
-    return _has_records(os.path.join(root, OUTBOX_DIR))
+    # (Sol's review of 874c511, finding 2) the entry itself first: only nothing at its name is "no outbox"; a link
+    # (dangling or not) or anything but a directory cannot be shown empty
+    path = os.path.join(root, OUTBOX_DIR)
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return _has_records(path)
 
 
 def _listable(root: str) -> bool:
@@ -103,14 +115,21 @@ def _same_dir(a: str, b: str) -> bool:
 
 
 def _pointer(data_dir: str) -> str | None:
+    """The root the pointer names; None only when NOTHING is at its name; "" when it cannot be read as a regular file
+    holding an absolute root (judged as a root that may hold records). (Sol's review of 874c511, finding 1) A link (a
+    dangling one included), a FIFO or any other non-regular file, and a relative root, are unreadable: never opened
+    through a link, never waited on."""
+    path = os.path.join(data_dir, POINTER_FILE)
     try:
-        with open(os.path.join(data_dir, POINTER_FILE), encoding="utf-8") as f:
+        # (a link, dangling or not: ELOOP; a FIFO: opened without waiting, read empty; a directory: unreadable)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, encoding="utf-8") as f:
             root = json.load(f).get("root")
     except FileNotFoundError:
         return None
     except (OSError, ValueError, AttributeError):
         return ""           # unreadable: judged as a root that may hold records
-    return root if isinstance(root, str) else ""
+    return root if isinstance(root, str) and os.path.isabs(root) else ""
 
 
 def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
@@ -159,8 +178,9 @@ def resolve(data_dir: Any, environ: Mapping[str, str] | None = None) -> State:
                 # (Sol's review of 39ea92c) the same for a release left in the run outbox the pointer's root holds
                 refusal = (f"run releases are kept at {os.path.join(last, OUTBOX_DIR)!r} (the location this node "
                            f"last used), but this node's state is at {root!r}: move them here or set {ENV} back")
+    recorded = refusal is None and bool(last) and (last == root or _same_dir(last, root))
     return State(data_dir=data, root=root, journal=shimjournal.journal_for(root).directory,
-                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal)
+                 markers=os.path.join(root, MARKER_DIR), external=external, refusal=refusal, recorded=recorded)
 
 
 class NodeLocked(RuntimeError):
@@ -186,9 +206,10 @@ CONTENDED_RETRY_SECONDS = 0.5
 CONTENDED_STEP_SECONDS = 0.01
 
 
-def _lock(directory: str, what: str) -> int:
+def _lock(directory: str, what: str, create: bool = True) -> int:
     try:
-        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if create:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
         fd = os.open(os.path.join(directory, LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as e:
         raise LockUnusable(_facts(e)) from None
@@ -252,13 +273,13 @@ def take(data_dir: Any, environ: Mapping[str, str] | None = None) -> tuple[State
         raise NodeLocked(f"the node's data directory {data} cannot be used ({e}): this one does not start") from None
     try:
         state = resolve(data_dir, environ)
-        if state.external and state.refusal is not None and not os.path.isdir(state.root):
-            # (Sol's review of 9861f0a) a REFUSED start makes no directory: an external root that is not there (a
-            # volume not mounted) is never recreated empty in its place; nothing there is owned
-            state = dataclasses.replace(state, root_owned=False)
-        elif state.external:
+        if state.external:
+            # (Sol's reviews of 9861f0a and 874c511, finding 3) only an ACCEPTED first use makes the root: a root the
+            # pointer already names, and every refused start, is locked without making it, so one that is not there
+            # (a volume not mounted, or gone since `resolve` looked) is never recreated empty: unusable, not owned
             try:
-                fds.append(_lock(state.root, "supervisor state directory"))
+                fds.append(_lock(state.root, "supervisor state directory",
+                                 create=state.refusal is None and not state.recorded))
             except LockUnusable as e:
                 # (Ruling S2 (i)) an EXTERNAL root that cannot be made or locked (not another process holding it) is an
                 # unusable value: the node starts, admission closed with this fixed reason (the error's type and errno

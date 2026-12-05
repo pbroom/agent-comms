@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import sys
 import time
 from dataclasses import dataclass
@@ -89,6 +90,16 @@ class _Local:
     sup: Any = None
 
 
+def _dir_identity(path: str) -> tuple | None:
+    """(Sol's review of 874c511, finding 5) A directory's identity (device, inode), not followed through a link; None
+    when it is not there or is not a directory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
 def checkout_state(cwd: str | None) -> dict | None:
     """What the hub needs to let a later run take over this run's work (workstreams._inactive): whether the
     checkout is clean, inspected here because the hub cannot see this machine's disk."""
@@ -115,6 +126,7 @@ class Node:
         # (Supervisor review fixes, R3) WHERE this node's supervision state is, decided once, before the restore
         # (`_run` resolves it before taking the node's locks and passes it in; a caller that does not is resolved here)
         self.state = state if state is not None else supervisor_state.resolve(log_dir)
+        self._root_identity = _dir_identity(self.state.root)     # (Sol's review of 874c511, finding 5)
         self.probe, self.start_of, self.signal_group, self.sleep = probe, start_of, signal_group, sleep
         self.session_group_alive = session_group_alive
         from .session_host import group_alive
@@ -208,7 +220,10 @@ class Node:
         from . import run_outbox as _run_outbox
         owns_runs = (any(getattr(r, "run", None) is not None for r in restored)
                      or os.path.lexists(os.path.join(self.state.root, _run_outbox.OUTBOX_DIR)))
-        self.run_sup = None if not (self.run_admit or owns_runs or supervised_runs is not None) else node_runs.resolve(
+        # (Sol's review of 874c511, finding 4) never on a root this node does not own (`take` could not lock it): no run
+        # outbox is reconciled, swept, sent or taken there; its run records are restored and held, as every record there
+        self.run_sup = None if not (self.run_admit or owns_runs or supervised_runs is not None) \
+            or not self.state.root_owned else node_runs.resolve(
             supervised_runs or node_runs.RunSupervision(), self.state,
             self.sessions.host.supervision if self.sessions is not None else None)
         self.run_owner = None if self.run_sup is None else node_runs.RunOwner(self)
@@ -560,6 +575,14 @@ class Node:
         location, with no run's record (else `run_sup` would be built), and no run outbox exists there now."""
         from . import run_outbox
         if self.run_sup is not None or not self.journal_whole:
+            return False
+        # (Sol's review of 874c511, finding 5) the root must still be the directory this node opened (its identity at
+        # the start, or at the first look when it was not there yet, as only a test's node is): a root gone or
+        # replaced since cannot show the outbox absent
+        now = _dir_identity(self.state.root)
+        if self._root_identity is None:
+            self._root_identity = now
+        if now is None or now != self._root_identity:
             return False
         # (Sol's review of dcfe0d0, finding 3) only a lookup that answers "no such file" is absence: any other failure
         # to look (a permission error, an unmounted root) cannot rule out a disposition there

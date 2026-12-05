@@ -85,6 +85,7 @@ def test_c3_2c_b_2_a_supervised_assignment_on_a_node_without_the_seam_fails_clos
     caplog.set_level(logging.WARNING, logger="agent_comms")
     spawned = []
     u = worlds(sup=False, name="plain", spawner=lambda *a, **k: spawned.append(a))
+    u.log_dir.mkdir(parents=True, exist_ok=True)        # (its state root exists, as `take` makes it in production)
     u.hub.assign("r1", "out x", supervised=True)
     for _ in range(3):
         u.node.tick()

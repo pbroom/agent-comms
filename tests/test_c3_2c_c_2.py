@@ -199,6 +199,7 @@ def test_c3_2c_c_2_the_api_takes_the_capability_and_the_fetchs_protocol(hub):
 
 
 def published(nenv) -> tuple[str, str, dict]:
+    nenv.node.log_dir.mkdir(parents=True, exist_ok=True)    # (its state root exists, as `take` makes it in production)
     say(nenv, ready())
     nenv.d.supervised_runs = True
     post_ = queued_post(nenv)
@@ -948,6 +949,143 @@ def test_c3_2c_c_2_sol_9861f0a_a_refused_first_move_makes_no_root_and_an_accepte
     assert seen == [True], "the root existed when its pointer was written"
 
 
+# ---------------------------------------------------------------- Sol's review of 874c511
+
+
+@pytest.mark.parametrize("kind", ["dangling-link", "relative-root", "fifo"])
+def test_c3_2c_c_2_sol_874c511_1_a_pointer_that_is_no_regular_file_with_an_absolute_root_refuses(nenv, tmp_path, kind,
+                                                                                                 monkeypatch):
+    """(Finding 1) The pointer's name holds a dangling link, a relative root, or a FIFO: never "no pointer", never a
+    root resolved against the working directory, never a start waiting on a FIFO: refused (through `take`, within a
+    bound), the name left as it was, no root made; a key-off node over that state proves nothing (no no-GO)."""
+    import threading
+    from agent_comms import supervisor_state as ss
+    data, y = nenv.node.log_dir, tmp_path / "y"
+    data.mkdir(parents=True, exist_ok=True)
+    p = data / ss.POINTER_FILE
+    if kind == "dangling-link":
+        p.symlink_to(tmp_path / "gone.json")
+    elif kind == "relative-root":
+        # (where a directory of that relative name exists, empty: only the absolute-path rule refuses it)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "relative" / "state").mkdir(parents=True)
+        p.write_text(json.dumps({"root": "relative/state"}))
+    else:
+        os.mkfifo(p)
+    for env in ({}, {ss.ENV: str(y)}):
+        got: list = []
+        t = threading.Thread(target=lambda: got.append(_take(data, env)), daemon=True)
+        t.start()
+        t.join(10)
+        assert got, "the start never waits on the pointer"
+        state = got[0]
+        assert state.refusal is not None and not y.exists() and os.path.lexists(p), (kind, env)
+    from test_shim_restore import fresh_node
+    node = fresh_node(nenv, state=state)
+    assert node.journal_whole is False and node.owns_no_run_state() is False
+
+
+@pytest.mark.parametrize("kind", ["dangling-link", "link-to-an-empty-directory", "a-file"])
+def test_c3_2c_c_2_sol_874c511_2_a_run_outbox_that_is_no_plain_directory_refuses_a_move(tmp_path, kind):
+    """(Finding 2) The last-used root's run outbox name holds a link (dangling, or to an empty directory) or a file:
+    what it holds cannot be shown empty, so the move is refused and the pointer kept."""
+    from agent_comms import supervisor_state as ss
+    data, x = tmp_path / "data", tmp_path / "x"
+    assert _take(data, {ss.ENV: str(x)}).refusal is None
+    before = (data / ss.POINTER_FILE).read_text()
+    box = x / ss.OUTBOX_DIR
+    if kind == "dangling-link":
+        box.symlink_to(tmp_path / "gone")
+    elif kind == "link-to-an-empty-directory":
+        (tmp_path / "empty").mkdir()
+        box.symlink_to(tmp_path / "empty")
+    else:
+        box.write_text("x")
+    state = _take(data, {})
+    assert state.refusal is not None and "run releases" in state.refusal, state.refusal
+    assert (data / ss.POINTER_FILE).read_text() == before
+
+
+@pytest.mark.parametrize("case", ["a-recorded-root", "a-refused-start"])
+def test_c3_2c_c_2_sol_874c511_3_a_root_gone_between_the_look_and_the_lock_is_never_recreated(tmp_path, monkeypatch,
+                                                                                               case):
+    """(Finding 3) The root is there when `resolve` looks and gone when `take` locks it: the root the pointer already
+    names, and the root of a refused start, are locked WITHOUT being made: never recreated empty; refused, not owned."""
+    from agent_comms import supervisor_state as ss
+    from test_review_fixes_storage import journal_of, record_for
+    data, x = tmp_path / "data", tmp_path / "x"
+    if case == "a-recorded-root":
+        assert _take(data, {ss.ENV: str(x)}).refusal is None
+    else:
+        journal_of(data).commit(record_for(tmp_path))     # (records at the data directory: the move is refused)
+        x.mkdir()
+    real = ss.resolve
+
+    def resolve_then_gone(*a, **kw):
+        state = real(*a, **kw)
+        shutil.rmtree(x)
+        return state
+    monkeypatch.setattr(ss, "resolve", resolve_then_gone)
+    state = _take(data, {ss.ENV: str(x)})
+    assert not x.exists(), "never recreated"
+    assert state.refusal is not None and not state.root_owned
+
+
+def test_c3_2c_c_2_sol_874c511_4_no_run_outbox_work_on_a_root_the_node_does_not_own(nenv, tmp_path):
+    """(Finding 4) A readable external root whose lock cannot be taken (read-only): the node (its key ON) builds no
+    run supervision there: the outbox is not reconciled (its temporary file not swept), nothing is sent or taken."""
+    from agent_comms import run_outbox, supervisor_state as ss
+    from test_c3_2c_b_foundations import ready as made_sendable
+    rid, a, _ = published(nenv)
+    x = tmp_path / "x"
+    entry = made_sendable(run_outbox.outbox_for(x), run_id=rid, hub_attempt=a)
+    tmp = os.path.join(run_outbox.outbox_for(x).directory, a + ".json." + "0" * 16 + ".tmp")
+    open(tmp, "w").close()
+    files = sorted(os.listdir(run_outbox.outbox_for(x).directory))
+    os.chmod(x, 0o500)
+    try:
+        state = _take(nenv.node.log_dir, {ss.ENV: str(x)})
+        assert not state.root_owned
+        import copy
+        config = copy.deepcopy(nenv.node.config)
+        config.runs.supervisor = True
+        from test_nodes import Clock, fake_os
+        node = Node(nenv.node.client, config, nenv.node.log_dir, state=state, spawner=nenv.node_spawner,
+                    clock=Clock(nenv), **fake_os(nenv.node_procs))
+        assert node.run_sup is None and node.outbox is None
+        for _ in range(3):
+            node.last_hello = float("-inf")
+            node.tick()
+        assert sorted(os.listdir(run_outbox.outbox_for(x).directory)) == files, "nothing swept, taken or written"
+        assert nodes.run(nenv.board, rid)["state"] == "assigned" and entry.hub_attempt == a
+    finally:
+        os.chmod(x, 0o700)
+
+
+@pytest.mark.parametrize("path", ["refused-before-go", "stopped-before-start"])
+@pytest.mark.parametrize("loss", ["gone", "replaced"])
+def test_c3_2c_c_2_sol_874c511_5_a_root_lost_after_the_start_proves_nothing(nenv, path, loss):
+    """(Finding 5) A key-off node with no run state; its state root is removed (or replaced by another, empty
+    directory) after the node opened it: the outbox's absence there proves nothing: no typed refusal, no stopped-before-
+    start release."""
+    rid, a, _ = published(nenv)
+    node = nenv.node
+    assert node.owns_no_run_state(), "(before the loss: provable)"
+    if path == "stopped-before-start":
+        nodes.request_stop(nenv.board, rid, "terminate", attempt=a)
+    root = node.log_dir
+    shutil.rmtree(root)
+    if loss == "replaced":
+        root.mkdir()
+    assert node.owns_no_run_state() is False
+    node.last_hello = float("-inf")
+    node.hello()
+    node._call("GET", "/api/nodes/assignments")      # (the hub is reachable)
+    node.tick()
+    r = nodes.run(nenv.board, rid)
+    assert r.get("disposition") is None and r["state"] == "assigned"
+
+
 # ---------------------------------------------------------------- Sol's review of dcfe0d0
 
 
@@ -956,6 +1094,7 @@ def test_c3_2c_c_2_sol_dcfe0d0_2_a_stop_listed_by_a_hub_that_did_not_affirm_is_n
     """(Finding 2) A base-build hub lists a marked run with a stop already set and does not affirm the protocol: the
     node sends no release of it (no "stopped before start"), key on or off; with the hub's word, it does."""
     w = worlds() if node_kind == "key-on" else worlds(sup=False)
+    w.log_dir.mkdir(parents=True, exist_ok=True)        # (its state root exists, as `take` makes it)
     if node_kind == "key-off-stateless":
         assert w.node.run_sup is None and w.node.owns_no_run_state()
         w.node.hub_marked = True        # (its hub's hello answer said so: it fetches stating the protocol)
