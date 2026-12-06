@@ -1663,7 +1663,9 @@ With a policy, the hub keeps an account's last weekly reading past `stale_minute
 window's own reset, so an account that has not run lately is still compared. `board pool show [NAME]` prints each
 pool's policy and, per member and node, its weekly and five-hour use, resets and how old each reading is; with
 `--project PATH` it also previews what a root start there would choose now and why (a child's placement and an
-agent's spawn run their own checks and can choose differently). It writes nothing.
+agent's spawn run their own checks and can choose differently). It writes nothing to the board's database: it opens
+it read-only (on a database in WAL mode with no hub running, SQLite may still create its empty `-shm`/`-wal` side
+files beside it).
 
 What it cannot do: the hub sees only what hosted sessions report, so use in the desktop app or anywhere else is
 invisible until the next report, and a reserve is a selection rule, not a guarantee (a running session, several

@@ -317,6 +317,8 @@ def test_ruling_4_with_no_member_that_keeps_it_the_reserve_is_broken_and_says_wh
     wk(penv, WORK, 100)
     got = pick(penv, P3)
     assert got["agent"] == CODE and "every other member that can be started is out of weekly usage" in got["why"]
+    assert "held back" not in got["why"] and got["summary"] == "balance: most weekly usage left, a reserve not kept", \
+        "not held at all (a candidate, ranked), never the fallback's leftover"
 
 
 def test_ruling_4_an_unknown_or_estimated_reserve_is_unverified_and_loses_to_a_measured_member(penv):
@@ -360,7 +362,9 @@ def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
     assert got.agent == CODE and f"{CODE}'s 10% reserve is unverified (its weekly usage is not known)" in got.why
     spawn_cfg(penv, pool_rules={PROJECT: {"prefer": [CODE]}})      # work out of weekly usage: no reserve applies
     wk(penv, WORK, 100)
-    assert decide(penv).agent == CODE
+    got = decide(penv)
+    assert got.agent == CODE and got.summary.endswith("the first keeping every reserve taken"), \
+        "no other member has weekly usage: its reserve is not in play, so not unverified"
     spawn_cfg(penv, pool_headroom={"balance": {POOL: {"reserve": {CODE: 10, WORK: 70}}}})
     wk(penv, WORK, 40)      # work held by its own reserve (40 >= 30), personal unverified: personal, said so
     got = decide(penv)
