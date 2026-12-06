@@ -28898,3 +28898,61 @@ from it; `_validated` compares all three, in that order, before any cached answe
   the whole requirement set is compared" (862_2), "... the decision carries the requirement set" (55 pins). Each
   applied by hand, each caught. Stale rows re-applied (caught): both "Bot 157 ... defers" (validation) rows, "the
   headless command check uses the decision's headless origins" (862_3), `_decide`'s wait (15) and genuine-handoff (11).
+
+### Structure P: one requirement snapshot, one comparison (the orchestrator's ruling on Sol's review of 3554727)
+
+**A correction to the inventory above.** Its first row said `_route_check` and `_handoff_check` compared the
+requirement set. They did not: `_route_check` compared `_route_inputs` (the signed-in origins and the headless origins)
+and `_handoff_check` compared `_signed_in_origins`, both origin lists only. A same-origin lineage change (another source
+post or recipient, same origin) passed both. The pins below reproduce that at each write.
+
+**One snapshot, one comparison.** `_requirement_snapshot(agent, thread_id, request_ids)` is the ONE read of
+requirements with the key on. It runs in one read snapshot and returns a `RequirementSnapshot`: the project, the own
+requirements (bound and lineage, each with source post, recipient, target, origin and execution context), the thread
+fallback (only when there are none of its own) and the headless origins under today's policy gates. `Decision.matches`
+is the ONE comparison: the exact own keys, the exact fallback keys, the headless origins. It does not compare the
+project: a thread's project is never rewritten (only status and the pinned summary are updated), and the row for it
+survived for that reason. Execution context is immutable in place (`bind_request`), so a same-origin context change is
+a set change and is compared whole.
+
+**Sites.** `_decide` builds the decision from one snapshot in its read snapshot, and `_ready_wait` and
+`_select_successor` consume it. Selection does not read again: the captured requirement goes to
+`access.handoff_refusal(requirement=)` and, at the handoff, to `route_successor(requirement=)`, through `_eligible`'s
+`_READ` sentinel (absent: main's read). `_validated` (both blockers) and the top of `_launch` each take one fresh
+snapshot. `_launch`'s remote branch uses that snapshot's requirements. `_route_check` (the reservation's `_launch_check`
+and the publication's `nodes.assign(check=)`) and `_handoff_check` (inside `route_successor`'s transaction) take one
+snapshot inside their transaction and call `matches`. `_preflight`, `_run_dir_for`, `_output_blocker`, `_destination`
+and `_hand_off` only consume the decision. In `_launch_due` the decision is now made before the busy-directory gate, so
+the gate's `_run_dir_for` takes the decision's answers (`_given`).
+
+**Denial apart.** `_denied_in(snap)` asks `browser_readiness.origin_blocker` for each own origin of the SAME snapshot,
+after `matches`, in `_route_check` and `_handoff_check` (`browser_denied`), and on the decision's snapshot at selection.
+
+**Write preconditions kept apart.** The handoff keeps the request row (state, version, assigned agent), the original's
+route absence, approval, the successor's account and route with room, and `successor_busy`. Publication keeps
+`nodes.assign`'s readiness check.
+
+**Guarded outcomes.** The terminal preflight failure (`_request_failure(guard=)`) and the retry requeue
+(`_requeue_preflight_block(guard=)`) call `matches` on a fresh snapshot first inside their write transaction. On drift
+nothing is written: the failure keeps the item with a `requirements_changed` deferral; the requeue leaves the block.
+
+**Deleted.** `Dispatcher._denied`; the `_route_inputs` comparison in `_route_check`; the `_signed_in_origins` comparison
+in `_handoff_check`; the project comparison in `matches`.
+
+**Key off.** `_headless_origins` reads the project and then the requirements again, as on c648b33 (pinned). The busy-dir
+gate is the same call with no decision. `guard=` and `requirement=` default to main's behaviour. None of the rest runs.
+
+**Not covered.** The window between the local spawn and its post-check (both keys, as on main).
+
+- Pins: `test_c3_2c_P_same_origin_lineage_drift_just_before_each_write_defers[launch|reservation|publication|handoff]`;
+  `..._drift_just_before_the_terminal_preflight_failure_writes_no_stale_failure`;
+  `..._drift_just_before_the_retry_requeue_requeues_nothing`; `..._every_key_on_comparison_site_calls_the_one_comparison`
+  (static); `..._a_key_on_pass_reads_requirements_only_through_the_snapshot[launch|plain|handoff|terminal-failure|retry]`;
+  `..._key_off_headless_origins_reads_the_project_then_the_requirements`. The w4 origins pin now expects
+  `requirements_changed`.
+- Rows "P …" in scripts/mutation_rows_c3_2c_c.py (wait snapshot, decision origins, `_launch` check, `_launch` remote
+  branch, terminal guard, failure-write guard, retry guard, requeue-write guard, selection and handoff captured
+  requirement, busy-dir gate, key-off order). Each one was applied by hand and each was caught. 13 older rows were
+  re-anchored and caught. Stale rows re-applied (all caught): DS12 key gate, the node-wait rows, the handoff's request,
+  original route, successor route and approval, the route needs, genuine handoff, AC13 revalidate-first and board
+  refusal, the early typed deferral, the one read's fallback, and both Bot 157 blocker rows.
