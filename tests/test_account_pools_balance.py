@@ -201,7 +201,15 @@ def test_a_passed_reset_is_no_override_and_its_reading_is_unknown(penv):
     penv.node.hello()
     got = pick(penv)
     assert got["agent"] == WORK and "most weekly usage left" in got["why"], got
-    assert kept(penv, "claude-code", "seven_day") == {}
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 30, "kept as a marker (its time), never counted"
+    assert code_weekly(penv) == {"used": None, "kind": "unknown", "reset": None,
+                                 "seen": penv.board.now() - 61, "out": False}
+
+
+def code_weekly(env) -> dict:
+    """What the policy reads of the second member's weekly window now (`weekly`, on the hub's record)."""
+    got = account_pools._observations(env.board.conn, "laptop", CODE, "claude-code")
+    return account_pools.weekly(got, env.board.now(), account_pools._spawn(env.board).pool_headroom)
 
 
 def test_a_missing_reset_cannot_win_the_override(penv):
@@ -383,15 +391,34 @@ def test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_outra
     assert got["agent"] == CODE and "(an estimate: last seen " in got["why"], "both estimates: the most left"
     penv.clock.advance(3 * 86400 + 1)
     penv.node.hello()
-    assert kept(penv, "claude-code", "seven_day") == {}, "after its reset: gone"
+    assert code_weekly(penv)["kind"] == "unknown" and code_weekly(penv)["used"] is None, "after its reset: unknown"
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 10, "... its time kept as a marker"
+    penv.clock.advance(account_pools.RESET_HORIZON)
+    penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day") == {}, "gone once no older reading could still count"
 
 
-def test_without_a_credible_reset_a_stale_weekly_reading_is_unknown_and_pruned(penv):
+def test_without_a_credible_reset_a_stale_weekly_reading_is_unknown(penv):
     policy(penv)
     wk(penv, CODE, 10, age=2 * H)
-    assert kept(penv, "claude-code", "seven_day") == {}
-    wk(penv, CODE, 10, age=2 * H, resets_in=30 * 86400)     # past the longest window: not believed
-    assert kept(penv, "claude-code", "seven_day") == {}
+    assert code_weekly(penv)["kind"] == "unknown" and code_weekly(penv)["used"] is None
+    wk(penv, CODE, 10, age=H + 1, resets_in=30 * 86400)     # past the longest window: not believed
+    assert code_weekly(penv) | {"seen": None} == {"used": None, "kind": "unknown", "reset": None, "seen": None,
+                                                  "out": False}
+
+
+def test_a_newer_reading_whose_reset_has_passed_still_turns_away_an_older_one(penv):
+    """Sol 97809cf 1: a NEWER weekly reading reports a reset already past (the window has reset: unknown). A delayed
+    OLDER reading with a later reset must not come back as an estimate, nor win the reset override."""
+    policy(penv)
+    wk(penv, WORK, 50)
+    wk(penv, CODE, 40, resets_in=-60, age=H)       # newer: seen an hour ago, its reset already past then
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "kept: its time is the newest"
+    wk(penv, CODE, 5, resets_in=2 * H, age=2 * H)  # older and delayed, with a reset still ahead
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "the older reading is turned away"
+    assert code_weekly(penv)["kind"] == "unknown"
+    got = pick(penv)
+    assert got["agent"] == WORK and "the primary" in got["why"], "no override, no estimate from the older reading"
 
 
 def test_only_the_weekly_window_is_kept_past_its_age(penv):
@@ -426,6 +453,23 @@ def test_without_a_policy_a_stale_clear_is_pruned_as_before(penv):
 
 def test_an_exhausted_weekly_mark_keeps_its_own_expiry(penv):
     policy(penv)
+    seen(penv, CODE, exhausted=True, window="seven_day", resets_in=2 * H)
+    assert code_weekly(penv)["out"] is True
+    penv.clock.advance(2 * H + 1)
+    penv.node.hello()
+    assert code_weekly(penv)["out"] is False, "past its reset the mark counts for nothing"
+    got = account_pools._observations(penv.board.conn, "laptop", CODE, "claude-code")
+    assert account_pools.standing(got, penv.board.now(), account_pools._spawn(penv.board).pool_headroom)[0] == \
+        "unknown", "... kept only as a marker"
+
+
+def test_without_a_policy_every_expired_weekly_reading_is_pruned_as_before(penv):
+    """The legacy pruning, untouched when balancing is off: a newer reading whose reset has passed, a stale one, an
+    exhausted mark past its reset."""
+    wk(penv, CODE, 40, resets_in=-60, age=H)
+    assert kept(penv, "claude-code", "seven_day") == {}
+    wk(penv, CODE, 40, resets_in=3 * 86400, age=2 * H)
+    assert kept(penv, "claude-code", "seven_day") == {}
     seen(penv, CODE, exhausted=True, window="seven_day", resets_in=2 * H)
     penv.clock.advance(2 * H + 1)
     penv.node.hello()
@@ -563,6 +607,32 @@ def test_pool_show_writes_nothing_and_shows_usage_age_and_node(penv, monkeypatch
     from agent_comms.core import Board
     Board(penv.settings)
     assert _version(penv) != before, "a Board built here would have been seen"
+
+
+def test_pool_show_takes_its_rows_and_preview_in_one_reading(penv, monkeypatch, capsys):
+    """Sol 97809cf 2: a hello committed (on the hub's own connection) and time passing between the rows and the
+    preview: the preview is of the same reading as the rows above it, never contradicting them."""
+    policy(penv)
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 50, resets_in=25 * H)
+    _cli(penv, monkeypatch)
+    real = account_pools.choose
+
+    def meanwhile(*a, **kw):
+        penv.clock.advance(2 * H)       # CODE's reset is now within 24 hours ...
+        wk(penv, WORK, 95)              # ... and a hello says WORK is at 95% of its week
+        return real(*a, **kw)
+    monkeypatch.setattr(account_pools, "choose", meanwhile)
+    cli.main(["--json", "pool", "show", POOL, "--project", P2])
+    [item] = json.loads(capsys.readouterr().out)
+    [work] = [r for r in item["rows"] if r["agent"] == WORK]
+    assert work["weekly"]["used"] == 10 and item["preview"]["agent"] == WORK, item["preview"]
+    assert "the primary: claude-work has 90% of its weekly usage left" in item["preview"]["why"]
+    monkeypatch.setattr(account_pools, "choose", real)
+    penv.node.hello()       # (the node, two hours on, says it is still there)
+    cli.main(["--json", "pool", "show", POOL, "--project", P2])
+    [item] = json.loads(capsys.readouterr().out)
+    assert item["preview"]["agent"] == CODE, "the next reading sees both changes"
 
 
 def test_pool_show_is_the_humans_and_needs_the_hubs_database(penv, monkeypatch, tmp_path):

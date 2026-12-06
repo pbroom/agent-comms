@@ -65,17 +65,18 @@ ROWS = [
      'fresh = now < (min(stale, reset) if reset is not None else stale)', 'fresh = True'),
     ('PB1', 'Pool balance a member at 100% weekly has none left',
      '"out": marked or (used is not None and used >= 100)}', '"out": marked}'),
-    ('PB1', 'Pool balance the estimate is kept only under a policy',     # (re-anchored: Sol 961ba4c 4)
-     '    if not headroom.get("balance") or obs.get("window") != WEEKLY', '    if obs.get("window") != WEEKLY'),
-    ('PB1', 'Pool balance an estimate is kept only until its reset',     # (re-anchored: Sol 961ba4c 4)
-     '    return reset is not None and now < reset', '    return reset is not None'),
+    ('PB1', 'Pool balance the estimate is kept only under a policy',     # (re-anchored: Sol 97809cf 1)
+     'return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY\n', 'return (obs.get("window") == WEEKLY\n'),
+    ('PB1', 'Pool balance an estimate counts only until its reset',     # (moved to `weekly`: Sol 97809cf 1)
+     'reset = reset if reset is not None and reset > now else None', 'reset = reset'),
     # (Sol 961ba4c 4) the clear is kept as a marker, replacing the row "the explicit clear is never an estimate"
-    ('PB1', 'Pool balance the clear is kept to turn away an older report',
-     '        return now < float(obs["observed_at"]) + RESET_HORIZON', '        return False'),
-    ('PB1', 'Pool balance the clear is kept no longer than an older reading could count',
-     '+ RESET_HORIZON\n    reset = _reset(obs)', '+ 2 * RESET_HORIZON\n    reset = _reset(obs)'),
+    # (Sol 97809cf 1) generalized: every weekly reading's time is kept, not only the clear's (re-anchored, renamed)
+    ('PB1', "Pool balance a weekly reading's time is kept to turn away an older report",
+     '            and now < float(obs["observed_at"]) + RESET_HORIZON)', '            and False)'),
+    ('PB1', "Pool balance a weekly reading's time is kept no longer than an older reading could count",
+     'float(obs["observed_at"]) + RESET_HORIZON)', 'float(obs["observed_at"]) + 2 * RESET_HORIZON)'),
     ('PB1', 'Pool balance the record keeps the weekly estimate',
-     'or _estimate(clean | {"observed_at": seen}, rules, now))', 'or False)'),
+     'or _kept_weekly(clean | {"observed_at": seen}, rules, now))', 'or False)'),     # (re-anchored: 97809cf 1)
     # opt-in, and what is said of a balanced pool
     ('PB1', "Pool balance a policy is only its own pool's",
      'return b.get(pool) if isinstance(b, dict) else None',
@@ -93,6 +94,11 @@ ROWS = [
     ('PB1', 'Pool show lists an idle member as unknown',     # (Sol 961ba4c 5)
      '            elif project is None and not any(r["agent"] == m for r in rows):',
      '            elif False:'),
+    ('PB1', 'Pool show reads its rows and preview in one transaction',     # (Sol 97809cf 2)
+     '    own = not conn.in_transaction', '    own = False'),
+    ('PB1', 'Pool show reads its rows and preview at one moment',     # (Sol 97809cf 2)
+     'return _show(_Moment(board, board.now()), cfg, name, project, allowed)',
+     'return _show(board, cfg, name, project, allowed)'),
     ('PBC1', 'Pool show never builds a Board',     # (Sol 961ba4c 1)
      '        return _pool_cmd(a, out, settings)', '        return (Board(settings), _pool_cmd(a, out, settings))[1]'),
     ('PBC1', "Pool show is the human's",     # (Sol 961ba4c 1)

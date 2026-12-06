@@ -412,17 +412,14 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
     return best
 
 
-def _estimate(obs: dict, headroom: dict, now: float) -> bool:
-    """Under a balancing policy, whether a weekly reading past its own expiry is still kept (never an exhausted mark:
-    those keep `expires`). One with a percent: as a labelled ESTIMATE, until its own credible reset. The explicit
-    clear (a null percent): until RESET_HORIZON after it was seen, so its time still turns away any OLDER report of
-    the window, whose reset is believed for no longer than that (`store_usage`); it reads as unknown throughout."""
-    if not headroom.get("balance") or obs.get("window") != WEEKLY or obs.get("exhausted") is True:
-        return False
-    if obs.get("percent") is None:
-        return now < float(obs["observed_at"]) + RESET_HORIZON
-    reset = _reset(obs)
-    return reset is not None and now < reset
+def _kept_weekly(obs: dict, headroom: dict, now: float) -> bool:
+    """Under a balancing policy, whether a weekly reading past its own expiry is still KEPT: every one (a percent, the
+    explicit clear, an exhausted mark, one whose reset has passed) until RESET_HORIZON after it was seen. Its time is
+    what turns away an OLDER report of the window (`store_usage`), and no older reading's reset is believed for longer
+    than that, so none can come back. Whether its VALUE still counts is not decided here but by its own age and reset,
+    as everywhere (`weekly`: an estimate only until its own reset, else unknown; `standing_of`: by `expires`)."""
+    return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY
+            and now < float(obs["observed_at"]) + RESET_HORIZON)
 
 
 def weekly(observations: list[dict], now: float, headroom: dict) -> dict:
@@ -703,11 +700,11 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
     def keep(o: Any) -> bool:
         """Until the reading has expired by its own rule (`expires`: stale, its reset passed, exhausted-until or the
         cool-down over), so a configured multi-day cool-down outlives any fixed age. Under a balancing policy, a weekly
-        reading is kept past that as an estimate until its own reset (`_estimate`)."""
+        reading is kept past that, its time turning away older reports (`_kept_weekly`)."""
         seen = number(o.get("observed_at")) if isinstance(o, dict) else None
         clean = clean_usage(o) if seen is not None else None
         return clean is not None and (now < expires(clean | {"observed_at": seen}, rules)[0]
-                                      or _estimate(clean | {"observed_at": seen}, rules, now))
+                                      or _kept_weekly(clean | {"observed_at": seen}, rules, now))
     pruned = {}
     for key, windows in record.items():
         if key not in runners or not isinstance(windows, dict):
@@ -724,16 +721,43 @@ def usage_view(conn, node: str) -> dict:
     return record if isinstance(record, dict) else {}
 
 
+class _Moment:
+    """The board read at ONE moment: `now()` is fixed; everything else is the board's own."""
+
+    def __init__(self, board: Any, at: float):
+        self._board, self._at = board, at
+
+    def now(self) -> float:
+        return self._at
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._board, name)
+
+
 def show(board: Any, name: str | None = None, project: Any = None, allowed: dict | None = None,
          spawn: Any = None) -> list[dict]:
     """`board pool show`: READ-ONLY. Per pool, its policy and per member and node the hub's record (weekly and
     five-hour readings, resets, age, fresh or estimate). With `project`, a ROOT start's preview: each member's own
     checks (`hosted._root_problem`, what `start` runs) and `choose` on them, on the hub's records now; nothing is
-    written. A child's placement and an agent's spawn (their own checks, the grant) can choose differently."""
+    written. A child's placement and an agent's spawn (their own checks, the grant) can choose differently. The rows
+    and the preview are ONE reading: one read transaction (a hello committed meanwhile is not seen by either) at one
+    moment (`_Moment`), so the preview never contradicts the rows above it."""
+    cfg = spawn if spawn is not None else _spawn(board)
+    conn = board.conn
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")       # deferred: the snapshot is taken at the first read and held to the end
+    try:
+        return _show(_Moment(board, board.now()), cfg, name, project, allowed)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")        # nothing was written: the read snapshot ends
+
+
+def _show(board: Any, cfg: Any, name: str | None, project: Any, allowed: dict | None) -> list[dict]:
     from . import hosted
     from .core import Conflict, NotFound
 
-    cfg = spawn if spawn is not None else _spawn(board)
     conn, now = board.conn, board.now()
     if name is not None and name not in cfg.pools:
         raise NotFound(f"no pool named {name!r} in {POOLS}")
