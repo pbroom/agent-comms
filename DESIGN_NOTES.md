@@ -28823,3 +28823,35 @@ could say `requirements_changed`. Reproduced on 9376661 (`'blocked' == 'queued'`
 - **Not covered (both keys, as main):** a local run spawns with the origins of its reservation; a requirement bound
   between `_launch`'s requirements check and a local spawn is not in that run's scope (no publication transaction on
   this machine).
+
+### Sol's review of 8627491, and the orchestrator's ruling on the shape (held; supersedes the per-origin guards above)
+
+Sol: the guards covered desktop origins only (a non-desktop requirement bound after the decision still reached the
+cached `on_node`), and a per-origin check does not validate the set `where_any` was computed for; the headless command
+check read the origins live again. Ruling: one read per blocker, compared WHOLE, before any cached answer.
+- **The decision carries its requirement set** (`Decision.requirements`, transient): `requirement_keys` of the
+  execution requirements read in its snapshot: each requirement's request, recipient, target, origin and execution
+  context; desktop and not; bound and lineage.
+- **Each blocker, with a decision, reads the requirements ONCE** (`_validated`) and compares that whole set; any
+  difference answers `requirements_changed` (deferred, as before) as the blocker's FIRST step after the post lookup.
+  When equal, that one read is all the blocker uses: each origin's policy through `browser_readiness.origin_blocker`
+  (the gate `request_blocker` applies, now called by it too: its behaviour unchanged), the desktop origins and
+  `where_any` (computed for exactly that set), and `decision.headless` for the command check (no `_headless_origins`).
+- **Why no cached answer can be reached with an unvalidated requirement:** in both blockers the validation precedes
+  every use of `on_node`, `origin_routes`, `where_any` and `headless`; the requirements those answers are applied to
+  are the validated read itself (no other read of requirements follows in the blocker); and the decision's answers
+  were computed in its snapshot from exactly the set that read equals. A requirement bound after the read is outside
+  this blocker; the reservation's and publication's route checks compare the inputs again in their transactions.
+- **Key off:** the blockers' first branch needs a decision; the key-off loop is main's reads in main's order
+  (`request_blocker` first, the requirement read only when no reason), through the same generator shape.
+- Pins D `test_c3_2c_862_1_a_non_desktop_requirement_bound_after_a_generic_choice_defers_then_launches_on_a_capable_node`
+  (Sol's case: `on_node` False and the desk chosen; deferred; then one launch on the laptop with its browser),
+  `..._862_2_a_requirement_set_that_changes_while_every_origin_is_known_defers` (a second lineage source, same origin),
+  `..._862_3_each_blocker_reads_the_requirements_once_and_uses_only_that_read` (spies: one
+  `_execution_browser_requirements` read per blocker, no `requirement`, `request_blocker` or `_headless_origins`;
+  the local command check reached). The bot-157 pins and the control stand.
+- Rows: "Bot 157 the browser/headless blocker defers ..." re-anchored onto each blocker's validation (with an
+  unvalidated read in its place: the bot-157 pins and 862_1 fail); "Sol 8627491 the whole requirement set is
+  compared" (desktop origins only: 862_1, 862_2 fail); "... the decision carries the requirement set" (51 pins);
+  both "policy read is the validated origin's" rows and "the headless command check uses the decision's headless
+  origins" (862_3: an extra `request_blocker` / `_headless_origins` read). Each applied by hand, each caught.
