@@ -31,6 +31,15 @@ def wk(env, agent, used, resets_in=None, age=0.0, **kw) -> None:
     seen(env, agent, percent=used, window="seven_day", resets_in=resets_in, age=age, **kw)
 
 
+def decide(env, project=PROJECT) -> account_pools.Choice:
+    """What a root start would choose now, without making the session (so the one-root rule never interferes)."""
+    from agent_comms import hosted
+    allowed = env.board.s.dispatch["nodes"]
+    return account_pools.choose(env.board, env.board.conn, POOL, project,
+                                lambda a, rt: hosted._root_problem(env.board, project, a, rt, allowed),
+                                account_pools._spawn(env.board))
+
+
 def pick(env, project=PROJECT) -> dict:
     s = start(env, agent=POOL, project=project)
     return {"agent": s["agent"], "why": s["pool"]["why"], "summary": stored(env, s["session_id"])["pool"]["summary"]}
@@ -262,6 +271,8 @@ def test_ruling_4_a_primary_skipped_only_for_five_hours_goes_before_a_reserve_is
     assert got["agent"] == WORK and got["summary"] == "balance: none passed, the first keeping every reserve taken"
     assert f"{CODE} is held back by its 10% reserve (its weekly usage is at 92%)" in got["why"]
     assert "the first that keeps every reserve was taken anyway: headroom never refuses work" in got["why"]
+    spawn_cfg(penv, pool_rules={PROJECT: {"prefer": [CODE]}})
+    assert decide(penv).agent == WORK, "the reserved member first in the project's order is still not pushed past it"
 
 
 def test_ruling_4_with_no_member_that_keeps_it_the_reserve_is_broken_and_says_why(penv):
@@ -342,8 +353,8 @@ def test_only_the_weekly_window_is_kept_past_its_age(penv):
 def test_the_explicit_clear_replaces_the_estimate(penv):
     policy(penv)
     wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
-    seen(penv, CODE, percent=None, window="seven_day", age=H + 1)
-    assert kept(penv, "claude-code", "seven_day") == {}, "the clear, itself stale, is all there was"
+    seen(penv, CODE, percent=None, window="seven_day", resets_in=3 * 86400, age=H + 1)
+    assert kept(penv, "claude-code", "seven_day") == {}, "the clear, itself stale, is all there was: never an estimate"
     wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
     seen(penv, CODE, percent=None, window="seven_day")
     assert kept(penv, "claude-code", "seven_day")["percent"] is None

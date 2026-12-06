@@ -480,6 +480,7 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     soon = sorted((w["reset"], i) for i, (m, _, _) in enumerate(cands)
                   if (w := facts[m][1])["reset"] is not None and w["reset"] <= now + hours * 3600)
     names = [m for m, _, _ in cands]
+    u, until = facts[primary][1]["used"] if primary in facts else None, float(policy["primary_until_left_percent"])
     if not cands:
         keeps = [e for e in can if not held(e[0])]
         pick = keeps[0] if keeps else can[0]
@@ -491,12 +492,10 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         said.append(f"the reset override: {pick[0]}'s weekly usage resets at {_at(soon[0][0])}, the earliest within "
                     f"{hours:g} hours")
         short = "balance: the reset override"
-    elif primary in names and ((u := facts[primary][1]["used"]) is None
-                               or 100 - u > float(policy["primary_until_left_percent"])):
+    elif primary in names and (u is None or 100 - u > until):
         pick = cands[names.index(primary)]
         said.append(f"the primary: {primary} has " + (_left(facts[primary][1]) if u is not None else
-                    "weekly usage not known, which counts as room")
-                    + f", more than {float(policy['primary_until_left_percent']):g}% left")
+                    "weekly usage not known, which counts as room") + f", more than {until:g}% left")
         short = "balance: the primary"
     else:
         kinds = {"fresh": 0, "estimate": 1, "unknown": 2}
