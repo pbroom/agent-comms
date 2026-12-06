@@ -75,6 +75,21 @@ def test_the_policy_is_a_validated_table_inside_pool_headroom_with_defaults():
             cfg_of({"pool_headroom": bad})
 
 
+def test_the_readmes_policy_example_loads_as_it_says():
+    import textwrap
+    import tomllib
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    section = text.split("## Balancing accounts by weekly usage (opt-in)", 1)[1].split("\n## ", 1)[0]
+    block = textwrap.dedent("\n".join(x for x in section.splitlines() if x.startswith("    ") or not x.strip())
+                            .strip("\n") + "\n")
+    spawn = tomllib.loads(textwrap.dedent(block))["dispatch"]["sessions"]["spawn"]
+    c = cfg_of(spawn).sessions.spawn
+    assert c.pools == {"claude": ["claude-work", "claude-code"]}
+    assert account_pools.balance_of(c, "claude") == {"primary_until_left_percent": 25, "reset_window_hours": 24,
+                                                     "reserve": {"claude-code": 10.0}}
+
+
 # ------------------------------------------------------------ the primary, then the most left
 
 

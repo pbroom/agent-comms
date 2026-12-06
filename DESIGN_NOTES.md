@@ -28510,3 +28510,153 @@ Each was caught on part 1's head; a part 2 change made it miss. Tests only; each
   wait comes FIRST: routing by access and the preflight are not asked for a run that waits. The pin `..._with_no_ready_
   node_the_run_gets_no_assignment_and_the_status_says_why` now spies on both (`['_route_by_access', '_preflight', ...]
   == []` under the row, 4 cases).
+
+## Account pools: the balancing policy (2026-12-06)
+
+**The rule, in the owner's words.** "Use my work account until it has 25% usage left, then we switch to using
+whichever has the most remaining usage, with an override to use the account that resets sooner if one is within 24
+hours of its weekly reset." The override applies always, "but always leave 10% on my personal if there is usage left
+in my work". "Usage" is the WEEKLY all-models figure; an account at or over 90% of its five-hour window is still
+skipped for the moment, as before. Sol checked the plan (its answer is the specification); the owner's rulings in the
+brief take precedence where they differ (ruling 4 below).
+
+**Opt-in.** A pool with no policy is chosen exactly as on c648b33: `choose` returns before any new code runs
+(`balance_of` is None), `store_usage`'s retention adds only `_estimate`, which is False without a policy, `offered`
+calls `describe` with main's two arguments, and `parse_headroom` stores no `balance` key unless one is given and
+non-empty. Pins: `test_without_a_policy_for_the_pool_the_choice_and_its_reasons_are_mains[first|overflow|weekly|all
+near]` (main's literal `why` and `summary`, and the same with another pool's policy configured), `test_without_a_
+policy_a_stale_weekly_reading_is_pruned_as_before`, and all of tests/test_account_pools.py unchanged. Rows `Pool
+balance a policy is only its own pool's`, `... the estimate is kept only under a policy`, `... an empty table is no
+policy`. No wire change, no migration, no new `Choice` field: the decision is told in the existing `why` (bounded by
+REASON_MAX and WHY_MAX as before) and `summary` ("balance: the reset override", "balance: the primary", "balance:
+most weekly usage left", "balance: none passed, ...", with ", a reserve not kept" when one is broken).
+
+**Settings.** The policy is a table INSIDE `pool_headroom`: `[dispatch.sessions.spawn.pool_headroom.balance.<pool>]`
+with `primary_until_left_percent` (0 to 100, default 25), `reset_window_hours` (0 to 168, default 24) and `reserve`
+(member = a percent above 0 and below 100). Inside, not beside, because `SpawnConfig.from_dict` (dispatch.py, which
+another branch is changing) refuses any key of the spawn table it does not know, and every path that needs the policy
+already receives `pool_headroom` (`choose` through its `cfg`, `store_usage` from nodes.hello). The cost: whether the
+pool and the reserve's members exist cannot be checked when the settings load (the pools table is parsed apart), so a
+policy of no pool or a reserve of a non-member does nothing and `board pool show` names it (`notes`; pin `test_pool_
+show_names_what_does_nothing_and_refuses_an_unknown_pool`). Moving it beside `pool_headroom` is a small later change
+once dispatch.py is free. The owner's two accounts:
+
+    [dispatch.sessions.spawn.pools]
+    "claude" = ["claude-work", "claude-code"]
+
+    [dispatch.sessions.spawn.pool_headroom.balance."claude"]
+    primary_until_left_percent = 25
+    reset_window_hours = 24
+    reserve = { "claude-code" = 10 }
+
+No file in the repository turns it on (the README's example is a documented example, pinned by `test_the_readmes_
+policy_example_loads_as_it_says`). README "Balancing between accounts" no longer promises only first-then-overflow,
+and a balanced pool's capabilities line says it is balanced (`describe`; pin `test_capabilities_describe_a_balanced_
+pool_without_promising_first_then_overflow`, row `... capabilities describe a balanced pool`).
+
+**The decision** (`_balance`, inside `choose`, so in each creation path's own transaction, after the project's `only`
+and `never` and the path's own eligibility checks, as before):
+1. *Screen.* A member exhausted or with a FRESH window at or over `skip_at_percent` is skipped for now (main's rule,
+   the five-hour window included; pin `test_a_fresh_window_at_90_percent_is_skipped_as_before`, row `... the screen
+   skips a fresh window at the threshold`; a skipped member cannot win the override: `test_a_skipped_member_cannot_
+   win_the_override`). Then the RESERVE: a member with one is not a candidate while its weekly use is at or over
+   100 - reserve AND another eligible member is not out of weekly usage (`out`: a live refusal of its weekly window, or
+   100% used). Pins `test_the_reserve_holds_a_member_out_of_the_override` (at the line exactly), `..._holds_the_primary_
+   out_of_its_own_step`, `..._holds_a_member_out_of_the_most_left`; rows `... the reserve holds at its line`, `... a
+   reserve holds only while another member has weekly usage`, `... the reserve screens before every ranking step`,
+   `... a member at 100% weekly has none left`.
+2. *Rank.* (a) The earliest credible weekly reset still ahead and within `reset_window_hours` (inclusive) wins, even
+   with less left and even against a primary with more than 25% left; both inside: the earlier; equal: the project's
+   order; a missing reset cannot win. Pins `test_a_weekly_reset_within_24_hours_wins_even_against_a_full_primary` (24 h
+   exactly inside, one second past outside), `test_the_window_is_a_setting`, `test_a_near_empty_sooner_reset_still_
+   wins`, `test_both_inside_the_window_the_earlier_reset_wins_and_equal_resets_go_by_order`, `test_a_passed_reset_is_
+   no_override_and_its_reading_is_unknown`, `test_a_missing_reset_cannot_win_the_override`; rows `... a reset exactly
+   at the window end is inside it`, `... the reset override ranks first`, `... the earlier of two resets wins`.
+   (b) Else the PRIMARY, the pool's own first member (never the one a project's `prefer` put first), while it has MORE
+   than `primary_until_left_percent` left; a primary whose weekly figure is unknown counts as room (the module's
+   standing rule: unknown is room), else every weekly reset of the work account, which leaves its figure unknown until
+   a session on it reports again, would hand the work to the personal account. Pins `test_the_primary_keeps_the_work_
+   while_it_has_more_than_25_percent_left` (74% used: primary; 75%: not), `test_the_threshold_is_a_setting`, `test_
+   prefer_no_longer_outranks_the_primary`, `test_unknown_weekly_usage`; rows `... the primary needs more than the
+   threshold left`, `... an unknown primary counts as room`, `... the primary is the pool's own first member`.
+   (c) Else the most weekly usage left: a fresh reading before an estimate before an unknown figure (a missing
+   percentage cannot win a measured comparison), then the most left, then the project's order; all unknown: the
+   eligible order. Pins `test_the_most_left_wins_and_ties_go_by_the_projects_order`, `test_all_unknown_without_the_
+   primary_takes_the_eligible_order`, `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
+   outranks_it`; rows `... a fresh reading outranks an estimate`, `... a missing percentage cannot win a measured
+   comparison`, `... the most weekly usage left wins`, `... ties go by the project's order`.
+3. *Project `prefer`* is now a tie-breaker and the fallback's order only: it no longer outranks the override or the
+   primary step (README says so).
+4. *The owner's ruling 4: the pool still never refuses work.* If the screen leaves no candidate, the first eligible
+   member that keeps every reserve is taken (so a primary skipped only for its five-hour window is taken before a
+   reserved member is pushed past its reserve, even when `prefer` puts the reserved one first); only if none does is
+   the first taken. Whenever the member taken is at or past its reserve the reason says so and why: "no other member
+   can be started here" (the project excludes the primary, or it cannot run here), "every other member that can be
+   started is out of weekly usage", or "every other member was skipped or is held by its own reserve". A reserved
+   member whose weekly figure is unknown or only an estimate is UNVERIFIED: it loses step (c) to any fresh reading and
+   the reason says "unverified". Pins `test_ruling_4_a_primary_skipped_only_for_five_hours_goes_before_a_reserve_is_
+   broken`, `test_ruling_4_with_no_member_that_keeps_it_the_reserve_is_broken_and_says_why` (the three causes),
+   `test_ruling_4_an_unknown_or_estimated_reserve_is_unverified_and_loses_to_a_measured_member`, `test_two_held_
+   members_take_the_first_and_say_the_reserve_was_not_kept`; rows `... the fallback takes the first member that keeps
+   every reserve`, `... a broken reserve is said`, `... an unverified reserve is said`.
+
+**Weekly identity.** The weekly figure is the reading of window `seven_day` exactly: Claude's `unifiedWindows` name
+for the all-models week (or the top-level fields when `rateLimitType` names it). `seven_day_opus`, `seven_day_sonnet`,
+`seven_day_overage_included` and a Codex window labelled `seven_day` are other windows (Codex's identity is its
+bucket and slot). Pin `test_the_weekly_figure_is_the_all_models_window_never_a_per_model_one`; row `... the weekly
+figure is the all-models window`. For a Codex pool the policy therefore sees no weekly figure (every member unknown:
+the primary, then the order); it is meant for Claude pools.
+
+**Usage data** (Sol's answer 2). Under a policy, `store_usage` keeps a `seven_day` reading that has a percent, is not
+an exhausted mark and has a credible reset still ahead (believed up to RESET_HORIZON after it was seen) past
+`stale_minutes` until that reset, with its original `observed_at` (`_estimate`). `weekly()` calls it an `estimate`;
+`expires()` and `standing_of()` are unchanged, so an estimate never screens a member (only fresh windows do) and an
+exhausted mark keeps its own expiry. A fresh reading outranks an estimate in step (c); an estimate never verifies a
+reserve's headroom (it is "unverified") but an estimate at or past the line does hold the reserve (use only grows
+until a reset, which the estimate's own reset bounds). After the reset, or with no credible reset once stale, the
+figure is unknown and the record drops it at the next hello. The explicit null still clears: a null reading replaces
+the estimate and is never kept as one. Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
+outranks_it`, `test_without_a_credible_reset_a_stale_weekly_reading_is_unknown_and_pruned`, `test_only_the_weekly_
+window_is_kept_past_its_age`, `test_the_explicit_clear_replaces_the_estimate`, `test_an_exhausted_weekly_mark_keeps_
+its_own_expiry`; rows `... a stale weekly reading is an estimate, not fresh`, `... an estimate is kept only until its
+reset`, `... the explicit clear is never an estimate`, `... the record keeps the weekly estimate`. Retention is
+decided per HUB, not per pool: `store_usage` receives `pool_headroom` but not the pools (nodes.py, which another
+branch is changing, passes only that), and runner keys can be shared by several agents. With any policy configured,
+a `seven_day` estimate is kept for every runner of the reporting node; a pool without a policy never reads it
+(stale is unknown to `standing`), so its choices and reasons are unchanged (pinned above). No polling and no
+synthetic turns: the hub learns only what hosted sessions report.
+
+**Every creation path.** `choose` is shared, so the root start, the human's child start and an agent's spawn follow
+the policy inside their own transactions, after their own eligibility checks, which the policy never overrides. Pins
+`test_a_root_start_follows_the_policy_with_its_own_checks` (opt-in list), `test_a_human_child_start_follows_the_
+policy_with_its_own_checks` (the node's access offer), `test_an_agents_spawn_follows_the_policy_with_its_own_checks`
+(the targets list).
+
+**`board pool show [NAME] [--project PATH]`** (cli `_pool_cmd`, `account_pools.show`). Human only, through the local
+board as `board dispatch list` is; read-only (pin `test_pool_show_writes_nothing_and_shows_usage_age_and_node`:
+`total_changes` unchanged across both forms). Per pool its policy (or "no balancing policy") and per member and node
+the weekly figure (fresh, estimate or unknown, with the reading's age), reset, the five-hour figure, its freshness and
+reset, and the member's standing. With `--project`, a labelled preview of a ROOT start there now: each member's own
+`hosted._root_problem` (what `start` runs, with the hub's `[dispatch.nodes]`) and `choose` on them, the node the
+checks place it on, and the full reason; members that cannot start are listed with why. It says that a child's
+placement and an agent's spawn can choose differently. Pins `test_pool_show_previews_what_the_root_start_then_
+chooses` (the preview's member and `why` equal what `start` then records), `test_pool_show_says_when_no_member_can_
+start`; rows `Pool show the preview runs the root start's own checks`, `Pool show the preview uses the hub's nodes`.
+The one-root-per-(agent, project) rule runs after the choice in `start` and is not previewed.
+
+**Advisory.** The hub sees only what hosted sessions report; use in the desktop app, the CLI outside the board or
+another machine is invisible until a hosted session of that account reports again, so a pool can favour an account
+longer than intended. A reserve is a selection rule, not a guarantee: a running session, concurrent starts and use
+elsewhere can still spend it. A last reading is neither a live balance nor a lower bound (an early reset can lower it).
+
+**Not proved.** That Claude's `seven_day` window is what Anthropic's weekly all-models limit means on every plan (it
+is what the recorded lines carry). That the reset time a session last reported stays right (Anthropic documents early
+resets). An unverified reserved member can still win the reset override (the brief limits "unverified" to step (c));
+whether it should is the owner's call. Concurrent starts in separate transactions each see the same readings (no
+reservation of usage). The CLI preview is checked against `start` with the same records and settings; it reads them
+once, and a reload or report in between can change the real start's choice.
+
+**Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
+steering-mutation-check.py): 29 rows, each applied by hand on tests/test_account_pools_balance.py and
+tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
+(CL11, CL12) are in functions this change does not touch.

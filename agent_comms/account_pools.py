@@ -39,6 +39,12 @@ If every eligible member is near its limit the first eligible one is taken anywa
 never refuses work. The session is then that member's, and its record keeps how it was chosen (`pool`: the name, the
 reason and a short summary), for `board session show` and the spawn audit (which posts the summary only).
 
+A pool may opt in to the BALANCING POLICY (`pool_headroom.balance.<pool>`, DESIGN_NOTES "Account pools: the balancing
+policy"; `_balance`): the same eligible members, screened as above and by a per-member weekly reserve, then ranked by
+weekly all-models usage (a reset within reset_window_hours first, else the pool's first member while it has more than
+primary_until_left_percent left, else the most left). Under it the hub keeps a weekly reading past stale_minutes as a
+labelled estimate until its own reset. Without it, everything here is as it was.
+
 Usage comes from nodes (`store_usage`, from a hello that carries `usage`, which a node sends only after the hub's
 hello answer asked for it: `report_usage`, said only while pools are configured): per runner, one observation per
 window, each with its own age. Nothing here can tell which subscription a process really used: the board sets the
