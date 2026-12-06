@@ -28615,11 +28615,13 @@ exhausted mark keeps its own expiry. A fresh reading outranks an estimate in ste
 reserve's headroom (it is "unverified") but an estimate at or past the line does hold the reserve (use only grows
 until a reset, which the estimate's own reset bounds). After the reset, or with no credible reset once stale, the
 figure is unknown and the record drops it at the next hello. The explicit null still clears: a null reading replaces
-the estimate and is never kept as one. Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
+the estimate and reads as unknown; under a policy it is KEPT (as a marker, never an estimate) until RESET_HORIZON
+after it was seen, so its time still turns away an older report, whose reset is believed for no longer than that
+(Sol's review of 961ba4c, below). Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
 outranks_it`, `test_without_a_credible_reset_a_stale_weekly_reading_is_unknown_and_pruned`, `test_only_the_weekly_
-window_is_kept_past_its_age`, `test_the_explicit_clear_replaces_the_estimate`, `test_an_exhausted_weekly_mark_keeps_
+window_is_kept_past_its_age`, `test_the_explicit_clear_replaces_the_estimate_and_an_older_report_never_brings_it_back`, `test_an_exhausted_weekly_mark_keeps_
 its_own_expiry`; rows `... a stale weekly reading is an estimate, not fresh`, `... an estimate is kept only until its
-reset`, `... the explicit clear is never an estimate`, `... the record keeps the weekly estimate`. Retention is
+reset`, `... the record keeps the weekly estimate` (and the clear's rows, below). Retention is
 decided per HUB, not per pool: `store_usage` receives `pool_headroom` but not the pools (nodes.py, which another
 branch is changing, passes only that), and runner keys can be shared by several agents. With any policy configured,
 a `seven_day` estimate is kept for every runner of the reporting node; a pool without a policy never reads it
@@ -28632,9 +28634,9 @@ the policy inside their own transactions, after their own eligibility checks, wh
 policy_with_its_own_checks` (the node's access offer), `test_an_agents_spawn_follows_the_policy_with_its_own_checks`
 (the targets list).
 
-**`board pool show [NAME] [--project PATH]`** (cli `_pool_cmd`, `account_pools.show`). Human only, through the local
-board as `board dispatch list` is; read-only (pin `test_pool_show_writes_nothing_and_shows_usage_age_and_node`:
-`total_changes` unchanged across both forms). Per pool its policy (or "no balancing policy") and per member and node
+**`board pool show [NAME] [--project PATH]`** (cli `_pool_cmd`, `account_pools.show`). Human only, on the hub's local
+database, never through a Board (whose start-up writes the schema and syncs the agents table): it opens the database
+read-only and checks the human's token against the agents table as it is (Sol's review of 961ba4c, below). Per pool its policy (or "no balancing policy") and per member and node
 the weekly figure (fresh, estimate or unknown, with the reading's age), reset, the five-hour figure, its freshness and
 reset, and the member's standing. With `--project`, a labelled preview of a ROOT start there now: each member's own
 `hosted._root_problem` (what `start` runs, with the hub's `[dispatch.nodes]`) and `choose` on them, the node the
@@ -28657,6 +28659,42 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 29 rows, each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 37 rows (29, then Sol's review of 961ba4c below: one retired, nine added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
+
+**Sol's review of 961ba4c**, each verified against the code before it was changed:
+1. *`board pool show` wrote before its handler* (true: `Board(settings)` runs `db.init_schema` and
+   `sync_agents(force=True)`, an UPDATE of every agent, and the pin replaced the Board, so it could not see them). The
+   command now never builds a Board: `_run` sends it to `_pool_cmd` before one is made, which opens the database
+   READ-ONLY (sqlite `mode=ro`, `cli._ReadOnlyBoard`: settings, connection, time, no reload status) and checks that
+   the token is the human's against the agents table as it is (a token added to agents.toml since the hub last synced
+   is refused, never synced here). A missing database is said, never created. Pins `test_pool_show_writes_nothing_
+   and_shows_usage_age_and_node` (the REAL entry point on the env's on-disk database; SQLite's `data_version` on the
+   env's own connection is unchanged, and the test proves the probe sees a Board built there), `test_pool_show_is_the_
+   humans_and_needs_the_hubs_database`; rows `Pool show never builds a Board`, `Pool show is the human's`.
+2. *The fallback counted an unverified reserve as kept* (true). A reserve is UNVERIFIED (`doubt`) when its member is
+   not held but its weekly figure is unknown or only an estimate while another member has weekly usage. The fallback
+   now takes the first member that keeps every reserve and is not unverified; else the first not known to break its
+   reserve (its reserve said unverified); else the first. The unverified note now covers the member taken, not only
+   those that passed the screen. Pin `test_the_fallback_never_counts_an_unverified_reserve_as_kept` (work taken over a
+   preferred personal account of unknown usage; personal alone taken and said unverified; a work account out of
+   weekly usage leaves no reserve to keep; work held by its own reserve: personal, "the first with an unverified
+   reserve taken"); rows `... the fallback never counts an unverified reserve as kept`, `... a reserve is unverified
+   only while another member has weekly usage`, `... the fallback's own pick is said unverified`.
+3. *An unverified reserve could win the most-left step on its stale figure* (true: two estimates shared a rank).
+   Step (c) now ranks an unverified reserve's figure as unknown and does not compare it. Pin `test_two_estimates_
+   never_let_an_unverified_reserve_win_the_most_left` (work's stale 80% against personal's stale 5%: work; without a
+   reserve, personal); row `... an unverified reserve's figure is never compared`. The reset override is its own rule
+   and is unchanged (see "Not proved").
+4. *Pruning a clear let an older report restore an estimate* (true under a policy: the estimate rule keeps such a
+   report until its reset). The clear is kept as above. Pins `test_the_explicit_clear_replaces_the_estimate_and_an_
+   older_report_never_brings_it_back`, `test_without_a_policy_a_stale_clear_is_pruned_as_before`; rows `... the clear
+   is kept to turn away an older report`, `... the clear is kept no longer than an older reading could count`. The
+   older row `... the explicit clear is never an estimate` is retired: its decision is replaced by this one (a clear
+   is still never an estimate: it reads as unknown, pinned by the same test).
+5. *Members with no reading vanished from `board pool show` without `--project`* (true). Such a member is listed,
+   "(no node has reported its usage)", weekly and five-hour unknown. Pin `test_pool_show_lists_an_idle_member_as_
+   unknown`; row `Pool show lists an idle member as unknown`.
+Every row in a function this round changed (`_balance`, `_estimate`, `show`, `_pool_cmd`, `_run`) was applied again
+by hand and caught.
