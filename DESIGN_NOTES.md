@@ -28999,3 +28999,28 @@ the guard asks `matches(snap) and not _denied_in(snap)` on one fresh snapshot, i
   `_denied_in(snap)` in `_retry_preflight_blocks`.
 - Rows "Sol 31b598b …" (each applied by hand and caught). Re-anchored and caught: "P the terminal preflight failure is
   guarded", "P a guard is asked first inside the failure write", "P the retry requeue is guarded".
+
+### Sol's review of 18e5b89: a failed start's live cause is rechecked at its settlement
+
+**The finding (held).** A key-on start that failed because a signed-in origin was denied after the reservation was
+settled under `matches` alone. The policy is not part of the requirement snapshot. A denial lifted before the
+settlement's write lock still produced `spawn_failed` and blocked the request as "Runner failed to start". The
+preflight retry does not pick that up, because it takes only `Preflight failed:` blocks. **Now** each key-on blocker
+answers a denial as `Denied` (the same text, plus the origin). It reaches the failed start's settlement as the
+exception's argument. The settlement's guard, on one fresh snapshot inside the transaction, needs `matches` and, for a
+`Denied` cause, that origin still denied (`origin_blocker`). If the denial has cleared, nothing is settled: the start is
+given back (`unpublished`, requeued) and deferred as `denial_cleared`. A failure with no live cause settles as before.
+Key off: the blockers return plain text and the settlement is main's.
+
+**The mirror (no change).** A key-on preflight failure for a denial lifted just before its write still blocks the
+request (`Preflight failed: …`), as for a denial lifted just after it. That block is the preflight retry's to
+recover: on its next pass, decided afresh, it is requeued and launched. This holds while the board setting
+`auto_recover_stalled_work` is on, as for every preflight block. With it off, the block is the human's, as on main.
+
+- Pins: `test_c3_2c_18e_a_failed_start_for_a_denial_settles_only_while_the_denial_holds[cleared|cleared-at-the-
+  headless-blocker|holds]`, `..._a_genuine_spawn_error_settles_as_now`,
+  `..._a_preflight_denial_cleared_before_its_write_is_recovered_by_the_retry`;
+  `test_c3_2c_bot157_a_headless_blocker_drift_is_never_a_failure_even_when_it_reverts[preflight|launch]` (a stale row:
+  since the failed-start guard, "Bot 157 the headless blocker defers an origin the decision never saw" survived every
+  older pin).
+- Rows "Sol 18e5b89 …", each applied by hand and caught.

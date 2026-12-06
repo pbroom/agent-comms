@@ -1039,6 +1039,18 @@ SUCCESSOR_FULL = "successor_full"       # (C3-2c-d) every eligible holder of the
 HANDOFF_CHECK_FAILED = "handoff_check_failed"   # (C3-2c-d) a handoff's eligibility could not be read: it waits
 BROWSER_DENIED = "browser_denied"       # (C3-2c-d) the request's browser target is denied by policy now
 SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)     # (C3-2c-d) the WAITs kept as `deferred` (main's waits say nothing)
+DENIAL_CLEARED = "denial_cleared"   # (C3-2c-d) a failed start's cause, a browser denial, no longer held at its settlement
+
+
+class Denied(str):
+    """(C3-2c-d; Sol's review of 18e5b89) A key-on blocker's answer whose cause is a live condition: `origin`'s
+    browser denial now. The same text; carried to a failed start's settlement, which rechecks that it still holds."""
+    origin: str
+
+    def __new__(cls, reason: str, origin: str):
+        s = super().__new__(cls, reason)
+        s.origin = origin
+        return s
 
 
 @dataclass
@@ -3613,7 +3625,7 @@ class Dispatcher:
                                                                                      row['recipient']))
         for reason, req in gated():
             if reason:
-                return reason
+                return reason if validated is None else Denied(reason, req['origin'])
             if req:
                 if req['execution_context'] == 'desktop':
                     project = self.board._thread_row(post['thread_id'])['project']
@@ -3651,7 +3663,7 @@ class Dispatcher:
                        else browser_readiness.origin_blocker(self.board, self.board._thread_row(thread_id)['project'],
                                                              req['origin']))
             if blocker:
-                return blocker
+                return blocker if decision is None else Denied(blocker, req['origin'])
             if req['execution_context'] == 'desktop':
                 project = self.board._thread_row(thread_id)['project']
                 if (decision.origin_routes.get(req['origin']) if decision is not None else
@@ -4111,27 +4123,36 @@ class Dispatcher:
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
+            # (Sol's review of 18e5b89) a start failed for a live cause, a browser denial (`Denied`), settles only while
+            # that denial still holds: rechecked in the settlement's transaction, on the same snapshot
+            denied = next((a.origin for a in e.args[:1] if isinstance(a, Denied)), None)
+            why: list[str] = []
+
+            def still() -> bool:
+                from . import browser_readiness
+                snap = self._requirement_snapshot(agent, thread_id, record["request_ids"])
+                if not decision.matches(snap):
+                    why.append(REQUIREMENTS_CHANGED)
+                elif denied is not None and not browser_readiness.origin_blocker(self.board, snap.project, denied):
+                    why.append(DENIAL_CLEARED)
+                return not why
             if decision is None:
                 self._record(record)
                 remove_browser_output(record)
                 self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id)
-            elif self._request_failure(
-                    item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id, run=record,
-                    guard=lambda: decision.matches(self._requirement_snapshot(agent, thread_id,
-                                                                              record["request_ids"]))) is False:
+            elif self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"],
+                                       run_id, run=record, guard=still) is False:
                 # (Sol's review of 31b598b, point C) the failed start's record and block are ONE guarded transaction,
-                # as the failed preflight's: its requirements changed since, so nothing is settled; it is given back
-                # as at publication (`RouteChanged`) and waits for a fresh decision
+                # as the failed preflight's: its requirements changed since, or its denial cleared, so nothing is
+                # settled; it is given back as at publication (`RouteChanged`) and waits for a fresh decision
                 record.pop("error", None)
                 record |= {"status": "unpublished", "unpublished_request_ids": record.pop("request_ids", []),
-                           "note": "its requirements changed before its failed start was settled; it waits for a "
-                                   "fresh decision"}
+                           "note": f"{why[0]} before its failed start was settled; it waits for a fresh decision"}
                 self._record(record)
                 remove_browser_output(record)
                 item["requeue"] = True
-                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": node}
-                log.info("not settling the failed start of %s for thread %s: its requirements changed; it waits",
-                         agent, thread_id)
+                item["deferred"] = {"reason": why[0], "node": node}
+                log.info("not settling the failed start of %s for thread %s: %s; it waits", agent, thread_id, why[0])
                 return
             else:
                 remove_browser_output(record)

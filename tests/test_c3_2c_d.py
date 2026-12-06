@@ -890,6 +890,39 @@ def test_c3_2c_bot157_an_origin_added_before_the_headless_blocker_defers(nenv, m
     assert request_state(nenv, wrapper) == "blocked" and assigned(nenv) == []
 
 
+@pytest.mark.parametrize("step", ["preflight", "launch"])
+def test_c3_2c_bot157_a_headless_blocker_drift_is_never_a_failure_even_when_it_reverts(nenv, monkeypatch, step):
+    """(The STALE ROWS rule on Sol's review of 18e5b89) As above, but the second source is unlinked again before any
+    failure write could compare: the headless blocker's own `requirements_changed` defers the item; it is never a
+    failure (the settlement's guard alone would find the snapshot equal again and settle a stale failure)."""
+    from agent_comms import recovery
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    wrapper = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, wrapper["id"], source["id"])
+    other = human_post(nenv, ["grok"], body="Another", browser_requirement={
+        "recipient": "grok", "target_url": "https://other.example/x", "execution_context": "desktop"})
+    block(nenv, other)
+    key = recovery.PREFIX + f"{wrapper['id']}.2"
+    real, calls = nenv.d._headless_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == (1 if step == "preflight" else 2):
+            nenv.board.conn.execute("INSERT INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)", (
+                key, __import__("json").dumps({"sources": [{"post_id": other["id"], "recipient": "grok"}]}),
+                "human", nenv.board.now()))
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_headless_blocker", racing)
+    before(monkeypatch, nenv.d, "_request_failure",
+           lambda: nenv.board.conn.execute("DELETE FROM board_state WHERE key = ?", (key,)))
+    nenv.d.tick()
+    assert [r for r in runs(nenv) if r["status"] in ("preflight_failed", "spawn_failed")] == [], runs(nenv)
+    assert request_state(nenv, wrapper) == "queued" and assigned(nenv) == []
+    assert deferred(nenv) == [(wrapper["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
+
+
 def test_c3_2c_862_1_a_non_desktop_requirement_bound_after_a_generic_choice_defers_then_launches_on_a_capable_node(
         nenv, monkeypatch):
     """(Sol's review of 8627491, finding 1) A plain request; the decision chooses the generic desk (no node could
@@ -1326,6 +1359,82 @@ def test_c3_2c_31b_a_blockers_drift_is_never_a_failure_even_when_it_reverts(nenv
     assert [r for r in runs(nenv) if r["status"] == "preflight_failed"] == []
     held(nenv, post, charged)
     assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
+
+
+def undeny(env, origin=ORIGIN) -> None:
+    """The policy denial of `origin` lifted again (its gate row gone)."""
+    env.board.conn.execute("DELETE FROM browser_permission_gates WHERE project = ? AND origin = ?", (PROJECT, origin))
+
+
+def request_reason(env, post, recipient="grok") -> str:
+    return env.board.conn.execute("SELECT reason FROM request_progress WHERE post_id = ? AND recipient = ?",
+                                  (post["id"], recipient)).fetchone()["reason"] or ""
+
+
+@pytest.mark.parametrize("case", ["cleared", "cleared-at-the-headless-blocker", "holds"])
+def test_c3_2c_18e_a_failed_start_for_a_denial_settles_only_while_the_denial_holds(nenv, monkeypatch, case):
+    """(Sol's review of 18e5b89) grok's signed-in request is reserved for the laptop; its origin is denied by policy
+    right after the reservation (or between `_launch`'s two blockers), so a blocker fails the start (a `Denied`
+    cause). Cleared before the settlement's write lock (the requirement snapshot unchanged): no `spawn_failed`, not
+    blocked, given back and deferred (`denial_cleared`), and one fresh decision launches it on a later pass. Still
+    denied: it settles once, as now (`spawn_failed`, blocked as `Runner failed to start`)."""
+    laptop_signed_in(nenv)
+    post = signed_in_request(nenv, "grok")
+    if case == "cleared-at-the-headless-blocker":
+        after_reservation(monkeypatch, nenv, lambda: before(monkeypatch, nenv.d, "_headless_blocker",
+                                                            lambda: deny(nenv)))
+    else:
+        after_reservation(monkeypatch, nenv, lambda: deny(nenv))
+    if case != "holds":
+        before(monkeypatch, nenv.d, "_request_failure", lambda: undeny(nenv))
+    charged = left(nenv)
+    nenv.d.tick()
+    if case == "holds":
+        assert [r["status"] for r in runs(nenv)] == ["spawn_failed"]
+        assert request_state(nenv, post) == "blocked" and request_reason(nenv, post).startswith(
+            "Runner failed to start")
+        assert pending(nenv) == [] and assigned(nenv) == []
+        return
+    held(nenv, post, charged)
+    assert [r["status"] for r in runs(nenv)] == ["unpublished"]
+    assert deferred(nenv) == [(post["id"], dispatch.DENIAL_CLEARED, "laptop")], deferred(nenv)
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    assert one_launch(nenv)["browser_access"] == [ORIGIN]
+
+
+def test_c3_2c_18e_a_genuine_spawn_error_settles_as_now(nenv, monkeypatch):
+    """(Sol's review of 18e5b89) A start that fails for no live cause (the publication step raises): `spawn_failed`
+    and the block, once, as now."""
+    laptop_signed_in(nenv)
+    post = signed_in_request(nenv, "grok")
+
+    def failing(*a, **k):
+        raise RuntimeError("the start failed")
+    monkeypatch.setattr(nodes, "assign", failing)
+    nenv.d.tick()
+    assert [r["status"] for r in runs(nenv)] == ["spawn_failed"]
+    assert request_state(nenv, post) == "blocked" and request_reason(nenv, post).startswith("Runner failed to start")
+    assert pending(nenv) == []
+
+
+def test_c3_2c_18e_a_preflight_denial_cleared_before_its_write_is_recovered_by_the_retry(nenv, monkeypatch):
+    """(Sol's review of 18e5b89, the mirror) grok's signed-in request fails preflight for a denial of its origin;
+    the denial is lifted just before the failure's write. The write still blocks it (`Preflight failed: ...`, as for
+    a denial lifted just after it), and that block is the preflight retry's to recover by itself: on its next pass
+    (decided afresh) it is requeued and launched once on the laptop."""
+    laptop_signed_in(nenv)
+    post = signed_in_request(nenv, "grok")
+    deny(nenv)
+    before(monkeypatch, nenv.d, "_request_failure", lambda: undeny(nenv))
+    nenv.d.tick()
+    assert request_state(nenv, post) == "blocked" and request_reason(nenv, post).startswith("Preflight failed: ")
+    nenv.clock.advance(dispatch.Dispatcher.PREFLIGHT_RETRY_SECONDS + 1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    [r] = [r for r in runs(nenv) if r["status"] != "preflight_failed"]
+    assert r["node"] == "laptop" and r["browser_access"] == [ORIGIN] and r.get("supervised") is True
 
 
 def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
