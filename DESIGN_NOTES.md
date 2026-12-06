@@ -29024,3 +29024,7 @@ recover: on its next pass, decided afresh, it is requeued and launched. This hol
   since the failed-start guard, "Bot 157 the headless blocker defers an origin the decision never saw" survived every
   older pin).
 - Rows "Sol 18e5b89 …", each applied by hand and caught.
+- (The full mutation run on 1df5604) "Bot 157 the launch's browser blocker drift is given back, never a failed start"
+  survived for the same reason as its headless twin. Its browser twin,
+  `test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_even_when_it_reverts`, now catches it
+  (`spawn_failed` written). This round changed tests and notes only.

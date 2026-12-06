@@ -1437,6 +1437,35 @@ def test_c3_2c_18e_a_preflight_denial_cleared_before_its_write_is_recovered_by_t
     assert r["node"] == "laptop" and r["browser_access"] == [ORIGIN] and r.get("supervised") is True
 
 
+def test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_even_when_it_reverts(nenv, monkeypatch):
+    """(The browser twin of the headless pin; the STALE ROWS rule on 1df5604) A same-origin lineage source is linked
+    just before `_launch`'s browser blocker (after `_launch`'s own check) and unlinked again before the failed start's
+    settlement could compare. The blocker's `requirements_changed` is given back (`RouteChanged`): never a failed
+    start (the settlement's guard alone would find the snapshot equal again and write `spawn_failed`)."""
+    from agent_comms import recovery
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    post = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, post["id"], source["id"])
+    real, calls = nenv.d._browser_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:     # (the first is the preflight's, before the reservation; the second is `_launch`'s)
+            same_origin_drift(nenv, post["id"])
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_browser_blocker", racing)
+    before(monkeypatch, nenv.d, "_request_failure", lambda: nenv.board.conn.execute(
+        "DELETE FROM board_state WHERE key = ?", (recovery.PREFIX + f"{post['id']}.2",)))
+    charged = left(nenv)
+    nenv.d.tick()
+    assert len(calls) == 2, "the drift landed at the launch's browser blocker"
+    assert [r for r in runs(nenv) if r["status"] == "spawn_failed"] == [], runs(nenv)
+    held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
+
+
 def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     """(Structure P, Sol's condition 4) The validation points ask `Decision.matches` and nothing else: the blockers'
     `_validated`, the reservation's and publication's `_route_check`, the handoff's `_handoff_check`, `_launch`'s own
