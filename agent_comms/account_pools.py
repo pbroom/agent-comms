@@ -79,6 +79,7 @@ WEEKLY = "seven_day"    # Claude's weekly ALL-MODELS window (`unifiedWindows`), 
 # (The owner's ruling, B1(a); `_balance`) when only members with an UNVERIFIED reserve pass the screen and another was
 # skipped only for a shorter window, the unverified one is taken. False: the one skipped for the shorter window.
 UNVERIFIED_FIRST = True
+SHORTER_WINDOWS = {"five_hour"}     # windows (or labels) KNOWN to be shorter than the week: that rule's evidence
 USAGE_PREFIX = "host.usage."       # <node>: runner key -> window -> the latest observation that node reported
 WEEKLY_FIELD = "#weekly"    # ... and, only under a policy, runner key -> the policy's own weekly observation
                             # (`_weekly_field`; "#" is in no runner key, so it is never read as one)
@@ -420,13 +421,19 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
 
 def _policy_observations(conn, node: str | None, agent: str, runtime: str | None) -> list[dict]:
     """What the balancing policy reads for a member: main's windows EXCEPT the weekly one, and the weekly observation
-    from the policy's own field (`_weekly_field`) only. Never raises (rule (b))."""
+    from the policy's own field (`_weekly_field`) when it has an entry for the runner: then that entry ONLY (a clear
+    included). With no entry there (a policy just enabled, or turned off and on, a runner re-added), main's own
+    `seven_day` window, by the same `weekly` rules, until a weekly report writes the field. Never raises (rule (b))."""
     from . import nodes
-    got = [o for o in _observations(conn, node, agent, runtime) if o.get("window") != WEEKLY]
+    every = _observations(conn, node, agent, runtime)
+    got = [o for o in every if o.get("window") != WEEKLY]
     try:
         info = nodes._get(conn, nodes.NODE_PREFIX + node)
         key = nodes.runner_key(info, agent, runtime)
-        obs = nodes._get(conn, USAGE_PREFIX + node)[WEEKLY_FIELD][key]
+        side = nodes._get(conn, USAGE_PREFIX + node).get(WEEKLY_FIELD)
+        if not isinstance(side, dict) or key not in side:
+            return got + [o for o in every if o.get("window") == WEEKLY]
+        obs = side[key]
         clean, seen = clean_usage(obs), number(obs.get("observed_at"))
         return got + ([clean | {"observed_at": seen}] if clean is not None and seen is not None else [])
     except Exception:       # no field, no runner, nothing usable: no weekly figure (unknown)
@@ -469,12 +476,13 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     the most weekly usage left, a fresh reading before an estimate before an unknown one; ties and the fallback by the
     project's order. None left: the first eligible member that keeps every reserve, else the first: headroom never
     refuses work, and the reason says which rule was broken."""
-    facts, weekly_bad = {}, set()
+    facts, short_only = {}, set()
     for m, node, _ in can:
         got = _policy_observations(conn, node, m, agents[m])
-        facts[m] =(standing(got, now, headroom), weekly(got, now, headroom))
-        if standing([o for o in got if o.get("window") == WEEKLY], now, headroom)[0] in ("over", "exhausted"):
-            weekly_bad.add(m)       # screened (also) for its weekly window, not only for a shorter one
+        facts[m] = (standing(got, now, headroom), weekly(got, now, headroom))
+        blocking = [o for o in got if standing_of(o, now, headroom)[0] in ("over", "exhausted")]
+        if blocking and all({o.get("window"), o.get("label")} & SHORTER_WINDOWS for o in blocking):
+            short_only.add(m)       # screened ONLY by windows KNOWN to be shorter than the week (never failed_turn)
     reserve = {m: r for m, r in policy["reserve"].items() if m in facts}
 
     def held(m: str) -> bool:
@@ -511,9 +519,11 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     # (The owner's ruling, B1(a)) every member that passed the screen has an UNVERIFIED reserve, and another was
     # skipped only for a shorter window than the week: UNVERIFIED_FIRST takes the unverified one (its next report
     # makes its figure fresh, and the reserve is then enforced on real numbers); False takes the skipped one instead.
-    shorter = [e for e in can if e[0] not in names and e[0] not in weekly_bad and not held(e[0])
-               and not facts[e[0]][1]["out"]]
-    if cands and shorter and all(doubt(x) for x in names) and not UNVERIFIED_FIRST:
+    others = [e for e in can if e[0] not in names]
+    shorter = [e for e in others if e[0] in short_only and not held(e[0]) and not facts[e[0]][1]["out"]]
+    owners_rule = bool(cands) and all(doubt(x) for x in names)     # only unverified reserves passed the screen
+    rule_a = owners_rule and UNVERIFIED_FIRST and others and len(shorter) == len(others)
+    if owners_rule and shorter and not UNVERIFIED_FIRST:
         pick = shorter[0]       # the flip: its own choice, never the general fallback below
         said.append(f"{pick[0]}, skipped only for a window shorter than the week, was taken rather than "
                     f"{', '.join(names)}, whose reserve is unverified")
@@ -558,7 +568,8 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
                     f"no member that passed the screen has a weekly figure to compare, so {pick[0]}, the first in "
                     "order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r == 2 else
                     f"{pick[0]} was taken with its reserve unverified: no member with a verified weekly figure "
-                    "passed the screen")
+                    "passed the screen" + (", and every other member that can be started was skipped only for a "
+                                           "window shorter than the week (the owner's rule)" if rule_a else ""))
         short = ("balance: most weekly usage left", "balance: no figure to compare, the first in order",
                  "balance: an unverified reserve taken")[max(r - 1, 0)]
     m, w = pick[0], facts[pick[0]][1]

@@ -37,6 +37,12 @@ ROWS = [
      'return 3 if doubt(x) else kinds[', 'return 2 if doubt(x) else kinds['),
     ('PB1', 'Pool balance an idle unverified member is taken over one skipped for a shorter window',     # (B1(a))
      'UNVERIFIED_FIRST = True', 'UNVERIFIED_FIRST = False'),
+    ('PB1', 'Pool balance a shorter-window skip needs affirmative evidence',     # (Sol 579469b 1)
+     'if blocking and all({o.get("window"), o.get("label")} & SHORTER_WINDOWS for o in blocking):',
+     'if blocking and all(o.get("window") != WEEKLY for o in blocking):'),
+    ('PB1', "Pool balance the owner's rule needs every other member skipped for a shorter window",     # (579469b 1)
+     'rule_a = owners_rule and UNVERIFIED_FIRST and others and len(shorter) == len(others)',
+     'rule_a = owners_rule and UNVERIFIED_FIRST'),
     ('PB1', 'Pool balance the flip takes only a member skipped for a shorter window',     # (Sol 6d21164 3)
      '        pick = shorter[0]       # the flip', '        pick = can[0]       # the flip'),
     ('PB1', 'Pool balance an unknown primary is never said to have more than its threshold left',     # (6d21164 4)
@@ -102,12 +108,15 @@ ROWS = [
      '    for key in runners:\n        cur = old.get(key)', '    for key in set(runners) | set(old):\n        cur = old.get(key)'),
     ('PB1', 'Pool balance the weekly field holds only the all-models week',
      'if obs["window"] == WEEKLY and (cur is None', 'if obs["window"].startswith(WEEKLY) and (cur is None'),
-    ('PB1', 'Pool balance the policy reads the weekly figure only from its field',
-     'got = [o for o in _observations(conn, node, agent, runtime) if o.get("window") != WEEKLY]',
-     'got = _observations(conn, node, agent, runtime)'),
-    ('PB1', 'Pool balance the policy reads the weekly field',
-     '        obs = nodes._get(conn, USAGE_PREFIX + node)[WEEKLY_FIELD][key]\n',
-     '        obs = nodes._get(conn, USAGE_PREFIX + node)["no such field"][key]\n'),
+    ('PB1', 'Pool balance the policy reads the weekly figure only from its field',     # (re-anchored: 579469b 2)
+     'got = [o for o in every if o.get("window") != WEEKLY]', 'got = list(every)'),
+    ('PB1', "Pool balance with no field entry the policy reads main's weekly window",     # (Sol 579469b 2)
+     '            return got + [o for o in every if o.get("window") == WEEKLY]\n', '            return got\n'),
+    ('PB1', "Pool balance an entry in the field wins over main's weekly window",     # (Sol 579469b 2)
+     '        if not isinstance(side, dict) or key not in side:\n',
+     '        if not isinstance(side, dict) or key not in side or any(o.get("window") == WEEKLY for o in every):\n'),
+    ('PB1', 'Pool balance the policy reads the weekly field',     # (re-anchored: 579469b 2)
+     '        obs = side[key]\n', '        obs = {}\n'),
     # opt-in, and what is said of a balanced pool
     ('PB1', "Pool balance a policy is only its own pool's",
      'return b.get(pool) if isinstance(b, dict) else None',

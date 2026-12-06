@@ -391,7 +391,9 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
         assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", (case, got)
         assert f"skipped: {WORK} was at 95% of its five_hour window" in got.why
         assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
-                f"screen; {CODE}'s 10% reserve is unverified (its weekly usage is {'not known' if case == 'unknown' else 'an estimate'})") in got.why
+                "screen, and every other member that can be started was skipped only for a window shorter than the "
+                f"week (the owner's rule); {CODE}'s 10% reserve is unverified (its weekly usage is "
+                f"{'not known' if case == 'unknown' else 'an estimate'})") in got.why
         assert "weekly usage is known" not in got.why
     monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", False)       # the one-line flip the owner may choose
     got = decide(penv)
@@ -400,6 +402,26 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
             "is unverified") in got.why and "no member passed the screen" not in got.why
     wk(penv, WORK, 95)      # skipped for its WEEKLY window too: the flip has nothing shorter to prefer
     assert decide(penv).agent == CODE
+
+
+@pytest.mark.parametrize("blocked", ["per-model weekly", "failed turn"])
+@pytest.mark.parametrize("first", [True, False], ids=["default", "flip"])
+def test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule(penv, monkeypatch, blocked, first):
+    """Sol 579469b 1: work screened out by `seven_day_opus` at 95%, or by a `failed_turn` mark (no known duration),
+    personal unverified. Neither is affirmative evidence of a window shorter than the week: the default takes
+    personal the ordinary way and never cites the owner's rule; the flip does not apply (nothing qualifies)."""
+    monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", first)
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 40)
+    if blocked == "per-model weekly":
+        seen(penv, WORK, percent=95, window="seven_day_opus", resets_in=2 * 86400)
+    else:
+        seen(penv, WORK, exhausted=True, window="failed_turn")
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", got
+    assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
+            "screen;") in got.why and "the owner's rule" not in got.why and "shorter than the week" not in got.why
+    assert ("of its seven_day_opus window" if blocked == "per-model weekly" else f"{WORK} hit its limit") in got.why
 
 
 def third_member(env, own_runner=False) -> None:
@@ -668,6 +690,37 @@ def test_without_a_policy_every_expired_weekly_reading_is_pruned_as_before(penv)
     penv.clock.advance(2 * H + 1)
     penv.node.hello()
     assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def test_a_policy_enabled_with_a_fresh_reading_already_kept_holds_the_reserve_from_the_first_choice(penv):
+    """Sol 579469b 2: the hub has personal at 92% (fresh, main's windows) before any policy; work is skipped for its
+    five-hour window. Enabled: no `#weekly` entry yet, so the policy reads main's `seven_day` window: personal is held,
+    work is taken, and the reason says so. The first weekly report then writes the field."""
+    wk(penv, CODE, 92, resets_in=2 * H)
+    wk(penv, WORK, 40)
+    seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
+    assert fld(penv) == {}, "no policy yet: no field"
+    spawn_cfg(penv, pool_headroom={"skip_at_percent": 95, "balance": {POOL: {"reserve": {CODE: 10}}}})
+    got = decide(penv)
+    assert got.agent == WORK and got.summary == "balance: none passed, the first keeping every reserve taken", got
+    assert f"{CODE} is held back by its 10% reserve (its weekly usage is at 92%)" in got.why
+    assert "unverified" not in got.why
+    wk(penv, CODE, 50, resets_in=2 * H)
+    assert fld(penv)["percent"] == 50, "the first weekly report under the policy writes the field"
+
+
+def test_an_entry_in_the_field_always_wins_over_mains_weekly_window(penv):
+    """Sol 579469b 2: once the field has an entry for the runner, main's `seven_day` window is never read by the
+    policy, whatever it says; an explicit clear in the field is unknown even when the list has a figure."""
+    policy(penv, reserve={CODE: 10})
+    wk(penv, CODE, 92)
+    rec = account_pools.usage_view(penv.board.conn, "laptop")
+    for pct, kind in ((20, "fresh"), (None, "unknown")):
+        rec[account_pools.WEEKLY_FIELD]["claude-code"] |= {"percent": pct}
+        with db.write_tx(penv.board.conn) as c:
+            nodes._put(c, account_pools.USAGE_PREFIX + "laptop", rec, "laptop", penv.board.now())
+        assert kept(penv, "claude-code", "seven_day")["percent"] == 92, "main's window still says 92%"
+        assert code_weekly(penv)["used"] == pct and code_weekly(penv)["kind"] == kind
 
 
 def _main_account_pools():
