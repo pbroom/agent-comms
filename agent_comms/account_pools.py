@@ -39,6 +39,12 @@ If every eligible member is near its limit the first eligible one is taken anywa
 never refuses work. The session is then that member's, and its record keeps how it was chosen (`pool`: the name, the
 reason and a short summary), for `board session show` and the spawn audit (which posts the summary only).
 
+A pool may opt in to the BALANCING POLICY (`pool_headroom.balance.<pool>`, DESIGN_NOTES "Account pools: the balancing
+policy"; `_balance`): the same eligible members, screened as above and by a per-member weekly reserve, then ranked by
+weekly all-models usage (a reset within reset_window_hours first, else the pool's first member while it has more than
+primary_until_left_percent left, else the most left). Under it the hub keeps a weekly reading past stale_minutes as a
+labelled estimate until its own reset. Without it, everything here is as it was.
+
 Usage comes from nodes (`store_usage`, from a hello that carries `usage`, which a node sends only after the hub's
 hello answer asked for it: `report_usage`, said only while pools are configured): per runner, one observation per
 window, each with its own age. Nothing here can tell which subscription a process really used: the board sets the
@@ -63,6 +69,12 @@ RULE_KEYS = ("prefer", "only", "never")
 MAX_POOLS, MAX_MEMBERS, MAX_RULES = 20, 10, 200
 HEADROOM_DEFAULTS = {"skip_at_percent": 90, "stale_minutes": 60, "cooldown_minutes": 30}
 HEADROOM_BOUNDS = {"skip_at_percent": (1, 100), "stale_minutes": (1, 7 * 24 * 60), "cooldown_minutes": (1, 7 * 24 * 60)}
+# The opt-in balancing policy (DESIGN_NOTES "Account pools: the balancing policy"): pool name -> its settings, a table
+# INSIDE pool_headroom (the spawn table's own keys are dispatch.py's), read wherever pool_headroom is. None: main's.
+BALANCE = "[dispatch.sessions.spawn.pool_headroom.balance]"
+BALANCE_DEFAULTS = {"primary_until_left_percent": 25, "reset_window_hours": 24}
+BALANCE_BOUNDS = {"primary_until_left_percent": (0, 100), "reset_window_hours": (0, 7 * 24)}
+WEEKLY = "seven_day"    # Claude's weekly ALL-MODELS window (`unifiedWindows`), never a per-model one (seven_day_opus)
 USAGE_PREFIX = "host.usage."       # <node>: runner key -> window -> the latest observation that node reported
 RESET_HORIZON = 8 * 86400          # a reset time further out than this (the longest window is 7 days) is not believed
 REASON_MAX = 300                   # characters of one member's reason kept in a choice's `why`
@@ -126,6 +138,11 @@ def parse_headroom(v: Any) -> dict[str, float]:
         raise ValueError(f"{HEADROOM} must be a table")
     out = dict(HEADROOM_DEFAULTS)
     for k, x in v.items():
+        if k == "balance":
+            balance = parse_balance(x)
+            if balance:         # an empty table is no policy: the settings stay main's
+                out[k] = balance
+            continue
         if k not in HEADROOM_BOUNDS:
             raise ValueError(f"unknown setting {HEADROOM} {k}")
         lo, hi = HEADROOM_BOUNDS[k]
@@ -134,6 +151,45 @@ def parse_headroom(v: Any) -> dict[str, float]:
             raise ValueError(f"{HEADROOM} {k} must be a number from {lo} to {hi}")
         out[k] = x
     return out
+
+
+def parse_balance(v: Any) -> dict[str, dict]:
+    """Each pool's policy, its defaults filled in: primary_until_left_percent, reset_window_hours and `reserve` (member
+    -> the weekly percent to leave it). Whether the pool and the members exist is the board's to say at each start (the
+    spawn table's cross-check is dispatch.py's): a policy of no pool, or a reserve of no member, does nothing, and
+    `board pool show` says so (`notes`)."""
+    if not isinstance(v, dict) or len(v) > MAX_POOLS:
+        raise ValueError(f"{BALANCE} must be a table of at most {MAX_POOLS} pool = {{primary_until_left_percent, "
+                         "reset_window_hours, reserve}")
+    out = {}
+    for pool, p in v.items():
+        if not isinstance(pool, str) or not NAME_RE.match(pool) or not isinstance(p, dict):
+            raise ValueError(f"{BALANCE}: each entry is a pool's name = a table")
+        got: dict[str, Any] = dict(BALANCE_DEFAULTS) | {"reserve": {}}
+        for k, x in p.items():
+            if k == "reserve":
+                if not isinstance(x, dict) or len(x) > MAX_MEMBERS or any(
+                        not isinstance(n, str) or not NAME_RE.match(n) or number(r) is None or not 0 < number(r) < 100
+                        for n, r in x.items()):
+                    raise ValueError(f"{BALANCE} {pool} reserve must be a table of agent = a percent above 0 and "
+                                     "below 100")
+                got["reserve"] = {n: number(r) for n, r in x.items()}
+                continue
+            if k not in BALANCE_BOUNDS:
+                raise ValueError(f"unknown setting {BALANCE} {pool} {k}")
+            lo, hi = BALANCE_BOUNDS[k]
+            f = number(x)
+            if f is None or not lo <= f <= hi:
+                raise ValueError(f"{BALANCE} {pool} {k} must be a number from {lo} to {hi}")
+            got[k] = f
+        out[pool] = got
+    return out
+
+
+def balance_of(cfg: Any, pool: str) -> dict | None:
+    """The pool's balancing policy on this reading of the settings, or None: main's choice, byte for byte."""
+    b = cfg.pool_headroom.get("balance") if isinstance(cfg.pool_headroom, dict) else None
+    return b.get(pool) if isinstance(b, dict) else None
 
 
 def cross_check(pools: dict[str, list[str]], rules: dict[str, dict[str, list[str]]]) -> None:
@@ -226,8 +282,11 @@ def ordered(cfg: Any, pool: str, project: Any) -> tuple[list[str], list[str]]:
     return members, notes
 
 
-def describe(pool: str, members: list[str]) -> str:
+def describe(pool: str, members: list[str], balanced: bool = False) -> str:
     """One line for capabilities and the spawn frame: the order, never a promise of a member."""
+    if balanced and len(members) > 1:   # the opt-in policy (`_balance`): no longer first-then-overflow
+        return (f"{pool}: {', '.join(members)}, balanced by the hub (the pool's first member until its weekly usage "
+                "runs low, then the most left; a member near its reset first)")
     if len(members) == 1:
         return f"{pool}: {members[0]} (the only member that can be started here)"
     if len(members) == 2:
@@ -246,7 +305,9 @@ def offered(board: Any, project: Any, placeable: list[str], spawn: Any = None) -
             continue
         members = [m for m in ordered(cfg, pool, project)[0] if m in placeable]
         if members:
-            out.append({"pool": pool, "agents": members, "about": describe(pool, members)})
+            balanced = balance_of(cfg, pool) is not None
+            out.append({"pool": pool, "agents": members,
+                        "about": describe(pool, members, True) if balanced else describe(pool, members)})
     return out
 
 
@@ -351,6 +412,135 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
     return best
 
 
+def _kept_weekly(obs: dict, headroom: dict, now: float) -> bool:
+    """Under a balancing policy, whether a weekly reading past its own expiry is still KEPT: every one (a percent, the
+    explicit clear, an exhausted mark, one whose reset has passed) until RESET_HORIZON after it was seen. Its time is
+    what turns away an OLDER report of the window (`store_usage`), and no older reading's reset is believed for longer
+    than that, so none can come back. Whether its VALUE still counts is not decided here but by its own age and reset,
+    as everywhere (`weekly`: an estimate only until its own reset, else unknown; `standing_of`: by `expires`)."""
+    return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY
+            and now < float(obs["observed_at"]) + RESET_HORIZON)
+
+
+def weekly(observations: list[dict], now: float, headroom: dict) -> dict:
+    """A member's weekly all-models figure, for the balancing policy: `used` (percent, or None: unknown), `kind`
+    ("fresh"; "estimate": past stale_minutes, kept until its own reset; "unknown"), `reset` (a credible weekly reset
+    still ahead, kept past stale_minutes for the override, or None), `seen` (when it was observed) and `out` (no weekly
+    usage left: a live refusal of the weekly window, or 100% used)."""
+    obs = next((o for o in observations if o.get("window") == WEEKLY), None)
+    if obs is None:
+        return {"used": None, "kind": "unknown", "reset": None, "seen": None, "out": False}
+    seen, reset = float(obs["observed_at"]), _reset(obs)
+    stale = seen + float(headroom["stale_minutes"]) * 60
+    fresh = now < (min(stale, reset) if reset is not None else stale)
+    reset = reset if reset is not None and reset > now else None
+    pct = obs.get("percent")
+    kind = "unknown" if pct is None else "fresh" if fresh else "estimate" if reset is not None else "unknown"
+    used = pct if kind != "unknown" else None
+    marked = obs.get("exhausted") is True and now < expires(obs, headroom)[0]
+    return {"used": used, "kind": kind, "reset": reset, "seen": seen,
+            "out": marked or (used is not None and used >= 100)}
+
+
+def _left(w: dict) -> str:
+    return (f"{100 - w['used']:g}% of its weekly usage left"
+            + (f" (an estimate: last seen {_at(w['seen'])})" if w["kind"] == "estimate" else ""))
+
+
+def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, now: float,
+             headroom: dict) -> tuple[tuple, list[str], str]:
+    """(the member taken, what was said, the summary's words) by the pool's balancing policy (DESIGN_NOTES "Account
+    pools: the balancing policy"), over `can` (the eligible members in the project's order). Screen: a member
+    exhausted or with a fresh window at or over skip_at_percent is skipped, as without a policy; a member with a
+    reserve is held back while its weekly use is at or over 100 - reserve and another eligible member still has
+    weekly usage. Rank: (a) the earliest weekly reset within reset_window_hours; (b) the primary (the pool's own first
+    member) while it has more than primary_until_left_percent left (unknown counts as room, as everywhere here); (c)
+    the most weekly usage left, a fresh reading before an estimate before an unknown one; ties and the fallback by the
+    project's order. None left: the first eligible member that keeps every reserve, else the first: headroom never
+    refuses work, and the reason says which rule was broken."""
+    facts = {}
+    for m, node, _ in can:
+        got = _observations(conn, node, m, agents[m])
+        facts[m] = (standing(got, now, headroom), weekly(got, now, headroom))
+    reserve = {m: r for m, r in policy["reserve"].items() if m in facts}
+
+    def held(m: str) -> bool:
+        used = facts[m][1]["used"]
+        return (m in reserve and used is not None and used >= 100 - reserve[m]
+                and any(not facts[x][1]["out"] for x in facts if x != m))
+
+    def doubt(m: str) -> bool:
+        """An UNVERIFIED reserve: not held, but its weekly figure is unknown or only an estimate while another member
+        has weekly usage, so it cannot be shown to keep its reserve."""
+        return (m in reserve and facts[m][1]["kind"] != "fresh" and not held(m)
+                and any(not facts[x][1]["out"] for x in facts if x != m))
+    skipped, holds, cands = [], [], []
+    for entry in can:
+        m = entry[0]
+        (state, seen), w = facts[m]
+        if state in ("over", "exhausted"):
+            skipped.append(f"{m} was {seen}" if state == "over" else f"{m} {seen}")
+        elif held(m):
+            holds.append(f"{m} is held back by its {reserve[m]:g}% reserve (its weekly usage is at {w['used']:g}%"
+                         + (", an estimate" if w["kind"] == "estimate" else "") + ")")
+        else:
+            cands.append(entry)
+    said = []
+    if skipped:
+        said.append("skipped: " + "; ".join(skipped)
+                    + f" (at {float(headroom['skip_at_percent']):g}% or when exhausted)")
+    said += holds
+    primary, hours = cfg.pools[pool][0], float(policy["reset_window_hours"])
+    soon = sorted((w["reset"], i) for i, (m, _, _) in enumerate(cands)
+                  if (w := facts[m][1])["reset"] is not None and w["reset"] <= now + hours * 3600)
+    names = [m for m, _, _ in cands]
+    u, until = facts[primary][1]["used"] if primary in facts else None, float(policy["primary_until_left_percent"])
+    if not cands:
+        keeps = [e for e in can if not held(e[0]) and not doubt(e[0])]
+        maybe = [e for e in can if not held(e[0])]      # ... else one whose reserve is unverified, not known broken
+        pick = keeps[0] if keeps else maybe[0] if maybe else can[0]
+        said.append("no member passed the screen, so " + ("the first that keeps every reserve" if keeps else
+                    "the first not known to break its reserve" if maybe else "the first that can be started")
+                    + " was taken anyway: headroom never refuses work")
+        short = "balance: none passed, " + ("the first keeping every reserve taken" if keeps else
+                                            "the first with an unverified reserve taken" if maybe else "the first taken")
+    elif soon:
+        pick = cands[soon[0][1]]
+        said.append(f"the reset override: {pick[0]}'s weekly usage resets at {_at(soon[0][0])}, the earliest within "
+                    f"{hours:g} hours")
+        short = "balance: the reset override"
+    elif primary in names and (u is None or 100 - u > until):
+        pick = cands[names.index(primary)]
+        said.append(f"the primary: {primary} has " + (_left(facts[primary][1]) if u is not None else
+                    "weekly usage not known, which counts as room") + f", more than {until:g}% left")
+        short = "balance: the primary"
+    else:
+        kinds = {"fresh": 0, "estimate": 1, "unknown": 2}
+
+        def rank(x: str) -> int:    # an unverified reserve's figure is never compared: as unknown
+            return 2 if doubt(x) else kinds[facts[x][1]["kind"]]
+        def measure(i: int) -> tuple:     # (how it is known, its weekly use when compared, the project's order)
+            used = facts[names[i]][1]["used"]
+            return rank(names[i]), (used if used is not None and rank(names[i]) < 2 else 0), i
+        i = min(range(len(cands)), key=measure)
+        pick, w = cands[i], facts[names[i]][1]
+        said.append(f"most weekly usage left: {pick[0]} has {_left(w)}" if rank(pick[0]) < 2 else
+                    f"no member's weekly usage is known, so {pick[0]}, the first in order, was taken")
+        short = "balance: most weekly usage left"
+    m, w = pick[0], facts[pick[0]][1]
+    if m in reserve and w["used"] is not None and w["used"] >= 100 - reserve[m]:
+        others = [x for x in facts if x != m]
+        said.append(f"{m}'s {reserve[m]:g}% reserve is not kept (its weekly usage is at {w['used']:g}%): " + (
+            "no other member can be started here" if not others else
+            "every other member that can be started is out of weekly usage" if all(facts[x][1]["out"] for x in others)
+            else "every other member was skipped or is held by its own reserve"))
+        short += ", a reserve not kept"
+    said += [f"{x}'s {reserve[x]:g}% reserve is unverified (its weekly usage is "
+             + ("an estimate" if facts[x][1]["kind"] == "estimate" else "not known") + ")"
+             for x in dict.fromkeys(names + [m]) if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x)]
+    return pick, said, short
+
+
 @dataclass
 class Choice:
     pool: str
@@ -404,6 +594,15 @@ def choose(board: Any, conn, pool: str, project: Any,
     if not can:
         raise Conflict(f"no member of pool {pool} can be started in {project}: " + "; ".join(cannot))
     now, headroom = board.now(), cfg.pool_headroom
+    policy = balance_of(cfg, pool)
+    if policy is not None:      # the opt-in balancing policy; without one, everything below is main's
+        pick, said, short = _balance(conn, cfg, pool, policy, can, agents, now, headroom)
+        parts = ([f"by {rule}"] if rule else []) + cannot + said
+        summary = (["by a project rule"] if rule else []) + ([f"{len(cannot)} member(s) could not be started"]
+                                                             if cannot else []) + [short]
+        why = f"{pick[0]} from pool {pool}: " + "; ".join(parts)
+        why = why if len(why) <= WHY_MAX else why[:WHY_MAX - 3] + "..."
+        return Choice(pool, pick[0], agents[pick[0]], pick[1], why, "; ".join(summary), pick[2])
     skipped, pick = [], None
     for m, node, access in can:
         state, seen = standing(_observations(conn, node, m, agents[m]), now, headroom)
@@ -500,15 +699,19 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
 
     def keep(o: Any) -> bool:
         """Until the reading has expired by its own rule (`expires`: stale, its reset passed, exhausted-until or the
-        cool-down over), so a configured multi-day cool-down outlives any fixed age."""
+        cool-down over), so a configured multi-day cool-down outlives any fixed age. Under a balancing policy, a weekly
+        reading is kept past that, its time turning away older reports (`_kept_weekly`)."""
         seen = number(o.get("observed_at")) if isinstance(o, dict) else None
         clean = clean_usage(o) if seen is not None else None
-        return clean is not None and now < expires(clean | {"observed_at": seen}, rules)[0]
+        return clean is not None and (now < expires(clean | {"observed_at": seen}, rules)[0]
+                                      or _kept_weekly(clean | {"observed_at": seen}, rules, now))
     pruned = {}
     for key, windows in record.items():
         if key not in runners or not isinstance(windows, dict):
             continue
         live = sorted(((s, o) for s, o in windows.items() if keep(o)), key=lambda x: -number(x[1]["observed_at"]))
+        if rules.get("balance"):    # (opt-in) newer windows never push the weekly reading's time out of the cap
+            live.sort(key=lambda x: x[0] != WEEKLY)     # stable: the weekly one first, then the rest newest first
         if live:
             pruned[key] = dict(live[:USAGE_WINDOWS_MAX])
     _put(c, USAGE_PREFIX + node, pruned, node, now)
@@ -518,3 +721,90 @@ def usage_view(conn, node: str) -> dict:
     from .nodes import _get
     record = _get(conn, USAGE_PREFIX + node)
     return record if isinstance(record, dict) else {}
+
+
+class _Moment:
+    """The board read at ONE moment: `now()` is fixed; everything else is the board's own."""
+
+    def __init__(self, board: Any, at: float):
+        self._board, self._at = board, at
+
+    def now(self) -> float:
+        return self._at
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._board, name)
+
+
+def show(board: Any, name: str | None = None, project: Any = None, allowed: dict | None = None,
+         spawn: Any = None) -> list[dict]:
+    """`board pool show`: READ-ONLY. Per pool, its policy and per member and node the hub's record (weekly and
+    five-hour readings, resets, age, fresh or estimate). With `project`, a ROOT start's preview: each member's own
+    checks (`hosted._root_problem`, what `start` runs) and `choose` on them, on the hub's records now; nothing is
+    written. A child's placement and an agent's spawn (their own checks, the grant) can choose differently. The rows
+    and the preview are ONE reading: one read transaction (a hello committed meanwhile is not seen by either) at one
+    moment (`_Moment`), so the preview never contradicts the rows above it."""
+    cfg = spawn if spawn is not None else _spawn(board)
+    conn = board.conn
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")       # deferred: the snapshot is taken at the first read and held to the end
+    try:
+        return _show(_Moment(board, board.now()), cfg, name, project, allowed)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")        # nothing was written: the read snapshot ends
+
+
+def _show(board: Any, cfg: Any, name: str | None, project: Any, allowed: dict | None) -> list[dict]:
+    from . import hosted
+    from .core import Conflict, NotFound
+
+    conn, now = board.conn, board.now()
+    if name is not None and name not in cfg.pools:
+        raise NotFound(f"no pool named {name!r} in {POOLS}")
+    project = hosted._project(project) if project is not None else None
+    agents = _agents(conn)
+    with_usage = [k[len(USAGE_PREFIX):] for (k,) in conn.execute(
+        "SELECT key FROM board_state WHERE key LIKE ? ORDER BY key", (USAGE_PREFIX + "%",))]
+    out = []
+    for pool in ([name] if name is not None else list(cfg.pools)):
+        policy = balance_of(cfg, pool)
+        rows = []
+        for m in cfg.pools[pool]:
+            node = why = None
+            if project is not None and m in agents:
+                node, why = hosted._root_problem(board, project, m, agents[m], allowed)
+            # A preview: the node the root start's own checks place it on. Usage only: every node with a record.
+            for n in (([node] if node else []) if project is not None else with_usage):
+                got = _observations(conn, n, m, agents.get(m))
+                if not got and project is None:
+                    continue
+                w = weekly(got, now, cfg.pool_headroom)
+                five = next((o for o in got if o.get("window") == "five_hour"), None)
+                rows.append({"agent": m, "node": n, "weekly": w, "standing": standing(got, now, cfg.pool_headroom),
+                             "five_hour": five and {"percent": five.get("percent"), "resets_at": _reset(five),
+                                                    "seen": five["observed_at"],
+                                                    "fresh": now < expires(five, cfg.pool_headroom)[0]}})
+            if project is not None and node is None:
+                rows.append({"agent": m, "node": None, "cannot": why or f"{m} is not an active agent on this board"})
+            elif project is None and not any(r["agent"] == m for r in rows):
+                # an idle account no node has reported on: said, unknown, never left out
+                rows.append({"agent": m, "node": None, "weekly": weekly([], now, cfg.pool_headroom),
+                             "standing": standing([], now, cfg.pool_headroom), "five_hour": None})
+        notes = [f"{x} in its reserve is not a member of pool {pool}" for x in (policy or {}).get("reserve", {})
+                 if x not in cfg.pools[pool]]
+        item = {"pool": pool, "members": list(cfg.pools[pool]), "policy": policy, "rows": rows, "notes": notes}
+        if project is not None:
+            try:
+                c = choose(board, conn, pool, project, lambda a, rt: hosted._root_problem(board, project, a, rt,
+                                                                                          allowed), cfg)
+                item["preview"] = {"agent": c.agent, "node": c.node, "why": c.why, "summary": c.summary}
+            except Conflict as e:
+                item["preview"] = {"agent": None, "why": e.message}
+        out.append(item)
+    for pool in (cfg.pool_headroom.get("balance") or {}) if name is None else ():
+        if pool not in cfg.pools:
+            out.append({"pool": pool, "members": [], "policy": None, "rows": [], "notes": [
+                f"{BALANCE} has a policy for {pool}, which is not a pool in {POOLS}: it does nothing"]})
+    return out

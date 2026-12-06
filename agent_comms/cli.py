@@ -429,6 +429,16 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--share", type=int, metavar="N", help="at most N sessions in all (-1: no share of its own)")
     raw(x)
 
+    s = sub.add_parser("pool", help="account pools (README \"Balancing between accounts\"): read-only; human only")
+    psub = s.add_subparsers(dest="pool_cmd", required=True)
+    x = psub.add_parser("show", help="each pool's policy and its members' usage as the hub has it (node, weekly and "
+                                     "five-hour use, resets, the reading's age); with --project, what a root start "
+                                     "there would choose now. Writes nothing")
+    x.add_argument("name", nargs="?", help="one pool (default: every pool)")
+    x.add_argument("--project", metavar="PATH", help="preview a ROOT start in this project (a relative path is made "
+                                                     "absolute)")
+    raw(x)
+
     a = ap.parse_args(argv)
     if a.cmd == 'dispatch' and a.dispatch_cmd == 'allow':
         if a.all_new_threads:
@@ -1149,6 +1159,8 @@ def _run(a, out) -> None:
 
     if a.cmd == "session":
         return _session_cmd(a, out, settings, _human_token())
+    if a.cmd == "pool":     # read-only: never a Board, whose start-up writes (account_pools.show)
+        return _pool_cmd(a, out, settings)
 
     board = Board(settings)
     p, token = _human(board)
@@ -1318,6 +1330,84 @@ def _fmt_pool(pool: dict) -> str:
     """How a session's agent was chosen from an account pool (account_pools.py)."""
     return (f"asked for as pool {pool.get('name')}; the hub chose {pool.get('why')} (usage is what nodes reported, "
             "advisory; the board cannot verify which subscription a process used)")
+
+
+class _ReadOnlyBoard:
+    """What `board pool show` reads through, in place of a Board: the database opened READ-ONLY (sqlite `mode=ro`),
+    so nothing can be written, with none of a Board's start-up writes (the schema, the agents table synced from
+    agents.toml, the journal mode). It has what account_pools.show and the root start's checks read: the settings, a
+    connection, the time and the reload status (none: the settings as loaded)."""
+
+    settings_error = None
+    clock = staticmethod(time.time)
+
+    def __init__(self, settings: Settings):
+        import sqlite3
+        self.s = settings
+        path = Path(settings.db_path).absolute()
+        if not path.is_file():
+            raise SystemExit(f"no board database at {path}: run this on the hub")
+        self.conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+
+    def now(self) -> float:
+        return self.clock()
+
+
+def _pool_cmd(a, out, settings: Settings) -> None:
+    """`board pool show` (account_pools.show): read-only, on the hub's own records and settings. Human only: the token
+    is checked against the agents table as it is (never synced from agents.toml here: that would write)."""
+    from . import account_pools, dispatch
+    from .config import hash_token
+    from .core import iso
+
+    board = _ReadOnlyBoard(settings)
+    row = board.conn.execute("SELECT is_human FROM agents WHERE token_hash = ? AND active = 1",
+                             (hash_token(_human_token()),)).fetchone()
+    if row is None or not row["is_human"]:
+        raise SystemExit("board pool show is the human's: the token is not the human's (or the hub has not loaded it "
+                         "yet)")
+    project = str(Path(a.project).absolute()) if a.project else None
+    nodes_allowed = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s).nodes if project else None
+    shown = account_pools.show(board, a.name, project, nodes_allowed)
+    now = board.now()
+
+    def pct(x) -> str:
+        return "unknown" if x is None else f"{x:g}%"
+
+    lines = []
+    for item in shown:
+        pol = item["policy"]
+        lines.append(f"pool {item['pool']}: {', '.join(item['members']) or '(not a pool)'}; " + (
+            f"balanced: primary {item['members'][0]} until {pol['primary_until_left_percent']:g}% weekly left, a "
+            f"weekly reset within {pol['reset_window_hours']:g} hours first, reserve "
+            + (", ".join(f"{m} {r:g}%" for m, r in pol["reserve"].items()) or "none")
+            if pol and item["members"] else "no balancing policy: the first with room, then overflow"))
+        for r in item["rows"]:
+            if "cannot" in r:
+                lines.append(f"  {r['agent']}: cannot be started here ({r['cannot']})")
+                continue
+            w, f = r["weekly"], r["five_hour"]
+            lines.append(
+                f"  {r['agent']} " + (f"on node {r['node']}" if r["node"] else "(no node has reported its usage)")
+                + f": weekly {pct(w['used'])}" + (" used" if w["used"] is not None else "")
+                + (f" ({w['kind']}, seen {int(now - w['seen']) // 60} min ago)" if w["seen"] is not None else "")
+                + (f", resets {iso(w['reset'])}" if w["reset"] else "")
+                + "; five-hour " + (f"{pct(f['percent'])} ({'fresh' if f['fresh'] else 'stale'}, seen "
+                                    f"{int(now - f['seen']) // 60} min ago"
+                                    + (f", resets {iso(f['resets_at'])}" if f["resets_at"] else "") + ")"
+                                    if f else "unknown")
+                + f"; standing {r['standing'][0]}")
+        lines += [f"  note: {n}" for n in item["notes"]]
+        if "preview" in item:
+            p = item["preview"]
+            lines.append(f"  PREVIEW of a root start in {project} now: " + (
+                f"{p['agent']} on node {p['node']}: {p['why']}" if p["agent"] else f"refused: {p['why']}"))
+    if any("preview" in i for i in shown):
+        lines.append("A child's placement and an agent's spawn (their own checks, the grant) can choose differently.")
+    lines.append("Usage is what hosted sessions reported (advisory); use outside them, such as the desktop app, is not "
+                 "seen; a reserve is a selection rule, not a guarantee.")
+    out(shown, "\n".join(lines))
 
 
 def _fmt_hosted_detail(s: dict) -> str:
