@@ -31,8 +31,15 @@ ROWS = [
     ('PB1', "Pool balance ties go by the project's order",     # (re-anchored: Sol 961ba4c 3)
      '(used if used is not None and rank(names[i]) < 2 else 0), i',
      '(used if used is not None and rank(names[i]) < 2 else 0), -i'),
-    ('PB1', "Pool balance an unverified reserve's figure is never compared",     # (Sol 961ba4c 3)
-     'return 2 if doubt(x) else kinds[facts[x][1]["kind"]]', 'return kinds[facts[x][1]["kind"]]'),
+    ('PB1', "Pool balance an unverified reserve's figure is never compared",     # (re-anchored: 87c898d B1(c))
+     'return 3 if doubt(x) else kinds[facts[x][1]["kind"]]', 'return kinds[facts[x][1]["kind"]]'),
+    ('PB1', 'Pool balance an unverified reserve ranks below a plain unknown member',     # (review of 87c898d B1(c))
+     'return 3 if doubt(x) else kinds[', 'return 2 if doubt(x) else kinds['),
+    ('PB1', 'Pool balance an idle unverified member is taken over one skipped for a shorter window',     # (B1(a))
+     'UNVERIFIED_FIRST = True', 'UNVERIFIED_FIRST = False'),
+    ('PB1', 'Pool balance an unverified reserve taken is said as such, never as no figure known',     # (B1(b))
+     '"order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r == 2 else',
+     '"order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r >= 2 else'),
     # the screen and the reserve
     ('PB1', 'Pool balance the screen skips a fresh window at the threshold',
      '        if state in ("over", "exhausted"):\n            skipped.append',
@@ -44,10 +51,14 @@ ROWS = [
      'used >= 100 - reserve[m])'),
     ('PB1', 'Pool balance the reserve screens before every ranking step',
      '        elif held(m):\n', '        elif False:\n'),
-    ('PB1', 'Pool balance the fallback takes the first member that keeps every reserve',     # (re-anchored: 961ba4c)
-     'pick = keeps[0] if keeps else maybe[0] if maybe else can[0]', 'pick = can[0]'),
-    ('PB1', 'Pool balance the fallback never counts an unverified reserve as kept',     # (Sol 961ba4c 2)
-     'keeps = [e for e in can if not held(e[0]) and not doubt(e[0])]', 'keeps = [e for e in can if not held(e[0])]'),
+    ('PB1', 'Pool balance the fallback takes the first member that keeps every reserve',     # (re-anchored: 87c898d)
+     'pick = min(can, key=lambda e: tier[e[0]])', 'pick = can[0]'),
+    ('PB1', 'Pool balance the fallback never counts an unverified reserve as kept',     # (re-anchored: 87c898d)
+     'else 1 if doubt(x) else 0) for x, _, _ in can}', 'else 0) for x, _, _ in can}'),
+    ('PB1', 'Pool balance the fallback takes a member out of weekly usage last',     # (review of 87c898d S2)
+     'tier = {x: (facts[x][1]["out"], 2 if', 'tier = {x: (False, 2 if'),
+    ('PB1', 'Pool balance the fallback never says a member at its line keeps every reserve',     # (87c898d audit)
+     '2 if x in reserve and (facts[x][1]["used"] or 0) >= 100 - reserve[x]\n', '2 if held(x)\n'),
     ('PB1', 'Pool balance a reserve is unverified only while another member has weekly usage',     # (Sol 961ba4c 2)
      'and not held(m)\n                and any(not facts[x][1]["out"] for x in facts if x != m))', 'and not held(m))'),
     ('PB1', 'Pool balance a broken reserve is said',
@@ -75,10 +86,17 @@ ROWS = [
      '            and now < float(obs["observed_at"]) + RESET_HORIZON)', '            and False)'),
     ('PB1', "Pool balance a weekly reading's time is kept no longer than an older reading could count",
      'float(obs["observed_at"]) + RESET_HORIZON)', 'float(obs["observed_at"]) + 2 * RESET_HORIZON)'),
-    ('PB1', 'Pool balance the record keeps the weekly estimate',
-     'or _kept_weekly(clean | {"observed_at": seen}, rules, now))', 'or False)'),     # (re-anchored: 97809cf 1)
-    ('PB1', "Pool balance newer windows never push the weekly reading's time out of the cap",     # (Sol b8496ae 1)
-     '        if rules.get("balance"):    # (opt-in) newer windows never push', '        if False:    # (opt-in) newer windows never push'),
+    ('PB1', 'Pool balance the record keeps the weekly estimate',     # (re-anchored: 87c898d S1, now in `marker`)
+     '        if clean is None or not _kept_weekly(clean | {"observed_at": seen}, rules, now):\n            return None',
+     '        if True:\n            return None'),
+    # (Sol b8496ae 1's row "newer windows never push the weekly reading's time out of the cap" is retired: its
+    # weekly-first reordering is gone (87c898d S1); the time is kept IN ADDITION, the two rows below)
+    ('PB1', "Pool balance the weekly reading's time is kept beside main's order and selection",     # (87c898d S1)
+     '        kept = dict(live[:USAGE_WINDOWS_MAX])',
+     '        kept = dict((sorted(live, key=lambda x: x[0] != WEEKLY) if rules.get("balance") else live)'
+     '[:USAGE_WINDOWS_MAX])'),
+    ('PB1', 'Pool balance a weekly reading the cap cut while it counted is kept as its time only',     # (87c898d S1)
+     '        return o if not keep(o) else o | {"percent": None, "exhausted": False}', '        return o'),
     # opt-in, and what is said of a balanced pool
     ('PB1', "Pool balance a policy is only its own pool's",
      'return b.get(pool) if isinstance(b, dict) else None',
@@ -91,15 +109,20 @@ ROWS = [
     ('PB1', "Pool show the preview runs the root start's own checks",
      'lambda a, rt: hosted._root_problem(board, project, a, rt,\n',
      'lambda a, rt: (next(iter(allowed or {}), None), None) or hosted._root_problem(board, project, a, rt,\n'),
-    ('PBC1', "Pool show the preview uses the hub's nodes",
-     'settings=board.s).nodes if project else None', 'settings=board.s).nodes if False else None'),
+    ('PBC1', "Pool show the preview uses the hub's nodes",     # (re-anchored: 87c898d nit)
+     'config.nodes if project else None, config.sessions.spawn', 'None, config.sessions.spawn'),
+    ('PBC1', 'Pool show reads one validated settings with or without a project',     # (87c898d nit)
+     '        config = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s)\n',
+     '        config = type("C", (), {"nodes": None, "sessions": type("S", (), {"spawn": None})})()\n'),
+    ('PBC1', 'Pool show never prints a negative age',     # (87c898d nit)
+     'seen {max(0, int(now - w[\'seen\'])) // 60} min ago', 'seen {int(now - w[\'seen\']) // 60} min ago'),
     ('PB1', 'Pool show lists an idle member as unknown',     # (Sol 961ba4c 5)
      '            elif project is None and not any(r["agent"] == m for r in rows):',
      '            elif False:'),
     ('PB1', 'Pool show reads its rows and preview in one transaction',     # (Sol 97809cf 2)
      '    own = not conn.in_transaction', '    own = False'),
     ('PB1', 'Pool show reads its rows and preview at one moment',     # (Sol 97809cf 2)
-     'return _show(_Moment(board, board.now()), cfg, name, project, allowed)',
+     'return _show(_Moment(board, board.now() if at is None else at), cfg, name, project, allowed)',
      'return _show(board, cfg, name, project, allowed)'),
     ('PBC1', 'Pool show never builds a Board',     # (Sol 961ba4c 1)
      '        return _pool_cmd(a, out, settings)', '        return (Board(settings), _pool_cmd(a, out, settings))[1]'),

@@ -150,7 +150,8 @@ def test_all_unknown_without_the_primary_takes_the_eligible_order(penv):
     policy(penv)
     spawn_cfg(penv, pool_rules={PROJECT: {"never": [WORK]}})
     got = pick(penv)
-    assert got["agent"] == CODE and f"no member's weekly usage is known, so {CODE}, the first in order" in got["why"]
+    assert got["agent"] == CODE and (f"no member that passed the screen has a weekly figure to compare, so {CODE}, the "
+                                     "first in order, was taken") in got["why"]
 
 
 # ------------------------------------------------------------ the reset override
@@ -366,6 +367,63 @@ def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
     assert got.agent == CODE and got.summary.endswith("balance: none passed, the first with an unverified reserve taken")
 
 
+def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_the_reason_is_true(penv, monkeypatch):
+    """Review of 87c898d B1(a)(b): work skipped ONLY for its five-hour window (weekly 40% known), personal's weekly
+    figure unknown or only an estimate: the owner's ruling takes personal, and the reason says what happened."""
+    policy(penv, reserve={CODE: 10})
+    seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
+    wk(penv, WORK, 40)
+    for case in ("unknown", "estimate"):
+        if case == "estimate":
+            wk(penv, CODE, 20, resets_in=3 * 86400, age=2 * H)
+        got = decide(penv)
+        assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", (case, got)
+        assert f"skipped: {WORK} was at 95% of its five_hour window" in got.why
+        assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
+                f"screen; {CODE}'s 10% reserve is unverified (its weekly usage is {'not known' if case == 'unknown' else 'an estimate'})") in got.why
+        assert "weekly usage is known" not in got.why
+    monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", False)       # the one-line flip the owner may choose
+    got = decide(penv)
+    assert got.agent == WORK and got.summary == "balance: none passed, the first keeping every reserve taken", got
+    wk(penv, WORK, 95)      # skipped for its WEEKLY window too: the flip has nothing shorter to prefer
+    assert decide(penv).agent == CODE
+
+
+def test_an_unverified_reserve_ranks_below_a_plain_unknown_member(penv):
+    """Review of 87c898d B1(c): three members; the first skipped for five hours; the second has a reserve it cannot
+    verify, the third nothing at stake. The third is taken, though the project's order puts the second first."""
+    from agent_comms.config import create_agent
+    create_agent(penv.settings.agents_path, "claude-three", "claude-code")
+    penv.board.sync_agents(force=True)
+    nodes_ = json.loads(json.dumps(penv.board.s.dispatch["nodes"]))
+    nodes_["laptop"]["agents"].append("claude-three")
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "nodes": nodes_}
+    spawn_cfg(penv, pools={POOL: [WORK, CODE, "claude-three"]},
+              pool_headroom={"balance": {POOL: {"reserve": {CODE: 10}}}})
+    seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
+    wk(penv, WORK, 40)
+    got = decide(penv)
+    assert got.agent == "claude-three" and got.summary == "balance: no figure to compare, the first in order", got
+    assert ("no member that passed the screen has a weekly figure to compare, so claude-three, the first in order "
+            "without a reserve at stake, was taken") in got.why
+
+
+def test_the_fallback_takes_a_member_out_of_weekly_usage_last(penv):
+    """Review of 87c898d S2: nothing passes; work is out of weekly usage (100%), personal at 91% (over the screen,
+    its reserve not applying since work is out): personal, which can still run, not work, which will refuse."""
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 100)
+    wk(penv, CODE, 91)
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: none passed, the first taken, a reserve not kept", got
+    assert f"was taken anyway: headroom never refuses work; out of weekly usage, so taken last: {WORK}" in got.why
+    assert (f"{CODE}'s 10% reserve is not kept (its weekly usage is at 91%): every other member that can be started "
+            "is out of weekly usage") in got.why
+    wk(penv, CODE, 100)
+    got = decide(penv)
+    assert got.agent == WORK and "every member that can be started is out of weekly usage" in got.why
+
+
 def test_two_held_members_take_the_first_and_say_the_reserve_was_not_kept(penv):
     policy(penv, reserve={WORK: 20, CODE: 20})
     wk(penv, WORK, 85)
@@ -461,10 +519,10 @@ def test_sixteen_newer_windows_never_push_the_weekly_readings_time_out(penv):
     for i in range(account_pools.USAGE_WINDOWS_MAX):
         penv.clock.advance(1)       # each window strictly newer than the one before
         seen(penv, CODE, percent=10, window=f"w{i}")
-    record =account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]
-    assert len(record) == account_pools.USAGE_WINDOWS_MAX and record["seven_day"]["percent"] == 40, \
-        "the cap holds, the weekly reading's time inside it"
-    assert "w0" not in record, "the oldest other window gave way"
+    record = account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]
+    assert list(record) == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))] + ["seven_day"], \
+        "main's sixteen, newest first, and the weekly reading's time IN ADDITION, last"
+    assert record["seven_day"]["percent"] == 40, "expired by main's rule: kept whole (it reads unknown)"
     penv.clock.advance(61 * 60)
     penv.node.hello()
     assert set(account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]) == {"seven_day"}, \
@@ -474,6 +532,42 @@ def test_sixteen_newer_windows_never_push_the_weekly_readings_time_out(penv):
     assert code_weekly(penv)["kind"] == "unknown"
     got = pick(penv)
     assert got["agent"] == WORK and "the primary" in got["why"], got
+
+
+def other_pool_balanced(env) -> None:
+    """A policy for ANOTHER pool only: POOL itself has none and must choose, store and say what main does."""
+    spawn_cfg(env, pools={POOL: [WORK, CODE], "other": ["codex"]}, pool_headroom={"balance": {"other": {}}})
+
+
+def test_a_pool_without_a_policy_keeps_mains_tie_order_beside_a_balanced_pool(penv):
+    """Review of 87c898d S1: two windows over the line; main's record is newest first, so the newer five-hour
+    reading is the one its reason names."""
+    other_pool_balanced(penv)
+    wk(penv, WORK, 95, age=600)
+    seen(penv, WORK, percent=92, window="five_hour")
+    got = pick(penv)
+    assert got["agent"] == CODE and f"overflow, because {WORK} was at 92% of its five_hour window" in got["why"], got
+    assert list(kept_all(penv, WORK)) == ["five_hour", "seven_day"], "main's order"
+
+
+def kept_all(env, key) -> dict:
+    return account_pools.usage_view(env.board.conn, "laptop").get(key, {})
+
+
+def test_a_pool_without_a_policy_keeps_mains_newest_sixteen_under_cap_pressure(penv):
+    """Review of 87c898d S1: a fresh weekly 95% (over the line) is the oldest of seventeen windows. Main keeps the
+    newest sixteen, so the weekly reading is out of what any read sees; beside a balanced pool it is kept only as its
+    TIME (a null percent, unknown to everyone), so this pool still chooses and says what main does."""
+    other_pool_balanced(penv)
+    wk(penv, WORK, 95, resets_in=3 * 86400)
+    for i in range(account_pools.USAGE_WINDOWS_MAX):
+        penv.clock.advance(1)
+        seen(penv, WORK, percent=10, window=f"w{i}")
+    record = kept_all(penv, WORK)
+    assert list(record)[:-1] == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))], "main's sixteen"
+    assert record["seven_day"]["percent"] is None and record["seven_day"]["exhausted"] is False, "its time only"
+    got = pick(penv)
+    assert got["agent"] == WORK and got["why"] == f"{WORK} from pool {POOL}: first choice", got
 
 
 def test_without_a_policy_the_cap_keeps_the_newest_windows_as_before(penv):
@@ -682,6 +776,25 @@ def test_pool_show_is_the_humans_and_needs_the_hubs_database(penv, monkeypatch, 
     with pytest.raises(SystemExit, match="no board database at"):
         cli.main(["pool", "show"])
     assert not (tmp_path / "none.db").exists(), "never created"
+
+
+def test_pool_show_refuses_a_malformed_policy_the_same_with_and_without_a_project(penv, monkeypatch):
+    _cli(penv, monkeypatch)
+    spawn_cfg(penv, pool_headroom={"balance": {POOL: {"reserve": {CODE: 100}}}})
+    for args in (["pool", "show"], ["pool", "show", POOL, "--project", P2]):
+        with pytest.raises(SystemExit, match="reserve must be a table of agent = a percent above 0 and below 100"):
+            cli.main(args)
+
+
+def test_pool_show_never_prints_a_negative_age(penv, monkeypatch, capsys):
+    policy(penv)
+    wk(penv, WORK, 40)
+    seen(penv, WORK, percent=30, window="five_hour")
+    _cli(penv, monkeypatch)
+    penv.clock.advance(-600)        # the hub's clock stepped back: the readings are "from the future"
+    cli.main(["pool", "show", POOL])
+    text = capsys.readouterr().out
+    assert "seen 0 min ago" in text and "seen -" not in text
 
 
 def test_pool_show_lists_an_idle_member_as_unknown(penv, monkeypatch, capsys):

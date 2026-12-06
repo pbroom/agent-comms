@@ -1362,15 +1362,20 @@ def _pool_cmd(a, out, settings: Settings) -> None:
     from .core import iso
 
     board = _ReadOnlyBoard(settings)
-    row = board.conn.execute("SELECT is_human FROM agents WHERE token_hash = ? AND active = 1",
-                             (hash_token(_human_token()),)).fetchone()
-    if row is None or not row["is_human"]:
-        raise SystemExit("board pool show is the human's: the token is not the human's (or the hub has not loaded it "
-                         "yet)")
-    project = str(Path(a.project).absolute()) if a.project else None
-    nodes_allowed = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s).nodes if project else None
-    shown = account_pools.show(board, a.name, project, nodes_allowed)
-    now = board.now()
+    try:
+        row = board.conn.execute("SELECT is_human FROM agents WHERE token_hash = ? AND active = 1",
+                                 (hash_token(_human_token()),)).fetchone()
+        if row is None or not row["is_human"]:
+            raise SystemExit("board pool show is the human's: the token is not the human's (or the hub has not loaded "
+                             "it yet)")
+        project = str(Path(a.project).absolute()) if a.project else None
+        # ONE validated reading of the settings, with or without --project: a malformed one is an error either way
+        config = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s)
+        now = board.now()       # the one moment of the rows, the preview and every age shown
+        shown = account_pools.show(board, a.name, project, config.nodes if project else None, config.sessions.spawn,
+                                   at=now)
+    finally:
+        board.conn.close()
 
     def pct(x) -> str:
         return "unknown" if x is None else f"{x:g}%"
@@ -1391,10 +1396,11 @@ def _pool_cmd(a, out, settings: Settings) -> None:
             lines.append(
                 f"  {r['agent']} " + (f"on node {r['node']}" if r["node"] else "(no node has reported its usage)")
                 + f": weekly {pct(w['used'])}" + (" used" if w["used"] is not None else "")
-                + (f" ({w['kind']}, seen {int(now - w['seen']) // 60} min ago)" if w["seen"] is not None else "")
+                + (f" ({w['kind']}, seen {max(0, int(now - w['seen'])) // 60} min ago)" if w["seen"] is not None
+                   else "")
                 + (f", resets {iso(w['reset'])}" if w["reset"] else "")
                 + "; five-hour " + (f"{pct(f['percent'])} ({'fresh' if f['fresh'] else 'stale'}, seen "
-                                    f"{int(now - f['seen']) // 60} min ago"
+                                    f"{max(0, int(now - f['seen'])) // 60} min ago"
                                     + (f", resets {iso(f['resets_at'])}" if f["resets_at"] else "") + ")"
                                     if f else "unknown")
                 + f"; standing {r['standing'][0]}")
