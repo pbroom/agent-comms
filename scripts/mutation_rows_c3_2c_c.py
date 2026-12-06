@@ -650,15 +650,14 @@ ROWS = [
      '                         signed_in=signed_in_of(snap), headless=list(snap.headless), snapshot=snap)',
      '                         signed_in=list(self._signed_in_origins(agent, thread_id, ids)),\n'
      '                         headless=list(snap.headless), snapshot=snap)'),
-    ('DS13', "P the decision is matched against the snapshot's project",
-     '        if snap.project != self.snapshot.project:\n            return False',
-     '        if False:\n            return False'),
     ('DS13', "P _launch's own check is the one comparison",
      '        if (not decision.matches(launch_snap) if decision is not None else',
      '        if (False if decision is not None else'),
     ('DS13', "P _launch's remote branch uses its validated requirements",
      '                elif not signed_in and (launch_snap.own if launch_snap is not None else',
-     '                elif not signed_in and (None if launch_snap is not None else'),
+     '                elif not signed_in and (self._execution_browser_requirements(agent, thread_id, record["request_ids"],\n'
+     '                                                                             include_thread_fallback=False)\n'
+     '                                        if launch_snap is not None else'),
     ('DS13', 'P the terminal preflight failure is guarded',
      '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
      '                        decision.matches(self._requirement_snapshot(agent, thread_id, ids)))) is False:',

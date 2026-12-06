@@ -1196,7 +1196,7 @@ def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     assert "requirement_keys(snap.own)" in matches and "requirement_keys(snap.fallback)" in matches
 
 
-@pytest.mark.parametrize("scenario", ["launch", "handoff", "terminal-failure", "retry"])
+@pytest.mark.parametrize("scenario", ["launch", "plain", "handoff", "terminal-failure", "retry"])
 def test_c3_2c_P_a_key_on_pass_reads_requirements_only_through_the_snapshot(nenv, monkeypatch, scenario):
     """(Structure P, Sol's condition 4) During a key-on pass (`_launch_due`, `_retry_preflight_blocks`) no requirement
     is read except inside `_requirement_snapshot`: no `_execution_browser_requirements`, `browser_readiness.requirement`,
@@ -1211,6 +1211,9 @@ def test_c3_2c_P_a_key_on_pass_reads_requirements_only_through_the_snapshot(nenv
     elif scenario == "launch":
         laptop_signed_in(nenv)
         signed_in_request(nenv, "grok")
+    elif scenario == "plain":       # (a node run with no browser target: `_launch`'s remote branch asks requirements)
+        laptop_signed_in(nenv)
+        human_post(nenv, ["grok"])
     else:
         nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
         hi(nenv, "laptop", cap=ready())
@@ -1251,7 +1254,7 @@ def test_c3_2c_P_a_key_on_pass_reads_requirements_only_through_the_snapshot(nenv
         wrap(owner, name, "read")
     nenv.d.tick()
     assert outside == [], outside
-    if scenario == "launch":
+    if scenario in ("launch", "plain"):
         assert [r["node"] for r in runs(nenv)] == ["laptop"]
     elif scenario == "handoff":
         assert [r["status"] for r in runs(nenv)] == ["routed"]

@@ -1098,11 +1098,10 @@ class Decision:
 
     def matches(self, snap: RequirementSnapshot) -> bool:
         """(C3-2c-d, structure P) THE comparison: whether a fresh requirement snapshot is the one this decision was
-        built for: the same project, the same exact requirements (identity and provenance: source post, recipient,
-        target, origin, execution context; a same-origin change counts), the same fallback and the same
-        policy-filtered headless origins. Every key-on validation point asks this and nothing else."""
-        if snap.project != self.snapshot.project:
-            return False
+        built for: the same exact requirements (identity and provenance: source post, recipient, target, origin,
+        execution context; a same-origin change counts), the same fallback and the same policy-filtered headless
+        origins. Every key-on validation point asks this and nothing else. (The snapshot's project is carried for the
+        policy reads; a thread's project is never rewritten, so it is not compared.)"""
         if requirement_keys(snap.own) != self.requirements:
             return False
         if requirement_keys(snap.fallback) != self.fallback:
