@@ -413,11 +413,16 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
 
 
 def _estimate(obs: dict, headroom: dict, now: float) -> bool:
-    """Under a balancing policy, whether a weekly reading past `stale_minutes` is still kept as a labelled ESTIMATE: a
-    percent (not the clear), not an exhausted mark (those keep `expires`), until its own credible reset."""
+    """Under a balancing policy, whether a weekly reading past its own expiry is still kept (never an exhausted mark:
+    those keep `expires`). One with a percent: as a labelled ESTIMATE, until its own credible reset. The explicit
+    clear (a null percent): until RESET_HORIZON after it was seen, so its time still turns away any OLDER report of
+    the window, whose reset is believed for no longer than that (`store_usage`); it reads as unknown throughout."""
+    if not headroom.get("balance") or obs.get("window") != WEEKLY or obs.get("exhausted") is True:
+        return False
+    if obs.get("percent") is None:
+        return now < float(obs["observed_at"]) + RESET_HORIZON
     reset = _reset(obs)
-    return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY and obs.get("exhausted") is not True
-            and obs.get("percent") is not None and reset is not None and now < reset)
+    return reset is not None and now < reset
 
 
 def weekly(observations: list[dict], now: float, headroom: dict) -> dict:
@@ -466,6 +471,12 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         used = facts[m][1]["used"]
         return (m in reserve and used is not None and used >= 100 - reserve[m]
                 and any(not facts[x][1]["out"] for x in facts if x != m))
+
+    def doubt(m: str) -> bool:
+        """An UNVERIFIED reserve: not held, but its weekly figure is unknown or only an estimate while another member
+        has weekly usage, so it cannot be shown to keep its reserve."""
+        return (m in reserve and facts[m][1]["kind"] != "fresh" and not held(m)
+                and any(not facts[x][1]["out"] for x in facts if x != m))
     skipped, holds, cands = [], [], []
     for entry in can:
         m = entry[0]
@@ -488,11 +499,14 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     names = [m for m, _, _ in cands]
     u, until = facts[primary][1]["used"] if primary in facts else None, float(policy["primary_until_left_percent"])
     if not cands:
-        keeps = [e for e in can if not held(e[0])]
-        pick = keeps[0] if keeps else can[0]
+        keeps = [e for e in can if not held(e[0]) and not doubt(e[0])]
+        maybe = [e for e in can if not held(e[0])]      # ... else one whose reserve is unverified, not known broken
+        pick = keeps[0] if keeps else maybe[0] if maybe else can[0]
         said.append("no member passed the screen, so " + ("the first that keeps every reserve" if keeps else
-                    "the first that can be started") + " was taken anyway: headroom never refuses work")
-        short = "balance: none passed, " + ("the first keeping every reserve taken" if keeps else "the first taken")
+                    "the first not known to break its reserve" if maybe else "the first that can be started")
+                    + " was taken anyway: headroom never refuses work")
+        short = "balance: none passed, " + ("the first keeping every reserve taken" if keeps else
+                                            "the first with an unverified reserve taken" if maybe else "the first taken")
     elif soon:
         pick = cands[soon[0][1]]
         said.append(f"the reset override: {pick[0]}'s weekly usage resets at {_at(soon[0][0])}, the earliest within "
@@ -505,10 +519,15 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         short = "balance: the primary"
     else:
         kinds = {"fresh": 0, "estimate": 1, "unknown": 2}
-        i = min(range(len(cands)), key=lambda i: (kinds[(w := facts[names[i]][1])["kind"]],
-                                                  w["used"] if w["used"] is not None else 0, i))
+
+        def rank(x: str) -> int:    # an unverified reserve's figure is never compared: as unknown
+            return 2 if doubt(x) else kinds[facts[x][1]["kind"]]
+        def measure(i: int) -> tuple:     # (how it is known, its weekly use when compared, the project's order)
+            used = facts[names[i]][1]["used"]
+            return rank(names[i]), (used if used is not None and rank(names[i]) < 2 else 0), i
+        i = min(range(len(cands)), key=measure)
         pick, w = cands[i], facts[names[i]][1]
-        said.append(f"most weekly usage left: {pick[0]} has {_left(w)}" if w["used"] is not None else
+        said.append(f"most weekly usage left: {pick[0]} has {_left(w)}" if rank(pick[0]) < 2 else
                     f"no member's weekly usage is known, so {pick[0]}, the first in order, was taken")
         short = "balance: most weekly usage left"
     m, w = pick[0], facts[pick[0]][1]
@@ -521,7 +540,7 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         short += ", a reserve not kept"
     said += [f"{x}'s {reserve[x]:g}% reserve is unverified (its weekly usage is "
              + ("an estimate" if facts[x][1]["kind"] == "estimate" else "not known") + ")"
-             for x in names if x in reserve and facts[x][1]["kind"] != "fresh"]
+             for x in dict.fromkeys(names + [m]) if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x)]
     return pick, said, short
 
 
@@ -743,6 +762,10 @@ def show(board: Any, name: str | None = None, project: Any = None, allowed: dict
                                                     "fresh": now < expires(five, cfg.pool_headroom)[0]}})
             if project is not None and node is None:
                 rows.append({"agent": m, "node": None, "cannot": why or f"{m} is not an active agent on this board"})
+            elif project is None and not any(r["agent"] == m for r in rows):
+                # an idle account no node has reported on: said, unknown, never left out
+                rows.append({"agent": m, "node": None, "weekly": weekly([], now, cfg.pool_headroom),
+                             "standing": standing([], now, cfg.pool_headroom), "five_hour": None})
         notes = [f"{x} in its reserve is not a member of pool {pool}" for x in (policy or {}).get("reserve", {})
                  if x not in cfg.pools[pool]]
         item = {"pool": pool, "members": list(cfg.pools[pool]), "policy": policy, "rows": rows, "notes": notes}

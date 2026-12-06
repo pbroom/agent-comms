@@ -322,6 +322,42 @@ def test_ruling_4_an_unknown_or_estimated_reserve_is_unverified_and_loses_to_a_m
     assert pick(penv, P3)["agent"] == CODE, "a fresh reading under its line: verified room"
 
 
+def test_two_estimates_never_let_an_unverified_reserve_win_the_most_left(penv):
+    """Sol 961ba4c 3: work's stale 80% against personal's stale 5%, no reset near: personal's figure is unverified and
+    is not compared, so work, the only measured one, has the most left."""
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 80, resets_in=5 * 86400, age=2 * H)
+    wk(penv, CODE, 5, resets_in=5 * 86400, age=2 * H)
+    got = pick(penv)
+    assert got["agent"] == WORK and got["summary"] == "balance: most weekly usage left", got
+    assert f"{CODE}'s 10% reserve is unverified (its weekly usage is an estimate)" in got["why"]
+    policy(penv)        # no reserve: the two estimates are compared, and personal has the most left
+    wk(penv, CODE, 5, resets_in=5 * 86400, age=2 * H)
+    assert pick(penv, P2)["agent"] == CODE
+
+
+def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
+    """Sol 961ba4c 2: both skipped on their five-hour windows, personal's weekly figure unknown, the project preferring
+    personal: work, which has weekly room, is taken. Personal alone: taken (headroom never refuses work), said
+    unverified."""
+    spawn_cfg(penv, pool_headroom={"balance": {POOL: {"reserve": {CODE: 10}}}},
+              pool_rules={PROJECT: {"prefer": [CODE]}, P2: {"never": [WORK]}})
+    wk(penv, WORK, 40)
+    seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
+    seen(penv, CODE, percent=95, window="five_hour", resets_in=H)
+    got = decide(penv)
+    assert got.agent == WORK and got.summary.endswith("balance: none passed, the first keeping every reserve taken")
+    got = decide(penv, P2)
+    assert got.agent == CODE and f"{CODE}'s 10% reserve is unverified (its weekly usage is not known)" in got.why
+    spawn_cfg(penv, pool_rules={PROJECT: {"prefer": [CODE]}})      # work out of weekly usage: no reserve applies
+    wk(penv, WORK, 100)
+    assert decide(penv).agent == CODE
+    spawn_cfg(penv, pool_headroom={"balance": {POOL: {"reserve": {CODE: 10, WORK: 70}}}})
+    wk(penv, WORK, 40)      # work held by its own reserve (40 >= 30), personal unverified: personal, said so
+    got = decide(penv)
+    assert got.agent == CODE and got.summary.endswith("balance: none passed, the first with an unverified reserve taken")
+
+
 def test_two_held_members_take_the_first_and_say_the_reserve_was_not_kept(penv):
     policy(penv, reserve={WORK: 20, CODE: 20})
     wk(penv, WORK, 85)
@@ -365,16 +401,26 @@ def test_only_the_weekly_window_is_kept_past_its_age(penv):
     assert account_pools.usage_view(penv.board.conn, "laptop").get("claude-code") is None
 
 
-def test_the_explicit_clear_replaces_the_estimate(penv):
+def test_the_explicit_clear_replaces_the_estimate_and_an_older_report_never_brings_it_back(penv):
     policy(penv)
+    wk(penv, WORK, 80)
     wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
     seen(penv, CODE, percent=None, window="seven_day", resets_in=3 * 86400, age=H + 1)
-    assert kept(penv, "claude-code", "seven_day") == {}, "the clear, itself stale, is all there was: never an estimate"
-    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
-    seen(penv, CODE, percent=None, window="seven_day")
-    assert kept(penv, "claude-code", "seven_day")["percent"] is None
-    penv.clock.advance(61 * 60)
+    clear = kept(penv, "claude-code", "seven_day")
+    assert clear["percent"] is None and clear["observed_at"] == penv.board.now() - H - 1, "the clear, kept as a marker"
+    assert pick(penv)["agent"] == WORK, "the clear reads as unknown: it never wins a measured comparison"
+    penv.clock.advance(2 * H)
     penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day")["percent"] is None, "kept past stale_minutes"
+    wk(penv, CODE, 10, resets_in=3 * 86400 - 2 * H, age=4 * H)      # a delayed report, older than the clear
+    assert kept(penv, "claude-code", "seven_day")["percent"] is None, "an older report never replaces the clear"
+    penv.clock.advance(account_pools.RESET_HORIZON)
+    penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day") == {}, "gone once no older reading could still count"
+
+
+def test_without_a_policy_a_stale_clear_is_pruned_as_before(penv):
+    seen(penv, CODE, percent=None, window="seven_day", resets_in=3 * 86400, age=H + 1)
     assert kept(penv, "claude-code", "seven_day") == {}
 
 
@@ -479,9 +525,16 @@ def test_a_root_start_follows_the_policy_with_its_own_checks(penv):
 
 
 def _cli(env, monkeypatch) -> None:
+    """The REAL entry point on the env's on-disk database: only the settings and the clock are the env's (never its
+    Board: the command must build none)."""
     monkeypatch.setattr(cli, "Settings", type("S", (), {"load": staticmethod(lambda: env.settings)}))
-    monkeypatch.setattr(cli, "Board", lambda settings: env.board)
+    monkeypatch.setattr(cli._ReadOnlyBoard, "clock", staticmethod(env.board.clock))
     monkeypatch.setenv("BOARD_TOKEN", env.tokens["human"])
+
+
+def _version(env) -> int:
+    """SQLite's data_version, read on the env's own connection: it changes whenever ANOTHER connection commits."""
+    return env.board.conn.execute("PRAGMA data_version").fetchone()[0]
 
 
 def test_pool_show_writes_nothing_and_shows_usage_age_and_node(penv, monkeypatch, capsys):
@@ -490,10 +543,11 @@ def test_pool_show_writes_nothing_and_shows_usage_age_and_node(penv, monkeypatch
     wk(penv, CODE, 20, resets_in=3 * 86400, age=2 * H)
     seen(penv, WORK, percent=30, window="five_hour", resets_in=H)
     _cli(penv, monkeypatch)
-    before = penv.board.conn.total_changes
+    assert penv.settings.db_path.is_file()
+    before = _version(penv)
     cli.main(["pool", "show"])
     text = capsys.readouterr().out
-    assert penv.board.conn.total_changes == before, "read-only"
+    assert _version(penv) == before, "read-only: no commit by any other connection"
     assert f"pool {POOL}: {WORK}, {CODE}; balanced: primary {WORK} until 25% weekly left" in text
     assert f"  {WORK} on node laptop: weekly 40% used (fresh, seen 0 min ago), resets " in text
     assert f"  {CODE} on node laptop: weekly 20% used (estimate, seen 120 min ago)" in text
@@ -501,9 +555,44 @@ def test_pool_show_writes_nothing_and_shows_usage_age_and_node(penv, monkeypatch
     assert "PREVIEW" not in text and "a reserve is a selection rule, not a guarantee" in text
     cli.main(["pool", "show", POOL, "--project", P2])
     text = capsys.readouterr().out
-    assert penv.board.conn.total_changes == before, "read-only, the preview too"
+    assert _version(penv) == before, "read-only, the preview too"
     assert f"PREVIEW of a root start in {P2} now: {WORK} on node laptop: {WORK} from pool {POOL}: the primary" in text
     assert "A child's placement and an agent's spawn (their own checks, the grant) can choose differently." in text
+    penv.board.sync_agents(force=True)      # the probe works: a Board's start-up sync is a commit it sees
+    assert _version(penv) == before, "(a commit on the env's own connection is not another's)"
+    from agent_comms.core import Board
+    Board(penv.settings)
+    assert _version(penv) != before, "a Board built here would have been seen"
+
+
+def test_pool_show_is_the_humans_and_needs_the_hubs_database(penv, monkeypatch, tmp_path):
+    _cli(penv, monkeypatch)
+    monkeypatch.setenv("BOARD_TOKEN", penv.tokens[WORK])
+    before = _version(penv)
+    with pytest.raises(SystemExit, match="board pool show is the human's"):
+        cli.main(["pool", "show"])
+    assert _version(penv) == before
+    import dataclasses
+    monkeypatch.setattr(cli, "Settings", type("S", (), {"load": staticmethod(
+        lambda: dataclasses.replace(penv.settings, db_path=tmp_path / "none.db"))}))
+    with pytest.raises(SystemExit, match="no board database at"):
+        cli.main(["pool", "show"])
+    assert not (tmp_path / "none.db").exists(), "never created"
+
+
+def test_pool_show_lists_an_idle_member_as_unknown(penv, monkeypatch, capsys):
+    """Sol 961ba4c 5: a member no node has reported on is shown, unknown, never left out."""
+    policy(penv)
+    wk(penv, WORK, 40)
+    [item] = account_pools.show(penv.board, POOL)
+    idle = [r for r in item["rows"] if r["agent"] == CODE]
+    assert idle == [{"agent": CODE, "node": None, "weekly": {"used": None, "kind": "unknown", "reset": None,
+                                                           "seen": None, "out": False},
+                     "standing": ("unknown", "no usage seen"), "five_hour": None}]
+    _cli(penv, monkeypatch)
+    cli.main(["pool", "show", POOL])
+    text = capsys.readouterr().out
+    assert f"  {CODE} (no node has reported its usage): weekly unknown; five-hour unknown; standing unknown" in text
 
 
 def test_pool_show_previews_what_the_root_start_then_chooses(penv, monkeypatch, capsys):

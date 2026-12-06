@@ -1159,6 +1159,8 @@ def _run(a, out) -> None:
 
     if a.cmd == "session":
         return _session_cmd(a, out, settings, _human_token())
+    if a.cmd == "pool":     # read-only: never a Board, whose start-up writes (account_pools.show)
+        return _pool_cmd(a, out, settings)
 
     board = Board(settings)
     p, token = _human(board)
@@ -1217,8 +1219,6 @@ def _run(a, out) -> None:
         _notify_cmd(a, out, board, p)
     elif a.cmd == "dispatch":
         _dispatch_cmd(a, out, board, p)
-    elif a.cmd == "pool":
-        _pool_cmd(a, out, board)
     elif a.cmd == "dashboard":
         url = _login_link(settings, token)
         print("Opening the dashboard with a one-time sign-in link (valid for 60 seconds; your token is not in it).")
@@ -1332,11 +1332,41 @@ def _fmt_pool(pool: dict) -> str:
             "advisory; the board cannot verify which subscription a process used)")
 
 
-def _pool_cmd(a, out, board: Board) -> None:
-    """`board pool show` (account_pools.show): read-only, on the hub's own records and settings."""
+class _ReadOnlyBoard:
+    """What `board pool show` reads through, in place of a Board: the database opened READ-ONLY (sqlite `mode=ro`),
+    so nothing can be written, with none of a Board's start-up writes (the schema, the agents table synced from
+    agents.toml, the journal mode). It has what account_pools.show and the root start's checks read: the settings, a
+    connection, the time and the reload status (none: the settings as loaded)."""
+
+    settings_error = None
+    clock = staticmethod(time.time)
+
+    def __init__(self, settings: Settings):
+        import sqlite3
+        self.s = settings
+        path = Path(settings.db_path).absolute()
+        if not path.is_file():
+            raise SystemExit(f"no board database at {path}: run this on the hub")
+        self.conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+
+    def now(self) -> float:
+        return self.clock()
+
+
+def _pool_cmd(a, out, settings: Settings) -> None:
+    """`board pool show` (account_pools.show): read-only, on the hub's own records and settings. Human only: the token
+    is checked against the agents table as it is (never synced from agents.toml here: that would write)."""
     from . import account_pools, dispatch
+    from .config import hash_token
     from .core import iso
 
+    board = _ReadOnlyBoard(settings)
+    row = board.conn.execute("SELECT is_human FROM agents WHERE token_hash = ? AND active = 1",
+                             (hash_token(_human_token()),)).fetchone()
+    if row is None or not row["is_human"]:
+        raise SystemExit("board pool show is the human's: the token is not the human's (or the hub has not loaded it "
+                         "yet)")
     project = str(Path(a.project).absolute()) if a.project else None
     nodes_allowed = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s).nodes if project else None
     shown = account_pools.show(board, a.name, project, nodes_allowed)
@@ -1354,12 +1384,13 @@ def _pool_cmd(a, out, board: Board) -> None:
             + (", ".join(f"{m} {r:g}%" for m, r in pol["reserve"].items()) or "none")
             if pol and item["members"] else "no balancing policy: the first with room, then overflow"))
         for r in item["rows"]:
-            if r.get("node") is None:
+            if "cannot" in r:
                 lines.append(f"  {r['agent']}: cannot be started here ({r['cannot']})")
                 continue
             w, f = r["weekly"], r["five_hour"]
             lines.append(
-                f"  {r['agent']} on node {r['node']}: weekly {pct(w['used'])} used"
+                f"  {r['agent']} " + (f"on node {r['node']}" if r["node"] else "(no node has reported its usage)")
+                + f": weekly {pct(w['used'])}" + (" used" if w["used"] is not None else "")
                 + (f" ({w['kind']}, seen {int(now - w['seen']) // 60} min ago)" if w["seen"] is not None else "")
                 + (f", resets {iso(w['reset'])}" if w["reset"] else "")
                 + "; five-hour " + (f"{pct(f['percent'])} ({'fresh' if f['fresh'] else 'stale'}, seen "

@@ -25,27 +25,38 @@ ROWS = [
      'kinds = {"fresh": 0, "estimate": 1, "unknown": 2}', 'kinds = {"fresh": 0, "estimate": 0, "unknown": 2}'),
     ('PB1', 'Pool balance a missing percentage cannot win a measured comparison',
      'kinds = {"fresh": 0, "estimate": 1, "unknown": 2}', 'kinds = {"fresh": 0, "estimate": 1, "unknown": 0}'),
-    ('PB1', 'Pool balance the most weekly usage left wins',
-     'w["used"] if w["used"] is not None else 0, i))', '-w["used"] if w["used"] is not None else 0, i))'),
-    ('PB1', "Pool balance ties go by the project's order",
-     'w["used"] if w["used"] is not None else 0, i))', 'w["used"] if w["used"] is not None else 0, -i))'),
+    ('PB1', 'Pool balance the most weekly usage left wins',    # (re-anchored: Sol 961ba4c 3)
+     '(used if used is not None and rank(names[i]) < 2 else 0), i',
+     '(-used if used is not None and rank(names[i]) < 2 else 0), i'),
+    ('PB1', "Pool balance ties go by the project's order",     # (re-anchored: Sol 961ba4c 3)
+     '(used if used is not None and rank(names[i]) < 2 else 0), i',
+     '(used if used is not None and rank(names[i]) < 2 else 0), -i'),
+    ('PB1', "Pool balance an unverified reserve's figure is never compared",     # (Sol 961ba4c 3)
+     'return 2 if doubt(x) else kinds[facts[x][1]["kind"]]', 'return kinds[facts[x][1]["kind"]]'),
     # the screen and the reserve
     ('PB1', 'Pool balance the screen skips a fresh window at the threshold',
      '        if state in ("over", "exhausted"):\n            skipped.append',
      '        if state == "exhausted":\n            skipped.append'),
     ('PB1', 'Pool balance the reserve holds at its line',
      'and used is not None and used >= 100 - reserve[m]', 'and used is not None and used > 100 - reserve[m]'),
-    ('PB1', 'Pool balance a reserve holds only while another member has weekly usage',
-     '\n                and any(not facts[x][1]["out"] for x in facts if x != m))', ')'),
+    ('PB1', 'Pool balance a reserve holds only while another member has weekly usage',     # (re-anchored: 961ba4c)
+     'used >= 100 - reserve[m]\n                and any(not facts[x][1]["out"] for x in facts if x != m))',
+     'used >= 100 - reserve[m])'),
     ('PB1', 'Pool balance the reserve screens before every ranking step',
      '        elif held(m):\n', '        elif False:\n'),
-    ('PB1', 'Pool balance the fallback takes the first member that keeps every reserve',
-     'pick = keeps[0] if keeps else can[0]', 'pick = can[0]'),
+    ('PB1', 'Pool balance the fallback takes the first member that keeps every reserve',     # (re-anchored: 961ba4c)
+     'pick = keeps[0] if keeps else maybe[0] if maybe else can[0]', 'pick = can[0]'),
+    ('PB1', 'Pool balance the fallback never counts an unverified reserve as kept',     # (Sol 961ba4c 2)
+     'keeps = [e for e in can if not held(e[0]) and not doubt(e[0])]', 'keeps = [e for e in can if not held(e[0])]'),
+    ('PB1', 'Pool balance a reserve is unverified only while another member has weekly usage',     # (Sol 961ba4c 2)
+     'and not held(m)\n                and any(not facts[x][1]["out"] for x in facts if x != m))', 'and not held(m))'),
     ('PB1', 'Pool balance a broken reserve is said',
      '    if m in reserve and w["used"] is not None and w["used"] >= 100 - reserve[m]:', '    if False:'),
-    ('PB1', 'Pool balance an unverified reserve is said',
-     'for x in names if x in reserve and facts[x][1]["kind"] != "fresh"]',
-     'for x in names if x in reserve and facts[x][1]["kind"] == "unknown"]'),
+    ('PB1', 'Pool balance an unverified reserve is said',     # (re-anchored: Sol 961ba4c 2)
+     'if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x)]',
+     'if x in reserve and facts[x][1]["kind"] == "unknown" and not held(x)]'),
+    ('PB1', "Pool balance the fallback's own pick is said unverified",     # (Sol 961ba4c 2)
+     'for x in dict.fromkeys(names + [m]) if', 'for x in dict.fromkeys(names) if'),
     # the weekly figure and what the hub keeps of it
     ('PB1', 'Pool balance the weekly figure is the all-models window',
      'obs = next((o for o in observations if o.get("window") == WEEKLY), None)',
@@ -54,12 +65,15 @@ ROWS = [
      'fresh = now < (min(stale, reset) if reset is not None else stale)', 'fresh = True'),
     ('PB1', 'Pool balance a member at 100% weekly has none left',
      '"out": marked or (used is not None and used >= 100)}', '"out": marked}'),
-    ('PB1', 'Pool balance the estimate is kept only under a policy',
-     'return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY', 'return (obs.get("window") == WEEKLY'),
-    ('PB1', 'Pool balance an estimate is kept only until its reset',
-     'and reset is not None and now < reset)', 'and reset is not None)'),
-    ('PB1', 'Pool balance the explicit clear is never an estimate',
-     'and obs.get("percent") is not None and reset is not None', 'and reset is not None'),
+    ('PB1', 'Pool balance the estimate is kept only under a policy',     # (re-anchored: Sol 961ba4c 4)
+     '    if not headroom.get("balance") or obs.get("window") != WEEKLY', '    if obs.get("window") != WEEKLY'),
+    ('PB1', 'Pool balance an estimate is kept only until its reset',     # (re-anchored: Sol 961ba4c 4)
+     '    return reset is not None and now < reset', '    return reset is not None'),
+    # (Sol 961ba4c 4) the clear is kept as a marker, replacing the row "the explicit clear is never an estimate"
+    ('PB1', 'Pool balance the clear is kept to turn away an older report',
+     '        return now < float(obs["observed_at"]) + RESET_HORIZON', '        return False'),
+    ('PB1', 'Pool balance the clear is kept no longer than an older reading could count',
+     '+ RESET_HORIZON\n    reset = _reset(obs)', '+ 2 * RESET_HORIZON\n    reset = _reset(obs)'),
     ('PB1', 'Pool balance the record keeps the weekly estimate',
      'or _estimate(clean | {"observed_at": seen}, rules, now))', 'or False)'),
     # opt-in, and what is said of a balanced pool
@@ -76,4 +90,11 @@ ROWS = [
      'lambda a, rt: (next(iter(allowed or {}), None), None) or hosted._root_problem(board, project, a, rt,\n'),
     ('PBC1', "Pool show the preview uses the hub's nodes",
      'settings=board.s).nodes if project else None', 'settings=board.s).nodes if False else None'),
+    ('PB1', 'Pool show lists an idle member as unknown',     # (Sol 961ba4c 5)
+     '            elif project is None and not any(r["agent"] == m for r in rows):',
+     '            elif False:'),
+    ('PBC1', 'Pool show never builds a Board',     # (Sol 961ba4c 1)
+     '        return _pool_cmd(a, out, settings)', '        return (Board(settings), _pool_cmd(a, out, settings))[1]'),
+    ('PBC1', "Pool show is the human's",     # (Sol 961ba4c 1)
+     '    if row is None or not row["is_human"]:', '    if row is None:'),
 ]
