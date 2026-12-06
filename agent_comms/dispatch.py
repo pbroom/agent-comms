@@ -26,6 +26,7 @@ Guardrails:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -1029,6 +1030,124 @@ WORKTREE_PRUNE_SECONDS = 3600
 HOSTED_HOLDS = "hosted"     # reserve_dispatch_launch's reason when a hosted session took the request meanwhile
 CHECKOUT_BUSY = "checkout"  # ... and when an agent's task for a hosted session took the run directory meanwhile
 NODE_NOT_READY = "node_not_ready"   # ... and (the key on) when the run's node is no longer ready: it waits, uncharged
+ROUTE_CHANGED = "route_changed"     # ... and (C3-2c-d, the key on) when its decision's route no longer holds: deferred
+DEFERRED = "deferred"     # (C3-2c-d) `_route_by_access`'s answer when its handoff was deferred: the item's pass ends
+LOCAL, REMOTE, WAIT, HANDOFF, FAILED = "local", "remote", "wait", "handoff", "failed"    # (C3-2c-d) `Decision.kind`
+REQUIREMENTS_CHANGED = "requirements_changed"   # (C3-2c-d) the request's bound browser requirements changed since
+HANDOFF_REFUSED = "handoff_refused"     # (C3-2c-d) the chosen successor refused inside the handoff's transaction
+SUCCESSOR_FULL = "successor_full"       # (C3-2c-d) every eligible holder of the sign-in is full now: it waits
+HANDOFF_CHECK_FAILED = "handoff_check_failed"   # (C3-2c-d) a handoff's eligibility could not be read: it waits
+BROWSER_DENIED = "browser_denied"       # (C3-2c-d) the request's browser target is denied by policy now
+SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)     # (C3-2c-d) the WAITs kept as `deferred` (main's waits say nothing)
+DENIAL_CLEARED = "denial_cleared"   # (C3-2c-d) a failed start's cause, a browser denial, no longer held at its settlement
+
+
+class Denied(str):
+    """(C3-2c-d; Sol's review of 18e5b89) A key-on blocker's answer whose cause is a live condition: `origin`'s
+    browser denial now. The same text; carried to a failed start's settlement, which rechecks that it still holds."""
+    origin: str
+
+    def __new__(cls, reason: str, origin: str):
+        s = super().__new__(cls, reason)
+        s.origin = origin
+        return s
+
+
+@dataclass
+class RequirementSnapshot:
+    """(C3-2c-d, structure P) One read of what a key-on decision's browser answers are computed from
+    (`Dispatcher._requirement_snapshot`): the thread's project, the request's exact execution requirements (bound and
+    lineage), the exact thread fallback when used, and the policy-filtered headless origins."""
+    project: str
+    own: list
+    fallback: list
+    headless: list
+
+
+@dataclass
+class Decision:
+    """(C3-2c-d) ONE routing decision for one pending item in one pass, with the dispatcher's key on, for a run that is
+    neither an inbox delivery nor a managed continuation (`Dispatcher._decide`, from one read snapshot). Transient: never
+    stored; only a readiness wait's reasons are kept on the pending item (`ready_wait`). Later steps of the same pass
+    (`_preflight`, `_route_by_access`, `_browser_blocker`, `_headless_blocker`, `_destination`, `_launch_check`,
+    `_launch`) take their routing answers from it and never ask the hub's tables for another; a later check may only
+    INVALIDATE it, and then the item defers (its trigger kept, nothing charged net, no replacement route this pass).
+    kind: LOCAL (this machine), REMOTE (`node`), WAIT (`wait`: a typed reason; `waits`: each node's readiness reason,
+    for a readiness wait), HANDOFF (signed-in work whose agent genuinely holds no route: `successors`), FAILED (no
+    route at all, or the preflight's genuine error: `error`)."""
+    kind: str
+    agent: str
+    post_id: int | None
+    thread_id: int
+    project: str
+    run_dir: str | None                 # this machine's checkout for the project, as configured
+    runtime: str | None
+    runner: list[str] | None            # this machine's runner template (a node checks its own)
+    signed_in: list[str]                # bound origins needing a signed-in browser
+    headless: list[str]                 # bound origins a headless browser serves
+    requirements: tuple = ()            # every execution requirement it was built for (`requirement_keys`)
+    fallback: tuple = ()                # the thread fallback `headless` was taken from (`requirement_keys`)
+    base: str | None = None             # the node for ordinary routing, with room (`_remote_node`)
+    where: str | None = None            # the signed-in route with room: "local", a node or None
+    where_any: str | None = None        # ... room aside
+    origin_routes: dict = field(default_factory=dict)   # each signed-in origin's route, room aside
+    on_node: bool | None = None         # `_node_headless`: None here; else whether a node can attach a browser
+    capable: str | None = None          # the node attaching a headless browser, with room
+    node: str | None = None             # where it runs: a node, or None (here)
+    wait: str | None = None             # WAIT: "node_not_ready", "browser_node_full", "signed_in_node_full",
+    #                                     "signed_in_busy"
+    waits: dict | None = None           # WAIT "node_not_ready": node -> its readiness reason (`nodes.readiness`)
+    successors: list = field(default_factory=list)      # HANDOFF: [(agent, "local" or a node)], in name order
+    successor: tuple | None = None      # HANDOFF: the ONE (agent, route) selected in the snapshot, or None
+    request_row: dict | None = None     # HANDOFF: the original's request row as the snapshot read it
+    access: list = field(default_factory=list)          # REMOTE: the node's declared access for this runner
+    capability: dict = field(default_factory=dict)      # REMOTE: its runner key and whether it attaches a browser
+    seen: float | None = None           # REMOTE: the node's last hello (freshness)
+    ready_at: float | None = None       # REMOTE: the time of its readiness statement
+    capacity: tuple | None = None       # REMOTE: (its runs now, its max_concurrent): room for one more projected
+    error: str | None = None            # FAILED: the genuine preflight error
+    snapshot: RequirementSnapshot | None = None     # the one requirement read it was built from
+
+    def matches(self, snap: RequirementSnapshot) -> bool:
+        """(C3-2c-d, structure P) THE comparison: whether a fresh requirement snapshot is the one this decision was
+        built for: the same exact requirements (identity and provenance: source post, recipient, target, origin,
+        execution context; a same-origin change counts), the same fallback and the same policy-filtered headless
+        origins. Every key-on validation point asks this and nothing else. (The snapshot's project is carried for the
+        policy reads; a thread's project is never rewritten, so it is not compared.)"""
+        if requirement_keys(snap.own) != self.requirements:
+            return False
+        if requirement_keys(snap.fallback) != self.fallback:
+            return False
+        if list(snap.headless) != list(self.headless):
+            return False
+        return True
+
+    def route(self) -> dict:
+        """What `_launch` takes from the reservation (`item["route"]`): the answers `_destination` would compute."""
+        return {"inputs": [list(self.signed_in), list(self.headless)], "base": self.base,
+                "where": self.where if self.signed_in else None, "capable": self.capable, "node": self.node}
+
+    def needs(self) -> dict:
+        """What the chosen node must still offer (`nodes.fits`): the signed-in access, or a headless browser."""
+        return {"browser_origins": list(self.signed_in) if self.signed_in and self.node == self.where else None,
+                "headless_browser": self.capable is not None and self.node == self.capable}
+
+
+def signed_in_of(snap: RequirementSnapshot) -> list[str]:
+    """(C3-2c-d, structure P) `_signed_in_origins` over a requirement snapshot: its own desktop origins, sorted."""
+    return sorted({req['origin'] for req in snap.own if req['execution_context'] == 'desktop'})
+
+
+def requirement_keys(reqs: list[dict]) -> tuple:
+    """(C3-2c-d; the orchestrator's ruling on the review of 8627491) An execution-requirement set as compared WHOLE:
+    each requirement's request, recipient, target, origin and execution context, desktop and not, bound and lineage."""
+    return tuple(sorted((r.get('post_id'), r.get('recipient'), r.get('target_url'), r.get('origin'),
+                         r.get('execution_context')) for r in reqs))
+
+
+def _given(decision: Decision | None) -> dict:
+    """(C3-2c-d) The decision as a keyword, only when there is one: with the key off every call is main's, exactly."""
+    return {} if decision is None else {"decision": decision}
 # One run per checkout, both ways round, decided in the launch transaction (`_launch_check`): a reserved launch leaves
 # this claim on its project's checkout, which a hosted session's automatic turn respects (hosted._checkout_busy) until
 # the run's own record (which `_launch` writes right after) covers it. Expires by itself: the safe side is the wait.
@@ -2222,19 +2341,34 @@ class Dispatcher:
                 rule = self._rule_for(rules, item)
                 if rule is None or rule.get("kind") == "inbox_delivery":
                     continue   # nothing would launch it: it stays blocked for the human
-                if self._route_by_access(item, agent, rule, now, rules):
+                # (C3-2c-d) the key on: one decision for it, as in `_launch_due`; while it waits for a ready node it
+                # stays blocked (as before: the bot's recheck declined the handoff and its preflight found no node)
+                decision = self._decide(agent, rule["project"], post["thread_id"], item) if self.supervised_runs else None
+                if decision is not None and decision.waits is not None:
+                    continue
+                if self._route_by_access(item, agent, rule, now, rules, **_given(decision)):
                     continue
                 ids = [post["id"]]
-                error = (self._preflight(agent, rule, item) or self._browser_blocker(post["id"], agent)
-                         or self._headless_blocker(agent, post["thread_id"], ids)
+                error = (self._preflight(agent, rule, item, **_given(decision))
+                         or self._browser_blocker(post["id"], agent, **_given(decision))
+                         or self._headless_blocker(agent, post["thread_id"], ids, **_given(decision))
                          or self._output_blocker(agent, rule, ids, self._run_dir_for(agent, rule["project"],
-                                                                                      post["thread_id"], item, False)))
+                                                                                      post["thread_id"], item, False,
+                                                                                      **_given(decision))))
                 if error is None:
-                    self._requeue_preflight_block(row, agent, now)
+                    # (structure P) the requeue is guarded: inside its transaction the requirements must still be the
+                    # ones the clean result was computed for (the one comparison) and, against that same snapshot, no
+                    # origin denied since (Sol's review of 31b598b); else it stays blocked, no retry spent
+                    self._requeue_preflight_block(row, agent, now, **({} if decision is None else {
+                        "guard": lambda: (lambda snap: decision.matches(snap) and not self._denied_in(snap))(
+                            self._requirement_snapshot(agent, post["thread_id"], ids))}))
         except Exception:
             log.exception("preflight retry pass failed")
 
-    def _requeue_preflight_block(self, row: dict, agent: str, now: float) -> bool:
+    def _requeue_preflight_block(self, row: dict, agent: str, now: float,
+                                 guard: Callable[[], bool] | None = None) -> bool:
+        """(C3-2c-d, structure P) `guard` (the key-on retry): after the request's own state and version, asked inside
+        this transaction; False requeues nothing (the clean result was computed for requirements that changed)."""
         post_id, recipient = row["post_id"], row["recipient"]
         key = f"{self.PREFLIGHT_RETRY_PREFIX}{int(post_id)}.{recipient}"
         with db.write_tx(self.board.conn) as c:
@@ -2245,6 +2379,8 @@ class Dispatcher:
                                 (post_id, recipient)).fetchone()
             if current is None or current["state"] != "blocked" or current["version"] != row["version"]:
                 return False   # someone changed it since it was read
+            if guard is not None and not guard():
+                return False
             seen = c.execute("SELECT value FROM board_state WHERE key = ?", (key,)).fetchone()
             try:
                 times = [t for t in json.loads(seen["value"]).get("times", []) if isinstance(t, (int, float))] \
@@ -2380,15 +2516,20 @@ class Dispatcher:
             log.exception("could not tell whether a hosted session has request %s", item.get("post_id"))
             return False
 
-    def _destination(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool) -> str | None:
+    def _destination(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool,
+                     decision: Decision | None = None) -> str | None:
         """The node this launch will run on (None: here), decided once, inside the launch transaction, with the
         routing calls `_launch` makes: a node when this machine has no run directory for the project, the node
         holding a signed-in browser for signed-in work, a node that can attach a headless browser for browser-bound
         work. Their answers are kept on the item (`route`), and `_launch` takes them from there instead of asking
         again: the run starts on the node and checkout this transaction checked and claimed, never on another one
-        a later answer would have named."""
+        a later answer would have named. (C3-2c-d) With a decision (the key on), the answers are the decision's,
+        never computed again here; `_launch_check` then asks whether they still hold (`_route_check`)."""
         if inbox or item.get("managed"):
             return None
+        if decision is not None:
+            item["route"] = route = decision.route()
+            return route["node"]
         cwd = self.config.run_dir(project)
         route: dict[str, Any] = {"inputs": self._route_inputs(agent, thread_id, item),
                                  "base": self._remote_node(agent, project, cwd), "where": None, "capable": None}
@@ -2412,7 +2553,7 @@ class Dispatcher:
         return [list(self._signed_in_origins(agent, thread_id, ids)), list(self._headless_origins(agent, thread_id, ids))]
 
     def _launch_check(self, agent: str, item: dict, now: float, project: str, run_dir: str, thread_id: int = 0,
-                      inbox: bool = False) -> dict:
+                      inbox: bool = False, decision: Decision | None = None) -> dict:
         """The `check` for reserve_dispatch_launch, inside the reservation's own write transaction. First, one run per
         checkout (S11), by the node-and-checkout identity hosted._checkout_busy uses: the launch's destination is
         resolved first (`_destination`); a run on a node is refused (CHECKOUT_BUSY) while a hosted session on that
@@ -2434,11 +2575,18 @@ class Dispatcher:
             if refused:
                 return refused
             t = self.board.now()
-            dest = self._destination(agent, project, thread_id, item, inbox) if isinstance(project, str) else None
-            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:
-                # (The Codex review bot's finding on 312e9dc) "no ready node" is not "run it here": its node lost its
-                # readiness since `_ready_wait`; refused before anything is charged, and the trigger waits
-                item["ready_wait"] = waits
+            dest = (self._destination(agent, project, thread_id, item, inbox, **_given(decision))
+                    if isinstance(project, str) else None)
+            if decision is not None and (why := self._route_check(decision)) is not None:
+                # (C3-2c-d, closing the bot's finding on 312e9dc and window 1) the decision's route no longer holds
+                # (its node unready, gone from this route, or full): refused before anything is charged, and the
+                # trigger defers; no other route this pass, never "here" for want of a node. A readiness reason is
+                # shown from this pass on (`waiting_runs`); any other reason is kept as this pass's deferral (`deferred`,
+                # `deferred_runs`: Sol's review of fc91a63, finding 5)
+                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED, BROWSER_DENIED):
+                    item["deferred"] = {"reason": why, "node": decision.node}
+                    return ROUTE_CHANGED
+                item["ready_wait"] = {decision.node: why}
                 return NODE_NOT_READY
             try:
                 turns = hosted_wake.turn_sessions(self.board, t)
@@ -2660,32 +2808,49 @@ class Dispatcher:
                     or len(self.running) + len(foreign) >= self.config.max_concurrent
                     or (not item.get('managed') and live)):
                 continue
+            decision = None
+            if self.supervised_runs and not inbox and not item.get('managed'):
+                # (C3-2c-c part 2) the key on: a run for a node waits while no node it could go to is ready, and the
+                # status says why for each (`waiting_runs`); never rerouted, never sent unmarked, never failed for it.
+                # (C3-2c-d) ONE decision for this item this pass, from one read; every later step takes it
+                decision = self._decide(agent, rule['project'], thread_id, item)
+                if item.pop("deferred", None) is not None:
+                    # (the last pass's deferral: this pass decides afresh, and says its own. Defense only: the scan
+                    # rebuilds every queued request's trigger each pass, `_generic_pickups`, which drops it already)
+                    changed = True
+                if decision.kind == WAIT:
+                    if decision.waits is not None and item.get("ready_wait") != decision.waits:
+                        item["ready_wait"] = decision.waits
+                        changed = True
+                    elif decision.waits is None and item.pop("ready_wait", None) is not None:
+                        changed = True
+                    if decision.wait in SAID_WAITS:     # (Sol's review of e21d9c4: a handoff's wait is said)
+                        item["deferred"] = {"reason": decision.wait, "node": None}
+                        changed = True
+                    continue    # (a full or busy node: as behind max_concurrent, nothing said)
+                if item.pop("ready_wait", None) is not None:
+                    changed = True
             # One dispatched run per run directory: two runs in one checkout (threads of one project, or two agents)
             # see each other's uncommitted changes and fence each other's recovery (recovery._ownership_blocker).
             # The trigger waits, like it does behind max_concurrent, and launches in seq order once it is free.
-            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox)) in self._busy_dirs(foreign):
+            # (C3-2c-d, structure P: with the key on, after the decision, whose run directory it takes)
+            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox,
+                                               **_given(decision))) in self._busy_dirs(foreign):
                 continue
             if inbox and self._inbox_busy(item['thread_id'], now):
                 continue
-            if self.supervised_runs and not inbox and not item.get('managed'):
-                # (C3-2c-c part 2) the key on: a run for a node waits while no node it could go to is ready, and the
-                # status says why for each (`waiting_runs`); never rerouted, never sent unmarked, never failed for it
-                waits = self._ready_wait(agent, rule['project'], thread_id, item)
-                if waits is not None:
-                    if item.get("ready_wait") != waits:
-                        item["ready_wait"] = waits
-                        changed = True
-                    continue
-                if item.pop("ready_wait", None) is not None:
-                    changed = True
-            if not inbox and not item.get('managed') and self._browser_node_busy(agent, rule['project'], thread_id,
-                                                                                 item):
+            if decision is None and not inbox and not item.get('managed') and self._browser_node_busy(
+                    agent, rule['project'], thread_id, item):
                 continue   # the node that can attach a browser is full: wait for it, as behind max_concurrent
-            if not inbox and self._route_by_access(item, agent, rule, now, rules):
+            routed = self._route_by_access(item, agent, rule, now, rules, **_given(decision)) if not inbox else False
+            if routed == DEFERRED:
+                changed = True  # (its typed reason, `deferred`, kept from this pass on)
+                continue    # (C3-2c-d) the handoff no longer held at its write: nothing written, the trigger kept
+            if routed:
                 del pending[key]
                 changed = True
                 continue
-            if not inbox and not item.get('managed') and item.get('post_id'):
+            if decision is None and not inbox and not item.get('managed') and item.get('post_id'):
                 origins = self._signed_in_origins(agent, thread_id, [item['post_id']])
                 if (origins and self._signed_in_route(agent, rule['project'], origins) is None
                         and self._signed_in_route(agent, rule['project'], origins, room=False) not in (None, "local")):
@@ -2693,20 +2858,45 @@ class Dispatcher:
                 where = self._signed_in_route(agent, rule['project'], origins, room=False) if origins else None
                 if where is not None and self._signed_in_busy(where):
                     continue   # one signed-in run per machine: a browser profile opens in one browser at a time
-            error = self._preflight(agent, rule, item)
+            error = self._preflight(agent, rule, item, **_given(decision))
             if item.get('post_id') and not inbox:
-                error = self._browser_blocker(item['post_id'], agent) or error
+                error = self._browser_blocker(item['post_id'], agent, **_given(decision)) or error
             if not inbox:
-                error = error or self._headless_blocker(agent, thread_id, [item['post_id']] if item.get('post_id') else [])
+                error = error or self._headless_blocker(agent, thread_id, [item['post_id']] if item.get('post_id') else [],
+                                                        **_given(decision))
                 error = error or self._output_blocker(agent, rule, [item['post_id']] if item.get('post_id') else [],
-                                                      self._run_dir_for(agent, rule['project'], thread_id, item, inbox))
+                                                      self._run_dir_for(agent, rule['project'], thread_id, item, inbox,
+                                                                        **_given(decision)))
             if delivery is not None:
                 configured_cwd = self.config.run_dir(rule['project'])
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
                     error = 'Configured runner directory differs from the verified fallback environment'
                 item['delivery'] = delivery
-            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:
-                item["ready_wait"] = waits      # (the bot's finding on 312e9dc) its node lost readiness: it waits
+            if decision is not None and error == REQUIREMENTS_CHANGED:
+                # (The Codex review bot on #157) a blocker met a requirement the decision never saw: no failure, no
+                # block; the trigger stays, nothing charged, said from this pass; the next pass decides afresh
+                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": decision.node}
+                changed = True
+                continue
+            if error and decision is not None:
+                # (C3-2c-d) a GENUINE preflight failure: every routing answer it used was this pass's decision (the
+                # bot's finding on 312e9dc and window 3 closed: no later read of readiness can make it, or unmake it)
+                decision.kind, decision.error = FAILED, error
+                # (structure P; Sol's review of 31b598b) ONE write transaction: a fresh requirement snapshot must still
+                # be the decision's (the one comparison), then the `preflight_failed` record and the block commit
+                # together; else nothing is written and the item defers. (No denial check: a denial since the decision
+                # does not make a failure wrong, and a failure that IS a denial would defer for ever.)
+                ids = [item["post_id"]] if item.get("post_id") else []
+                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (
+                        decision.matches(self._requirement_snapshot(agent, thread_id, ids))), run={
+                        "run_id": self._run_id(item["seq"], agent), "agent": agent, "thread_id": thread_id,
+                        "rule_id": rule["id"], "post_seq": item["seq"], "request_ids": ids,
+                        "status": "preflight_failed", "error": error, "started_at": now, "ended_at": now,
+                        "pid": None}) is False:
+                    item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": decision.node}
+                    changed = True
+                    continue
+                del pending[key]
                 changed = True
                 continue
             if error:
@@ -2722,9 +2912,12 @@ class Dispatcher:
             res = self.board.reserve_dispatch_launch(
                 self.human, rule["id"], agent, fence=self._fence(),
                 **self._launch_check(agent, item, now, rule["project"],
-                                     self._run_dir_for(agent, rule["project"], thread_id, item, inbox),
-                                     thread_id=thread_id, inbox=inbox))
+                                     self._run_dir_for(agent, rule["project"], thread_id, item, inbox,
+                                                       **_given(decision)),
+                                     thread_id=thread_id, inbox=inbox, **_given(decision)))
             if not res["ok"]:
+                if decision is not None:
+                    item.pop("route", None)     # (C3-2c-d: the decision is transient, never kept on the trigger)
                 if res["reason"] == "fenced":
                     log.warning("another dispatcher owns this board now; this one stops launching")
                     self.stopping = True
@@ -2733,6 +2926,12 @@ class Dispatcher:
                     break  # temporary: everything stays pending until the human unpauses
                 if res["reason"] in (HOSTED_HOLDS, CHECKOUT_BUSY):
                     continue  # a hosted session was woken for it, or took the checkout, since the gate above: wait
+                if res["reason"] in (NODE_NOT_READY, ROUTE_CHANGED):
+                    # (C3-2c-d) its decision's route no longer held at the reservation: nothing charged, the trigger
+                    # defers to a fresh decision next pass, and a readiness reason is kept (shown from THIS pass on)
+                    log.info("not launching %s for thread %s this pass: %s", agent, thread_id, res["reason"])
+                    changed = True
+                    continue
                 rules = self.board.active_dispatch_rules(self.human)
                 if self._rule_for(rules, item) is None:  # permanent, and no other approval covers it
                     log.info("not launching %s for thread %s: rule %s is %s", agent, thread_id, rule["id"],
@@ -2746,13 +2945,15 @@ class Dispatcher:
             self._save(**{self.PENDING_KEY: pending})
             item['budget_day'] = res.get('budget_day')
             try:
-                self._launch(agent, rule, item, now, res["launches_left"])
+                self._launch(agent, rule, item, now, res["launches_left"], **_given(decision))
             except Exception:
                 if item.get('managed') and not self._attempted(item['post_id'], agent):
                     pending[key] = item  # reservation lost a race; retain the undelivered assignment
                 log.exception("launch of %s for thread %s failed", agent, thread_id)
             finally:
                 self._release_claim(rule["project"], agent, item)   # its run record holds the checkout now, or none
+            if decision is not None:
+                item.pop("route", None)     # (C3-2c-d: transient)
             if item.pop("requeue", False):
                 pending[key] = item     # its requirements changed after the reservation: a fresh one next pass
             rules = self.board.active_dispatch_rules(self.human)
@@ -2784,15 +2985,25 @@ class Dispatcher:
                     and row["assigned_session"] is None)
 
     def _request_failure(self, post_id: int | None, agent: str, reason: str, run_id: str | None = None,
-                         stopped: bool = False) -> None:
+                         stopped: bool = False, guard: Callable[[], bool] | None = None,
+                         run: dict | None = None) -> bool | None:
         """Settle the requests a failed or ended run left unsettled. `stopped`: the run ended by itself or was stopped
         for a maintenance restart (requeue.requeue_stop); its generic requests go back to the queue, up to
         requeue.MAX_RETRIES times a day per request, and are blocked only after that. Otherwise (a halt, a failed
         start or preflight) they are blocked. The decision for this post is recorded on the run in the same
-        transaction."""
-        if post_id is None:
+        transaction. (C3-2c-d, structure P) `guard` (the key-on dispatcher's failed preflight or start): asked FIRST
+        inside this transaction; False writes nothing and returns False (the result is stale). `run` (with `guard`):
+        the failure's run record, written in this same transaction after the guard, so the record and the block
+        commit together or not at all."""
+        if post_id is None and run is None:
             return
         with db.write_tx(self.board.conn) as c:
+            if guard is not None and not guard():
+                return False
+            if run is not None:
+                self._put(c, self.RUN_PREFIX + run["run_id"], run)
+                if post_id is None:
+                    return
             record = self._get(self.RUN_PREFIX + run_id) if run_id else None
             post = c.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
             if post is None:
@@ -2864,14 +3075,15 @@ class Dispatcher:
         return nodes.node_for(self.board, project, agent, self._runtime(agent), self.config.nodes,
                               headless_browser=headless_browser, ready=self.supervised_runs)
 
-    def _ready_wait(self, agent: str, project: str, thread_id: int, item: dict) -> dict[str, str] | None:
+    def _ready_wait(self, agent: str, project: str, thread_id: int, item: dict,
+                    snap: RequirementSnapshot) -> dict[str, str] | None:
         """(C3-2c-c part 2; the key on) A run that would go to a node, but no node it could go to is ready for
         supervised runs now: the nodes it waits for, each with why (`nodes.readiness`, typed), and the run waits
         (pending, no assignment): no unmarked remote run, no other route, no downgrade. None: it does not wait here
-        (it runs on this machine, a ready node can take it, or no node would take it at all: main's path decides)."""
-        ids = [item["post_id"]] if item.get("post_id") else []
+        (it runs on this machine, a ready node can take it, or no node would take it at all: main's path decides).
+        (C3-2c-d, structure P) The request's origins are the decision's one requirement snapshot's, never read again."""
         rt, allowed = self._runtime(agent), self.config.nodes
-        signed_in = self._signed_in_origins(agent, thread_id, ids)
+        signed_in = signed_in_of(snap)
         if signed_in:
             if self._local_access(agent, project, signed_in) or nodes.node_for(
                     self.board, project, agent, rt, allowed, browser_origins=signed_in, room=False, ready=True):
@@ -2882,18 +3094,170 @@ class Dispatcher:
             return None     # (this machine runs it: the key is not about such a run)
         if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:
             return nodes.unready(self.board, project, agent, rt, allowed) or None
-        if self._headless_origins(agent, thread_id, ids) and nodes.node_for(
+        if snap.headless and nodes.node_for(
                 self.board, project, agent, rt, allowed, headless_browser=True, room=False, ready=True) is None:
             return nodes.unready(self.board, project, agent, rt, allowed, headless_browser=True) or None
         return None
 
-    def _node_wait(self, agent: str, project: Any, thread_id: int, item: dict, inbox: bool) -> dict[str, str] | None:
-        """(The Codex review bot's finding on 312e9dc) `_ready_wait` asked AGAIN where a later step would take "no ready
-        node" for "no node" (the reservation's destination, a failed preflight, routing by access): the key on, a run
-        for a node, not ready now: its waits. Else None (the key off: main's path, unchanged)."""
-        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):
+    @contextlib.contextmanager
+    def _snapshot(self):
+        """(C3-2c-d) One read snapshot of the board for a decision: a read transaction (WAL), so every table the
+        decision reads is as it stood at one moment, and ONE evaluation time (Sol's review of fc91a63, finding 4): the
+        board's clock reads the same instant throughout, so a node's freshness and readiness are judged once, never
+        crossing a deadline between two lookups. Writes nothing; nested in a transaction already open, that one's.
+        (The dispatcher's process has no other thread on its board.)"""
+        conn, clock = self.board.conn, self.board.clock
+        at = clock()
+        self.board.clock = lambda: at
+        try:
+            if conn.in_transaction:
+                yield
+                return
+            conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")    # (read-only: nothing to keep)
+        finally:
+            self.board.clock = clock
+
+    def _decide(self, agent: str, project: str, thread_id: int, item: dict) -> Decision:
+        """(C3-2c-d) The ONE routing decision for this pending item in this pass (the key on, neither inbox nor managed),
+        from one read snapshot, with exactly the answers the routing steps would compute (main's helpers, in main's
+        order): a readiness wait first (`_ready_wait`), then a full browser node, then the access handoff, then a full
+        or busy signed-in machine, then where it runs (`_destination`'s formulas)."""
+        with self._snapshot():
+            ids = [item["post_id"]] if item.get("post_id") else []
+            cwd = self.config.run_dir(project)
+            # (structure P) the ONE requirement read of this decision, in its read transaction: every requirement
+            # answer below (origins, headless, the wait, the selection) is taken from it, never read again
+            snap = self._requirement_snapshot(agent, thread_id, ids)
+            d = Decision(kind=LOCAL, agent=agent, post_id=item.get("post_id"), thread_id=thread_id, project=project,
+                         run_dir=cwd, runtime=self._runtime(agent), runner=self._runner(agent),
+                         signed_in=signed_in_of(snap), headless=list(snap.headless), snapshot=snap)
+            d.requirements, d.fallback = requirement_keys(snap.own), requirement_keys(snap.fallback)
+            d.waits = self._ready_wait(agent, project, thread_id, item, snap)
+            if d.waits is not None:
+                d.kind, d.wait = WAIT, "node_not_ready"
+                return d
+            d.base = self._remote_node(agent, project, cwd)
+            d.on_node = self._node_headless(agent, project)
+            d.origin_routes = {o: self._signed_in_route(agent, project, [o], room=False) for o in d.signed_in}
+            if d.signed_in:
+                d.where_any = self._signed_in_route(agent, project, d.signed_in, room=False)
+                d.where = self._signed_in_route(agent, project, d.signed_in)
+            if d.on_node and d.headless and self._remote_node(agent, project, cwd, headless_browser=True) is None:
+                d.kind, d.wait = WAIT, "browser_node_full"
+                return d
+            if d.signed_in and d.post_id and d.where_any is None:
+                d.kind, d.successors = HANDOFF, self._holders(agent, project, d.signed_in)
+                return self._select_successor(d, item)
+            if d.signed_in and d.where is None and d.where_any != "local":
+                d.kind, d.wait = WAIT, "signed_in_node_full"
+                return d
+            if d.signed_in and self._signed_in_busy(d.where_any):
+                d.kind, d.wait = WAIT, "signed_in_busy"
+                return d
+            node = d.base
+            if d.signed_in:
+                node = None if d.where in (None, "local") else d.where
+            if node is not None:
+                d.capable = (self._remote_node(agent, project, cwd, headless_browser=True)
+                             if d.headless and not d.signed_in else None)
+                node = d.capable or node
+            d.node = node
+            if node is not None:
+                d.kind = REMOTE
+                info = nodes._get(self.board.conn, nodes.NODE_PREFIX + node) or {}
+                key = nodes.runner_key(info, agent, d.runtime) or ""
+                d.access = list((info.get("access") or {}).get(key, []))
+                d.capability = {"runner": key, "headless_browser": key in info.get("headless_browser", [])}
+                d.seen, d.ready_at = info.get("last_seen"), nodes.readiness_at(info)
+                d.capacity = (nodes._active_runs(self.board.conn, node), int(info.get("max_concurrent") or 1))
+            elif not (d.where == "local" or (cwd and os.path.isabs(cwd) and os.path.isdir(cwd))):
+                d.kind = FAILED     # no route at all: here no checkout, and no node (ready or not) takes it
+            return d
+
+    def _select_successor(self, d: Decision, item: dict) -> Decision:
+        """(C3-2c-d; Sol's review of e21d9c4, findings 1, 2 and 4) Inside `_decide`'s snapshot: the ONE successor of a
+        HANDOFF decision, the first holder (name order) that is approved (`_dispatchable`), listed (`_account_blocker`),
+        eligible by `route_successor`'s own checks read without a write (`access.handoff_refusal`: an expected denial
+        passes it over, as main passes over a holder whose handoff raised) and has room now. None selected: holders
+        refused all, so main's preflight judges it; holders eligible but all full: a WAIT (`successor_full`), never a
+        failure. An unexpected error in the check: a WAIT (`handoff_check_failed`). Both kept as `deferred`."""
+        post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (d.post_id,)).fetchone()
+        rows = [r for r in requests.for_post(self.board, post) if r['assigned_agent'] == d.agent
+                and r['state'] in ('queued', 'blocked')] if post is not None else []
+        if not rows or access.routed_successor(self.board, d.post_id) is not None:
+            return d    # (no request to hand, or routed once already: main's preflight blocks it with the reason)
+        d.request_row = dict(rows[0])
+        if self._denied_in(d.snapshot):
+            # (Sol's review of 20980fe, finding 1) a denial is never routed around: no successor, and main's preflight
+            # fails the request on its blocker. (The key-off handoff is main's: it routes before any browser check.)
+            return d
+        # (structure P) the requirement the handoff carries, from the decision's snapshot (selection rereads nothing)
+        captured = next((r for r in d.snapshot.own if r['post_id'] == d.post_id
+                         and r['recipient'] == rows[0]['recipient']), None)
+        rules, full = self.board.active_dispatch_rules(self.human), False
+        for to_agent, route in d.successors:
+            if not self._dispatchable(rules, to_agent, d.thread_id, self.board.now()) or self._account_blocker(
+                    to_agent, item):
+                continue
+            try:
+                refused = access.handoff_refusal(self.board, self.human, d.post_id, rows[0]['recipient'], to_agent,
+                                                 requirement=captured)
+            except Exception as e:
+                log.info("could not check a handoff of request %s to %s (%s): it waits", d.post_id, to_agent,
+                         type(e).__name__)
+                d.kind, d.wait = WAIT, HANDOFF_CHECK_FAILED
+                return d
+            if refused is not None:
+                continue
+            if self._signed_in_route(to_agent, d.project, d.signed_in) != route:
+                full = True     # (it holds the sign-in, room aside, but has no room now)
+                continue
+            if self._signed_in_busy(route):
+                full = True     # (Sol's review of 20980fe, finding 2: one signed-in run per machine, in use now)
+                continue
+            d.successor = (to_agent, route)
+            return d
+        if full:
+            d.kind, d.wait = WAIT, SUCCESSOR_FULL
+        return d
+
+    def _holders(self, exclude: str, project: str, origins: list[str]) -> list[tuple[str, str]]:
+        """(C3-2c-d) `_access_agents`' holders as routes ("local" or a node), for the handoff's decision and its
+        revalidation: other active agents whose runner holds a signed-in browser for these origins, in name order."""
+        out = []
+        for row in self.board.conn.execute("SELECT name FROM agents WHERE is_human=0 AND active=1 ORDER BY name"):
+            if row['name'] != exclude and (where := self._signed_in_route(row['name'], project, origins,
+                                                                           room=False)) is not None:
+                out.append((row['name'], where))
+        return out
+
+    def _route_check(self, d: Decision) -> str | None:
+        """(C3-2c-d) Whether this pass's decision still holds NOW (in the reservation's transaction, and again in the
+        publication's: `nodes.assign`'s `check`): for a REMOTE one, its node still takes exactly that route (the hub's
+        grant, its runner and project, its signed-in access or headless browser, its liveness, its readiness, its room:
+        `nodes.fits`). None, or why not (typed). (Structure P) First, for any decision, inside this transaction: a fresh
+        requirement snapshot is the one it was built for (`Decision.matches`, the one comparison: identity and
+        provenance, same-origin changes included): else REQUIREMENTS_CHANGED; then browser denial, against the SAME
+        captured requirements (a desktop denial changes no headless list): BROWSER_DENIED. Beyond that a LOCAL one
+        depends on this machine's configuration only: None."""
+        snap = self._requirement_snapshot(d.agent, d.thread_id, [d.post_id] if d.post_id else [])
+        if not d.matches(snap):
+            return REQUIREMENTS_CHANGED
+        # (Sol's review of e21d9c4, finding 3) the item defers; the next pass's preflight then fails it as it would
+        # any denied request (never published)
+        if self._denied_in(snap):
+            return BROWSER_DENIED
+        if d.kind != REMOTE or d.node is None:
             return None
-        return self._ready_wait(agent, project, thread_id, item)
+        return nodes.fits(self.board, d.node, d.project, d.agent, d.runtime, self.config.nodes, **d.needs())
+
+    # (C3-2c-d) `_node_wait`, the bot's three rechecks of readiness, is gone: with the key on every step takes the
+    # pass's decision instead (and a later check only invalidates it); with the key off it answered None, always.
 
     def _browser_node_busy(self, agent: str, project: str, thread_id: int, item: dict) -> bool:
         """Browser-bound work for a node where every node that can attach the browser is full: it waits."""
@@ -2959,17 +3323,19 @@ class Dispatcher:
                                       'post_created_at': now})
         return rule is not None and rule.get('kind') != 'inbox_delivery'
 
-    def _route_by_access(self, item: dict, agent: str, rule: dict, now: float, rules: list[dict]) -> bool:
+    def _route_by_access(self, item: dict, agent: str, rule: dict, now: float, rules: list[dict],
+                         decision: Decision | None = None) -> bool | str:
         """A signed-in browser request whose addressed agent has no runner holding that sign-in goes to another agent
-        that has one (access.route_successor). True when it was routed: the item is settled for this agent."""
+        that has one (access.route_successor). True when it was routed: the item is settled for this agent.
+        (C3-2c-d) With a decision (the key on): `_hand_off`, the ONE successor the decision selected, or none."""
         post_id, project = item.get('post_id'), rule['project']
         if not post_id or item.get('managed'):
             return False
+        if decision is not None:
+            return self._hand_off(item, agent, rule, now, decision)
         origins = self._signed_in_origins(agent, item['thread_id'], [post_id])
         if not origins or self._signed_in_route(agent, project, origins, room=False) is not None:
             return False
-        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:
-            return False    # (the bot's finding on 312e9dc) its node holds the sign-in but is not ready now: it waits
         if access.routed_successor(self.board, post_id) is not None:
             return False   # never routed twice: it blocks with the reason instead
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
@@ -2998,6 +3364,90 @@ class Dispatcher:
             return True
         return False
 
+    def _hand_off(self, item: dict, agent: str, rule: dict, now: float, decision: Decision) -> bool | str:
+        """(C3-2c-d; Sol's reviews of fc91a63 and e21d9c4, finding 1) The key-on handoff: only a HANDOFF decision, and
+        only to the ONE successor its snapshot selected (`_decide`: the first holder approved, listed, eligible by
+        `route_successor`'s own checks, and with room). That handoff commits, or the item defers: its own transaction
+        revalidates both routes (`_handoff_check`), and any refusal there is drift since the selection (the item
+        deferred, its typed reason kept, no other holder this pass). True when routed; DEFERRED; False when the
+        decision selected none (main's preflight then judges it)."""
+        if decision.kind != HANDOFF or decision.successor is None or decision.request_row is None:
+            return False
+        post_id, project, origins, row = item['post_id'], rule['project'], decision.signed_in, decision.request_row
+        to_agent, route = decision.successor
+        where = "the board's machine" if route == "local" else f"node {route}"
+        # (structure P) the requirement it carries is the decision's captured one; the transaction's own comparison
+        # (`_handoff_check`, first) proves it is still the request's before anything is written
+        captured = next((r for r in decision.snapshot.own if r['post_id'] == post_id
+                         and r['recipient'] == row['recipient']), None)
+        try:
+            successor = access.route_successor(
+                self.board, self.human, post_id, row['recipient'], to_agent, origins, where,
+                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),
+                requirement=captured)
+        except access.HandoffDeferred as e:
+            log.info("not routing request %s from %s to %s by access this pass: %s; it stays pending", post_id,
+                     agent, to_agent, e.why)
+            item["deferred"] = {"reason": e.why, "node": None}
+            return DEFERRED
+        except Exception as e:
+            # (Sol's review of fc91a63, finding 3) the selected successor passed every check in the snapshot, so a
+            # refusal inside the transaction is drift since then: nothing written, and no other holder is chosen this
+            # pass (the next pass selects afresh, passing over one still refused). The type only
+            log.info("not routing request %s from %s to %s by access this pass: refused inside the handoff (%s); it "
+                     "stays pending", post_id, agent, to_agent, type(e).__name__)
+            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}
+            return DEFERRED
+        self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
+                      "thread_id": item['thread_id'], "rule_id": rule["id"], "post_seq": item["seq"],
+                      "request_ids": [post_id], "status": "routed", "routed_to": to_agent, "successor_post_id": successor,
+                      "note": f"routed by access to {to_agent} on {where}",
+                      "started_at": now, "ended_at": now, "pid": None})
+        log.info("routed request %s from %s to %s (%s holds a signed-in browser for %s)",
+                 post_id, agent, to_agent, where, ", ".join(origins))
+        return True
+
+    def _handoff_check(self, item: dict, agent: str, project: str, origins: list[str], row: dict, to_agent: str,
+                       route: str | None, now: float, decision: Decision) -> Callable[[], str | None]:
+        """(C3-2c-d) The handoff's revalidation, asked by `access.route_successor` FIRST inside its own write transaction:
+        (i) the original still qualifies: its request unchanged (the same recipient, state, version and agent: a
+        precondition of its own), its requirements the ones the decision was built for (structure P: a fresh snapshot,
+        `Decision.matches`, the one comparison; same-origin changes count), not denied (against the same captured
+        requirements), and its agent still GENUINELY without a signed-in route: none here and no node holding that
+        sign-in, ready or not (one merely unready or full is a WAIT, never a handoff); (ii) the exact successor route
+        still holds: its approval and the hub's opt-in list now, and its route ("local", or that node, ready) the same.
+        A typed word on drift (never request text), None to hand off."""
+        post_id, thread_id = item['post_id'], item['thread_id']
+
+        def check() -> str | None:
+            post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
+            now_row = next((r for r in requests.for_post(self.board, post) if r['recipient'] == row['recipient']),
+                           None) if post is not None else None
+            if now_row is None or any(now_row[k] != row[k] for k in ('state', 'version', 'assigned_agent')):
+                return "request_changed"
+            snap = self._requirement_snapshot(agent, thread_id, [post_id])
+            if not decision.matches(snap):
+                return REQUIREMENTS_CHANGED
+            if self._denied_in(snap):
+                return BROWSER_DENIED
+            if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(
+                    self.board, project, agent, self._runtime(agent), self.config.nodes, browser_origins=origins):
+                return "original_has_a_route"
+            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):
+                return "successor_not_approved"
+            if self._account_blocker(to_agent, item):
+                return "successor_not_listed"
+            if self._signed_in_route(to_agent, project, origins) != route:
+                # (Sol's review of e21d9c4, finding 2) with room, as at the selection: a node full since then is no
+                # route for a handoff that would block the original for a successor that must wait
+                return ("successor_full" if self._signed_in_route(to_agent, project, origins, room=False) == route
+                        else "successor_route_changed")
+            # (Sol's review of 20980fe) its signed-in browser in use now (one signed-in run per machine): not handed off
+            if self._signed_in_busy(route):
+                return "successor_busy"
+            return None
+        return check
+
     def _account_blocker(self, agent: str, item: dict | None) -> str | None:
         """Why the hub may not launch `agent` for this item's thread: the hub's [dispatch.agent_projects] does not
         list that thread's project for it (agent_accounts.py), or the list cannot be read. None for an agent without
@@ -3007,17 +3457,26 @@ class Dispatcher:
         row = self.board.conn.execute("SELECT project FROM threads WHERE id = ?", (item["thread_id"],)).fetchone()
         return agent_accounts.hub_refusal(self.board, agent, row["project"] if row else None)
 
-    def _preflight(self, agent: str, rule: dict, item: dict | None = None) -> str | None:
+    def _preflight(self, agent: str, rule: dict, item: dict | None = None,
+                   decision: Decision | None = None) -> str | None:
+        """(C3-2c-d) With a decision (the key on), where the run goes is the decision's (its signed-in route, room
+        aside, and its node for ordinary routing), never asked again; the checks of this machine are main's."""
         refused = self._account_blocker(agent, item)
         if refused:
             return refused
         project = rule["project"]
         cwd = self.config.run_dir(project)
-        if item and item.get('post_id') and not item.get('managed') and rule.get('kind') != 'inbox_delivery':
+        if decision is not None:
+            if decision.signed_in and decision.where_any not in (None, "local"):
+                return None   # signed-in work for a node: the node checks its own runner and run directory
+            if decision.base is not None:
+                return None   # the node checks its own runner and run directory when it starts the run
+        elif item and item.get('post_id') and not item.get('managed') and rule.get('kind') != 'inbox_delivery':
             origins = self._signed_in_origins(agent, item['thread_id'], [item['post_id']])
             if origins and self._signed_in_route(agent, project, origins, room=False) not in (None, "local"):
                 return None   # signed-in work for a node: the node checks its own runner and run directory
-        if rule.get('kind') != 'inbox_delivery' and self._remote_node(agent, project, cwd) is not None:
+        if (decision is None and rule.get('kind') != 'inbox_delivery'
+                and self._remote_node(agent, project, cwd) is not None):
             return None   # the node checks its own runner and run directory when it starts the run
         if rule.get('kind') != 'inbox_delivery' and (not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd)):
             return "required run directory does not exist"
@@ -3119,53 +3578,101 @@ class Dispatcher:
                         "write; fix its permissions or retarget the output")
         return None
 
-    def _browser_blocker(self, post_id: int, agent: str) -> str | None:
+    def _validated(self, agent: str, thread_id: int, request_ids: list[int], decision: Decision) -> list[dict] | None:
+        """(C3-2c-d; the orchestrator's ruling on the review of 8627491) A blocker's ONE read of the request's current
+        execution requirements, compared WHOLE with the set the decision was built for (`requirement_keys`). The read,
+        when equal: the only requirements the blocker then uses. None when they differ in any way (the blocker answers
+        `requirements_changed` before it uses any of the decision's answers). (Sol's review of 09db6b6) The read is
+        `_requirement_snapshot`: the thread fallback and the headless origins derived under today's policy are compared
+        too, so the command check's `decision.headless` is never used once its inputs changed. (Structure P) The
+        comparison is the one comparison, `Decision.matches`."""
+        snap = self._requirement_snapshot(agent, thread_id, request_ids)
+        return snap.own if decision.matches(snap) else None
+
+    def _browser_blocker(self, post_id: int, agent: str, decision: Decision | None = None) -> str | None:
+        """(C3-2c-d) With a decision (the key on), whether a node can attach a browser and where each signed-in origin
+        is held are the decision's answers, used only for requirements validated against it: the requirements are read
+        ONCE and compared whole (`_validated`); any difference answers `requirements_changed` before any of the
+        decision's answers is used, and only that validated read is used after (the orchestrator's ruling on the review
+        of 8627491). Each origin's policy (a denial) is still read live, as before."""
         from . import browser_readiness
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
         if post is None:
             return 'request is unavailable'
-        on_node = self._node_headless(agent, self.board._thread_row(post['thread_id'])['project'])
+        validated = None
+        if decision is not None:
+            validated = self._validated(agent, post['thread_id'], [post_id], decision)
+            if validated is None:
+                return REQUIREMENTS_CHANGED
+        on_node = (decision.on_node if decision is not None
+                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))
         headless = self.config.headless_browser_for(agent, self._runtime(agent)) if on_node is None else on_node
-        for row in requests.for_post(self.board, post):
-            if row['assigned_agent'] == agent:
-                # The sticky policy-denied gate first, always: a denial is never routed around, headless or not.
-                reason = browser_readiness.request_blocker(self.board, post_id, row['recipient'])
-                if reason:
-                    return reason
-                req = browser_readiness.requirement(self.board, post_id, row['recipient'])
-                if req:
-                    if req['execution_context'] == 'desktop':
-                        project = self.board._thread_row(post['thread_id'])['project']
-                        if self._signed_in_route(agent, project, [req['origin']], room=False) is not None:
-                            continue   # a runner here or on a node holds a signed-in browser for it
-                        return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
-                                f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
-                                'runner that holds that sign-in, or hand it to a signed-in desktop session.')
-                    if not headless:
-                        return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
-                                'inherit its probe (a Codex runner can be given a scoped headless browser with '
-                                '[dispatch.headless_browser])')
-                    if not browser_readiness.is_plain_origin(req['origin']):
-                        return 'bound browser target is not a plain http(s) origin; bind a new request'
+
+        def gated():
+            """(reason, requirement) per requirement of this request: with a decision, its validated read (the policy
+            of each origin from it); else main's reads, in main's order."""
+            if validated is not None:
+                project_ = self.board._thread_row(post['thread_id'])['project']
+                for r in validated:
+                    if r['post_id'] == post_id:
+                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r
+                return
+            for row in requests.for_post(self.board, post):
+                if row['assigned_agent'] == agent:
+                    # The sticky policy-denied gate first, always: a denial is never routed around, headless or not.
+                    reason = browser_readiness.request_blocker(self.board, post_id, row['recipient'])
+                    yield reason, (None if reason else browser_readiness.requirement(self.board, post_id,
+                                                                                     row['recipient']))
+        for reason, req in gated():
+            if reason:
+                return reason if validated is None else Denied(reason, req['origin'])
+            if req:
+                if req['execution_context'] == 'desktop':
+                    project = self.board._thread_row(post['thread_id'])['project']
+                    if (decision.origin_routes.get(req['origin']) if decision is not None else
+                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
+                        continue   # a runner here or on a node holds a signed-in browser for it
+                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
+                            f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
+                            'runner that holds that sign-in, or hand it to a signed-in desktop session.')
+                if not headless:
+                    return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
+                            'inherit its probe (a Codex runner can be given a scoped headless browser with '
+                            '[dispatch.headless_browser])')
+                if not browser_readiness.is_plain_origin(req['origin']):
+                    return 'bound browser target is not a plain http(s) origin; bind a new request'
         return None
 
-    def _headless_blocker(self, agent: str, thread_id: int, request_ids: list[int]) -> str | None:
-        """Before reserving a launch: a run that will get the browser server needs its command on the run's PATH."""
+    def _headless_blocker(self, agent: str, thread_id: int, request_ids: list[int],
+                          decision: Decision | None = None) -> str | None:
+        """Before reserving a launch: a run that will get the browser server needs its command on the run's PATH.
+        (C3-2c-d) With a decision (the key on), the routing answers are the decision's, as in `_browser_blocker`: the
+        requirements read ONCE and compared whole first (`_validated`: `requirements_changed` on any difference), then
+        only that read, each origin's policy from it, and the decision's headless origins for the command check (no
+        second read; the orchestrator's ruling on the review of 8627491)."""
         from . import browser_readiness
-        # Recovery/Unstick wrappers inherit the source's execution requirement, not just its origin.
-        required = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
+        if decision is not None:
+            required = self._validated(agent, thread_id, request_ids, decision)
+            if required is None:
+                return REQUIREMENTS_CHANGED
+        else:
+            # Recovery/Unstick wrappers inherit the source's execution requirement, not just its origin.
+            required = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
         for req in required:
-            blocker = browser_readiness.request_blocker(self.board, req['post_id'], req['recipient'])
+            blocker = (browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']) if decision is None
+                       else browser_readiness.origin_blocker(self.board, self.board._thread_row(thread_id)['project'],
+                                                             req['origin']))
             if blocker:
-                return blocker
+                return blocker if decision is None else Denied(blocker, req['origin'])
             if req['execution_context'] == 'desktop':
                 project = self.board._thread_row(thread_id)['project']
-                if self._signed_in_route(agent, project, [req['origin']], room=False) is None:
+                if (decision.origin_routes.get(req['origin']) if decision is not None else
+                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:
                     return (f'Browser work needs a signed-in desktop browser for {req["origin"]}; no runner for '
                             f'{agent} declares one ([dispatch.runner_access]). Route to a capable authorized session.')
         desktop = sorted({req['origin'] for req in required if req['execution_context'] == 'desktop'})
-        if desktop and self._signed_in_route(agent, self.board._thread_row(thread_id)['project'], desktop,
-                                             room=False) == "local" \
+        if desktop and (decision.where_any if decision is not None else self._signed_in_route(
+                agent, self.board._thread_row(thread_id)['project'], desktop, room=False)) == "local" \
                 and signed_in_profile(self.config, agent, self._runtime(agent), desktop) is not None:
             # This machine attaches the signed-in browser server itself: its command must be on the run's PATH.
             env = child_env(agent, self.config, runtime=self._runtime(agent))
@@ -3174,13 +3681,15 @@ class Dispatcher:
             conflict = codex_config_conflict(env)
             if conflict:
                 return conflict
-        on_node = self._node_headless(agent, self.board._thread_row(thread_id)['project'])
+        on_node = (decision.on_node if decision is not None
+                   else self._node_headless(agent, self.board._thread_row(thread_id)['project']))
         if not (self.config.headless_browser_for(agent, self._runtime(agent)) if on_node is None else on_node):
             if any(req['execution_context'] != 'desktop' for req in required):   # desktop: checked above
                 return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
                         'inherit its probe. Route to a capable authorized session.')
             return None
-        if on_node or not self._headless_origins(agent, thread_id, request_ids):
+        if on_node or not (decision.headless if decision is not None
+                           else self._headless_origins(agent, thread_id, request_ids)):
             return None   # no browser server will be attached here (a node checks its own command and config)
         env = child_env(agent, self.config, runtime=self._runtime(agent))
         if shutil.which(self.config.headless_browser.command, path=env.get("PATH")) is None:
@@ -3230,11 +3739,34 @@ class Dispatcher:
         return found
 
     def _headless_origins(self, agent: str, thread_id: int, request_ids: list[int]) -> list[str]:
+        project = self.board._thread_row(thread_id)['project']     # (main's order: the project, then the requirements)
+        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids), project)
+
+    def _headless_from(self, reqs: list[dict], project: str) -> list[str]:
+        """`_headless_origins` over requirements already read: the plain, non-desktop origins not denied by policy."""
         from . import browser_readiness
-        project = self.board._thread_row(thread_id)['project']
-        return plain_origins([req['origin'] for req in self._execution_browser_requirements(agent, thread_id, request_ids)
+        return plain_origins([req['origin'] for req in reqs
             if req['execution_context'] != 'desktop'
             and not browser_readiness._gate(self.board, project, req['origin'])['denied']])
+
+    def _requirement_snapshot(self, agent: str, thread_id: int, request_ids: list[int]) -> RequirementSnapshot:
+        """(C3-2c-d; structure P, the orchestrator's ruling on Sol's review of 3554727) THE reader of a request's
+        browser requirements with the key on: one read, in one read snapshot (or inside the caller's write
+        transaction), of the thread's project, this request's exact execution requirements (bound and lineage), the
+        exact thread fallback (other requests' non-desktop requirements, read only when it has none of its own: the
+        only case `_headless_origins` takes them) and the headless origins derived from them under today's policy."""
+        with self._snapshot():
+            project = self.board._thread_row(thread_id)['project']
+            own = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
+            fallback = [] if own else self._execution_browser_requirements(agent, thread_id, request_ids)
+            headless = self._headless_from(own or fallback, project)
+        return RequirementSnapshot(project, own, fallback, headless)
+
+    def _denied_in(self, snap: RequirementSnapshot) -> bool:
+        """(C3-2c-d, structure P) Browser denial, checked apart from equality, against the SAME captured requirements
+        (a desktop denial changes no headless list): any of this request's own requirements denied by policy now."""
+        from . import browser_readiness
+        return any(browser_readiness.origin_blocker(self.board, snap.project, req['origin']) for req in snap.own)
 
     def _signed_in_busy(self, where: str) -> bool:
         """A signed-in run may still be going on that machine ("local" or a node's name). Its persistent browser
@@ -3260,11 +3792,17 @@ class Dispatcher:
         dirs.discard(None)
         return dirs
 
-    def _run_dir_for(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool) -> str:
+    def _run_dir_for(self, agent: str, project: str, thread_id: int, item: dict, inbox: bool,
+                     decision: Decision | None = None) -> str:
         """The directory this launch would run in here: with [dispatch] parallel_worktrees, the (agent, thread) run
         worktree of the project's local Git checkout; otherwise (and for inbox, managed and node runs) the checkout.
-        Signed-in work that goes to a node (access.py) runs in that node's checkout: the project path, as recorded."""
-        if not inbox and not item.get("managed") and item.get("post_id"):
+        Signed-in work that goes to a node (access.py) runs in that node's checkout: the project path, as recorded.
+        (Sol's review of fc91a63, finding 1) With a decision (the key on), whether signed-in work goes to a node is the
+        decision's answer, never read again."""
+        if decision is not None:
+            if decision.signed_in and decision.where_any not in (None, "local"):
+                return project   # runs on that node, recorded with cwd=project like any node run
+        elif not inbox and not item.get("managed") and item.get("post_id"):
             origins = self._signed_in_origins(agent, thread_id, [item["post_id"]])
             if origins and self._signed_in_route(agent, project, origins, room=False) not in (None, "local"):
                 return project   # runs on that node, recorded with cwd=project like any node run
@@ -3319,20 +3857,31 @@ class Dispatcher:
             run_id = f"{base}-{n}"
         return run_id
 
-    def _launch(self, agent: str, rule: dict, item: dict, now: float, left: int) -> None:
+    def _launch(self, agent: str, rule: dict, item: dict, now: float, left: int,
+                decision: Decision | None = None) -> None:
         """Start a run whose launch is already reserved (`left` launches remain). A failure refunds it. A reserved
         launch uses the destination recorded by `_destination()`. `_launch()` rechecks browser requirements and its
-        browser blockers still consult current routing before publication.
+        browser blockers still consult current routing before publication. (C3-2c-d) With a decision (the key on),
+        the blockers take their routing answers from it, and what its route needs is checked again INSIDE the
+        publication transaction (`nodes.assign`'s `check`, `_route_check`): drift there is `RouteChanged`, nothing
+        published, the launch given back, the claim released and the trigger kept.
         If what that destination was computed from has changed since (an authorised browser requirement added while
         the request was queued, `_route_inputs`), it does not start: the launch is refunded, its claim released and
         the trigger requeued (`requeue`) for a fresh reservation."""
         thread_id = item["thread_id"]
         reserved = item.get("route")
-        if isinstance(reserved, dict) and reserved.get("inputs") != self._route_inputs(agent, thread_id, item):
+        # (structure P) with a decision: one fresh requirement snapshot, compared by the one comparison; its validated
+        # requirements are the only ones used below. Without: main's comparison of the route's inputs
+        launch_snap = (self._requirement_snapshot(agent, thread_id, [item["post_id"]] if item.get("post_id") else [])
+                       if decision is not None else None)
+        if (not decision.matches(launch_snap) if decision is not None else
+                isinstance(reserved, dict) and reserved.get("inputs") != self._route_inputs(agent, thread_id, item)):
             item.pop("route", None)
             self._release_claim(rule.get("project"), agent, item)
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             item["requeue"] = True
+            if decision is not None:    # (Sol's review of e21d9c4, finding 5: said from this pass on)
+                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": reserved.get("node")}
             log.info("not launching %s for thread %s: its requirements changed since its checkout was reserved; it "
                      "waits for a new reservation", agent, thread_id)
             return
@@ -3370,13 +3919,20 @@ class Dispatcher:
         else:
             self._record(record)  # registration may happen immediately after the child is spawned
         attempt, published = None, False    # (C3-2c-b-3) set only by the supervised seam, at its publication
+        node = decision.node if decision is not None else None   # (the bot on #157: a blocker's deferral names it)
         try:
             if item.get('post_id') and not inbox:
-                browser_blocker = self._browser_blocker(item['post_id'], agent)
+                browser_blocker = self._browser_blocker(item['post_id'], agent, **_given(decision))
+                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:
+                    # (The Codex review bot on #157) a requirement bound since this launch's own check: given back
+                    # and deferred as at publication (`RouteChanged`), never a failed start
+                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)
                 if browser_blocker:
                     raise Conflict(browser_blocker)
             if not inbox:
-                browser_blocker = self._headless_blocker(agent, thread_id, record['request_ids'])
+                browser_blocker = self._headless_blocker(agent, thread_id, record['request_ids'], **_given(decision))
+                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:
+                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same, the bot on #157)
                 if browser_blocker:
                     raise Conflict(browser_blocker)
             # Where it runs was decided in the launch transaction, which checked and claimed that node's checkout
@@ -3410,8 +3966,9 @@ class Dispatcher:
                 if capable is not None:
                     node, browser = capable, {"origins": origins}
                     record["headless_browser"] = browser   # browser_readiness compares a later binding against it
-                elif not signed_in and self._execution_browser_requirements(agent, thread_id, record["request_ids"],
-                                                                            include_thread_fallback=False):
+                elif not signed_in and (launch_snap.own if launch_snap is not None else
+                                        self._execution_browser_requirements(agent, thread_id, record["request_ids"],
+                                                                             include_thread_fallback=False)):
                     raise Conflict("no node can attach a headless browser to this browser-bound run")
                 prompt = build_prompt(thread_id, rule['id'], rule['purpose'], record['request_ids'], run_id,
                                       headless_browser=browser is not None, signed_in_browser=bool(signed_in))
@@ -3427,7 +3984,8 @@ class Dispatcher:
                     attempt = run_attempts.new_attempt()
                     record |= {"supervised": True, "attempt": attempt}
                     nodes.assign(self.board, node, assignment | {"supervised": True, "attempt": attempt},
-                                 also=(self.RUN_PREFIX + run_id, record))
+                                 also=(self.RUN_PREFIX + run_id, record),
+                                 **({} if decision is None else {"check": lambda: self._route_check(decision)}))
                     published = True
                 else:
                     self._record(record)
@@ -3549,15 +4107,55 @@ class Dispatcher:
                 # (6d51950, 1ec7bff) settles every `request_ids` of a record that is not active, and would block a
                 # request a later run is working on
                 record["unpublished_request_ids"] = record.pop("request_ids", [])
+                if isinstance(e, nodes.RouteChanged):
+                    # (C3-2c-d) ready, but its route's other needs (runner, access, browser, room) drifted since the
+                    # decision: the same handling, said as such (its typed reason only)
+                    record["note"] = ("what its route needs no longer held when it was to be published (" + e.why
+                                      + "); it waits for a fresh decision")
                 self._record(record)
                 item["requeue"] = True
+                if decision is not None:    # (Sol's review of fc91a63, finding 5: said from this pass on)
+                    if isinstance(e, nodes.RouteChanged):
+                        item["deferred"] = {"reason": e.why, "node": node}
+                    elif e.why is not None:
+                        item["ready_wait"] = {node: e.why}
                 log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
-            self._record(record)
-            remove_browser_output(record)
-            self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id)
+            # (Sol's review of 18e5b89) a start failed for a live cause, a browser denial (`Denied`), settles only while
+            # that denial still holds: rechecked in the settlement's transaction, on the same snapshot
+            denied = next((a.origin for a in e.args[:1] if isinstance(a, Denied)), None)
+            why: list[str] = []
+
+            def still() -> bool:
+                from . import browser_readiness
+                snap = self._requirement_snapshot(agent, thread_id, record["request_ids"])
+                if not decision.matches(snap):
+                    why.append(REQUIREMENTS_CHANGED)
+                elif denied is not None and not browser_readiness.origin_blocker(self.board, snap.project, denied):
+                    why.append(DENIAL_CLEARED)
+                return not why
+            if decision is None:
+                self._record(record)
+                remove_browser_output(record)
+                self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id)
+            elif self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"],
+                                       run_id, run=record, guard=still) is False:
+                # (Sol's review of 31b598b, point C) the failed start's record and block are ONE guarded transaction,
+                # as the failed preflight's: its requirements changed since, or its denial cleared, so nothing is
+                # settled; it is given back as at publication (`RouteChanged`) and waits for a fresh decision
+                record.pop("error", None)
+                record |= {"status": "unpublished", "unpublished_request_ids": record.pop("request_ids", []),
+                           "note": f"{why[0]} before its failed start was settled; it waits for a fresh decision"}
+                self._record(record)
+                remove_browser_output(record)
+                item["requeue"] = True
+                item["deferred"] = {"reason": why[0], "node": node}
+                log.info("not settling the failed start of %s for thread %s: %s; it waits", agent, thread_id, why[0])
+                return
+            else:
+                remove_browser_output(record)
             log.warning("could not start %s for thread %s: %s", agent, thread_id, record["error"])
             return
         self.running[run_id] = _Run(run_id, agent, thread_id, rule["id"], item["seq"], child, now, str(log_path),
@@ -3886,6 +4484,22 @@ def waiting_runs(board: Board, p: Principal) -> list[dict]:
     return [{"agent": i.get("agent"), "thread_id": i.get("thread_id"), "post_id": i.get("post_id"),
              "nodes": dict(i["ready_wait"])} for i in (pending.values() if isinstance(pending, dict) else ())
             if isinstance(i, dict) and isinstance(i.get("ready_wait"), dict)]
+
+
+def deferred_runs(board: Board, p: Principal) -> list[dict]:
+    """(C3-2c-d; Sol's review of fc91a63, finding 5) The launches the key-on dispatcher deferred at its last pass for a
+    reason other than readiness (`waiting_runs` has those): each trigger's agent, thread and request, the typed reason
+    (`route_gone`, `node_full`, `requirements_changed`, a handoff's word) and the node, if any. Empty with the key off."""
+    board._require_human(p, "view dispatcher launches")
+    row = board.conn.execute("SELECT value FROM board_state WHERE key = ?", (Dispatcher.PENDING_KEY,)).fetchone()
+    try:
+        pending = json.loads(row[0]) if row is not None else {}
+    except ValueError:
+        pending = {}
+    return [{"agent": i.get("agent"), "thread_id": i.get("thread_id"), "post_id": i.get("post_id"),
+             "reason": i["deferred"].get("reason"), "node": i["deferred"].get("node")}
+            for i in (pending.values() if isinstance(pending, dict) else ())
+            if isinstance(i, dict) and isinstance(i.get("deferred"), dict)]
 
 
 def loop_status(board: Board, config: DispatchConfig) -> dict:

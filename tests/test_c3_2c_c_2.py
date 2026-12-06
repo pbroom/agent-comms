@@ -417,15 +417,18 @@ def test_c3_2c_c_2_bot_312e9dc_readiness_lost_before_routing_by_access_never_rer
     hello(ready())
     nenv.d.supervised_runs = True
     allow(nenv, agents=["codex", "grok"])
-    real = nenv.d._browser_node_busy        # (the step just before routing by access)
+    # (C3-2c-d: the step just before routing by access is now the pass's decision; it was `_browser_node_busy`, which
+    # a key-on pass no longer asks: its answer is the decision's)
+    real = nenv.d._decide
 
     def racing(*a, **k):
+        out = real(*a, **k)
         if not racing.done:
             racing.done = True
             hello(None)
-        return real(*a, **k)
+        return out
     racing.done = False
-    monkeypatch.setattr(nenv.d, "_browser_node_busy", racing)
+    monkeypatch.setattr(nenv.d, "_decide", racing)
     post_ = signed_in_request(nenv, "grok")
     nenv.d.tick()
     assert [r for r in runs(nenv) if r["status"] == "routed"] == [] and runs(nenv) == []
@@ -483,9 +486,9 @@ def test_c3_2c_c_2_an_unpublished_record_gives_an_older_dispatcher_nothing_to_se
     nenv.d.supervised_runs = True
     real = nodes.assign
 
-    def racing(board, node, run, also=None):
+    def racing(board, node, run, also=None, **kw):     # (C3-2c-d: `check` passed through)
         say(nenv, None)
-        return real(board, node, run, also=also)
+        return real(board, node, run, also=also, **kw)
     monkeypatch.setattr(nodes, "assign", racing)
     post_ = queued_post(nenv)
     nenv.d.tick()
@@ -514,10 +517,10 @@ def test_c3_2c_c_2_readiness_changing_between_the_choice_and_the_commit(nenv, mo
     nenv.d.supervised_runs = True
     real = nodes.assign
 
-    def racing(board, node, run, also=None):
+    def racing(board, node, run, also=None, **kw):     # (C3-2c-d: `check` passed through)
         if way == "unready-at-commit":
             say(nenv, None)
-        return real(board, node, run, also=also)
+        return real(board, node, run, also=also, **kw)
     monkeypatch.setattr(nodes, "assign", racing)
     post_ = queued_post(nenv)
     nenv.d.tick()

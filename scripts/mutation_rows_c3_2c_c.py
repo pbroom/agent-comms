@@ -17,12 +17,18 @@ ONLY |= {"HS12": ["tests/test_c3_2c_c_2_part0.py"]}
 _PART2 = ["tests/test_c3_2c_c_2.py"]
 _P2_HUB = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_nodes.py"]
 _P2_NODE = _PART2 + ["tests/test_c3_2c_b_2_node.py", "tests/test_c3_2c_b_3_e2e.py"]
-_P2_DISPATCH = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_c3_2c_b_3_e2e.py"]
+_P2_DISPATCH = _PART2 + ["tests/test_c3_2c_b_3_hub.py", "tests/test_c3_2c_b_3_e2e.py",
+                         "tests/test_c3_2c_d.py"]     # (C3-2c-d: the re-anchored rows' pins there too)
 FILES |= {"HN12": "agent_comms/nodes.py", "N12": "agent_comms/node.py", "NR12": "agent_comms/node_runs.py",
           "DS12": "agent_comms/dispatch.py", "RA12": "agent_comms/run_attempts.py", "HA12": "agent_comms/api.py",
           "CL12": "agent_comms/cli.py"}
 ONLY |= {"HN12": _P2_HUB, "N12": _P2_NODE, "NR12": _P2_NODE, "DS12": _P2_DISPATCH, "RA12": _PART2,
          "HA12": _PART2, "CL12": _PART2}
+# (C3-2c-d) one routing decision per pending item per pass (key on); the revalidation at both writes
+_D = ["tests/test_c3_2c_d.py", "tests/test_c3_2c_c_2.py"]
+FILES |= {"DS13": "agent_comms/dispatch.py", "HN13": "agent_comms/nodes.py", "AC13": "agent_comms/access.py",
+          "CL13": "agent_comms/cli.py"}
+ONLY |= {"DS13": _D, "HN13": _D, "AC13": _D, "CL13": _D}
 FILES |= {"SS12": "agent_comms/supervisor_state.py"}     # (Sol's review of 39ea92c)
 ONLY |= {"SS12": _PART2 + ["tests/test_supervisor_layout.py"]}
 
@@ -304,8 +310,8 @@ ROWS = [
     ('DS12', "C3-2c-c-2 the signed-in route's node choice asks readiness",
      '                              browser_origins=origins, room=room, ready=self.supervised_runs)',
      '                              browser_origins=origins, room=room)'),
-    ('DS12', 'C3-2c-c-2 with no ready node the run waits',
-     '                waits = self._ready_wait(agent, rule[\'project\'], thread_id, item)', '                waits = None'),
+    ('DS12', 'C3-2c-c-2 with no ready node the run waits',     # (re-anchored: C3-2c-d, the wait is the decision's)
+     '            d.waits = self._ready_wait(agent, project, thread_id, item, snap)', '            d.waits = None'),
     ('DS12', 'C3-2c-c-2 a run for a node waits when no node it could go to is ready',
      '        if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:\n'
      '            return nodes.unready(self.board, project, agent, rt, allowed) or None',
@@ -440,15 +446,303 @@ ROWS = [
      'is unreadable, malformed or not absolute"\n                           + clears)',
      'is unreadable, malformed or not absolute")'),
     # The Codex review bot's finding on 312e9dc: "no ready node" never read as "no node"
+    # (re-anchored in C3-2c-d: `_node_wait`'s three rechecks are gone; each decision is now the pass's one decision,
+    # and these rows sit at the boundary that now makes it)
     ('DS12', 'Bot 312e9dc the reservation never takes no ready node for a local run',
-     '            if dest is None and (waits := self._node_wait(agent, project, thread_id, item, inbox)) is not None:',
+     '            if decision is not None and (why := self._route_check(decision)) is not None:',
      '            if False:'),
     ('DS12', 'Bot 312e9dc a failed preflight is no failure while the node is not ready',
-     "            if error and (waits := self._node_wait(agent, rule['project'], thread_id, item, inbox)) is not None:",
-     '            if False:'),
+     '            if decision.base is not None:\n                return None   # the node checks',
+     '            if self._remote_node(agent, project, cwd) is not None:\n                return None   # the node checks'),
     ('DS12', 'Bot 312e9dc routing by access never reroutes while the node is not ready',
-     "        if self._node_wait(agent, project, item['thread_id'], item, False) is not None:", '        if False:'),
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(',
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or False and nodes.unready('),
     ('DS12', 'Bot 312e9dc the recheck is the key on only',
-     '        if not self.supervised_runs or inbox or item.get("managed") or not isinstance(project, str):',
-     '        if inbox or item.get("managed") or not isinstance(project, str):'),
+     "            if self.supervised_runs and not inbox and not item.get('managed'):\n"
+     "                # (C3-2c-c part 2) the key on: a run for a node waits",
+     "            if not inbox and not item.get('managed'):\n"
+     "                # (C3-2c-c part 2) the key on: a run for a node waits"),
+    # C3-2c-d: one routing decision per pass, and the revalidation at the handoff's and the publication's writes
+    ('DS13', 'C3-2c-d the reservation and the launch take the decision\'s route',
+     '        if decision is not None:\n            item["route"] = route = decision.route()',
+     '        if False:\n            item["route"] = route = decision.route()'),
+    ('DS13', 'C3-2c-d the route check asks what the route needs',
+     'self.config.nodes, **d.needs())', 'self.config.nodes)'),
+    ('DS13', 'C3-2c-d a route gone or full defers, not a readiness wait',     # (re-anchored: Sol fc91a63 2 and 5)
+     '                if why in (nodes.ROUTE_GONE, nodes.NODE_FULL, REQUIREMENTS_CHANGED, BROWSER_DENIED):',
+     '                if False:'),
+    ('DS13', 'C3-2c-d a refused reservation is said from that pass',
+     '                if res["reason"] in (NODE_NOT_READY, ROUTE_CHANGED):', '                if False:'),
+    ('DS13', 'C3-2c-d a handoff only for an agent genuinely without a route',
+     '            if d.signed_in and d.post_id and d.where_any is None:', '            if d.signed_in and d.post_id:'),
+    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s browser node',
+     "        on_node = (decision.on_node if decision is not None\n"
+     "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))",
+     "        on_node = (decision.on_node if False\n"
+     "                   else self._node_headless(agent, self.board._thread_row(post['thread_id'])['project']))"),
+    ('DS13', 'C3-2c-d the browser blocker takes the decision\'s signed-in routes',     # (re-anchored: dedented)
+     "                    if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
+     "                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:",
+     "                    if (decision.origin_routes.get(req['origin']) if False else\n"
+     "                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:"),
+    ('DS13', 'C3-2c-d the publication checks the decision\'s route',
+     '**({} if decision is None else {"check": lambda: self._route_check(decision)})', '**({})'),
+    ('DS13', 'C3-2c-d the key-on handoff is revalidated in its transaction',     # (re-anchored: structure P)
+     'revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),',
+     'revalidate=None,'),
+    ('DS13', 'C3-2c-d a handoff deferral is caught as one',     # (re-anchored: Sol e21d9c4 1)
+     '        except access.HandoffDeferred as e:', '        except ZeroDivisionError as e:'),
+    ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',     # (re-anchored: Sol fc91a63 5)
+     '            if routed == DEFERRED:\n                changed = True', '            if False:\n                changed = True'),
+    ('DS13', "C3-2c-d the handoff's original request must be unchanged",
+     "            if now_row is None or any(now_row[k] != row[k] for k in ('state', 'version', 'assigned_agent')):",
+     '            if now_row is None:'),
+    ('DS13', "C3-2c-d the handoff's original must still lack its route",
+     '            if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(',
+     '            if False or nodes.unready('),
+    ('DS13', "C3-2c-d the handoff's successor route must still hold",     # (re-anchored: Sol e21d9c4 2)
+     '            if self._signed_in_route(to_agent, project, origins) != route:', '            if False:'),
+    ('DS13', 'C3-2c-d the preflight retry decides with the key on',
+     'decision = self._decide(agent, rule["project"], post["thread_id"], item) if self.supervised_runs else None',
+     'decision = None'),
+    ('AC13', 'C3-2c-d the handoff revalidates first inside its transaction',
+     '        if revalidate is not None and (why := revalidate()) is not None:', '        if False:'),
+    ('HN13', 'C3-2c-d the publication asks the route check inside its transaction',
+     '        if check is not None and run_attempts.supervised(run) and (why := check()) is not None:',
+     '        if False:'),
+    ('HN13', 'C3-2c-d a node no longer offering the route does not fit it',
+     '    if info is None:\n        return ROUTE_GONE', '    if False:\n        return ROUTE_GONE'),
+    ('HN13', 'C3-2c-d a node no longer ready does not fit the route',
+     '    if ready and (why := readiness(info, now)) is not None:\n        return why',
+     '    if False:\n        return why'),
+    # Sol's review of fc91a63
+    ('DS13', 'Sol fc91a63 1 the run directory of signed-in work is the decision\'s',
+     '        if decision is not None:\n            if decision.signed_in and decision.where_any not in (None, "local"):\n'
+     '                return project',
+     '        if False:\n            if decision.signed_in and decision.where_any not in (None, "local"):\n'
+     '                return project'),
+    ('DS13', 'Sol fc91a63 2 the route check compares the request\'s current requirements',     # (re-anchored: P)
+     '        if not d.matches(snap):\n            return REQUIREMENTS_CHANGED',
+     '        if False:\n            return REQUIREMENTS_CHANGED'),
+    ('DS13', 'Sol fc91a63 3 a refusal inside the handoff picks no other holder that pass',     # (re-anchored: e21d9c4 1)
+     '            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}\n            return DEFERRED',
+     '            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}\n            return False'),
+    ('DS13', 'Sol fc91a63 3 a successor refused at selection is passed over',     # (re-anchored: Sol e21d9c4 1)
+     '            if refused is not None:\n                continue', '            if False:\n                continue'),
+    ('DS13', 'Sol fc91a63 4 one evaluation time for the decision',
+     '        self.board.clock = lambda: at', '        self.board.clock = clock'),
+    ('DS13', 'Sol fc91a63 5 a refused reservation keeps its typed deferral',
+     '                    item["deferred"] = {"reason": why, "node": decision.node}', '                    pass'),
+    ('DS13', 'Sol fc91a63 5 a publication deferral keeps its typed reason',
+     '                        item["deferred"] = {"reason": e.why, "node": node}', '                        pass'),
+    ('DS13', 'Sol fc91a63 5 a publication refused for readiness says its node\'s reason',
+     '                    elif e.why is not None:', '                    elif False:'),
+    ('DS13', 'Sol fc91a63 5 a deferred handoff keeps its typed reason',     # (re-anchored: Sol e21d9c4 1)
+     '            item["deferred"] = {"reason": e.why, "node": None}', '            pass'),
+    ('DS13', 'Sol fc91a63 5 a deferred handoff is saved in its pass',
+     '                changed = True  # (its typed reason, `deferred`, kept from this pass on)', '                pass'),
+    ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",     # (re-anchored: structure P, the whole set)
+     '            if not decision.matches(snap):\n                return REQUIREMENTS_CHANGED',
+     '            if False:\n                return REQUIREMENTS_CHANGED'),
+    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
+     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):',
+     '            if False:'),
+    ('DS13', "Sol fc91a63 the headless blocker takes the decision's signed-in routes",
+     "                if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
+     "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:",
+     "                if (decision.origin_routes.get(req['origin']) if False else\n"
+     "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:"),
+    # Sol's review of e21d9c4
+    ('DS13', 'Sol e21d9c4 1 the first eligible holder is the one selected',
+     '            d.successor = (to_agent, route)\n            return d',
+     '            d.successor = (to_agent, route)\n            continue'),
+    ('DS13', 'Sol e21d9c4 2 a holder without room is not selected',
+     '            if self._signed_in_route(to_agent, d.project, d.signed_in) != route:', '            if False:'),
+    ('DS13', 'Sol e21d9c4 2 every eligible holder full is a wait',
+     '        if full:\n            d.kind, d.wait = WAIT, SUCCESSOR_FULL', '        if False:\n            d.kind, d.wait = WAIT, SUCCESSOR_FULL'),
+    ('DS13', "Sol e21d9c4 2 the handoff's transaction checks the successor's room",
+     '            if self._signed_in_route(to_agent, project, origins) != route:',
+     '            if self._signed_in_route(to_agent, project, origins, room=False) != route:'),
+    ('DS13', "Sol e21d9c4 2 a handoff's wait is said",
+     '                    if decision.wait in SAID_WAITS:', '                    if False:'),
+    ('DS13', "Sol e21d9c4 3 the route check asks the request's browser policy",     # (re-anchored: structure P)
+     '        if self._denied_in(snap):\n            return BROWSER_DENIED',
+     '        if False:\n            return BROWSER_DENIED'),
+    # The Codex review bot on #157: a blocker meeting a requirement the decision never saw defers
+    # (re-anchored: the orchestrator's ruling on Sol's review of 8627491, the whole set validated once per blocker)
+    ('DS13', 'Bot 157 the browser blocker defers an origin the decision never saw',
+     "            if validated is None:\n                return REQUIREMENTS_CHANGED",
+     "            if validated is None:\n"
+     "                validated = self._execution_browser_requirements(agent, post['thread_id'], [post_id],\n"
+     "                                                                 include_thread_fallback=False)"),
+    ('DS13', 'Bot 157 the headless blocker defers an origin the decision never saw',
+     "            if required is None:\n                return REQUIREMENTS_CHANGED",
+     "            if required is None:\n"
+     "                required = self._execution_browser_requirements(agent, thread_id, request_ids,\n"
+     "                                                                include_thread_fallback=False)"),
+    ('DS13', 'Sol 8627491 the whole requirement set is compared',     # (re-anchored: structure P, `Decision.matches`)
+     '        if requirement_keys(snap.own) != self.requirements:\n            return False',
+     '        if signed_in_of(snap) != list(self.signed_in):\n            return False'),
+    # Sol's review of 09db6b6: the thread fallback and the headless origins it gives, in the one validated read
+    ('DS13', 'Sol 09db6b6 the thread fallback is compared',     # (re-anchored: structure P, `Decision.matches`)
+     '        if requirement_keys(snap.fallback) != self.fallback:\n            return False',
+     '        if False:\n            return False'),
+    ('DS13', "Sol 09db6b6 the headless origins under today's policy are compared",     # (re-anchored: structure P)
+     '        if list(snap.headless) != list(self.headless):\n            return False',
+     '        if False:\n            return False'),
+    ('DS13', 'Sol 09db6b6 the one read takes the thread fallback',
+     '            fallback = [] if own else self._execution_browser_requirements(agent, thread_id, request_ids)',
+     '            fallback = []'),
+    ('DS13', 'Sol 09db6b6 the decision carries the thread fallback',     # (re-anchored: structure P)
+     '            d.requirements, d.fallback = requirement_keys(snap.own), requirement_keys(snap.fallback)',
+     '            d.requirements, d.fallback = requirement_keys(snap.own), ()'),
+    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',     # (re-anchored: P)
+     '            d.requirements, d.fallback = requirement_keys(snap.own), requirement_keys(snap.fallback)',
+     '            d.requirements, d.fallback = list(snap.own), requirement_keys(snap.fallback)'),
+    ('DS13', "Sol 8627491 the browser blocker's policy read is the validated origin's",
+     "                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r",
+     "                        yield browser_readiness.request_blocker(self.board, r['post_id'], r['recipient']), r"),
+    ('DS13', "Sol 8627491 the headless blocker's policy read is the validated origin's",
+     "                       else browser_readiness.origin_blocker(self.board, self.board._thread_row(thread_id)['project'],\n"
+     "                                                             req['origin']))",
+     "                       else browser_readiness.request_blocker(self.board, req['post_id'], req['recipient']))"),
+    ('DS13', "Sol 8627491 the headless command check uses the decision's headless origins",
+     '        if on_node or not (decision.headless if decision is not None',
+     '        if on_node or not (self._headless_origins(agent, thread_id, request_ids) if decision is not None'),
+    ('DS13', "Bot 157 a blocker's drift defers the item in the pass",
+     '            if decision is not None and error == REQUIREMENTS_CHANGED:', '            if False:'),
+    ('DS13', "Bot 157 the launch's browser blocker drift is given back, never a failed start",
+     '                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:\n'
+     '                    # (The Codex review bot on #157)',
+     '                if False:\n                    # (The Codex review bot on #157)'),
+    ('DS13', "Bot 157 the launch's headless blocker drift is given back, never a failed start",
+     '                if decision is not None and browser_blocker == REQUIREMENTS_CHANGED:\n'
+     '                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same',
+     '                if False:\n                    raise nodes.RouteChanged(decision.node, REQUIREMENTS_CHANGED)   # (the same'),
+    ('DS13', "Bot 157 a launch-time deferral names the decision's node",
+     '        node = decision.node if decision is not None else None   # (the bot on #157',
+     '        node = None   # (the bot on #157'),
+    # Sol's review of 20980fe
+    ('DS13', 'Sol 20980fe 1 a denied request has no successor',     # (re-anchored: structure P, the captured read)
+     '        if self._denied_in(d.snapshot):\n            # (Sol\'s review of 20980fe, finding 1)',
+     '        if False:\n            # (Sol\'s review of 20980fe, finding 1)'),
+    ('DS13', "Sol 20980fe 1 the handoff's transaction asks the browser policy",     # (re-anchored: structure P)
+     '            if self._denied_in(snap):\n                return BROWSER_DENIED',
+     '            if False:\n                return BROWSER_DENIED'),
+    ('DS13', 'Sol 20980fe 2 a successor whose signed-in browser is in use is not selected',
+     '            if self._signed_in_busy(route):\n                full = True',
+     '            if False:\n                full = True'),
+    ('DS13', "Sol 20980fe 2 the handoff's transaction asks whether its signed-in browser is in use",
+     '            if self._signed_in_busy(route):\n                return "successor_busy"',
+     '            if False:\n                return "successor_busy"'),
+    ('DS13', 'Sol e21d9c4 4 an unexpected error in the eligibility check is a wait',
+     '                d.kind, d.wait = WAIT, HANDOFF_CHECK_FAILED\n                return d',
+     '                continue'),
+    ('AC13', 'Sol e21d9c4 4 the eligibility probe writes nothing',     # (re-anchored: structure P, the captured req)
+     '        _eligible(board, human, None, post_id, recipient, to_agent, probe=True, requirement=requirement)',
+     '        _eligible(board, human, board.human_session(human), post_id, recipient, to_agent,\n'
+     '                  requirement=requirement)'),
+    # Structure P (the orchestrator's ruling on Sol's review of 3554727): one snapshot, one comparison, guarded writes
+    ('DS13', 'P the decision consumes its one snapshot for the wait',
+     "        signed_in = signed_in_of(snap)",
+     "        signed_in = self._signed_in_origins(agent, thread_id, [item['post_id']] if item.get('post_id') else [])"),
+    ('DS13', "P the decision's origins come from its one snapshot",
+     '                         signed_in=signed_in_of(snap), headless=list(snap.headless), snapshot=snap)',
+     '                         signed_in=list(self._signed_in_origins(agent, thread_id, ids)),\n'
+     '                         headless=list(snap.headless), snapshot=snap)'),
+    ('DS13', "P _launch's own check is the one comparison",
+     '        if (not decision.matches(launch_snap) if decision is not None else',
+     '        if (False if decision is not None else'),
+    ('DS13', "P _launch's remote branch uses its validated requirements",
+     '                elif not signed_in and (launch_snap.own if launch_snap is not None else',
+     '                elif not signed_in and (self._execution_browser_requirements(agent, thread_id, record["request_ids"],\n'
+     '                                                                             include_thread_fallback=False)\n'
+     '                                        if launch_snap is not None else'),
+    ('DS13', 'P the terminal preflight failure is guarded',     # (re-anchored: Sol's review of 31b598b)
+     '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
+     '                        decision.matches(self._requirement_snapshot(agent, thread_id, ids))), run={',
+     '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
+     '                        True), run={'),
+    ('DS13', 'P a guard is asked first inside the failure write',     # (re-anchored: Sol's review of 31b598b)
+     '            if guard is not None and not guard():\n                return False\n'
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)',
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)'),
+    ('DS13', 'P the retry requeue is guarded',     # (re-anchored: Sol's review of 31b598b)
+     '                        "guard": lambda: (lambda snap: decision.matches(snap) and not self._denied_in(snap))(',
+     '                        "guard": lambda: (lambda snap: True)('),
+    ('DS13', 'P a guard is asked inside the requeue',
+     '            if guard is not None and not guard():\n                return False\n            seen = c.execute(',
+     '            seen = c.execute('),
+    ('DS13', 'P the selection hands the captured requirement to the probe',
+     '                                                 requirement=captured)',
+     '                                                 )'),
+    ('DS13', 'P the handoff carries the captured requirement',
+     '                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),\n'
+     '                requirement=captured)',
+     '                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision))'),
+    ('DS13', 'P the busy-directory gate takes the decision\'s run directory',
+     '            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox,\n'
+     '                                               **_given(decision))) in self._busy_dirs(foreign):',
+     '            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox,\n'
+     '                                               )) in self._busy_dirs(foreign):'),
+    ('DS13', "P the key-off headless origins read the project first",
+     "        project = self.board._thread_row(thread_id)['project']     # (main's order: the project, then the requirements)\n"
+     "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids), project)",
+     "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids),\n"
+     "                                   self.board._thread_row(thread_id)['project'])"),
+    # Sol's review of 31b598b: the failure record and the block in one guarded transaction; denial at the requeue
+    ('DS13', 'Sol 31b598b 1 the failure record follows the guard',
+     '            if guard is not None and not guard():\n                return False\n'
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n',
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '            if guard is not None and not guard():\n                return False\n'
+     '            if run is not None:\n'),
+    ('DS13', "Sol 31b598b 1 the failure record is in the block's transaction",
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '                if post_id is None:',
+     '            if False:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '                if post_id is None:'),
+    ('DS13', "Sol 31b598b 1 key off the failure keeps main's two writes",
+     '                self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error)\n',
+     '                self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: True)\n'),
+    ('DS13', 'Sol 31b598b 2 the requeue checks denial against the same snapshot',
+     'decision.matches(snap) and not self._denied_in(snap))(', 'decision.matches(snap))('),
+    ('DS13', 'Sol 31b598b C the failed start is one guarded transaction',
+     '            if decision is None:\n                self._record(record)\n                remove_browser_output(record)',
+     '            if True:\n                self._record(record)\n                remove_browser_output(record)'),
+    ('DS13', 'Sol 31b598b C a stale failed start is given back for a fresh decision',
+     '                remove_browser_output(record)\n                item["requeue"] = True\n',
+     '                remove_browser_output(record)\n'),
+    ('DS13', 'Sol 31b598b C the given-back record names no request',
+     '"unpublished_request_ids": record.pop("request_ids", []),',
+     '"unpublished_request_ids": record.get("request_ids", []),'),
+    # Sol's review of 18e5b89: a failed start's live cause (a browser denial) is rechecked at its settlement
+    ('DS13', 'Sol 18e5b89 the settlement rechecks the denial it failed for',
+     '                elif denied is not None and not browser_readiness.origin_blocker(self.board, snap.project, denied):',
+     '                elif False:'),
+    ('DS13', "Sol 18e5b89 the browser blocker's denial is typed",
+     "                return reason if validated is None else Denied(reason, req['origin'])",
+     '                return reason'),
+    ('DS13', "Sol 18e5b89 the headless blocker's denial is typed",
+     "                return blocker if decision is None else Denied(blocker, req['origin'])",
+     '                return blocker'),
+    ('DS13', 'Sol 18e5b89 the failed start carries its cause',
+     '            denied = next((a.origin for a in e.args[:1] if isinstance(a, Denied)), None)',
+     '            denied = None'),
+    ('DS13', 'Sol 18e5b89 a cleared denial is said as one',
+     '                item["deferred"] = {"reason": why[0], "node": node}',
+     '                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": node}'),
+    ('AC13', 'Sol e21d9c4 4 only a board refusal passes a holder over',
+     '    except BoardError as e:', '    except Exception as e:'),
+    ('DS13', 'Sol e21d9c4 5 the early requirements check keeps its typed deferral',
+     '                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": reserved.get("node")}',
+     '                pass'),
+    ('CL13', 'Sol e21d9c4 5 board dispatch list shows deferrals only with the key on',
+     'deferred = dispatch.deferred_runs(board, p) if config.runs.supervisor is True else []',
+     'deferred = dispatch.deferred_runs(board, p)'),
+    ('CL13', 'Sol fc91a63 5 board dispatch list says what was deferred',
+     '                         if deferred else [])', '                         if False else [])'),
+    ('HN13', 'C3-2c-d a full node does not fit the route',
+     '    if room and _active_runs(board.conn, node) >= int(info.get("max_concurrent") or 1):\n        return NODE_FULL',
+     '    if False:\n        return NODE_FULL'),
 ]
