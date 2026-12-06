@@ -992,14 +992,85 @@ def test_c3_2c_862_3_each_blocker_reads_the_requirements_once_and_uses_only_that
             finally:
                 inside.pop()
         monkeypatch.setattr(owner, name, call)
-    for owner, name in ((nenv.d, "_execution_browser_requirements"), (nenv.d, "_headless_origins"),
-                        (browser_readiness, "requirement"), (browser_readiness, "request_blocker")):
+    for owner, name in ((nenv.d, "_requirement_snapshot"), (nenv.d, "_execution_browser_requirements"),
+                        (nenv.d, "_headless_origins"), (browser_readiness, "requirement"),
+                        (browser_readiness, "request_blocker")):
         spy(owner, name)
     assert nenv.d._browser_blocker(post["id"], "grok", decision=d) is None
-    assert seen == ["_execution_browser_requirements"], seen
+    assert seen == ["_requirement_snapshot"], seen
     seen.clear()
     assert nenv.d._headless_blocker("grok", nenv.tid, [post["id"]], decision=d) is None
-    assert seen == ["_execution_browser_requirements"], seen
+    assert seen == ["_requirement_snapshot"], seen
+
+
+@pytest.mark.parametrize("change", ["removed", "added-same-origin", "appeared", "denied"])
+def test_c3_2c_09d_the_thread_fallback_changing_after_the_decision_defers_at_the_blocker(nenv, tmp_path, monkeypatch,
+                                                                                        change):
+    """(Sol's review of 09db6b6) codex runs here (a local checkout, a headless browser for its runner, the browser
+    command MISSING on this machine). codex's request R binds no browser target; an unrelated, blocked request U of
+    codex in the thread supplies the thread fallback the decision's headless origins come from. Between the decision
+    and the blockers that fallback changes: U finishes (Sol's case), a second request on the same origin appears, a
+    fallback appears where there was none, or U's origin is denied. The blocker's one read differs from the decision's
+    and R defers (`requirements_changed`, at the blocker, before the reservation); next pass R runs or fails for its
+    OWN reasons: with no fallback left (finished, denied) it runs, never failing for the missing command; with one
+    still there (both added cases) it fails, once, for that command."""
+    from test_access_routing import hub_checkout
+    from test_dispatch_headless_browser import URL as HEADLESS, ORIGIN as HEADLESS_ORIGIN
+    hub_checkout(nenv, tmp_path)
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["codex"])
+    monkeypatch.setattr(nenv.d.config, "headless_browser_for", lambda agent, runtime: agent == "codex")
+    monkeypatch.setattr(dispatch, "codex_config_conflict", lambda env: None)
+    command = nenv.d.config.headless_browser.command
+    monkeypatch.setattr(dispatch.shutil, "which", lambda exe, **kw: None if exe == command else "/fake/" + exe)
+
+    def unrelated(body):
+        u = human_post(nenv, ["codex"], body=body)
+        br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"], u["id"], "codex", HEADLESS)
+        block(nenv, u, recipient="codex")
+        return u
+    u = unrelated("An earlier browser audit") if change != "appeared" else None
+    post = human_post(nenv, ["codex"], body="Plain code task")
+    charged = left(nenv)
+    said: list = []
+    real_blocker = nenv.d._browser_blocker
+    monkeypatch.setattr(nenv.d, "_browser_blocker", lambda *a, **k: (said.append(real_blocker(*a, **k)), said[-1])[1])
+    real = nenv.d._decide
+
+    def deciding(*a, **k):
+        out = real(*a, **k)
+        if not deciding.done:
+            deciding.done = True
+            assert out.headless == ([] if change == "appeared" else [HEADLESS_ORIGIN]), out.headless
+            if change == "removed":     # (U finishes: its row as a finished request leaves it, under the write fence)
+                from agent_comms import db
+                with db.write_tx(nenv.board.conn) as c:
+                    c.execute("UPDATE request_progress SET state='finished' WHERE post_id=?", (u["id"],))
+            elif change in ("added-same-origin", "appeared"):
+                unrelated("Another browser audit")
+            else:
+                nenv.board.conn.execute(
+                    "INSERT INTO browser_permission_gates(project,origin,denied,epoch,reason,created_by) "
+                    "VALUES (?,?,1,1,?,?)", (PROJECT, HEADLESS_ORIGIN, "denied by policy", "human"))
+        return out
+    deciding.done = False
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    assert dispatch.REQUIREMENTS_CHANGED in said, said
+    assert request_state(nenv, post) == "queued" and left(nenv) == charged and assigned(nenv) == []
+    assert not [r for r in runs(nenv) if r["status"] in ("preflight_failed", "spawn_failed")], runs(nenv)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, None)]
+    nenv.clock.advance(1)
+    nenv.d.tick()
+    mine = [r for r in runs(nenv) if post["id"] in (r.get("request_ids") or [])]
+    if change in ("removed", "denied"):
+        [r] = mine
+        assert r["status"] == "running" and not r.get("headless_browser"), r
+        assert len(nenv.spawner.calls) == 1
+    else:
+        [r] = mine
+        assert r["status"] == "preflight_failed" and "headless browser command" in r["error"], r
+        assert request_state(nenv, post) == "blocked"
 
 
 def test_c3_2c_bot157_an_unchanged_requirement_with_no_route_still_fails_as_now(nenv):

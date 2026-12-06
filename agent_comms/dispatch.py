@@ -1063,6 +1063,7 @@ class Decision:
     signed_in: list[str]                # bound origins needing a signed-in browser
     headless: list[str]                 # bound origins a headless browser serves
     requirements: tuple = ()            # every execution requirement it was built for (`requirement_keys`)
+    fallback: tuple = ()                # the thread fallback `headless` was taken from (`requirement_keys`)
     base: str | None = None             # the node for ordinary routing, with room (`_remote_node`)
     where: str | None = None            # the signed-in route with room: "local", a node or None
     where_any: str | None = None        # ... room aside
@@ -3050,8 +3051,8 @@ class Dispatcher:
                          run_dir=cwd, runtime=self._runtime(agent), runner=self._runner(agent),
                          signed_in=list(self._signed_in_origins(agent, thread_id, ids)),
                          headless=list(self._headless_origins(agent, thread_id, ids)))
-            d.requirements = requirement_keys(self._execution_browser_requirements(agent, thread_id, ids,
-                                                                                   include_thread_fallback=False))
+            own, fallback, _ = self._requirement_snapshot(agent, thread_id, ids)
+            d.requirements, d.fallback = requirement_keys(own), requirement_keys(fallback)
             d.waits = self._ready_wait(agent, project, thread_id, item)
             if d.waits is not None:
                 d.kind, d.wait = WAIT, "node_not_ready"
@@ -3495,9 +3496,17 @@ class Dispatcher:
         """(C3-2c-d; the orchestrator's ruling on the review of 8627491) A blocker's ONE read of the request's current
         execution requirements, compared WHOLE with the set the decision was built for (`requirement_keys`). The read,
         when equal: the only requirements the blocker then uses. None when they differ in any way (the blocker answers
-        `requirements_changed` before it uses any of the decision's answers)."""
-        reqs = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
-        return reqs if requirement_keys(reqs) == decision.requirements else None
+        `requirements_changed` before it uses any of the decision's answers). (Sol's review of 09db6b6) The read is
+        `_requirement_snapshot`: the thread fallback and the headless origins derived under today's policy are compared
+        too, so the command check's `decision.headless` is never used once its inputs changed."""
+        reqs, fallback, headless = self._requirement_snapshot(agent, thread_id, request_ids)
+        if requirement_keys(reqs) != decision.requirements:
+            return None
+        if requirement_keys(fallback) != decision.fallback:
+            return None
+        if headless != list(decision.headless):
+            return None
+        return reqs
 
     def _browser_blocker(self, post_id: int, agent: str, decision: Decision | None = None) -> str | None:
         """(C3-2c-d) With a decision (the key on), whether a node can attach a browser and where each signed-in origin
@@ -3649,11 +3658,26 @@ class Dispatcher:
         return found
 
     def _headless_origins(self, agent: str, thread_id: int, request_ids: list[int]) -> list[str]:
+        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids),
+                                   self.board._thread_row(thread_id)['project'])
+
+    def _headless_from(self, reqs: list[dict], project: str) -> list[str]:
+        """`_headless_origins` over requirements already read: the plain, non-desktop origins not denied by policy."""
         from . import browser_readiness
-        project = self.board._thread_row(thread_id)['project']
-        return plain_origins([req['origin'] for req in self._execution_browser_requirements(agent, thread_id, request_ids)
+        return plain_origins([req['origin'] for req in reqs
             if req['execution_context'] != 'desktop'
             and not browser_readiness._gate(self.board, project, req['origin'])['denied']])
+
+    def _requirement_snapshot(self, agent: str, thread_id: int, request_ids: list[int]) -> tuple[list, list, list]:
+        """(C3-2c-d; Sol's review of 09db6b6) ONE read, in one read snapshot, of everything request- or thread-side a
+        decision's browser answers are computed from: this request's own execution requirements (bound and lineage),
+        the thread fallback (other requests' non-desktop requirements, read only when it has none of its own: the only
+        case `_headless_origins` takes them) and the headless origins derived from them under today's policy gates."""
+        with self._snapshot():
+            own = self._execution_browser_requirements(agent, thread_id, request_ids, include_thread_fallback=False)
+            fallback = [] if own else self._execution_browser_requirements(agent, thread_id, request_ids)
+            headless = self._headless_from(own or fallback, self.board._thread_row(thread_id)['project'])
+        return own, fallback, headless
 
     def _signed_in_busy(self, where: str) -> bool:
         """A signed-in run may still be going on that machine ("local" or a node's name). Its persistent browser

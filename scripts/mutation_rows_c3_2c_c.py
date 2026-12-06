@@ -578,13 +578,26 @@ ROWS = [
      "            if required is None:\n"
      "                required = self._execution_browser_requirements(agent, thread_id, request_ids,\n"
      "                                                                include_thread_fallback=False)"),
-    ('DS13', 'Sol 8627491 the whole requirement set is compared',
-     '        return reqs if requirement_keys(reqs) == decision.requirements else None',
-     "        return reqs if sorted({r['origin'] for r in reqs if r['execution_context'] == 'desktop'}) == list(\n"
-     "            decision.signed_in) else None"),
-    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',
-     '            d.requirements = requirement_keys(self._execution_browser_requirements(',
-     '            d.requirements = list(self._execution_browser_requirements('),
+    ('DS13', 'Sol 8627491 the whole requirement set is compared',     # (re-anchored: Sol 09db6b6)
+     '        if requirement_keys(reqs) != decision.requirements:\n            return None',
+     "        if sorted({r['origin'] for r in reqs if r['execution_context'] == 'desktop'}) != list(\n"
+     "                decision.signed_in):\n            return None"),
+    # Sol's review of 09db6b6: the thread fallback and the headless origins it gives, in the one validated read
+    ('DS13', 'Sol 09db6b6 the thread fallback is compared',
+     '        if requirement_keys(fallback) != decision.fallback:\n            return None',
+     '        if False:\n            return None'),
+    ('DS13', "Sol 09db6b6 the headless origins under today's policy are compared",
+     '        if headless != list(decision.headless):\n            return None',
+     '        if False:\n            return None'),
+    ('DS13', 'Sol 09db6b6 the one read takes the thread fallback',
+     '            fallback = [] if own else self._execution_browser_requirements(agent, thread_id, request_ids)',
+     '            fallback = []'),
+    ('DS13', 'Sol 09db6b6 the decision carries the thread fallback',
+     '            d.requirements, d.fallback = requirement_keys(own), requirement_keys(fallback)',
+     '            d.requirements, d.fallback = requirement_keys(own), ()'),
+    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',     # (re-anchored: 09db6b6)
+     '            d.requirements, d.fallback = requirement_keys(own), requirement_keys(fallback)',
+     '            d.requirements, d.fallback = list(own), requirement_keys(fallback)'),
     ('DS13', "Sol 8627491 the browser blocker's policy read is the validated origin's",
      "                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r",
      "                        yield browser_readiness.request_blocker(self.board, r['post_id'], r['recipient']), r"),
