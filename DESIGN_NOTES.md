@@ -28626,8 +28626,13 @@ about where the weekly reading lives). TWO things live in a node's usage record 
    the node offers its runner; the 16-window cap never touches it. What it counts as is `weekly`'s: fresh within
    `stale_minutes`, then an estimate until its own credible reset, then unknown; the clear reads unknown; an exhausted
    mark counts until its own expiry (`expires`).
-The policy (`_balance`, `show` for a pool with a policy) reads the weekly figure ONLY from the field and every shorter
-window from main's windows (`_policy_observations`). A fresh reading outranks an estimate in step (c); an estimate
+The policy (`_balance`, `show` for a pool with a policy) reads every shorter window from main's windows and the weekly
+figure from the field when it has an entry for the runner, that entry ONLY (an explicit clear in it included); with
+no entry there (a policy just enabled, turned off and on, a runner re-added) it reads main's own `seven_day` window by
+the same `weekly` rules, until the first weekly report writes the field (`_policy_observations`; nothing is seeded or
+copied at write time). Pins `test_a_policy_enabled_with_a_fresh_reading_already_kept_holds_the_reserve_from_the_
+first_choice`, `test_an_entry_in_the_field_always_wins_over_mains_weekly_window`; rows `... with no field entry the
+policy reads main's weekly window`, `... an entry in the field wins over main's weekly window`. A fresh reading outranks an estimate in step (c); an estimate
 never verifies a reserve's headroom (it is "unverified") but one at or past the line does hold the reserve. Pins
 `test_the_field_keeps_the_newest_observation_and_turns_an_older_one_away` (each rule), `test_a_verified_reserve_
 stays_verified_and_held_under_cap_pressure` (Sol 6d21164 1 and 2: personal fresh at 92%, reset in two hours, then
@@ -28677,7 +28682,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 52 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 56 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added; of 579469b: four added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28819,9 +28824,11 @@ member can be started here | every other member that can be started is out of we
 skipped or is held by its own reserve}" and "X's R% reserve is unverified (its weekly usage is {an estimate | not
 known})". Each is printed only in the case it describes.
 
-*Not done in this round:* turning a policy off and on again drops the policy's weekly field (without a policy nothing
-writes it), and so does a node dropping and re-adding a runner; an older delayed report can then come back as an
-estimate. (The time-only marker this note once named is gone: see the next section.)
+*Turning a policy off and on, or a runner dropped and re-added* (as of the review of 579469b): the policy's field
+entry is gone (without a policy nothing writes it; a withdrawn runner's entry goes with it), so the policy reads that
+runner's weekly figure from main's own `seven_day` window, by main's rules (an older report than main's entry is
+turned away; one main has pruned can be taken again, exactly as main takes it), until the next weekly report writes
+the field. Not proved beyond that: the field's newest-time protection does not span such a gap.
 
 **Sol's review of 6d21164, with the orchestrator's ruled structure**, each verified against the code first:
 1. *Cap pressure erased a verified reserve* (true: the cap turned personal's fresh 92% into a null that kept its
@@ -28843,3 +28850,20 @@ estimate. (The time-only marker this note once named is gone: see the next secti
    usage_last`, `test_unknown_weekly_usage`; rows `... the last fallback tier never says it took the first that can
    be started`, `... an unknown primary is never said to have more than its threshold left`.
 Every row in a function this round changed (`_balance`, `store_usage`, `show`) was applied again by hand and caught.
+
+**Sol's review of 579469b**, each verified first:
+1. *"Skipped only for a shorter window" rested on no evidence* (true: anything but the all-models week counted). A
+   member now counts only when EVERY window or mark that screened it is one known to be shorter than the week
+   (`SHORTER_WINDOWS`, today `five_hour`, by window or label); a per-model weekly window, a `failed_turn` mark or
+   anything unrecognised does not. The same predicate serves the owner's rule (`UNVERIFIED_FIRST` True: it cites the
+   rule only when EVERY other startable member qualifies; otherwise the unverified member is taken the ordinary way,
+   step (c), with the plain reason) and the flip (it takes only a member that qualifies). With the default, work
+   screened by `seven_day_opus` at 95% and personal unverified: personal is taken the ordinary way, the reason naming
+   work's `seven_day_opus` window and "no member with a verified weekly figure passed the screen", and never the
+   owner's rule; work carrying a `failed_turn` mark: the same, the reason saying work hit its limit. Pins `test_a_skip_
+   that_is_not_known_shorter_than_the_week_is_never_the_owners_rule[default|flip × per-model weekly|failed turn]`;
+   rows `... a shorter-window skip needs affirmative evidence`, `... the owner's rule needs every other member skipped
+   for a shorter window`.
+2. *First activation read personal as unverified* (true): the reader rule above.
+Rows re-anchored: `... the policy reads the weekly figure only from its field`, `... the policy reads the weekly
+field`. Every row in `_balance` and `_policy_observations` was applied again by hand and caught.
