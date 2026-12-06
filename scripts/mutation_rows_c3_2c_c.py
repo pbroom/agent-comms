@@ -658,18 +658,18 @@ ROWS = [
      '                elif not signed_in and (self._execution_browser_requirements(agent, thread_id, record["request_ids"],\n'
      '                                                                             include_thread_fallback=False)\n'
      '                                        if launch_snap is not None else'),
-    ('DS13', 'P the terminal preflight failure is guarded',
+    ('DS13', 'P the terminal preflight failure is guarded',     # (re-anchored: Sol's review of 31b598b)
      '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
-     '                        decision.matches(self._requirement_snapshot(agent, thread_id, ids)))) is False:',
+     '                        decision.matches(self._requirement_snapshot(agent, thread_id, ids))), run={',
      '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
-     '                        True)) is False:'),
-    ('DS13', 'P a guard is asked first inside the failure write',
+     '                        True), run={'),
+    ('DS13', 'P a guard is asked first inside the failure write',     # (re-anchored: Sol's review of 31b598b)
      '            if guard is not None and not guard():\n                return False\n'
-     '            record = self._get(self.RUN_PREFIX + run_id) if run_id else None',
-     '            record = self._get(self.RUN_PREFIX + run_id) if run_id else None'),
-    ('DS13', 'P the retry requeue is guarded',
-     '                        "guard": lambda: decision.matches(self._requirement_snapshot(agent, post["thread_id"], ids))}))',
-     '                        "guard": lambda: True}))'),
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)',
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)'),
+    ('DS13', 'P the retry requeue is guarded',     # (re-anchored: Sol's review of 31b598b)
+     '                        "guard": lambda: (lambda snap: decision.matches(snap) and not self._denied_in(snap))(',
+     '                        "guard": lambda: (lambda snap: True)('),
     ('DS13', 'P a guard is asked inside the requeue',
      '            if guard is not None and not guard():\n                return False\n            seen = c.execute(',
      '            seen = c.execute('),
@@ -690,6 +690,32 @@ ROWS = [
      "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids), project)",
      "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids),\n"
      "                                   self.board._thread_row(thread_id)['project'])"),
+    # Sol's review of 31b598b: the failure record and the block in one guarded transaction; denial at the requeue
+    ('DS13', 'Sol 31b598b 1 the failure record follows the guard',
+     '            if guard is not None and not guard():\n                return False\n'
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n',
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '            if guard is not None and not guard():\n                return False\n'
+     '            if run is not None:\n'),
+    ('DS13', "Sol 31b598b 1 the failure record is in the block's transaction",
+     '            if run is not None:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '                if post_id is None:',
+     '            if False:\n                self._put(c, self.RUN_PREFIX + run["run_id"], run)\n'
+     '                if post_id is None:'),
+    ('DS13', "Sol 31b598b 1 key off the failure keeps main's two writes",
+     '                self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error)\n',
+     '                self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: True)\n'),
+    ('DS13', 'Sol 31b598b 2 the requeue checks denial against the same snapshot',
+     'decision.matches(snap) and not self._denied_in(snap))(', 'decision.matches(snap))('),
+    ('DS13', 'Sol 31b598b C the failed start is one guarded transaction',
+     '            if decision is None:\n                self._record(record)\n                remove_browser_output(record)',
+     '            if True:\n                self._record(record)\n                remove_browser_output(record)'),
+    ('DS13', 'Sol 31b598b C a stale failed start is given back for a fresh decision',
+     '                remove_browser_output(record)\n                item["requeue"] = True\n',
+     '                remove_browser_output(record)\n'),
+    ('DS13', 'Sol 31b598b C the given-back record names no request',
+     '"unpublished_request_ids": record.pop("request_ids", []),',
+     '"unpublished_request_ids": record.get("request_ids", []),'),
     ('AC13', 'Sol e21d9c4 4 only a board refusal passes a holder over',
      '    except BoardError as e:', '    except Exception as e:'),
     ('DS13', 'Sol e21d9c4 5 the early requirements check keeps its typed deferral',

@@ -2345,9 +2345,11 @@ class Dispatcher:
                                                                                       **_given(decision))))
                 if error is None:
                     # (structure P) the requeue is guarded: inside its transaction the requirements must still be the
-                    # ones the clean result was computed for (the one comparison), else it stays blocked for now
+                    # ones the clean result was computed for (the one comparison) and, against that same snapshot, no
+                    # origin denied since (Sol's review of 31b598b); else it stays blocked, no retry spent
                     self._requeue_preflight_block(row, agent, now, **({} if decision is None else {
-                        "guard": lambda: decision.matches(self._requirement_snapshot(agent, post["thread_id"], ids))}))
+                        "guard": lambda: (lambda snap: decision.matches(snap) and not self._denied_in(snap))(
+                            self._requirement_snapshot(agent, post["thread_id"], ids))}))
         except Exception:
             log.exception("preflight retry pass failed")
 
@@ -2868,19 +2870,20 @@ class Dispatcher:
                 # (C3-2c-d) a GENUINE preflight failure: every routing answer it used was this pass's decision (the
                 # bot's finding on 312e9dc and window 3 closed: no later read of readiness can make it, or unmake it)
                 decision.kind, decision.error = FAILED, error
-                # (structure P) the terminal write is guarded: inside its transaction a fresh requirement snapshot must
-                # still be the decision's (the one comparison), else nothing is written (no record, no block) and the
-                # item defers: a result computed for requirements that changed is not acted on
+                # (structure P; Sol's review of 31b598b) ONE write transaction: a fresh requirement snapshot must still
+                # be the decision's (the one comparison), then the `preflight_failed` record and the block commit
+                # together; else nothing is written and the item defers. (No denial check: a denial since the decision
+                # does not make a failure wrong, and a failure that IS a denial would defer for ever.)
                 ids = [item["post_id"]] if item.get("post_id") else []
                 if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (
-                        decision.matches(self._requirement_snapshot(agent, thread_id, ids)))) is False:
+                        decision.matches(self._requirement_snapshot(agent, thread_id, ids))), run={
+                        "run_id": self._run_id(item["seq"], agent), "agent": agent, "thread_id": thread_id,
+                        "rule_id": rule["id"], "post_seq": item["seq"], "request_ids": ids,
+                        "status": "preflight_failed", "error": error, "started_at": now, "ended_at": now,
+                        "pid": None}) is False:
                     item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": decision.node}
                     changed = True
                     continue
-                self._record({"run_id": self._run_id(item["seq"], agent), "agent": agent,
-                              "thread_id": thread_id, "rule_id": rule["id"], "post_seq": item["seq"],
-                              "request_ids": ids, "status": "preflight_failed", "error": error, "started_at": now,
-                              "ended_at": now, "pid": None})
                 del pending[key]
                 changed = True
                 continue
@@ -2970,18 +2973,25 @@ class Dispatcher:
                     and row["assigned_session"] is None)
 
     def _request_failure(self, post_id: int | None, agent: str, reason: str, run_id: str | None = None,
-                         stopped: bool = False, guard: Callable[[], bool] | None = None) -> bool | None:
+                         stopped: bool = False, guard: Callable[[], bool] | None = None,
+                         run: dict | None = None) -> bool | None:
         """Settle the requests a failed or ended run left unsettled. `stopped`: the run ended by itself or was stopped
         for a maintenance restart (requeue.requeue_stop); its generic requests go back to the queue, up to
         requeue.MAX_RETRIES times a day per request, and are blocked only after that. Otherwise (a halt, a failed
         start or preflight) they are blocked. The decision for this post is recorded on the run in the same
-        transaction. (C3-2c-d, structure P) `guard` (the key-on dispatcher's terminal preflight failure): asked FIRST
-        inside this transaction; False writes nothing and returns False (the result is stale)."""
-        if post_id is None:
+        transaction. (C3-2c-d, structure P) `guard` (the key-on dispatcher's failed preflight or start): asked FIRST
+        inside this transaction; False writes nothing and returns False (the result is stale). `run` (with `guard`):
+        the failure's run record, written in this same transaction after the guard, so the record and the block
+        commit together or not at all."""
+        if post_id is None and run is None:
             return
         with db.write_tx(self.board.conn) as c:
             if guard is not None and not guard():
                 return False
+            if run is not None:
+                self._put(c, self.RUN_PREFIX + run["run_id"], run)
+                if post_id is None:
+                    return
             record = self._get(self.RUN_PREFIX + run_id) if run_id else None
             post = c.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
             if post is None:
@@ -4101,9 +4111,30 @@ class Dispatcher:
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}
-            self._record(record)
-            remove_browser_output(record)
-            self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id)
+            if decision is None:
+                self._record(record)
+                remove_browser_output(record)
+                self._request_failure(item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id)
+            elif self._request_failure(
+                    item.get("post_id"), agent, "Runner failed to start: " + record["error"], run_id, run=record,
+                    guard=lambda: decision.matches(self._requirement_snapshot(agent, thread_id,
+                                                                              record["request_ids"]))) is False:
+                # (Sol's review of 31b598b, point C) the failed start's record and block are ONE guarded transaction,
+                # as the failed preflight's: its requirements changed since, so nothing is settled; it is given back
+                # as at publication (`RouteChanged`) and waits for a fresh decision
+                record.pop("error", None)
+                record |= {"status": "unpublished", "unpublished_request_ids": record.pop("request_ids", []),
+                           "note": "its requirements changed before its failed start was settled; it waits for a "
+                                   "fresh decision"}
+                self._record(record)
+                remove_browser_output(record)
+                item["requeue"] = True
+                item["deferred"] = {"reason": REQUIREMENTS_CHANGED, "node": node}
+                log.info("not settling the failed start of %s for thread %s: its requirements changed; it waits",
+                         agent, thread_id)
+                return
+            else:
+                remove_browser_output(record)
             log.warning("could not start %s for thread %s: %s", agent, thread_id, record["error"])
             return
         self.running[run_id] = _Run(run_id, agent, thread_id, rule["id"], item["seq"], child, now, str(log_path),

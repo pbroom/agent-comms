@@ -28956,3 +28956,46 @@ gate is the same call with no decision. `guard=` and `requirement=` default to m
   re-anchored and caught. Stale rows re-applied (all caught): DS12 key gate, the node-wait rows, the handoff's request,
   original route, successor route and approval, the route needs, genuine handoff, AC13 revalidate-first and board
   refusal, the early typed deferral, the one read's fallback, and both Bot 157 blocker rows.
+
+### Sol's review of 31b598b: the guarded failures commit whole; denial at the requeue
+
+**Finding 1 (held).** On 31b598b the key-on terminal preflight failure was two commits: `_request_failure` (the guard,
+then the block) and then `_record` (`preflight_failed`, not checked again). Drift between them left a failure record
+for requirements that had changed. A crash between them left the request blocked with no `preflight_failed` record:
+no history of the attempt, and nothing for the retry to mark as requeued. **Now** `_request_failure(guard=, run=)`
+writes the record inside the block's transaction, after the guard. The comparison, the record and the block commit
+together or not at all. A crash leaves neither, the trigger stays pending, and the next pass decides again. There is
+no denial check here. A denial recorded since the decision does not make a failure wrong (the request fails either
+way), and a failure that IS a denial would then defer for ever. **Key off:** c648b33's two writes, in its order and
+in its own transactions (`run` and `guard` are absent).
+
+**Finding 2 (held).** The retry's requeue guard compared requirements only, so a signed-in origin denied after the
+blockers (with the requirement set and the headless origins unchanged) was requeued, and a retry was spent. **Now**
+the guard asks `matches(snap) and not _denied_in(snap)` on one fresh snapshot, inside the requeue's transaction.
+
+**Point C: every write of a key-on pass after `_decide()`.**
+
+| Write | Transaction | Checked inside it |
+|---|---|---|
+| deferral, wait and pending state (`_save`) | the dispatcher's own state | none needed: typed words only |
+| handoff (`access.route_successor`) | its own | `_handoff_check`: request row, `matches`, `_denied_in`, routes, approval, account, busy |
+| `routed` record (`_record`, after the handoff) | separate | none needed: it reports a committed handoff, not requirements. A crash between the two leaves a successor with no `routed` record (as on main) |
+| terminal preflight failure (record and block) | ONE (`_request_failure`) | `matches` (no denial check, see above) |
+| reservation (`reserve_dispatch_launch`) | its own | `_launch_check` → `_route_check`: `matches`, `_denied_in`, `nodes.fits` |
+| `_launch`'s give-back (release claim, refund) | their own | none needed: undoes the reservation |
+| `starting` record, worktree record | separate | none needed: no requirement-derived field |
+| supervised publication (`nodes.assign`, record in the same transaction) | its own | `_route_check` (as above) plus readiness |
+| `unpublished` record and refund after `NotReady`/`RouteChanged` | separate | none needed: a give-back |
+| **failed start (`spawn_failed` and the block): found here** | was two (`_record`, then `_request_failure`); now ONE | `matches`; on drift the start is given back (`unpublished`, requeued, `requirements_changed`) |
+| `running` record after a local spawn | separate | the process already runs (not covered, as on main, both keys) |
+| retry requeue (`_requeue_preflight_block`, the record's `requeued` mark included) | its own | owner, pause, state and version, `matches`, `_denied_in`, retry budget |
+
+- Pins: `test_c3_2c_31b_drift_after_the_block_commit_finds_the_failure_record_already_written`;
+  `..._a_crash_inside_the_terminal_failure_leaves_neither_record_nor_block`;
+  `..._key_off_the_terminal_failure_records_then_blocks_in_two_transactions`;
+  `..._a_denial_just_before_the_retry_requeue_requeues_nothing`; `..._drift_just_before_a_failed_start_settles_nothing`;
+  `..._a_blockers_drift_is_never_a_failure_even_when_it_reverts` (a stale row: with the terminal guard,
+  "Bot 157 a blocker's drift defers the item in the pass" survived every older pin). The static site pin also requires
+  `_denied_in(snap)` in `_retry_preflight_blocks`.
+- Rows "Sol 31b598b …" (each applied by hand and caught). Re-anchored and caught: "P the terminal preflight failure is
+  guarded", "P a guard is asked first inside the failure write", "P the retry requeue is guarded".

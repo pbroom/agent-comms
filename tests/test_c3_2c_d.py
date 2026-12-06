@@ -1179,6 +1179,155 @@ def test_c3_2c_P_drift_just_before_the_retry_requeue_requeues_nothing(nenv, monk
     assert r["node"] == "laptop" and r["browser_access"] == [ORIGIN] and r.get("supervised") is True
 
 
+def no_route_world(nenv):
+    """Key on; grok's signed-in request has no route anywhere: a genuine preflight failure."""
+    nenv.d.config.nodes = {"laptop": GRANT}
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    return signed_in_request(nenv, "grok")
+
+
+def failure_record(nenv, post) -> list[dict]:
+    return [r for r in runs(nenv) if r["status"] == "preflight_failed" and post["id"] in r["request_ids"]]
+
+
+def test_c3_2c_31b_drift_after_the_block_commit_finds_the_failure_record_already_written(nenv, monkeypatch):
+    """(Sol's review of 31b598b, finding 1) The key-on terminal preflight failure: the comparison, the
+    `preflight_failed` record and the block are ONE write transaction. Drift landing where the block's transaction
+    used to end and the record's begin (right after `_request_failure` returns) finds both already committed, and no
+    later write follows it (the record is the one written under the comparison)."""
+    post = no_route_world(nenv)
+    real, seen = nenv.d._request_failure, {}
+
+    def racing(*a, **k):
+        out = real(*a, **k)
+        seen["record"] = failure_record(nenv, post)
+        seen["state"] = request_state(nenv, post)
+        same_origin_drift(nenv, post["id"])
+        monkeypatch.setattr(nenv.d, "_record", lambda *a, **k: seen.setdefault("later", True))
+        return out
+    monkeypatch.setattr(nenv.d, "_request_failure", racing)
+    nenv.d.tick()
+    assert len(seen["record"]) == 1 and seen["state"] == "blocked", seen
+    assert "later" not in seen, "no record written after the block's transaction"
+
+
+def test_c3_2c_31b_a_crash_inside_the_terminal_failure_leaves_neither_record_nor_block(nenv, monkeypatch):
+    """(Sol's review of 31b598b, finding 1) A crash while the failure record is written: the block is rolled back
+    with it (on 31b598b the block had already committed: a blocked request with no `preflight_failed` record)."""
+    post = no_route_world(nenv)
+    real = nenv.d._put
+
+    def crashing(c, key, value):
+        if isinstance(value, dict) and value.get("status") == "preflight_failed":
+            raise RuntimeError("crash")
+        return real(c, key, value)
+    monkeypatch.setattr(nenv.d, "_put", crashing)
+    with pytest.raises(RuntimeError):
+        nenv.d.tick()
+    assert failure_record(nenv, post) == [] and request_state(nenv, post) == "queued"
+
+
+def test_c3_2c_31b_key_off_the_terminal_failure_records_then_blocks_in_two_transactions(nenv, monkeypatch):
+    """(Sol's review of 31b598b, rule A) Key off: c648b33's two writes, in its order and its transactions: `_record`
+    (the `preflight_failed` record), then `_request_failure` (the block) with no guard and no record."""
+    nenv.d.config.nodes = {"laptop": GRANT}
+    hi(nenv, "laptop", cap=ready())
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    calls = []
+    for name in ("_record", "_request_failure"):
+        real = getattr(nenv.d, name)
+
+        def call(*a, _name=name, _real=real, **k):
+            calls.append((_name, sorted(k)))
+            return _real(*a, **k)
+        monkeypatch.setattr(nenv.d, name, call)
+    nenv.d.tick()
+    assert calls == [("_record", []), ("_request_failure", [])], calls
+    assert len(failure_record(nenv, post)) == 1 and request_state(nenv, post) == "blocked"
+
+
+def test_c3_2c_31b_a_denial_just_before_the_retry_requeue_requeues_nothing(nenv, monkeypatch):
+    """(Sol's review of 31b598b, finding 2) A request blocked at preflight now passes (the laptop holds grok's
+    sign-in); just before the requeue commits, its origin is denied by policy. The requirement set and the headless
+    origins are unchanged (the comparison is equal), but the denial is checked against the same snapshot: nothing
+    requeued, no retry spent, the block stays, nothing launched."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert request_state(nenv, post) == "blocked"
+    compared = []
+    real_matches = dispatch.Decision.matches
+    monkeypatch.setattr(dispatch.Decision, "matches", lambda self, snap: compared.append(
+        real_matches(self, snap)) or compared[-1])
+    before(monkeypatch, nenv.d, "_requeue_preflight_block", lambda: deny(nenv))
+    nenv.clock.advance(dispatch.Dispatcher.PREFLIGHT_RETRY_SECONDS + 1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    assert compared and compared[-1] is True, "the comparison is equal"
+    assert request_state(nenv, post) == "blocked"
+    assert nenv.board.conn.execute("SELECT 1 FROM board_state WHERE key = ?", (
+        f"{dispatch.Dispatcher.PREFLIGHT_RETRY_PREFIX}{post['id']}.grok",)).fetchone() is None, "no retry spent"
+    assert [r["status"] for r in runs(nenv)] == ["preflight_failed"]
+
+
+def test_c3_2c_31b_drift_just_before_a_failed_start_settles_nothing(nenv, monkeypatch):
+    """(Sol's review of 31b598b, point C) The key-on failed start (`spawn_failed`, before any publication) is one
+    guarded transaction as the failed preflight is: its requirements change (a same-origin lineage source), then the
+    start fails. No block, no `spawn_failed` record; given back and deferred (`requirements_changed`); the next pass
+    launches it once."""
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    post = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, post["id"], source["id"])
+    real, state = nodes.assign, {"done": False}
+
+    def failing(*a, **k):
+        if not state["done"]:
+            state["done"] = True
+            same_origin_drift(nenv, post["id"])
+            raise RuntimeError("the start failed")
+        return real(*a, **k)
+    monkeypatch.setattr(nodes, "assign", failing)
+    charged = left(nenv)
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert [r["status"] for r in runs(nenv)] == ["unpublished"]
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["browser_access"] == [ORIGIN]
+
+
+def test_c3_2c_31b_a_blockers_drift_is_never_a_failure_even_when_it_reverts(nenv, monkeypatch):
+    """(The STALE ROWS rule on Sol's review of 31b598b) A blocker meets a requirement the decision never saw (a
+    same-origin lineage source linked just before it); the link is gone again before any failure write could compare.
+    The blocker's `requirements_changed` defers the item in the pass: it is never a preflight failure (the terminal
+    guard alone would find the snapshot equal again and write `preflight_failed: requirements_changed`)."""
+    from agent_comms import recovery
+    laptop_signed_in(nenv)
+    source = signed_in_request(nenv, "grok")
+    block(nenv, source)
+    post = human_post(nenv, ["grok"], body="Recover the earlier request")
+    link(nenv, post["id"], source["id"])
+    before(monkeypatch, nenv.d, "_browser_blocker", lambda: same_origin_drift(nenv, post["id"]))
+    before(monkeypatch, nenv.d, "_request_failure", lambda: nenv.board.conn.execute(
+        "DELETE FROM board_state WHERE key = ?", (recovery.PREFIX + f"{post['id']}.2",)))
+    charged = left(nenv)
+    nenv.d.tick()
+    assert [r for r in runs(nenv) if r["status"] == "preflight_failed"] == []
+    held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
+
+
 def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     """(Structure P, Sol's condition 4) The validation points ask `Decision.matches` and nothing else: the blockers'
     `_validated`, the reservation's and publication's `_route_check`, the handoff's `_handoff_check`, `_launch`'s own
@@ -1191,6 +1340,7 @@ def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     for name in ("_route_check", "_handoff_check"):
         assert "_route_inputs(" not in src[name] and "_signed_in_origins(" not in src[name], name
         assert "_denied(" not in src[name] and "_denied_in(" in src[name], name
+    assert "_denied_in(snap)" in src["_retry_preflight_blocks"]     # (Sol's review of 31b598b, finding 2)
     assert not hasattr(dispatch.Dispatcher, "_denied")
     matches = inspect.getsource(dispatch.Decision.matches)
     assert "requirement_keys(snap.own)" in matches and "requirement_keys(snap.fallback)" in matches
