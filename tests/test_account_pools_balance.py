@@ -762,6 +762,17 @@ def test_a_delayed_older_first_report_after_activation_is_turned_away_from_the_f
     assert "reset override" not in got.why and "unverified" not in got.why
 
 
+def test_the_floor_is_mains_weekly_time_as_it_stood_before_this_hellos_merge(penv):
+    """The 92% goes stale on the very hello that carries the older report: main's prune drops it, but the floor is
+    main's windows as they stood BEFORE the merge, so the older report is still turned away from the field."""
+    wk(penv, CODE, 92, resets_in=3 * 86400)        # before any policy: main's windows only
+    policy(penv, reserve={CODE: 10})
+    penv.clock.advance(61 * 60)
+    wk(penv, CODE, 50, resets_in=2 * H, age=62 * 60)        # older than the 92%, which this hello prunes
+    assert kept(penv, "claude-code", "seven_day") == {}, "main's prune: as main"
+    assert fld(penv) == {}, "turned away by main's pre-merge time"
+
+
 def test_an_equal_time_or_newer_first_report_after_activation_is_taken(penv):
     wk(penv, CODE, 92)
     policy(penv, reserve={CODE: 10})
