@@ -28662,7 +28662,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 39 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 40 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28724,3 +28724,14 @@ by hand and caught.
    account). Rows `Pool show reads its rows and preview in one transaction`, `... at one moment`.
 Every row in a function this round changed (`_kept_weekly`, `store_usage`'s retention, `show` and `_show`) was
 applied again by hand and caught.
+
+**Sol's review of b8496ae**, verified against the code before it was changed:
+1. *The 16-window cap could still evict the weekly reading's time* (true: `store_usage` keeps the newest
+   USAGE_WINDOWS_MAX windows per runner, so sixteen newer windows pushed the kept `seven_day` reading out, and once
+   they expired an older delayed weekly report with a reset ahead came back as an estimate and could win the
+   override). Under a policy the weekly reading is now kept FIRST within the cap and the newest others fill the rest
+   (the cap stays sixteen); without a policy the cap keeps the newest, as on main. Pins `test_sixteen_newer_windows_
+   never_push_the_weekly_readings_time_out` (through `store_usage`: the cap holds with the weekly reading inside it,
+   the newer windows expire, the older report is turned away, no override: the primary), `test_without_a_policy_the_
+   cap_keeps_the_newest_windows_as_before`; row `Pool balance newer windows never push the weekly reading's time out
+   of the cap`. `store_usage`'s other row (`... the record keeps the weekly estimate`) was applied again and caught.
