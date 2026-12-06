@@ -42,7 +42,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Callable
 
 from . import access as _access, db, run_attempts
 from .core import Board, Conflict, Forbidden, Invalid, NotFound, Principal
@@ -67,7 +67,28 @@ NODE_REASONS = ("supervision_not_working", "journal_not_whole", "outbox_unreadab
 
 class NotReady(Conflict):
     """(C3-2c-c part 2) A supervised assignment's node is not ready inside the publication transaction: nothing is
-    published (the dispatcher's launch waits for a ready node)."""
+    published (the dispatcher's launch waits for a ready node). (C3-2c-d) `why`: the typed reason, for the status."""
+
+    def __init__(self, message: str = "", why: str | None = None):
+        super().__init__(message)
+        self.why = why
+
+
+# (C3-2c-d) Why a node chosen for a route no longer fits it (`fits`), beside the readiness reasons above
+ROUTE_GONE = "route_gone"     # it no longer offers this route: unseen past NODE_STALE_SECONDS, its runner, project,
+#                               headless browser or signed-in access gone, or the hub's grant no longer covers it
+NODE_FULL = "node_full"       # it has no room for one more run (its max_concurrent)
+
+
+class RouteChanged(NotReady):
+    """(C3-2c-d) What a supervised assignment's route was chosen for no longer holds inside the publication
+    transaction (`fits`: its runner, browser access or headless browser, or its room): nothing is published, and the
+    dispatcher's launch is given back for a fresh decision on a later pass."""
+
+    def __init__(self, node: str, why: str):
+        super().__init__(f"node {node} no longer fits this run's route ({why}): nothing is published", why)
+
+
 MAX_ITEMS = 200
 STATES = ("assigned", "running", "ended")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -297,6 +318,13 @@ def readiness(info: Any, now: float) -> str | None:
     if cap.get("ready") is not True:
         return cap.get("reason") if cap.get("reason") in NODE_REASONS else NOT_READY
     return None
+
+
+def readiness_at(info: Any) -> float | None:
+    """(C3-2c-d) The time of a node's latest readiness statement (its hello's), or None: a decision's freshness."""
+    cap = info.get("run_attempts") if isinstance(info, dict) else None
+    at = cap.get("at") if isinstance(cap, dict) else None
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
 
 
 _HELD_KEYS = {"launch", "checkout", "session", "reason", "final"}
@@ -545,6 +573,25 @@ def unready(board: Board, project: str, agent: str, runtime: str | None, allowed
             if (why := readiness(info, now)) is not None}
 
 
+def fits(board: Board, node: str, project: str, agent: str, runtime: str | None,
+         allowed: dict[str, dict] | None = None, *, headless_browser: bool = False,
+         browser_origins: list[str] | None = None, room: bool = True, ready: bool = True) -> str | None:
+    """(C3-2c-d) Whether `node`, chosen for this route earlier, still takes it NOW, by `node_for`'s own filters (the
+    hub's grant, the node's projects and runner, its headless browser, its signed-in access, its liveness), its
+    readiness (with `ready`) and its room (with `room`): None, or why not (a typed word: ROUTE_GONE, a readiness reason,
+    NODE_FULL). Read on the caller's connection, so inside its transaction when it has one."""
+    now = board.now()
+    info = next((i for i in _candidates(board, project, agent, runtime, allowed, headless_browser=headless_browser,
+                                        browser_origins=browser_origins, now=now) if i["node"] == node), None)
+    if info is None:
+        return ROUTE_GONE
+    if ready and (why := readiness(info, now)) is not None:
+        return why
+    if room and _active_runs(board.conn, node) >= int(info.get("max_concurrent") or 1):
+        return NODE_FULL
+    return None
+
+
 def _candidates(board: Board, project: str, agent: str, runtime: str | None, allowed: dict[str, dict] | None, *,
                 headless_browser: bool, browser_origins: list[str] | None, now: float, sessions: bool = False,
                 live_only: bool = True):
@@ -574,12 +621,15 @@ def _candidates(board: Board, project: str, agent: str, runtime: str | None, all
         yield info
 
 
-def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = None) -> None:
+def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = None,
+           check: Callable[[], str | None] | None = None) -> None:
     """Record an assignment for `node` (called by the hub's dispatcher, in its own process). (C3-2c-b-3) `also`: one
     more (key, value) written in the SAME transaction (the dispatcher's own record of a supervised run, so both
     ownership records commit together, or neither does). (C3-2c-c part 2) A supervised (marked) assignment is published
     only while its node is ready, read again INSIDE this transaction (`readiness`: its hello may have changed since the
-    dispatcher chose it); else `NotReady` and nothing is written. An ordinary one is main's."""
+    dispatcher chose it); else `NotReady` and nothing is written. (C3-2c-d) `check`, for a marked one only: what else
+    its route was chosen for, asked after readiness and before any write, in this transaction (the dispatcher's
+    `fits`); a reason makes it `RouteChanged` and nothing is written. An ordinary one is main's."""
     now = board.now()
     record = {"node": node, "state": "assigned", "pid": None, "exit_code": None, "stop": None, "error": None,
               "created_at": now, "updated_at": now, **run}
@@ -589,7 +639,9 @@ def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = No
         # (Sol's review of fb13118, finding 5) judged at a time read INSIDE the transaction: a wait for the write lock
         # that crosses the freshness deadline must not publish on the earlier time
         if run_attempts.supervised(run) and (why := readiness(_get(c, NODE_PREFIX + node), board.now())) is not None:
-            raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published")
+            raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published", why)
+        if check is not None and run_attempts.supervised(run) and (why := check()) is not None:
+            raise RouteChanged(node, why)
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
         _put_also(c, also, now)
 

@@ -573,7 +573,13 @@ def request_blocker(board, post_id, recipient):
     if not req:
         return None
     project = board.conn.execute('SELECT t.project FROM posts p JOIN threads t ON t.id=p.thread_id WHERE p.id=?',(post_id,)).fetchone()[0]
-    gate = _gate(board,project,req['origin'])
+    return origin_blocker(board, project, req['origin'])
+
+
+def origin_blocker(board, project, origin):
+    """`request_blocker`'s gate for a requirement already read (C3-2c-d: the key-on dispatcher's blockers read the
+    requirements once and check each origin's policy from that read, never a second read of the requirement)."""
+    gate = _gate(board,project,origin)
     return 'browser policy denied; supported human permission change required' if gate['denied'] else None
 
 
