@@ -137,7 +137,8 @@ def test_prefer_no_longer_outranks_the_primary(penv):
 def test_unknown_weekly_usage(penv):
     policy(penv)
     got = pick(penv)
-    assert got["agent"] == WORK and "weekly usage not known, which counts as room" in got["why"]
+    assert got["agent"] == WORK and got["why"].endswith(
+        f"the primary: {WORK}'s weekly usage is not known, which counts as room"), "never 'more than 25% left'"
     wk(penv, CODE, 5)
     assert pick(penv, P2)["agent"] == WORK, "an unknown primary is the primary: unknown counts as room"
     wk(penv, WORK, 80)
@@ -202,15 +203,21 @@ def test_a_passed_reset_is_no_override_and_its_reading_is_unknown(penv):
     penv.node.hello()
     got = pick(penv)
     assert got["agent"] == WORK and "most weekly usage left" in got["why"], got
-    assert kept(penv, "claude-code", "seven_day")["percent"] == 30, "kept as a marker (its time), never counted"
+    assert fld(penv)["percent"] == 30, "kept in the policy's own field (its time), never counted"
+    assert kept(penv, "claude-code", "seven_day") == {}, "main's windows: pruned at its reset, as main"
     assert code_weekly(penv) == {"used": None, "kind": "unknown", "reset": None,
                                  "seen": penv.board.now() - 61, "out": False}
 
 
 def code_weekly(env) -> dict:
-    """What the policy reads of the second member's weekly window now (`weekly`, on the hub's record)."""
-    got = account_pools._observations(env.board.conn, "laptop", CODE, "claude-code")
+    """What the policy reads of the second member's weekly window now (`weekly`, on its own field)."""
+    got = account_pools._policy_observations(env.board.conn, "laptop", CODE, "claude-code")
     return account_pools.weekly(got, env.board.now(), account_pools._spawn(env.board).pool_headroom)
+
+
+def fld(env, key="claude-code", node="laptop") -> dict:
+    """The policy's own weekly observation for a runner (`WEEKLY_FIELD`), as stored."""
+    return account_pools.usage_view(env.board.conn, node).get(account_pools.WEEKLY_FIELD, {}).get(key, {})
 
 
 def test_a_missing_reset_cannot_win_the_override(penv):
@@ -388,20 +395,52 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
         assert "weekly usage is known" not in got.why
     monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", False)       # the one-line flip the owner may choose
     got = decide(penv)
-    assert got.agent == WORK and got.summary == "balance: none passed, the first keeping every reserve taken", got
+    assert got.agent == WORK and got.summary == "balance: one skipped only for a shorter window taken", got
+    assert (f"{WORK}, skipped only for a window shorter than the week, was taken rather than {CODE}, whose reserve "
+            "is unverified") in got.why and "no member passed the screen" not in got.why
     wk(penv, WORK, 95)      # skipped for its WEEKLY window too: the flip has nothing shorter to prefer
     assert decide(penv).agent == CODE
+
+
+def third_member(env, own_runner=False) -> None:
+    """A third Claude agent, `claude-three`, placeable on the laptop; with `own_runner`, its usage is its own (else it
+    shares the `claude-code` runner, and its usage, with `claude`)."""
+    from agent_comms.config import create_agent
+    create_agent(env.settings.agents_path, "claude-three", "claude-code")
+    env.board.sync_agents(force=True)
+    nodes_ = json.loads(json.dumps(env.board.s.dispatch["nodes"]))
+    nodes_["laptop"]["agents"].append("claude-three")
+    env.board.s.dispatch = {**env.board.s.dispatch, "nodes": nodes_}
+    if own_runner:
+        info = nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")
+        info["runners"].append("claude-three")
+        info["session_host"]["runners"]["claude-three"] = info["session_host"]["runners"]["claude-code"]
+        with db.write_tx(env.board.conn) as c:
+            nodes._put(c, nodes.NODE_PREFIX + "laptop", info, "laptop", env.board.now())
+
+
+def test_the_flip_takes_only_a_member_skipped_for_a_shorter_window_and_says_so(penv, monkeypatch):
+    """Sol 6d21164 3: three members; work screened for its WEEKLY window (first in order), claude-three screened only
+    for its five-hour one, personal passing with an unverified reserve. Flipped: claude-three, never work (which the
+    general fallback would take first), with the flip's own reason."""
+    third_member(penv, own_runner=True)
+    spawn_cfg(penv, pools={POOL: [WORK, "claude-three", CODE]},
+              pool_headroom={"balance": {POOL: {"reserve": {CODE: 10}}}})
+    wk(penv, WORK, 95)
+    seen(penv, "claude-three", percent=95, window="five_hour", resets_in=H)
+    wk(penv, "claude-three", 40)
+    assert decide(penv).agent == CODE, "the owner's ruling: the unverified member"
+    monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", False)
+    got = decide(penv)
+    assert got.agent == "claude-three" and got.summary == "balance: one skipped only for a shorter window taken", got
+    assert ("claude-three, skipped only for a window shorter than the week, was taken rather than claude, whose "
+            "reserve is unverified") in got.why
 
 
 def test_an_unverified_reserve_ranks_below_a_plain_unknown_member(penv):
     """Review of 87c898d B1(c): three members; the first skipped for five hours; the second has a reserve it cannot
     verify, the third nothing at stake. The third is taken, though the project's order puts the second first."""
-    from agent_comms.config import create_agent
-    create_agent(penv.settings.agents_path, "claude-three", "claude-code")
-    penv.board.sync_agents(force=True)
-    nodes_ = json.loads(json.dumps(penv.board.s.dispatch["nodes"]))
-    nodes_["laptop"]["agents"].append("claude-three")
-    penv.board.s.dispatch = {**penv.board.s.dispatch, "nodes": nodes_}
+    third_member(penv)
     spawn_cfg(penv, pools={POOL: [WORK, CODE, "claude-three"]},
               pool_headroom={"balance": {POOL: {"reserve": {CODE: 10}}}})
     seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
@@ -419,7 +458,9 @@ def test_the_fallback_takes_a_member_out_of_weekly_usage_last(penv):
     wk(penv, WORK, 100)
     wk(penv, CODE, 91)
     got = decide(penv)
-    assert got.agent == CODE and got.summary == "balance: none passed, the first taken, a reserve not kept", got
+    assert got.agent == CODE and got.summary == "balance: none passed, one at its reserve line taken, a reserve not kept"
+    assert ("the first at or past its reserve line (none with weekly usage left keeps every reserve) was taken "
+            "anyway") in got.why, "never 'the first that can be started': work, earlier, was passed over"
     assert f"was taken anyway: headroom never refuses work; out of weekly usage, so taken last: {WORK}" in got.why
     assert (f"{CODE}'s 10% reserve is not kept (its weekly usage is at 91%): every other member that can be started "
             "is out of weekly usage") in got.why
@@ -433,7 +474,8 @@ def test_two_held_members_take_the_first_and_say_the_reserve_was_not_kept(penv):
     wk(penv, WORK, 85)
     wk(penv, CODE, 85)
     got = pick(penv)
-    assert got["agent"] == WORK and got["summary"] == "balance: none passed, the first taken, a reserve not kept"
+    assert got["agent"] == WORK and got["summary"] == (
+        "balance: none passed, one at its reserve line taken, a reserve not kept")
     assert "every other member was skipped or is held by its own reserve" in got["why"]
 
 
@@ -444,7 +486,7 @@ def test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_outra
     policy(penv)
     wk(penv, WORK, 80, resets_in=3 * 86400)
     wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
-    assert kept(penv, "claude-code", "seven_day")["observed_at"] == penv.board.now() - 2 * H, "its own time"
+    assert fld(penv)["observed_at"] == penv.board.now() - 2 * H, "its own time"
     got = pick(penv)
     assert got["agent"] == WORK, "a fresh reading outranks a stale estimate"
     penv.clock.advance(2 * H)
@@ -454,10 +496,10 @@ def test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_outra
     penv.clock.advance(3 * 86400 + 1)
     penv.node.hello()
     assert code_weekly(penv)["kind"] == "unknown" and code_weekly(penv)["used"] is None, "after its reset: unknown"
-    assert kept(penv, "claude-code", "seven_day")["percent"] == 10, "... its time kept as a marker"
+    assert fld(penv)["percent"] == 10, "... its time kept in the field"
     penv.clock.advance(account_pools.RESET_HORIZON)
     penv.node.hello()
-    assert kept(penv, "claude-code", "seven_day") == {}, "gone once no older reading could still count"
+    assert fld(penv) == {}, "gone once no older reading could still count"
 
 
 def test_without_a_credible_reset_a_stale_weekly_reading_is_unknown(penv):
@@ -475,9 +517,9 @@ def test_a_newer_reading_whose_reset_has_passed_still_turns_away_an_older_one(pe
     policy(penv)
     wk(penv, WORK, 50)
     wk(penv, CODE, 40, resets_in=-60, age=H)       # newer: seen an hour ago, its reset already past then
-    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "kept: its time is the newest"
+    assert fld(penv)["percent"] == 40, "kept: its time is the newest"
     wk(penv, CODE, 5, resets_in=2 * H, age=2 * H)  # older and delayed, with a reset still ahead
-    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "the older reading is turned away"
+    assert fld(penv)["percent"] == 40, "the older reading is turned away"
     assert code_weekly(penv)["kind"] == "unknown"
     got = pick(penv)
     assert got["agent"] == WORK and "the primary" in got["why"], "no override, no estimate from the older reading"
@@ -495,17 +537,18 @@ def test_the_explicit_clear_replaces_the_estimate_and_an_older_report_never_brin
     wk(penv, WORK, 80)
     wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
     seen(penv, CODE, percent=None, window="seven_day", resets_in=3 * 86400, age=H + 1)
-    clear = kept(penv, "claude-code", "seven_day")
-    assert clear["percent"] is None and clear["observed_at"] == penv.board.now() - H - 1, "the clear, kept as a marker"
+    clear = fld(penv)
+    assert clear["percent"] is None and clear["observed_at"] == penv.board.now() - H - 1, "the clear, in the field"
     assert pick(penv)["agent"] == WORK, "the clear reads as unknown: it never wins a measured comparison"
     penv.clock.advance(2 * H)
     penv.node.hello()
-    assert kept(penv, "claude-code", "seven_day")["percent"] is None, "kept past stale_minutes"
+    assert fld(penv)["percent"] is None, "kept past stale_minutes"
     wk(penv, CODE, 10, resets_in=3 * 86400 - 2 * H, age=4 * H)      # a delayed report, older than the clear
-    assert kept(penv, "claude-code", "seven_day")["percent"] is None, "an older report never replaces the clear"
+    assert fld(penv)["percent"] is None, "an older report never replaces the clear"
+    assert code_weekly(penv)["kind"] == "unknown"
     penv.clock.advance(account_pools.RESET_HORIZON)
     penv.node.hello()
-    assert kept(penv, "claude-code", "seven_day") == {}, "gone once no older reading could still count"
+    assert fld(penv) == {}, "gone once no older reading could still count"
 
 
 def test_without_a_policy_a_stale_clear_is_pruned_as_before(penv):
@@ -524,18 +567,38 @@ def test_sixteen_newer_windows_never_push_the_weekly_readings_time_out(penv):
         penv.clock.advance(1)       # each window strictly newer than the one before
         seen(penv, CODE, percent=10, window=f"w{i}")
     record = account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]
-    assert list(record) == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))] + ["seven_day"], \
-        "main's sixteen, newest first, and the weekly reading's time IN ADDITION, last"
-    assert record["seven_day"]["percent"] == 40, "expired by main's rule: kept whole (it reads unknown)"
+    assert list(record) == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))], "main's sixteen"
+    assert fld(penv)["percent"] == 40, "the policy's field, untouched by the cap"
     penv.clock.advance(61 * 60)
     penv.node.hello()
-    assert set(account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]) == {"seven_day"}, \
-        "the newer windows expired; the weekly reading's time stays"
-    wk(penv, CODE, 5, resets_in=2 * H, age=3 * H)      # delayed, older than the weekly reading kept
-    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "the older report is turned away"
+    assert "claude-code" not in account_pools.usage_view(penv.board.conn, "laptop"), "main's windows expired"
+    wk(penv, CODE, 5, resets_in=2 * H, age=3 * H)      # delayed, older than the field's reading
+    assert fld(penv)["percent"] == 40, "the older report is turned away"
     assert code_weekly(penv)["kind"] == "unknown"
     got = pick(penv)
     assert got["agent"] == WORK and "the primary" in got["why"], got
+
+
+def test_a_verified_reserve_stays_verified_and_held_under_cap_pressure(penv):
+    """Sol 6d21164 1: personal fresh at 92% (its reserve line is 90) with a reset in two hours, then sixteen newer
+    windows of its runner. The field keeps the whole observation: personal stays held, never the reset override."""
+    spawn_cfg(penv, pool_headroom={"skip_at_percent": 95, "balance": {POOL: {"reserve": {CODE: 10}}}})
+    wk(penv, WORK, 40)
+    wk(penv, CODE, 92, resets_in=2 * H)
+    for i in range(account_pools.USAGE_WINDOWS_MAX):
+        penv.clock.advance(1)       # each strictly newer than the weekly reading; each resets at 20 seconds
+        seen(penv, CODE, percent=10, window=f"w{i}", age=0, resets_in=20 - i - 1)
+    assert "seven_day" not in kept_all(penv, "claude-code"), "main's cap cut it from main's windows"
+    assert fld(penv)["percent"] == 92 and code_weekly(penv)["kind"] == "fresh"
+    got = decide(penv)
+    assert got.agent == WORK and f"{CODE} is held back by its 10% reserve (its weekly usage is at 92%)" in got.why, got
+    # Sol 6d21164 2: the newer windows expire at their resets; a delayed OLDER weekly report then reaches main's
+    # windows (main, having evicted the newer one, takes it), but never the policy's field: personal stays held.
+    penv.clock.advance(10)
+    wk(penv, CODE, 50, resets_in=3 * H, age=30)
+    assert kept_all(penv, "claude-code")["seven_day"]["percent"] == 50, "main's windows: as main"
+    assert fld(penv)["percent"] == 92, "the policy's field: the newer observation"
+    assert decide(penv).agent == WORK, "held, never the reset override on the older report"
 
 
 def other_pool_balanced(env) -> None:
@@ -560,16 +623,15 @@ def kept_all(env, key) -> dict:
 
 def test_a_pool_without_a_policy_keeps_mains_newest_sixteen_under_cap_pressure(penv):
     """Review of 87c898d S1: a fresh weekly 95% (over the line) is the oldest of seventeen windows. Main keeps the
-    newest sixteen, so the weekly reading is out of what any read sees; beside a balanced pool it is kept only as its
-    TIME (a null percent, unknown to everyone), so this pool still chooses and says what main does."""
+    newest sixteen, so the weekly reading is out of what any legacy read sees; beside a balanced pool it lives only in
+    the policy's own field, so this pool still chooses and says what main does."""
     other_pool_balanced(penv)
     wk(penv, WORK, 95, resets_in=3 * 86400)
     for i in range(account_pools.USAGE_WINDOWS_MAX):
         penv.clock.advance(1)
         seen(penv, WORK, percent=10, window=f"w{i}")
-    record = kept_all(penv, WORK)
-    assert list(record)[:-1] == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))], "main's sixteen"
-    assert record["seven_day"]["percent"] is None and record["seven_day"]["exhausted"] is False, "its time only"
+    assert list(kept_all(penv, WORK)) == [f"w{i}" for i in reversed(range(account_pools.USAGE_WINDOWS_MAX))]
+    assert fld(penv, WORK)["percent"] == 95, "the field, which no legacy reader reads"
     got = pick(penv)
     assert got["agent"] == WORK and got["why"] == f"{WORK} from pool {POOL}: first choice", got
 
@@ -606,6 +668,100 @@ def test_without_a_policy_every_expired_weekly_reading_is_pruned_as_before(penv)
     penv.clock.advance(2 * H + 1)
     penv.node.hello()
     assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def _main_account_pools():
+    """main c648b33's account_pools.py, loaded from git: its `store_usage` is the reference for main's windows."""
+    import importlib.util
+    import subprocess
+    from pathlib import Path
+    got = subprocess.run(["git", "show", "c648b332fcefe526b718d0251049b1721fc0082b:agent_comms/account_pools.py"],
+                         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+    if got.returncode != 0:
+        pytest.skip("main's account_pools.py cannot be read from git here")
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("agent_comms._main_account_pools", None))
+    mod.__package__ = "agent_comms"
+    import sys
+    sys.modules[mod.__name__] = mod     # (its dataclass looks its module up while the class is made)
+    try:
+        exec(compile(got.stdout, "c648b33:agent_comms/account_pools.py", "exec"), mod.__dict__)
+    finally:
+        sys.modules.pop(mod.__name__, None)
+    return mod
+
+
+def _o(window, pct, reset=None, age=0.0, exhausted=False) -> dict:
+    return {"window": window, "label": None, "percent": pct, "resets_at": reset, "exhausted": exhausted, "age": age}
+
+
+T0, RA, RB = 1_800_000_000.0, "r1", "r2"
+# (when, node, runners offered, usage): cap pressure on a weekly reading; a delayed older weekly report main accepts
+# once it evicted its entry; the sixteen newer windows expiring; sixteen fresh windows seen BEFORE the weekly one; an
+# explicit clear; a second node with resets passing; a runner withdrawn.
+HELLOS = ([(T0, "a", [RA], {RA: [_o("seven_day", 92, T0 + 2 * H, age=10)]}),
+           (T0 + 1, "a", [RA], {RA: [_o(f"w{i}", 10) for i in range(16)]}),
+           (T0 + 2, "a", [RA], {RA: [_o("seven_day", 50, T0 + 3 * H, age=30)]}),
+           (T0 + 61 * 60, "a", [RA], {}),
+           (T0 + 62 * 60, "a", [RA], {RA: [_o(f"v{i}", 20, age=30 * 60) for i in range(16)]}),
+           (T0 + 63 * 60, "a", [RA], {RA: [_o("seven_day", None)]}),
+           (T0 + 64 * 60, "b", [RA, RB], {RA: [_o("five_hour", 95, T0 + 65 * 60)],
+                                          RB: [_o("seven_day", 30, T0 + 70 * 60), _o("five_hour", 40, T0 + 66 * 60)]}),
+           (T0 + 71 * 60, "b", [RA, RB], {}),
+           (T0 + 72 * 60, "b", [RA], {})])
+
+
+def test_the_windows_are_mains_on_every_hello_with_or_without_a_policy(tmp_path):
+    """The ruled structure, 1 and 4: the same hellos through this head's `store_usage` (with a policy configured, and
+    without one) and through main c648b33's: main's windows, merged, capped, expired and ordered exactly, on every
+    hello; with a policy the one difference is the field; without one the stored JSON is main's."""
+    main = _main_account_pools()
+    conns = {k: db.connect(tmp_path / f"{k}.db") for k in ("main", "plain", "policy")}
+    for c in conns.values():
+        db.init_schema(c)
+    rules = dict(account_pools.HEADROOM_DEFAULTS)
+    balanced = rules | {"balance": {POOL: {}}}
+    seen_field = set()
+    for when, node, runners, usage in HELLOS:
+        clean = account_pools.clean_report(usage, runners)
+        for name, mod, headroom in (("main", main, rules), ("plain", account_pools, rules),
+                                    ("policy", account_pools, balanced)):
+            with db.write_tx(conns[name]) as c:
+                mod.store_usage(c, node, clean, runners, when, headroom)
+        for n in ("a", "b"):
+            raw = {k: conns[k].execute("SELECT value FROM board_state WHERE key = ?",
+                                       (account_pools.USAGE_PREFIX + n,)).fetchone() for k in conns}
+            assert raw["plain"] == raw["main"], (when, n, "no policy: byte for byte main's")
+            if raw["main"] is None:
+                continue
+            mine = json.loads(raw["policy"][0])
+            side = mine.pop(account_pools.WEEKLY_FIELD, None)
+            assert json.dumps(mine) == json.dumps(json.loads(raw["main"][0])), (when, n, "main's windows, exactly")
+            if side:
+                seen_field.add((n, tuple(side)))
+    assert ("a", (RA,)) in seen_field and ("b", (RB,)) in seen_field, "the field was written beside them"
+    final = json.loads(conns["policy"].execute("SELECT value FROM board_state WHERE key = ?",
+                                               (account_pools.USAGE_PREFIX + "a",)).fetchone()[0])
+    assert final[account_pools.WEEKLY_FIELD][RA]["percent"] is None, "node a: the clear, newest, kept"
+    final_b = json.loads(conns["policy"].execute("SELECT value FROM board_state WHERE key = ?",
+                                                 (account_pools.USAGE_PREFIX + "b",)).fetchone()[0])
+    assert account_pools.WEEKLY_FIELD not in final_b, "node b: its runner withdrawn, its field entry gone"
+
+
+def test_the_field_keeps_the_newest_observation_and_turns_an_older_one_away():
+    """The field's rules, one by one (`_weekly_field`): newest wins (an equal time replaces, as main); an older one is
+    turned away, cleared or not; dropped at RESET_HORIZON; only offered runners; only `seven_day`."""
+    f = account_pools._weekly_field
+    rep = lambda pct, age, window="seven_day": {"r": [_o(window, pct, age=age) | {"label": None}]}  # noqa: E731
+    got = f(None, rep(40, 10), ["r"], T0)
+    assert got["r"]["percent"] == 40 and got["r"]["observed_at"] == T0 - 10
+    assert f(got, rep(5, 20), ["r"], T0)["r"]["percent"] == 40, "older: turned away"
+    assert f(got, rep(7, 10), ["r"], T0)["r"]["percent"] == 7, "the same time: replaced, as main"
+    cleared = f(got, rep(None, 0), ["r"], T0)
+    assert cleared["r"]["percent"] is None and f(cleared, rep(5, 5), ["r"], T0)["r"]["percent"] is None
+    assert f(got, {}, ["r"], T0 - 10 + account_pools.RESET_HORIZON) == {}, "gone at its horizon"
+    assert f(got, {}, ["r"], T0 - 11 + account_pools.RESET_HORIZON)["r"]["percent"] == 40
+    assert f(got, {}, [], T0) == {}, "a runner no longer offered"
+    assert f(None, rep(40, 0, "seven_day_opus"), ["r"], T0) == {}, "only the all-models week"
 
 
 # ------------------------------------------------------------ opt-in: without a policy, main's

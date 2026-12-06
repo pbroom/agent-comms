@@ -37,6 +37,14 @@ ROWS = [
      'return 3 if doubt(x) else kinds[', 'return 2 if doubt(x) else kinds['),
     ('PB1', 'Pool balance an idle unverified member is taken over one skipped for a shorter window',     # (B1(a))
      'UNVERIFIED_FIRST = True', 'UNVERIFIED_FIRST = False'),
+    ('PB1', 'Pool balance the flip takes only a member skipped for a shorter window',     # (Sol 6d21164 3)
+     '        pick = shorter[0]       # the flip', '        pick = can[0]       # the flip'),
+    ('PB1', 'Pool balance an unknown primary is never said to have more than its threshold left',     # (6d21164 4)
+     'weekly usage is not known, which counts as room")',
+     'weekly usage is not known, which counts as room, more than {until:g}% left")'),
+    ('PB1', 'Pool balance the last fallback tier never says it took the first that can be started',     # (6d21164 4)
+     '"the first at or past its reserve line (none with weekly usage left "\n                    "keeps every reserve)"',
+     '"the first that can be started"'),
     ('PB1', 'Pool balance an unverified reserve taken is said as such, never as no figure known',     # (B1(b))
      '"order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r == 2 else',
      '"order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r >= 2 else'),
@@ -76,27 +84,30 @@ ROWS = [
      'fresh = now < (min(stale, reset) if reset is not None else stale)', 'fresh = True'),
     ('PB1', 'Pool balance a member at 100% weekly has none left',
      '"out": marked or (used is not None and used >= 100)}', '"out": marked}'),
-    ('PB1', 'Pool balance the estimate is kept only under a policy',     # (re-anchored: Sol 97809cf 1)
-     'return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY\n', 'return (obs.get("window") == WEEKLY\n'),
     ('PB1', 'Pool balance an estimate counts only until its reset',     # (moved to `weekly`: Sol 97809cf 1)
      'reset = reset if reset is not None and reset > now else None', 'reset = reset'),
-    # (Sol 961ba4c 4) the clear is kept as a marker, replacing the row "the explicit clear is never an estimate"
-    # (Sol 97809cf 1) generalized: every weekly reading's time is kept, not only the clear's (re-anchored, renamed)
-    ('PB1', "Pool balance a weekly reading's time is kept to turn away an older report",
-     '            and now < float(obs["observed_at"]) + RESET_HORIZON)', '            and False)'),
-    ('PB1', "Pool balance a weekly reading's time is kept no longer than an older reading could count",
-     'float(obs["observed_at"]) + RESET_HORIZON)', 'float(obs["observed_at"]) + 2 * RESET_HORIZON)'),
-    ('PB1', 'Pool balance the record keeps the weekly estimate',     # (re-anchored: 87c898d S1, now in `marker`)
-     '        if clean is None or not _kept_weekly(clean | {"observed_at": seen}, rules, now):\n            return None',
-     '        if True:\n            return None'),
-    # (Sol b8496ae 1's row "newer windows never push the weekly reading's time out of the cap" is retired: its
-    # weekly-first reordering is gone (87c898d S1); the time is kept IN ADDITION, the two rows below)
-    ('PB1', "Pool balance the weekly reading's time is kept beside main's order and selection",     # (87c898d S1)
-     '        kept = dict(live[:USAGE_WINDOWS_MAX])',
-     '        kept = dict((sorted(live, key=lambda x: x[0] != WEEKLY) if rules.get("balance") else live)'
-     '[:USAGE_WINDOWS_MAX])'),
-    ('PB1', 'Pool balance a weekly reading the cap cut while it counted is kept as its time only',     # (87c898d S1)
-     '        return o if not keep(o) else o | {"percent": None, "exhausted": False}', '        return o'),
+    # (6d21164 ruling) the policy's weekly observation lives in its OWN field beside main's windows. Retired with
+    # the code they named: "the estimate is kept only under a policy", "a weekly reading's time is kept to turn away
+    # an older report", "... kept no longer than an older reading could count", "the record keeps the weekly
+    # estimate", "the weekly reading's time is kept beside main's order and selection", "a weekly reading the cap
+    # cut while it counted is kept as its time only" (b8496ae's cap row went in 87c898d).
+    ('PB1', 'Pool balance the weekly field is written only under a policy',
+     '    if rules.get("balance"):        # (opt-in) only while a policy', '    if True:        # (opt-in) only while a policy'),
+    ('PB1', 'Pool balance the weekly field keeps the newest observation time',
+     '(cur is None or not float(cur["observed_at"]) > seen)', '(cur is None or True)'),
+    ('PB1', 'Pool balance the weekly field is kept until its horizon',
+     'if cur is not None and now < float(cur["observed_at"]) + RESET_HORIZON:',
+     'if cur is not None and now < float(cur["observed_at"]) + 2 * RESET_HORIZON:'),
+    ('PB1', 'Pool balance the weekly field goes with its runner',
+     '    for key in runners:\n        cur = old.get(key)', '    for key in set(runners) | set(old):\n        cur = old.get(key)'),
+    ('PB1', 'Pool balance the weekly field holds only the all-models week',
+     'if obs["window"] == WEEKLY and (cur is None', 'if obs["window"].startswith(WEEKLY) and (cur is None'),
+    ('PB1', 'Pool balance the policy reads the weekly figure only from its field',
+     'got = [o for o in _observations(conn, node, agent, runtime) if o.get("window") != WEEKLY]',
+     'got = _observations(conn, node, agent, runtime)'),
+    ('PB1', 'Pool balance the policy reads the weekly field',
+     '        obs = nodes._get(conn, USAGE_PREFIX + node)[WEEKLY_FIELD][key]\n',
+     '        obs = nodes._get(conn, USAGE_PREFIX + node)["no such field"][key]\n'),
     # opt-in, and what is said of a balanced pool
     ('PB1', "Pool balance a policy is only its own pool's",
      'return b.get(pool) if isinstance(b, dict) else None',

@@ -42,8 +42,9 @@ reason and a short summary), for `board session show` and the spawn audit (which
 A pool may opt in to the BALANCING POLICY (`pool_headroom.balance.<pool>`, DESIGN_NOTES "Account pools: the balancing
 policy"; `_balance`): the same eligible members, screened as above and by a per-member weekly reserve, then ranked by
 weekly all-models usage (a reset within reset_window_hours first, else the pool's first member while it has more than
-primary_until_left_percent left, else the most left). Under it the hub keeps a weekly reading past stale_minutes as a
-labelled estimate until its own reset. Without it, everything here is as it was.
+primary_until_left_percent left, else the most left). Under it the hub keeps each runner's newest weekly observation
+in a field of its own beside main's windows (`_weekly_field`), read only by the policy. Without it, everything here
+is as it was.
 
 Usage comes from nodes (`store_usage`, from a hello that carries `usage`, which a node sends only after the hub's
 hello answer asked for it: `report_usage`, said only while pools are configured): per runner, one observation per
@@ -79,6 +80,8 @@ WEEKLY = "seven_day"    # Claude's weekly ALL-MODELS window (`unifiedWindows`), 
 # skipped only for a shorter window, the unverified one is taken. False: the one skipped for the shorter window.
 UNVERIFIED_FIRST = True
 USAGE_PREFIX = "host.usage."       # <node>: runner key -> window -> the latest observation that node reported
+WEEKLY_FIELD = "#weekly"    # ... and, only under a policy, runner key -> the policy's own weekly observation
+                            # (`_weekly_field`; "#" is in no runner key, so it is never read as one)
 RESET_HORIZON = 8 * 86400          # a reset time further out than this (the longest window is 7 days) is not believed
 REASON_MAX = 300                   # characters of one member's reason kept in a choice's `why`
 WHY_MAX = 4000                     # ... and of the whole `why`
@@ -415,14 +418,19 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
     return best
 
 
-def _kept_weekly(obs: dict, headroom: dict, now: float) -> bool:
-    """Under a balancing policy, whether a weekly reading past its own expiry is still KEPT: every one (a percent, the
-    explicit clear, an exhausted mark, one whose reset has passed) until RESET_HORIZON after it was seen. Its time is
-    what turns away an OLDER report of the window (`store_usage`), and no older reading's reset is believed for longer
-    than that, so none can come back. Whether its VALUE still counts is not decided here but by its own age and reset,
-    as everywhere (`weekly`: an estimate only until its own reset, else unknown; `standing_of`: by `expires`)."""
-    return (bool(headroom.get("balance")) and obs.get("window") == WEEKLY
-            and now < float(obs["observed_at"]) + RESET_HORIZON)
+def _policy_observations(conn, node: str | None, agent: str, runtime: str | None) -> list[dict]:
+    """What the balancing policy reads for a member: main's windows EXCEPT the weekly one, and the weekly observation
+    from the policy's own field (`_weekly_field`) only. Never raises (rule (b))."""
+    from . import nodes
+    got = [o for o in _observations(conn, node, agent, runtime) if o.get("window") != WEEKLY]
+    try:
+        info = nodes._get(conn, nodes.NODE_PREFIX + node)
+        key = nodes.runner_key(info, agent, runtime)
+        obs = nodes._get(conn, USAGE_PREFIX + node)[WEEKLY_FIELD][key]
+        clean, seen = clean_usage(obs), number(obs.get("observed_at"))
+        return got + ([clean | {"observed_at": seen}] if clean is not None and seen is not None else [])
+    except Exception:       # no field, no runner, nothing usable: no weekly figure (unknown)
+        return got
 
 
 def weekly(observations: list[dict], now: float, headroom: dict) -> dict:
@@ -463,8 +471,8 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     refuses work, and the reason says which rule was broken."""
     facts, weekly_bad = {}, set()
     for m, node, _ in can:
-        got = _observations(conn, node, m, agents[m])
-        facts[m] = (standing(got, now, headroom), weekly(got, now, headroom))
+        got = _policy_observations(conn, node, m, agents[m])
+        facts[m] =(standing(got, now, headroom), weekly(got, now, headroom))
         if standing([o for o in got if o.get("window") == WEEKLY], now, headroom)[0] in ("over", "exhausted"):
             weekly_bad.add(m)       # screened (also) for its weekly window, not only for a shorter one
     reserve = {m: r for m, r in policy["reserve"].items() if m in facts}
@@ -506,19 +514,23 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     shorter = [e for e in can if e[0] not in names and e[0] not in weekly_bad and not held(e[0])
                and not facts[e[0]][1]["out"]]
     if cands and shorter and all(doubt(x) for x in names) and not UNVERIFIED_FIRST:
-        cands, names = [], []
-    if not cands:
+        pick = shorter[0]       # the flip: its own choice, never the general fallback below
+        said.append(f"{pick[0]}, skipped only for a window shorter than the week, was taken rather than "
+                    f"{', '.join(names)}, whose reserve is unverified")
+        short = "balance: one skipped only for a shorter window taken"
+    elif not cands:
         # tiers: keeps every reserve, then an unverified reserve, then one known broken; out of weekly usage LAST
         tier = {x: (facts[x][1]["out"], 2 if x in reserve and (facts[x][1]["used"] or 0) >= 100 - reserve[x]
                     else 1 if doubt(x) else 0) for x, _, _ in can}
         pick = min(can, key=lambda e: tier[e[0]])
         outs, (out, t) = [x for x in tier if tier[x][0]], tier[pick[0]]
         said.append("no member passed the screen, so " + ("the first that keeps every reserve", "the first not known "
-                    "to break its reserve", "the first that can be started")[t] + " was taken anyway: headroom never "
-                    "refuses work" + ("" if not outs else "; every member that can be started is out of weekly usage"
-                                      if out else f"; out of weekly usage, so taken last: {', '.join(outs)}"))
+                    "to break its reserve", "the first at or past its reserve line (none with weekly usage left "
+                    "keeps every reserve)")[t] + " was taken anyway: headroom never refuses work"
+                    + ("" if not outs else "; every member that can be started is out of weekly usage"
+                       if out else f"; out of weekly usage, so taken last: {', '.join(outs)}"))
         short = "balance: none passed, " + ("the first keeping every reserve taken", "the first with an unverified "
-                                            "reserve taken", "the first taken")[t]
+                                            "reserve taken", "one at its reserve line taken")[t]
     elif soon:
         pick = cands[soon[0][1]]
         said.append(f"the reset override: {pick[0]}'s weekly usage resets at {_at(soon[0][0])}, the earliest within "
@@ -526,8 +538,8 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         short = "balance: the reset override"
     elif primary in names and (u is None or 100 - u > until):
         pick = cands[names.index(primary)]
-        said.append(f"the primary: {primary} has " + (_left(facts[primary][1]) if u is not None else
-                    "weekly usage not known, which counts as room") + f", more than {until:g}% left")
+        said.append(f"the primary: {primary} has {_left(facts[primary][1])}, more than {until:g}% left"
+                    if u is not None else f"the primary: {primary}'s weekly usage is not known, which counts as room")
         short = "balance: the primary"
     else:
         kinds = {"fresh": 0, "estimate": 1, "unknown": 2}
@@ -706,6 +718,7 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
     if not usage and not stored:
         return
     record = dict(stored) if isinstance(stored, dict) else {}
+    side = record.pop(WEEKLY_FIELD, None)       # the policy's own field: never merged, capped or pruned with main's
     for key, observations in usage.items():
         windows = dict(record.get(key)) if isinstance(record.get(key), dict) else {}
         for obs in observations:
@@ -725,28 +738,40 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
         seen = number(o.get("observed_at")) if isinstance(o, dict) else None
         clean = clean_usage(o) if seen is not None else None
         return clean is not None and now < expires(clean | {"observed_at": seen}, rules)[0]
-
-    def marker(o: Any) -> dict | None:
-        """(Opt-in) the weekly reading main's selection dropped, kept IN ADDITION after it (never reordering it nor
-        taking another window's slot; `_kept_weekly`): whole when main's rule has expired it (`standing` reads it as
-        unknown; the policy as an estimate until its own reset), only its TIME (a null percent, unknown to everyone)
-        when the cap cut it while it still counted. So a pool without a policy reads nothing main would not."""
-        seen = number(o.get("observed_at")) if isinstance(o, dict) else None
-        clean = clean_usage(o) if seen is not None else None
-        if clean is None or not _kept_weekly(clean | {"observed_at": seen}, rules, now):
-            return None
-        return o if not keep(o) else o | {"percent": None, "exhausted": False}
     pruned = {}
     for key, windows in record.items():
         if key not in runners or not isinstance(windows, dict):
             continue
         live = sorted(((s, o) for s, o in windows.items() if keep(o)), key=lambda x: -number(x[1]["observed_at"]))
-        kept = dict(live[:USAGE_WINDOWS_MAX])
-        if WEEKLY not in kept and (extra := marker(windows.get(WEEKLY))) is not None:
-            kept[WEEKLY] = extra        # (opt-in) the weekly reading's time, in addition, last
-        if kept:
-            pruned[key] = kept
+        if live:
+            pruned[key] = dict(live[:USAGE_WINDOWS_MAX])
+    if rules.get("balance"):        # (opt-in) only while a policy is configured: else the record is main's, byte for byte
+        weekly_side = _weekly_field(side, usage, runners, now)
+        if weekly_side:
+            pruned[WEEKLY_FIELD] = weekly_side
     _put(c, USAGE_PREFIX + node, pruned, node, now)
+
+
+def _weekly_field(side: Any, usage: dict[str, list[dict]], runners: list[str], now: float) -> dict:
+    """The balancing policy's OWN weekly observation per runner (DESIGN_NOTES "Account pools: the balancing policy"),
+    kept beside main's windows and never merged, capped, ordered or pruned with them: the WHOLE newest `seven_day`
+    observation (percent, None for the explicit clear; reset; exhausted; `observed_at`). Its rules, all here: the
+    newest observation time wins (an older delayed report never replaces it, cleared or not; main's tie rule); it is
+    kept until RESET_HORIZON after it was seen (no older reading's reset is believed for longer, so none can come back)
+    and while the node offers its runner. What it counts as (fresh within stale_minutes, then an estimate until its own
+    reset, then unknown) is `weekly`'s, on `expires`'s rules."""
+    old, out = side if isinstance(side, dict) else {}, {}
+    for key in runners:
+        cur = old.get(key) if isinstance(old.get(key), dict) else None
+        if cur is None or clean_usage(cur) is None or number(cur.get("observed_at")) is None:
+            cur = None
+        for obs in usage.get(key, ()):
+            seen = now - obs["age"]
+            if obs["window"] == WEEKLY and (cur is None or not float(cur["observed_at"]) > seen):
+                cur = {k: obs[k] for k in ("window", "label", "percent", "resets_at", "exhausted")} | {"observed_at": seen}
+        if cur is not None and now < float(cur["observed_at"]) + RESET_HORIZON:
+            out[key] = cur
+    return out
 
 
 def usage_view(conn, node: str) -> dict:
@@ -809,7 +834,7 @@ def _show(board: Any, cfg: Any, name: str | None, project: Any, allowed: dict | 
                 node, why = hosted._root_problem(board, project, m, agents[m], allowed)
             # A preview: the node the root start's own checks place it on. Usage only: every node with a record.
             for n in (([node] if node else []) if project is not None else with_usage):
-                got = _observations(conn, n, m, agents.get(m))
+                got = (_policy_observations if policy is not None else _observations)(conn, n, m, agents.get(m))
                 if not got and project is None:
                     continue
                 w = weekly(got, now, cfg.pool_headroom)
