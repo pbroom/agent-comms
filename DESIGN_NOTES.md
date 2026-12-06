@@ -28855,3 +28855,46 @@ check read the origins live again. Ruling: one read per blocker, compared WHOLE,
   compared" (desktop origins only: 862_1, 862_2 fail); "... the decision carries the requirement set" (51 pins);
   both "policy read is the validated origin's" rows and "the headless command check uses the decision's headless
   origins" (862_3: an extra `request_blocker` / `_headless_origins` read). Each applied by hand, each caught.
+
+### Sol's review of 09db6b6: the thread fallback (held), and the inventory of a decision's inputs
+
+Sol: `_validated` compared the request's own requirements, but the command check's `decision.headless` was taken from
+the THREAD FALLBACK (other requests' non-desktop requirements) when the request has none: an unrelated request
+finishing after the decision left both compared sets empty, and a local runner could fail preflight for a browser
+command it no longer needed. Reproduced on 09db6b6's behaviour (both new comparisons off): all four cases below fail
+`'requirements_changed' in [None]` (the blocker does not defer).
+
+**The inventory** (the orchestrator's ruling: the validated read must cover every request- or thread-side input of
+every cached answer a step uses between `_decide()` and the reservation):
+
+| Cached answer | Inputs not fixed for the pass | Compared before use |
+|---|---|---|
+| `requirements`, `signed_in`, the origin sets of `origin_routes` and `where_any` | this request's execution requirements, bound and lineage (their rows' state, recipient, assigned agent; the lineage records) | each blocker's one read (`_validated`, whole set); `_route_check` (reservation, publication); `_handoff_check` (origins) |
+| `headless` | the own non-desktop requirements, or the thread fallback (other unfinished, unsealed requests of this agent in the thread, only when it has none); the policy gates of those origins | **was:** `_route_check` only. **now:** `_validated` compares the fallback set (`Decision.fallback`) and the headless origins derived under today's gates, in the same one read |
+| `on_node`, the holders in `origin_routes` / `where_any`, `base`, `capable`, `node`, `waits`, room | node-side: hellos, readiness, access, headless capability, liveness, capacity; this machine's configuration | `nodes.fits` in the reservation's and the publication's transactions (not request- or thread-side; a blocker answering from them states the pass's one decision, by the brief's rule) |
+| `successor`, `request_row` | the original request, its origins, approvals, opt-in list, the successor's route and room | `_handoff_check` and `access._eligible`, in the handoff's transaction |
+| `_preflight`'s and `_run_dir_for`'s answers (`signed_in`, `where_any`, `base`) | as the first two rows | `_preflight` runs before the browser blocker, whose validation then overrides its answer (`blocker or error`); `_output_blocker` runs only after both blockers validated |
+
+**Execution context on the same origin:** a requirement's execution context is immutable (`bind_request` refuses
+a change of target or context: "create a new request"), so it cannot change in place. A lineage set gaining a
+requirement on the same origin with another context is a SET change, compared whole (the keys include the context),
+as 862_2. Nothing more to pin.
+
+**The fix:** `_requirement_snapshot` is the one read, in one read snapshot: the own requirements (bound and lineage),
+the thread fallback (read only when there are none of its own, the one case `_headless_origins` takes them) and the
+headless origins derived from them under today's policy gates (`_headless_from`, which `_headless_origins` now also
+uses: the same computation for a key-off dispatcher). `_decide` takes the decision's `requirements` and `fallback`
+from it; `_validated` compares all three, in that order, before any cached answer; the command check's
+`decision.headless` is then the validated value. Key off: unchanged (no decision, no `_validated`).
+- Pin D `test_c3_2c_09d_the_thread_fallback_changing_after_the_decision_defers_at_the_blocker[removed|added-same-
+  origin|appeared|denied]`: codex runs here with the browser command missing; an unrelated blocked request supplies
+  the fallback. Removed (Sol's case: it finishes), a same-origin one added, a fallback appearing where there was none,
+  its origin denied: deferred at the blocker (`requirements_changed`), then on the next pass the request runs (removed,
+  denied: never failing for the missing command) or fails once for that command (both added cases: the fallback is
+  still there). 862_3 now counts `_requirement_snapshot` as the one read.
+- Rows: "Sol 09db6b6 the thread fallback is compared" ([added-same-origin]), "... the headless origins under today's
+  policy are compared" ([denied]), "... the one read takes the thread fallback" ([added-same-origin], [appeared]),
+  "... the decision carries the thread fallback" ([added-same-origin], [appeared], [denied]); re-anchored: "Sol 8627491
+  the whole requirement set is compared" (862_2), "... the decision carries the requirement set" (55 pins). Each
+  applied by hand, each caught. Stale rows re-applied (caught): both "Bot 157 ... defers" (validation) rows, "the
+  headless command check uses the decision's headless origins" (862_3), `_decide`'s wait (15) and genuine-handoff (11).
