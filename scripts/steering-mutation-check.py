@@ -897,6 +897,10 @@ def main() -> int:
     FILES.update(c3_2c_c.FILES)
     ONLY.update(c3_2c_c.ONLY)
     ROWS.extend(c3_2c_c.ROWS)
+    import mutation_rows_account_pools as account_pools     # (Account pools) the balancing policy, board pool show
+    FILES.update(account_pools.FILES)
+    ONLY.update(account_pools.ONLY)
+    ROWS.extend(account_pools.ROWS)
     root = Path(sys.argv[1])
     only = set(sys.argv[2].split("|")) if len(sys.argv) > 2 and sys.argv[2] else None
     results = []

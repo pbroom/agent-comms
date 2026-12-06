@@ -1545,7 +1545,8 @@ See DESIGN_NOTES "Agent accounts".
 
 With two accounts as two agents (above), you can let the hub pick the account for a new session: name a **pool** of
 interchangeable agents instead of one agent, and the hub takes its first member that can be started, skipping one
-that is near its plan's usage limit (overflow). Three settings, all in the HUB's board.local.toml under
+that is near its plan's usage limit (overflow); or, for a pool you opt in, balances its members by weekly usage
+instead ("Balancing accounts by weekly usage", below). Three settings, all in the HUB's board.local.toml under
 `[dispatch.sessions.spawn]`. Despite the table's name, pools apply to your own root starts (`board session start
 <project> --agent <pool>`) whether or not child sessions are enabled; a child session, yours or an agent's, needs
 them enabled as always.
@@ -1573,7 +1574,8 @@ them enabled as always.
   `[dispatch.agent_projects]`.
 - **`pool_headroom`**: `skip_at_percent` (default 90: a member with a usage window at or above it is
   skipped), `stale_minutes` (60: older usage is ignored) and `cooldown_minutes` (30: how long an account that hit
-  its limit is skipped when no reset time is known; with one, until then).
+  its limit is skipped when no reset time is known; with one, until then). Its optional `balance` table opts a
+  pool in to the balancing policy (below).
 
 **Headroom.** The hub learns an account's usage from what that account's hosted sessions say, through their node:
 Claude Code's `rate_limit_event` (percent of the five-hour and weekly windows, when they reset, whether requests are
@@ -1624,6 +1626,50 @@ hits its limit simply fails its turn as before (the next NEW session overflows).
 child sessions only: dispatched runs and wakes keep naming their agent. Upgrade the hub first: a node of this
 version sends usage only to a hub that asks, and an older node sends none (its members are then taken in order).
 See DESIGN_NOTES "Account pools".
+
+## Balancing accounts by weekly usage (opt-in)
+
+A pool with no policy works as above. A pool you list under `[dispatch.sessions.spawn.pool_headroom.balance]` is
+balanced by each account's WEEKLY all-models usage (Claude's `seven_day` window, never a per-model one) instead. For
+each new session the hub, among the members that pass every check:
+
+1. skips, for now, one that is exhausted or has a fresh window at or over `skip_at_percent` (the five-hour window
+   included), as without a policy; and holds back a member with a `reserve` while its weekly use is at or over
+   100 minus that reserve AND another member that can be started still has weekly usage left;
+2. takes the member whose weekly usage resets soonest, if that is within `reset_window_hours` (default 24), even
+   with less left and even if the first member has plenty;
+3. else the pool's FIRST member while it has more than `primary_until_left_percent` (default 25) of its weekly usage
+   left (unknown counts as room);
+4. else the member with the most weekly usage left (a fresh reading before an older estimate, a known figure before
+   an unknown one; ties in the project's order).
+
+If nothing is left after step 1, the first member that keeps every reserve is taken; only if none can be started
+(the project excludes the others, they cannot run here, or they are out of weekly usage) is a reserve broken, and
+the reason says so. A project's `prefer` only breaks ties and orders that fallback; `only` and `never` work as
+above. Without a policy, `board session start` and the rest choose exactly as before.
+
+For example, two accounts: the company one used until a quarter of its week is left, and 10% always kept on the
+personal one while the company account has usage:
+
+    [dispatch.sessions.spawn.pools]
+    "claude" = ["claude-work", "claude-code"]
+
+    [dispatch.sessions.spawn.pool_headroom.balance."claude"]
+    primary_until_left_percent = 25
+    reset_window_hours = 24
+    reserve = { "claude-code" = 10 }
+
+With a policy, the hub keeps an account's last weekly reading past `stale_minutes` as a labelled estimate until that
+window's own reset, so an account that has not run lately is still compared. `board pool show [NAME]` prints each
+pool's policy and, per member and node, its weekly and five-hour use, resets and how old each reading is; with
+`--project PATH` it also previews what a root start there would choose now and why (a child's placement and an
+agent's spawn run their own checks and can choose differently). It writes nothing to the board's database: it opens
+it read-only (on a database in WAL mode with no hub running, SQLite may still create its empty `-shm`/`-wal` side
+files beside it).
+
+What it cannot do: the hub sees only what hosted sessions report, so use in the desktop app or anywhere else is
+invisible until the next report, and a reserve is a selection rule, not a guarantee (a running session, several
+starts at once or use elsewhere can still spend it). See DESIGN_NOTES "Account pools: the balancing policy".
 
 ## ChatGPT / remote connectors
 
