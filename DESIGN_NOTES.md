@@ -28607,34 +28607,44 @@ bucket and slot). Pin `test_the_weekly_figure_is_the_all_models_window_never_a_p
 figure is the all-models window`. For a Codex pool the policy therefore sees no weekly figure (every member unknown:
 the primary, then the order); it is meant for Claude pools.
 
-**Usage data** (Sol's answer 2; retention as settled by Sol's reviews of 961ba4c and 97809cf, below). Under a policy,
-`store_usage` keeps EVERY `seven_day` reading (a percent, the explicit clear, an exhausted mark, one whose reset has
-passed) until RESET_HORIZON after it was seen, with its original `observed_at` (`_kept_weekly`): its time is what
-turns away an older report of the window, and no older reading's reset is believed for longer than that, so none can
-come back. What a kept reading's VALUE says is decided apart, by its own age and reset, as everywhere: `weekly()`
-calls a reading with a percent past `stale_minutes` an `estimate` only while its own credible reset is still ahead,
-else (reset passed, or none believed) unknown; the clear always reads unknown; `expires()` and `standing_of()` are
-unchanged, so an estimate never screens a member (only fresh windows do) and an exhausted mark counts only until its
-own expiry. A fresh reading outranks an estimate in step (c); an estimate never verifies a reserve's headroom (it is
-"unverified") but an estimate at or past the line does hold the reserve (use only grows until a reset, which the
-estimate's own reset bounds). Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
-outranks_it`, `test_a_passed_reset_is_no_override_and_its_reading_is_unknown`, `test_without_a_credible_reset_a_
-stale_weekly_reading_is_unknown`, `test_only_the_weekly_window_is_kept_past_its_age`, `test_the_explicit_clear_
-replaces_the_estimate_and_an_older_report_never_brings_it_back`, `test_a_newer_reading_whose_reset_has_passed_still_
-turns_away_an_older_one`, `test_an_exhausted_weekly_mark_keeps_its_own_expiry`, `test_without_a_policy_every_
-expired_weekly_reading_is_pruned_as_before`; rows `... a stale weekly reading is an estimate, not fresh`, `... an
-estimate counts only until its reset`, `... the record keeps the weekly estimate`, `... a weekly reading's time is kept
-to turn away an older report`, `... a weekly reading's time is kept no longer than an older reading could count`. Retention is
-decided per HUB, not per pool: `store_usage` receives `pool_headroom` but not the pools (nodes.py, which another
-branch is changing, passes only that), and runner keys can be shared by several agents. With any policy configured,
-every runner's record keeps main's windows in main's order and main's newest-sixteen selection EXACTLY, and holds
-at most one entry more, LAST: the `seven_day` reading main would have dropped, whole when main's rule has expired
-it, only its time (a null percent) when the cap cut it while it still counted (`marker`). What a pool without a
-policy can still observe: that one extra entry in the stored record; `standing` reads it as unknown (expired, or
-null), so it is never the worst window and never named, and that pool's choice, `why` and `summary`, and every
-other window it reads, are main's (pins `test_a_pool_without_a_policy_keeps_mains_tie_order_beside_a_balanced_
-pool`, `test_a_pool_without_a_policy_keeps_mains_newest_sixteen_under_cap_pressure`). No polling and no
-synthetic turns: the hub learns only what hosted sessions report.
+**Usage data** (Sol's answer 2; the structure as the owner's orchestrator ruled it on 6d21164, after five findings
+about where the weekly reading lives). TWO things live in a node's usage record (`host.usage.<node>`):
+1. *Main's windows*, per runner key: merged, capped (newest sixteen), expired and ordered EXACTLY as on c648b33, on
+   every hello, policy or no policy. Nothing the policy needs is ever put into them, and nothing in them is kept,
+   dropped, reordered or nulled for its sake. Every legacy reader (`standing`, `standing_of`, `expires`, the no-policy
+   `choose`, `_observations`) reads only them. Pin `test_the_windows_are_mains_on_every_hello_with_or_without_a_
+   policy`: the same hellos (cap pressure, a delayed older weekly report main accepts after evicting its entry,
+   windows expiring at their resets, sixteen fresh windows seen before the weekly one, an explicit clear, a second
+   node, a runner withdrawn) through this head's `store_usage` with a policy, without one, and through main's
+   `store_usage` loaded from `git show c648b33:agent_comms/account_pools.py`: without a policy the stored JSON is
+   main's byte for byte; with one, main's windows are main's exactly, and the only difference is the field.
+2. *The policy's own field*, `#weekly` (`WEEKLY_FIELD`; "#" is in no runner key), runner key -> the WHOLE newest
+   `seven_day` observation (percent, None for the explicit clear; reset; exhausted; `observed_at`), written only while
+   a policy is configured (`_weekly_field`, its rules all in one place): the newest observation time wins (an older
+   delayed report never replaces it, cleared or not; an equal time replaces, main's tie rule); it is kept until
+   RESET_HORIZON after it was seen (no older reading's reset is believed for longer, so none can come back) and while
+   the node offers its runner; the 16-window cap never touches it. What it counts as is `weekly`'s: fresh within
+   `stale_minutes`, then an estimate until its own credible reset, then unknown; the clear reads unknown; an exhausted
+   mark counts until its own expiry (`expires`).
+The policy (`_balance`, `show` for a pool with a policy) reads the weekly figure ONLY from the field and every shorter
+window from main's windows (`_policy_observations`). A fresh reading outranks an estimate in step (c); an estimate
+never verifies a reserve's headroom (it is "unverified") but one at or past the line does hold the reserve. Pins
+`test_the_field_keeps_the_newest_observation_and_turns_an_older_one_away` (each rule), `test_a_verified_reserve_
+stays_verified_and_held_under_cap_pressure` (Sol 6d21164 1 and 2: personal fresh at 92%, reset in two hours, then
+sixteen newer windows, then their expiry and a delayed older report main takes: held throughout), `test_a_weekly_
+reading_is_kept_as_an_estimate_until_its_reset_and_fresh_outranks_it`, `test_a_passed_reset_is_no_override_and_its_
+reading_is_unknown`, `test_the_explicit_clear_replaces_the_estimate_and_an_older_report_never_brings_it_back`,
+`test_a_newer_reading_whose_reset_has_passed_still_turns_away_an_older_one`, `test_sixteen_newer_windows_never_push_
+the_weekly_readings_time_out`. Rows `... the weekly field is written only under a policy`, `... keeps the newest
+observation time`, `... is kept until its horizon`, `... goes with its runner`, `... holds only the all-models week`,
+`... the policy reads the weekly figure only from its field`, `... the policy reads the weekly field`, `... a stale
+weekly reading is an estimate, not fresh`, `... an estimate counts only until its reset`. The field is decided per
+HUB, not per pool (`store_usage` receives `pool_headroom`, not the pools; runner keys can be shared): with any
+policy configured it is written for every runner of the reporting node. What a pool WITHOUT a policy on such a hub
+can observe: the field's presence in the stored record (`usage_view` returns it beside the runner keys), and
+nothing else: its windows, choice, `why` and `summary` are main's (pins `test_a_pool_without_a_policy_keeps_mains_
+tie_order_beside_a_balanced_pool`, `test_a_pool_without_a_policy_keeps_mains_newest_sixteen_under_cap_pressure`). No
+polling and no synthetic turns: the hub learns only what hosted sessions report.
 
 **Every creation path.** `choose` is shared, so the root start, the human's child start and an agent's spawn follow
 the policy inside their own transactions, after their own eligibility checks, which the policy never overrides. Pins
@@ -28667,7 +28677,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 48 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 52 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28794,11 +28804,13 @@ five-hour window is taken before a reserved member KNOWN to be at its line (row 
 *Every reason `_balance` can give* (after the project rule and members that cannot start, as before):
 "skipped: X was at P% of its W window until T; Y hit its limit ... (at S% or when exhausted)" (screened members);
 "X is held back by its R% reserve (its weekly usage is at U%[, an estimate])" (held); the fallback: "no member passed
-the screen, so {the first that keeps every reserve | the first not known to break its reserve | the first that can be
-started} was taken anyway: headroom never refuses work" [+ "; out of weekly usage, so taken last: ..." | "; every
-member that can be started is out of weekly usage"]; "the reset override: X's weekly usage resets at T, the earliest
-within H hours"; "the primary: X has L% of its weekly usage left[ (an estimate: last seen T)] | weekly usage not
-known, which counts as room, more than P% left"; step (c): "most weekly usage left: X has L% ...[ (a reserve's
+the screen, so {the first that keeps every reserve | the first not known to break its reserve | the first at or past
+its reserve line (none with weekly usage left keeps every reserve)} was taken anyway: headroom never refuses work"
+[+ "; out of weekly usage, so taken last: ..." | "; every member that can be started is out of weekly usage"]; the
+flip (`UNVERIFIED_FIRST` False): "X, skipped only for a window shorter than the week, was taken rather than Y, whose
+reserve is unverified"; "the reset override: X's weekly usage resets at T, the earliest within H hours"; "the
+primary: X has L% of its weekly usage left[ (an estimate: last seen T)], more than P% left" | "the primary: X's
+weekly usage is not known, which counts as room"; step (c): "most weekly usage left: X has L% ...[ (a reserve's
 unverified figure is not compared)]" (the pick's figure compared), "no member that passed the screen has a weekly
 figure to compare, so X, the first in order[ without a reserve at stake], was taken" (no candidate has one; screened
 members are named above it), "X was taken with its reserve unverified: no member with a verified weekly figure passed
@@ -28807,7 +28819,27 @@ member can be started here | every other member that can be started is out of we
 skipped or is held by its own reserve}" and "X's R% reserve is unverified (its weekly usage is {an estimate | not
 known})". Each is printed only in the case it describes.
 
-*Not done in this round:* turning a policy off and on again prunes the weekly time marker (without a policy nothing
-keeps it), and so does a node dropping and re-adding a runner (its record goes with it); an older delayed report can
-then come back as an estimate. A weekly reading the cap cut while it still counted keeps only its time, so the policy
-then reads that member's weekly figure as unknown.
+*Not done in this round:* turning a policy off and on again drops the policy's weekly field (without a policy nothing
+writes it), and so does a node dropping and re-adding a runner; an older delayed report can then come back as an
+estimate. (The time-only marker this note once named is gone: see the next section.)
+
+**Sol's review of 6d21164, with the orchestrator's ruled structure**, each verified against the code first:
+1. *Cap pressure erased a verified reserve* (true: the cap turned personal's fresh 92% into a null that kept its
+   reset, so it passed `held` and could win the override) and 2. *the null marker joined main's merge and cap on the
+   next hello* (true: it competed for a slot and its time turned away reports main takes). Both are gone with the
+   shared-record patches: the structure under "Usage data" (main's windows exactly; the policy's own field). Retired
+   with their code: rows `... the estimate is kept only under a policy`, `... a weekly reading's time is kept to turn
+   away an older report`, `... kept no longer than an older reading could count`, `... the record keeps the weekly
+   estimate`, `... the weekly reading's time is kept beside main's order and selection`, `... a weekly reading the
+   cap cut while it counted is kept as its time only`; deleted: `_kept_weekly`, `marker`, the extra last entry.
+3. *The flip ran the general fallback* (true: "no member passed the screen", and it could take a member screened out
+   for its weekly window). The flip now takes the first member skipped ONLY for a shorter window and says so. Pin
+   `test_the_flip_takes_only_a_member_skipped_for_a_shorter_window_and_says_so` (three members: work screened for its
+   week first in order, claude-three for five hours, personal unverified); row `... the flip takes only a member
+   skipped for a shorter window`.
+4. *Reasons claimed what the chooser does not know* (true): the last fallback tier said "the first that can be
+   started" after passing over an earlier member out of weekly usage; an unknown primary was said to have "more than
+   25% left". Both now say what is known (the audit above). Pins `test_the_fallback_takes_a_member_out_of_weekly_
+   usage_last`, `test_unknown_weekly_usage`; rows `... the last fallback tier never says it took the first that can
+   be started`, `... an unknown primary is never said to have more than its threshold left`.
+Every row in a function this round changed (`_balance`, `store_usage`, `show`) was applied again by hand and caught.
