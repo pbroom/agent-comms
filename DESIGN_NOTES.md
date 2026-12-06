@@ -28689,7 +28689,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 60 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added; of 579469b: four added; of ff05e92: four added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 60 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added; of 579469b: four added; of ff05e92: four added; of 2319298: one retired, one added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28884,12 +28884,17 @@ field`. Every row in `_balance` and `_policy_observations` was applied again by 
    it was skipped only for a window shorter than the week". Pin `test_the_owners_rule_says_it_checked_the_members_
    that_did_not_pass` (two unverified candidates); row `... the owner's rule says it checked the members that did not
    pass`.
-3. *A `five_hour` label made any window qualify* (true). Evidence is by IDENTITY first (`_known_shorter`): `five_hour`
-   is; a weekly identity (`seven_day`, `seven_day_*`), `failed_turn` or anything unrecognised never is, whatever its
-   label; only a Codex slot (`<bucket>_primary`/`_secondary`), whose identity says nothing of its length, takes its
-   label as the evidence. Pins `test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule[... ×
-   labelled five_hour]`, `test_only_a_shorter_identity_or_a_codex_slot_of_that_length_is_known_shorter`; row `... a
-   window's identity decides before its label`.
+3. *A `five_hour` label made any window qualify* (true). Superseded by the ruling on 2319298 (Sol found a slot
+   suffix still let `seven_day_opus_primary` labelled `five_hour` through): `_known_shorter` is an EXACT allowlist by
+   the window's own identity, `SHORTER_WINDOWS` (today `{"five_hour"}`), and nothing else: no label is ever evidence,
+   no suffix or prefix logic, no runner-type inference; every `seven_day*`, `failed_turn`, every Codex slot whatever
+   its label, and anything unrecognised does not qualify. So for a pool whose members report only slot-named windows
+   (Codex), the owner's-rule clause and the flip never apply: the unverified member is taken the ordinary way, with
+   the plain reason. Pins `test_only_an_identity_on_the_exact_allowlist_is_known_shorter`, `test_a_slot_shaped_window_
+   labelled_five_hour_is_never_the_owners_rule[default|flip × seven_day_opus_primary|x_primary|codex_primary]`,
+   `test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule[...]`; row `... only an identity on
+   the exact allowlist is known shorter` (the row `... a window's identity decides before its label` is retired with
+   its code).
 Rows re-anchored: `... a shorter-window skip needs affirmative evidence`, `... the weekly field keeps the newest
 observation time`, `... the weekly field holds only the all-models week`. Every row in `_balance`, `_weekly_field`
 and `store_usage` was applied again by hand and caught.

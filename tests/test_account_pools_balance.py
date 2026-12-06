@@ -439,12 +439,29 @@ def test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule
     assert (f"of its {shown} window" if blocked == "per-model weekly" else f"{WORK} hit its") in got.why
 
 
-def test_only_a_shorter_identity_or_a_codex_slot_of_that_length_is_known_shorter():
+def test_only_an_identity_on_the_exact_allowlist_is_known_shorter():
+    """Sol 2319298: an EXACT allowlist by identity; a label is never evidence, and no suffix or prefix logic."""
     f = account_pools._known_shorter
-    assert f({"window": "five_hour"}) and f({"window": "codex_primary", "label": "five_hour"})
-    assert not f({"window": "codex_primary", "label": "seven_day"}) and not f({"window": "codex_secondary"})
-    for window in ("seven_day", "seven_day_opus", "failed_turn", "limiting", "whatever"):
+    assert f({"window": "five_hour"}) and f({"window": "five_hour", "label": "seven_day"})
+    for window in ("seven_day", "seven_day_opus", "seven_day_opus_primary", "failed_turn", "codex_primary",
+                   "codex_secondary", "x_primary", "limiting", "whatever"):
         assert not f({"window": window, "label": "five_hour"}), window
+
+
+@pytest.mark.parametrize("window", ["seven_day_opus_primary", "x_primary", "codex_primary"])
+@pytest.mark.parametrize("first", [True, False], ids=["default", "flip"])
+def test_a_slot_shaped_window_labelled_five_hour_is_never_the_owners_rule(penv, monkeypatch, window, first):
+    """Sol 2319298: work screened out by a slot-shaped window labelled `five_hour` (a per-model weekly slot, an
+    unrecognised one, a Codex slot): no identity on the allowlist, so neither the owner's rule nor the flip applies;
+    personal is taken the ordinary way with the plain reason."""
+    monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", first)
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 40)
+    seen_labelled(penv, WORK, "five_hour", window=window, percent=95, resets_at=penv.board.now() + 3600)
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", got
+    assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
+            "screen;") in got.why and "the owner's rule" not in got.why and "shorter than the week" not in got.why
 
 
 def test_the_owners_rule_says_it_checked_the_members_that_did_not_pass(penv):

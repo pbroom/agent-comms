@@ -420,14 +420,10 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
 
 
 def _known_shorter(obs: dict) -> bool:
-    """Whether a window is KNOWN to be shorter than the week, by its IDENTITY first: a shorter identity (`five_hour`)
-    is; a weekly one (`seven_day`, any `seven_day_*`), one of unknown duration (`failed_turn`) or anything else
-    unrecognised never is, whatever its label; only a Codex slot (`<bucket>_primary`/`_secondary`), whose identity
-    says nothing of its length, takes its label (the window's length) as the evidence."""
-    window = obs.get("window") or ""
-    if window in SHORTER_WINDOWS:
-        return True
-    return window.endswith(("_primary", "_secondary")) and obs.get("label") in SHORTER_WINDOWS
+    """Whether a window is KNOWN to be shorter than the week: an EXACT allowlist of identities (the window's own key,
+    `SHORTER_WINDOWS`), nothing else. A label is never evidence; every `seven_day*`, `failed_turn`, every Codex slot
+    whatever its label, and anything unrecognised does not qualify."""
+    return obs.get("window") in SHORTER_WINDOWS
 
 
 def _policy_observations(conn, node: str | None, agent: str, runtime: str | None) -> list[dict]:

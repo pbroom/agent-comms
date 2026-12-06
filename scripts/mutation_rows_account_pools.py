@@ -40,9 +40,11 @@ ROWS = [
     ('PB1', 'Pool balance a shorter-window skip needs affirmative evidence',     # (re-anchored: ff05e92 3)
      'if blocking and all(_known_shorter(o) for o in blocking):',
      'if blocking and all(o.get("window") != WEEKLY for o in blocking):'),
-    ('PB1', "Pool balance a window's identity decides before its label",     # (Sol ff05e92 3)
-     '    return window.endswith(("_primary", "_secondary")) and obs.get("label") in SHORTER_WINDOWS',
-     '    return obs.get("label") in SHORTER_WINDOWS'),
+    # (2319298 ruling) retired with its code: "a window's identity decides before its label" (the suffix and label
+    # handling is gone); replaced by the exact allowlist:
+    ('PB1', 'Pool balance only an identity on the exact allowlist is known shorter',
+     '    return obs.get("window") in SHORTER_WINDOWS',
+     '    return obs.get("window") in SHORTER_WINDOWS or obs.get("label") in SHORTER_WINDOWS'),
     ('PB1', "Pool balance the owner's rule says it checked the members that did not pass",     # (Sol ff05e92 2)
      '", and every member that did not pass it was skipped only for a window "',
      '", and every other member that can be started was skipped only for a window "'),
