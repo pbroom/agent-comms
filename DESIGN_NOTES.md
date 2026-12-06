@@ -28607,21 +28607,24 @@ bucket and slot). Pin `test_the_weekly_figure_is_the_all_models_window_never_a_p
 figure is the all-models window`. For a Codex pool the policy therefore sees no weekly figure (every member unknown:
 the primary, then the order); it is meant for Claude pools.
 
-**Usage data** (Sol's answer 2). Under a policy, `store_usage` keeps a `seven_day` reading that has a percent, is not
-an exhausted mark and has a credible reset still ahead (believed up to RESET_HORIZON after it was seen) past
-`stale_minutes` until that reset, with its original `observed_at` (`_estimate`). `weekly()` calls it an `estimate`;
-`expires()` and `standing_of()` are unchanged, so an estimate never screens a member (only fresh windows do) and an
-exhausted mark keeps its own expiry. A fresh reading outranks an estimate in step (c); an estimate never verifies a
-reserve's headroom (it is "unverified") but an estimate at or past the line does hold the reserve (use only grows
-until a reset, which the estimate's own reset bounds). After the reset, or with no credible reset once stale, the
-figure is unknown and the record drops it at the next hello. The explicit null still clears: a null reading replaces
-the estimate and reads as unknown; under a policy it is KEPT (as a marker, never an estimate) until RESET_HORIZON
-after it was seen, so its time still turns away an older report, whose reset is believed for no longer than that
-(Sol's review of 961ba4c, below). Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
-outranks_it`, `test_without_a_credible_reset_a_stale_weekly_reading_is_unknown_and_pruned`, `test_only_the_weekly_
-window_is_kept_past_its_age`, `test_the_explicit_clear_replaces_the_estimate_and_an_older_report_never_brings_it_back`, `test_an_exhausted_weekly_mark_keeps_
-its_own_expiry`; rows `... a stale weekly reading is an estimate, not fresh`, `... an estimate is kept only until its
-reset`, `... the record keeps the weekly estimate` (and the clear's rows, below). Retention is
+**Usage data** (Sol's answer 2; retention as settled by Sol's reviews of 961ba4c and 97809cf, below). Under a policy,
+`store_usage` keeps EVERY `seven_day` reading (a percent, the explicit clear, an exhausted mark, one whose reset has
+passed) until RESET_HORIZON after it was seen, with its original `observed_at` (`_kept_weekly`): its time is what
+turns away an older report of the window, and no older reading's reset is believed for longer than that, so none can
+come back. What a kept reading's VALUE says is decided apart, by its own age and reset, as everywhere: `weekly()`
+calls a reading with a percent past `stale_minutes` an `estimate` only while its own credible reset is still ahead,
+else (reset passed, or none believed) unknown; the clear always reads unknown; `expires()` and `standing_of()` are
+unchanged, so an estimate never screens a member (only fresh windows do) and an exhausted mark counts only until its
+own expiry. A fresh reading outranks an estimate in step (c); an estimate never verifies a reserve's headroom (it is
+"unverified") but an estimate at or past the line does hold the reserve (use only grows until a reset, which the
+estimate's own reset bounds). Pins `test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_
+outranks_it`, `test_a_passed_reset_is_no_override_and_its_reading_is_unknown`, `test_without_a_credible_reset_a_
+stale_weekly_reading_is_unknown`, `test_only_the_weekly_window_is_kept_past_its_age`, `test_the_explicit_clear_
+replaces_the_estimate_and_an_older_report_never_brings_it_back`, `test_a_newer_reading_whose_reset_has_passed_still_
+turns_away_an_older_one`, `test_an_exhausted_weekly_mark_keeps_its_own_expiry`, `test_without_a_policy_every_
+expired_weekly_reading_is_pruned_as_before`; rows `... a stale weekly reading is an estimate, not fresh`, `... an
+estimate counts only until its reset`, `... the record keeps the weekly estimate`, `... a weekly reading's time is kept
+to turn away an older report`, `... a weekly reading's time is kept no longer than an older reading could count`. Retention is
 decided per HUB, not per pool: `store_usage` receives `pool_headroom` but not the pools (nodes.py, which another
 branch is changing, passes only that), and runner keys can be shared by several agents. With any policy configured,
 a `seven_day` estimate is kept for every runner of the reporting node; a pool without a policy never reads it
@@ -28659,7 +28662,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 37 rows (29, then Sol's review of 961ba4c below: one retired, nine added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 39 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28698,3 +28701,26 @@ tests/test_account_pools.py and caught. No older row module anchors text in acco
    unknown`; row `Pool show lists an idle member as unknown`.
 Every row in a function this round changed (`_balance`, `_estimate`, `show`, `_pool_cmd`, `_run`) was applied again
 by hand and caught.
+
+**Sol's review of 97809cf**, each verified against the code before it was changed:
+1. *A newer reading could still be forgotten* (true: a `seven_day` reading whose reset had passed, a stale one with no
+   believed reset, or an exhausted mark past its reset was pruned with its time, and an older delayed reading with a
+   later reset was then taken and, under a policy, kept as an estimate that could rank or win the override). Under a
+   policy every weekly reading is now kept until RESET_HORIZON after it was seen (`_kept_weekly`, replacing
+   `_estimate`), as the clear already was; its value counts only by its own age and reset (the "estimate counts only
+   until its reset" decision now lives where it is read, `weekly`). Without a policy, pruning is main's. Pins `test_a_
+   newer_reading_whose_reset_has_passed_still_turns_away_an_older_one` (the older reading turned away; no override,
+   the primary), `test_without_a_policy_every_expired_weekly_reading_is_pruned_as_before`; the four pins that asserted
+   the old pruning now assert the reading is kept and reads unknown. Rows `... the estimate is kept only under a
+   policy` (re-anchored), `... an estimate counts only until its reset` (moved to `weekly`), `... a weekly reading's
+   time is kept to turn away an older report` and `... kept no longer than an older reading could count` (the clear's
+   two rows, generalized), `... the record keeps the weekly estimate` (re-anchored).
+2. *The preview and the rows were separate reads* (true: the connection autocommits, so each SELECT was its own
+   snapshot, and `choose` read the clock again). `show` now takes the rows and the preview in ONE read transaction
+   (deferred BEGIN: the snapshot is taken at the first read, then ROLLBACK; a caller's transaction is used as it is)
+   at ONE moment (`_Moment`: the board with `now()` fixed). Pin `test_pool_show_takes_its_rows_and_preview_in_one_
+   reading` (a hello saying work is at 95% and two hours passing, CODE's reset coming within 24 hours, between the
+   rows and the preview: the preview stays work, "the primary", as the rows say; the next reading takes the personal
+   account). Rows `Pool show reads its rows and preview in one transaction`, `... at one moment`.
+Every row in a function this round changed (`_kept_weekly`, `store_usage`'s retention, `show` and `_show`) was
+applied again by hand and caught.
