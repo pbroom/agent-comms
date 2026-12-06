@@ -311,7 +311,7 @@ ROWS = [
      '                              browser_origins=origins, room=room, ready=self.supervised_runs)',
      '                              browser_origins=origins, room=room)'),
     ('DS12', 'C3-2c-c-2 with no ready node the run waits',     # (re-anchored: C3-2c-d, the wait is the decision's)
-     '            d.waits = self._ready_wait(agent, project, thread_id, item)', '            d.waits = None'),
+     '            d.waits = self._ready_wait(agent, project, thread_id, item, snap)', '            d.waits = None'),
     ('DS12', 'C3-2c-c-2 a run for a node waits when no node it could go to is ready',
      '        if nodes.node_for(self.board, project, agent, rt, allowed, room=False, ready=True) is None:\n'
      '            return nodes.unready(self.board, project, agent, rt, allowed) or None',
@@ -487,8 +487,9 @@ ROWS = [
      "                            self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:"),
     ('DS13', 'C3-2c-d the publication checks the decision\'s route',
      '**({} if decision is None else {"check": lambda: self._route_check(decision)})', '**({})'),
-    ('DS13', 'C3-2c-d the key-on handoff is revalidated in its transaction',     # (re-anchored: Sol e21d9c4 1)
-     'revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now))', 'revalidate=None)'),
+    ('DS13', 'C3-2c-d the key-on handoff is revalidated in its transaction',     # (re-anchored: structure P)
+     'revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),',
+     'revalidate=None,'),
     ('DS13', 'C3-2c-d a handoff deferral is caught as one',     # (re-anchored: Sol e21d9c4 1)
      '        except access.HandoffDeferred as e:', '        except ZeroDivisionError as e:'),
     ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',     # (re-anchored: Sol fc91a63 5)
@@ -520,9 +521,9 @@ ROWS = [
      '                return project',
      '        if False:\n            if decision.signed_in and decision.where_any not in (None, "local"):\n'
      '                return project'),
-    ('DS13', 'Sol fc91a63 2 the route check compares the request\'s current requirements',
-     '        if self._route_inputs(d.agent, d.thread_id, {"post_id": d.post_id}) != d.route()["inputs"]:',
-     '        if False:'),
+    ('DS13', 'Sol fc91a63 2 the route check compares the request\'s current requirements',     # (re-anchored: P)
+     '        if not d.matches(snap):\n            return REQUIREMENTS_CHANGED',
+     '        if False:\n            return REQUIREMENTS_CHANGED'),
     ('DS13', 'Sol fc91a63 3 a refusal inside the handoff picks no other holder that pass',     # (re-anchored: e21d9c4 1)
      '            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}\n            return DEFERRED',
      '            item["deferred"] = {"reason": HANDOFF_REFUSED, "node": None}\n            return False'),
@@ -540,8 +541,9 @@ ROWS = [
      '            item["deferred"] = {"reason": e.why, "node": None}', '            pass'),
     ('DS13', 'Sol fc91a63 5 a deferred handoff is saved in its pass',
      '                changed = True  # (its typed reason, `deferred`, kept from this pass on)', '                pass'),
-    ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",
-     '            if list(self._signed_in_origins(agent, thread_id, [post_id])) != list(origins):', '            if False:'),
+    ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",     # (re-anchored: structure P, the whole set)
+     '            if not decision.matches(snap):\n                return REQUIREMENTS_CHANGED',
+     '            if False:\n                return REQUIREMENTS_CHANGED'),
     ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
      '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):',
      '            if False:'),
@@ -563,8 +565,8 @@ ROWS = [
      '            if self._signed_in_route(to_agent, project, origins, room=False) != route:'),
     ('DS13', "Sol e21d9c4 2 a handoff's wait is said",
      '                    if decision.wait in SAID_WAITS:', '                    if False:'),
-    ('DS13', "Sol e21d9c4 3 the route check asks the request's browser policy",     # (re-anchored: Sol 20980fe 1)
-     '        if self._denied(d.agent, d.thread_id, d.post_id):\n            return BROWSER_DENIED',
+    ('DS13', "Sol e21d9c4 3 the route check asks the request's browser policy",     # (re-anchored: structure P)
+     '        if self._denied_in(snap):\n            return BROWSER_DENIED',
      '        if False:\n            return BROWSER_DENIED'),
     # The Codex review bot on #157: a blocker meeting a requirement the decision never saw defers
     # (re-anchored: the orchestrator's ruling on Sol's review of 8627491, the whole set validated once per blocker)
@@ -578,26 +580,25 @@ ROWS = [
      "            if required is None:\n"
      "                required = self._execution_browser_requirements(agent, thread_id, request_ids,\n"
      "                                                                include_thread_fallback=False)"),
-    ('DS13', 'Sol 8627491 the whole requirement set is compared',     # (re-anchored: Sol 09db6b6)
-     '        if requirement_keys(reqs) != decision.requirements:\n            return None',
-     "        if sorted({r['origin'] for r in reqs if r['execution_context'] == 'desktop'}) != list(\n"
-     "                decision.signed_in):\n            return None"),
+    ('DS13', 'Sol 8627491 the whole requirement set is compared',     # (re-anchored: structure P, `Decision.matches`)
+     '        if requirement_keys(snap.own) != self.requirements:\n            return False',
+     '        if signed_in_of(snap) != list(self.signed_in):\n            return False'),
     # Sol's review of 09db6b6: the thread fallback and the headless origins it gives, in the one validated read
-    ('DS13', 'Sol 09db6b6 the thread fallback is compared',
-     '        if requirement_keys(fallback) != decision.fallback:\n            return None',
-     '        if False:\n            return None'),
-    ('DS13', "Sol 09db6b6 the headless origins under today's policy are compared",
-     '        if headless != list(decision.headless):\n            return None',
-     '        if False:\n            return None'),
+    ('DS13', 'Sol 09db6b6 the thread fallback is compared',     # (re-anchored: structure P, `Decision.matches`)
+     '        if requirement_keys(snap.fallback) != self.fallback:\n            return False',
+     '        if False:\n            return False'),
+    ('DS13', "Sol 09db6b6 the headless origins under today's policy are compared",     # (re-anchored: structure P)
+     '        if list(snap.headless) != list(self.headless):\n            return False',
+     '        if False:\n            return False'),
     ('DS13', 'Sol 09db6b6 the one read takes the thread fallback',
      '            fallback = [] if own else self._execution_browser_requirements(agent, thread_id, request_ids)',
      '            fallback = []'),
-    ('DS13', 'Sol 09db6b6 the decision carries the thread fallback',
-     '            d.requirements, d.fallback = requirement_keys(own), requirement_keys(fallback)',
-     '            d.requirements, d.fallback = requirement_keys(own), ()'),
-    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',     # (re-anchored: 09db6b6)
-     '            d.requirements, d.fallback = requirement_keys(own), requirement_keys(fallback)',
-     '            d.requirements, d.fallback = list(own), requirement_keys(fallback)'),
+    ('DS13', 'Sol 09db6b6 the decision carries the thread fallback',     # (re-anchored: structure P)
+     '            d.requirements, d.fallback = requirement_keys(snap.own), requirement_keys(snap.fallback)',
+     '            d.requirements, d.fallback = requirement_keys(snap.own), ()'),
+    ('DS13', 'Sol 8627491 the decision carries the requirement set it was built for',     # (re-anchored: P)
+     '            d.requirements, d.fallback = requirement_keys(snap.own), requirement_keys(snap.fallback)',
+     '            d.requirements, d.fallback = list(snap.own), requirement_keys(snap.fallback)'),
     ('DS13', "Sol 8627491 the browser blocker's policy read is the validated origin's",
      "                        yield browser_readiness.origin_blocker(self.board, project_, r['origin']), r",
      "                        yield browser_readiness.request_blocker(self.board, r['post_id'], r['recipient']), r"),
@@ -622,11 +623,11 @@ ROWS = [
      '        node = decision.node if decision is not None else None   # (the bot on #157',
      '        node = None   # (the bot on #157'),
     # Sol's review of 20980fe
-    ('DS13', 'Sol 20980fe 1 a denied request has no successor',
-     '        if self._denied(d.agent, d.thread_id, d.post_id):\n            # (Sol\'s review of 20980fe, finding 1)',
+    ('DS13', 'Sol 20980fe 1 a denied request has no successor',     # (re-anchored: structure P, the captured read)
+     '        if self._denied_in(d.snapshot):\n            # (Sol\'s review of 20980fe, finding 1)',
      '        if False:\n            # (Sol\'s review of 20980fe, finding 1)'),
-    ('DS13', "Sol 20980fe 1 the handoff's transaction asks the browser policy",
-     '            if self._denied(agent, thread_id, post_id):\n                return BROWSER_DENIED',
+    ('DS13', "Sol 20980fe 1 the handoff's transaction asks the browser policy",     # (re-anchored: structure P)
+     '            if self._denied_in(snap):\n                return BROWSER_DENIED',
      '            if False:\n                return BROWSER_DENIED'),
     ('DS13', 'Sol 20980fe 2 a successor whose signed-in browser is in use is not selected',
      '            if self._signed_in_busy(route):\n                full = True',
@@ -637,9 +638,59 @@ ROWS = [
     ('DS13', 'Sol e21d9c4 4 an unexpected error in the eligibility check is a wait',
      '                d.kind, d.wait = WAIT, HANDOFF_CHECK_FAILED\n                return d',
      '                continue'),
-    ('AC13', 'Sol e21d9c4 4 the eligibility probe writes nothing',
-     '        _eligible(board, human, None, post_id, recipient, to_agent, probe=True)',
-     '        _eligible(board, human, board.human_session(human), post_id, recipient, to_agent)'),
+    ('AC13', 'Sol e21d9c4 4 the eligibility probe writes nothing',     # (re-anchored: structure P, the captured req)
+     '        _eligible(board, human, None, post_id, recipient, to_agent, probe=True, requirement=requirement)',
+     '        _eligible(board, human, board.human_session(human), post_id, recipient, to_agent,\n'
+     '                  requirement=requirement)'),
+    # Structure P (the orchestrator's ruling on Sol's review of 3554727): one snapshot, one comparison, guarded writes
+    ('DS13', 'P the decision consumes its one snapshot for the wait',
+     "        signed_in = signed_in_of(snap)",
+     "        signed_in = self._signed_in_origins(agent, thread_id, [item['post_id']] if item.get('post_id') else [])"),
+    ('DS13', "P the decision's origins come from its one snapshot",
+     '                         signed_in=signed_in_of(snap), headless=list(snap.headless), snapshot=snap)',
+     '                         signed_in=list(self._signed_in_origins(agent, thread_id, ids)),\n'
+     '                         headless=list(snap.headless), snapshot=snap)'),
+    ('DS13', "P the decision is matched against the snapshot's project",
+     '        if snap.project != self.snapshot.project:\n            return False',
+     '        if False:\n            return False'),
+    ('DS13', "P _launch's own check is the one comparison",
+     '        if (not decision.matches(launch_snap) if decision is not None else',
+     '        if (False if decision is not None else'),
+    ('DS13', "P _launch's remote branch uses its validated requirements",
+     '                elif not signed_in and (launch_snap.own if launch_snap is not None else',
+     '                elif not signed_in and (None if launch_snap is not None else'),
+    ('DS13', 'P the terminal preflight failure is guarded',
+     '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
+     '                        decision.matches(self._requirement_snapshot(agent, thread_id, ids)))) is False:',
+     '                if self._request_failure(item.get("post_id"), agent, "Preflight failed: " + error, guard=lambda: (\n'
+     '                        True)) is False:'),
+    ('DS13', 'P a guard is asked first inside the failure write',
+     '            if guard is not None and not guard():\n                return False\n'
+     '            record = self._get(self.RUN_PREFIX + run_id) if run_id else None',
+     '            record = self._get(self.RUN_PREFIX + run_id) if run_id else None'),
+    ('DS13', 'P the retry requeue is guarded',
+     '                        "guard": lambda: decision.matches(self._requirement_snapshot(agent, post["thread_id"], ids))}))',
+     '                        "guard": lambda: True}))'),
+    ('DS13', 'P a guard is asked inside the requeue',
+     '            if guard is not None and not guard():\n                return False\n            seen = c.execute(',
+     '            seen = c.execute('),
+    ('DS13', 'P the selection hands the captured requirement to the probe',
+     '                                                 requirement=captured)',
+     '                                                 )'),
+    ('DS13', 'P the handoff carries the captured requirement',
+     '                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),\n'
+     '                requirement=captured)',
+     '                revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision))'),
+    ('DS13', 'P the busy-directory gate takes the decision\'s run directory',
+     '            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox,\n'
+     '                                               **_given(decision))) in self._busy_dirs(foreign):',
+     '            if self._dir_key(self._run_dir_for(agent, rule["project"], thread_id, item, inbox,\n'
+     '                                               )) in self._busy_dirs(foreign):'),
+    ('DS13', "P the key-off headless origins read the project first",
+     "        project = self.board._thread_row(thread_id)['project']     # (main's order: the project, then the requirements)\n"
+     "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids), project)",
+     "        return self._headless_from(self._execution_browser_requirements(agent, thread_id, request_ids),\n"
+     "                                   self.board._thread_row(thread_id)['project'])"),
     ('AC13', 'Sol e21d9c4 4 only a board refusal passes a holder over',
      '    except BoardError as e:', '    except Exception as e:'),
     ('DS13', 'Sol e21d9c4 5 the early requirements check keeps its typed deferral',

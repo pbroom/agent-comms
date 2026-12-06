@@ -416,7 +416,7 @@ def test_c3_2c_d_the_preflight_retry_with_the_key_on_never_hands_off_a_request_w
 
 def test_c3_2c_d_w4_the_originals_origins_changed_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
     """The original's bound origins change before the handoff's transaction (a recovery lineage now carries a second
-    signed-in origin): the handoff, decided for the old origins, writes nothing, said `origins_changed`."""
+    signed-in origin): the handoff, decided for the old origins, writes nothing, said `requirements_changed`."""
     grok, codex = handoff_world(nenv)
     grok(ready(), held=False)
     codex(ready())
@@ -430,7 +430,8 @@ def test_c3_2c_d_w4_the_originals_origins_changed_just_before_the_handoff_commit
     before(monkeypatch, access, "route_successor", another_origin)
     nenv.d.tick()
     assert routed(nenv) == [] and assigned(nenv) == [] and request_state(nenv, post) == "queued"
-    assert deferred(nenv) == [(post["id"], "origins_changed", None)]
+    # (structure P: the handoff's transaction asks the one comparison, whose word is `requirements_changed`)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, None)]
 
 
 def test_c3_2c_d_w4_the_successors_approval_withdrawn_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
@@ -1071,6 +1072,208 @@ def test_c3_2c_09d_the_thread_fallback_changing_after_the_decision_defers_at_the
         [r] = mine
         assert r["status"] == "preflight_failed" and "headless browser command" in r["error"], r
         assert request_state(nenv, post) == "blocked"
+
+
+def same_origin_drift(nenv, target_id: int, n: int = 2) -> None:
+    """A recovery lineage that adds a SECOND requirement on the tenant's origin to `target_id` (blocked, so not due
+    itself): the origin lists stay what they were; the requirement set does not."""
+    import json
+    from agent_comms import recovery
+    other = signed_in_request(nenv, "grok")
+    block(nenv, other)
+    nenv.board.conn.execute("INSERT INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)",
+                            (recovery.PREFIX + f"{target_id}.{n}",
+                             json.dumps({"sources": [{"post_id": other["id"], "recipient": "grok"}]}), "human",
+                             nenv.board.now()))
+
+
+@pytest.mark.parametrize("write", ["launch", "reservation", "publication", "handoff"])
+def test_c3_2c_P_same_origin_lineage_drift_just_before_each_write_defers(nenv, monkeypatch, write):
+    """(Structure P, Sol's condition 3) A second requirement on an origin the decision already knew is linked just
+    before `_launch`'s own check, the reservation, the marked publication, or the handoff's transaction. Each compares
+    the whole requirement set through the one comparison (an origin-list comparison would pass): nothing is written
+    (no assignment, no successor, nothing charged net), the item defers (`requirements_changed`), and the next pass
+    launches it once (or hands it off once)."""
+    if write == "handoff":
+        grok, codex = handoff_world(nenv)
+        grok(ready(), held=False)
+        codex(ready())
+        target = signed_in_request(nenv, "grok")
+        post = target
+        before(monkeypatch, access, "route_successor", lambda: same_origin_drift(nenv, target["id"]))
+    else:
+        laptop_signed_in(nenv)
+        source = signed_in_request(nenv, "grok")
+        block(nenv, source)
+        post = human_post(nenv, ["grok"], body="Recover the earlier request")
+        link(nenv, post["id"], source["id"])
+        drift = lambda: same_origin_drift(nenv, post["id"])  # noqa: E731
+        if write == "launch":
+            after_reservation(monkeypatch, nenv, drift)
+        elif write == "reservation":
+            before(monkeypatch, nenv.board, "reserve_dispatch_launch", drift)
+        else:
+            before(monkeypatch, nodes, "assign", drift)
+    charged = left(nenv)
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED,
+                               None if write == "handoff" else "laptop")], deferred(nenv)
+    nenv.clock.advance(1)
+    if write == "handoff":
+        grok(ready(), held=False)
+        codex(ready())
+        nenv.d.tick()
+        assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
+        return
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    r = one_launch(nenv)
+    assert r["browser_access"] == [ORIGIN]
+
+
+def test_c3_2c_P_drift_just_before_the_terminal_preflight_failure_writes_no_stale_failure(nenv, monkeypatch):
+    """(Structure P, point 5) grok's signed-in request has no route anywhere: a genuine preflight failure. Just before
+    the write that blocks it, its requirements change (a same-origin lineage source). The guarded write finds the
+    snapshot changed: no `preflight_failed` record, no block; the item defers. Next pass, decided afresh and still
+    without a route: ONE genuine failure."""
+    nenv.d.config.nodes = {"laptop": GRANT}
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    before(monkeypatch, nenv.d, "_request_failure", lambda: same_origin_drift(nenv, post["id"]))
+    nenv.d.tick()
+    assert runs(nenv) == [] and request_state(nenv, post) == "queued"
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, None)]
+    nenv.clock.advance(1)
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["status"] == "preflight_failed" and "signed-in desktop browser" in r["error"], r
+    assert request_state(nenv, post) == "blocked"
+
+
+def test_c3_2c_P_drift_just_before_the_retry_requeue_requeues_nothing(nenv, monkeypatch):
+    """(Structure P, point 5) A request the dispatcher blocked at preflight now passes (the laptop holds grok's sign-in,
+    ready); just before the requeue commits, its requirements change (a same-origin lineage source). The guarded requeue
+    finds the snapshot changed and requeues nothing (it stays blocked); the next retry, decided afresh, requeues it,
+    and it is launched once on the laptop."""
+    nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+    hi(nenv, "laptop", cap=ready())
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["grok"])
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert request_state(nenv, post) == "blocked"
+    before(monkeypatch, nenv.d, "_requeue_preflight_block", lambda: same_origin_drift(nenv, post["id"]))
+    nenv.clock.advance(dispatch.Dispatcher.PREFLIGHT_RETRY_SECONDS + 1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    assert request_state(nenv, post) == "blocked", "nothing requeued on a stale clean result"
+    nenv.clock.advance(dispatch.Dispatcher.PREFLIGHT_RETRY_SECONDS + 1)
+    hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    nenv.d.tick()
+    nenv.d.tick()
+    [r] = [r for r in runs(nenv) if r["status"] != "preflight_failed"]
+    assert r["node"] == "laptop" and r["browser_access"] == [ORIGIN] and r.get("supervised") is True
+
+
+def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
+    """(Structure P, Sol's condition 4) The validation points ask `Decision.matches` and nothing else: the blockers'
+    `_validated`, the reservation's and publication's `_route_check`, the handoff's `_handoff_check`, `_launch`'s own
+    check, the terminal preflight failure (`_launch_due`) and the retry requeue; the origin-only comparisons are gone."""
+    import inspect
+    src = {n: inspect.getsource(getattr(dispatch.Dispatcher, n)) for n in (
+        "_validated", "_route_check", "_handoff_check", "_launch", "_launch_due", "_retry_preflight_blocks")}
+    for name, text in src.items():
+        assert ".matches(" in text, name
+    for name in ("_route_check", "_handoff_check"):
+        assert "_route_inputs(" not in src[name] and "_signed_in_origins(" not in src[name], name
+        assert "_denied(" not in src[name] and "_denied_in(" in src[name], name
+    assert not hasattr(dispatch.Dispatcher, "_denied")
+    matches = inspect.getsource(dispatch.Decision.matches)
+    assert "requirement_keys(snap.own)" in matches and "requirement_keys(snap.fallback)" in matches
+
+
+@pytest.mark.parametrize("scenario", ["launch", "handoff", "terminal-failure", "retry"])
+def test_c3_2c_P_a_key_on_pass_reads_requirements_only_through_the_snapshot(nenv, monkeypatch, scenario):
+    """(Structure P, Sol's condition 4) During a key-on pass (`_launch_due`, `_retry_preflight_blocks`) no requirement
+    is read except inside `_requirement_snapshot`: no `_execution_browser_requirements`, `browser_readiness.requirement`,
+    `_signed_in_origins`, `_headless_origins` or `_route_inputs` call outside it. Over a signed-in launch on the laptop,
+    a handoff, a terminal preflight failure and a retry requeue."""
+    from agent_comms import browser_readiness
+    if scenario == "handoff":
+        grok, codex = handoff_world(nenv)
+        grok(ready(), held=False)
+        codex(ready())
+        signed_in_request(nenv, "grok")
+    elif scenario == "launch":
+        laptop_signed_in(nenv)
+        signed_in_request(nenv, "grok")
+    else:
+        nenv.d.config.nodes = {"laptop": GRANT | {"access": [access.browser(ORIGIN)]}}
+        hi(nenv, "laptop", cap=ready())
+        nenv.d.supervised_runs = True
+        allow(nenv, agents=["grok"])
+        signed_in_request(nenv, "grok")
+        if scenario == "retry":
+            nenv.d.tick()   # (blocked at preflight first: no sign-in anywhere)
+            nenv.clock.advance(dispatch.Dispatcher.PREFLIGHT_RETRY_SECONDS + 1)
+            hi(nenv, "laptop", cap=ready(), access={"grok": SIGNED_IN})
+    outside: list[str] = []
+    state = {"pass": 0, "snapshot": 0}
+
+    def wrap(owner, name, kind):
+        real = getattr(owner, name)
+
+        def call(*a, **k):
+            if kind == "pass":
+                state["pass"] += 1
+            elif kind == "snapshot":
+                state["snapshot"] += 1
+            elif state["pass"] and not state["snapshot"]:
+                outside.append(name)
+            try:
+                return real(*a, **k)
+            finally:
+                if kind == "pass":
+                    state["pass"] -= 1
+                elif kind == "snapshot":
+                    state["snapshot"] -= 1
+        monkeypatch.setattr(owner, name, call)
+    wrap(nenv.d, "_launch_due", "pass")
+    wrap(nenv.d, "_retry_preflight_blocks", "pass")
+    wrap(nenv.d, "_requirement_snapshot", "snapshot")
+    for owner, name in ((nenv.d, "_execution_browser_requirements"), (nenv.d, "_signed_in_origins"),
+                        (nenv.d, "_headless_origins"), (nenv.d, "_route_inputs"),
+                        (browser_readiness, "requirement")):
+        wrap(owner, name, "read")
+    nenv.d.tick()
+    assert outside == [], outside
+    if scenario == "launch":
+        assert [r["node"] for r in runs(nenv)] == ["laptop"]
+    elif scenario == "handoff":
+        assert [r["status"] for r in runs(nenv)] == ["routed"]
+    elif scenario == "terminal-failure":
+        assert [r["status"] for r in runs(nenv)] == ["preflight_failed"]
+    else:   # (requeued by the retry, then launched in the same tick: the retry runs before the launch pass)
+        assert sorted(r["status"] for r in runs(nenv)) == ["preflight_failed", "running"]
+        assert [r["node"] for r in runs(nenv) if r["status"] == "running"] == ["laptop"]
+
+
+def test_c3_2c_P_key_off_headless_origins_reads_the_project_then_the_requirements(nenv, monkeypatch):
+    """(Structure P, point 6) `_headless_origins` keeps c648b33's read order: the thread's project first, then the
+    request's requirements (main's code read the project before the requirements' comprehension)."""
+    allow(nenv, agents=["grok"])
+    post = human_post(nenv, ["grok"])
+    order: list[str] = []
+    real_row, real_reqs = nenv.board._thread_row, nenv.d._execution_browser_requirements
+    monkeypatch.setattr(nenv.board, "_thread_row", lambda *a, **k: (order.append("project"), real_row(*a, **k))[1])
+    monkeypatch.setattr(nenv.d, "_execution_browser_requirements",
+                        lambda *a, **k: (order.append("requirements"), real_reqs(*a, **k))[1])
+    nenv.d._headless_origins("grok", nenv.tid, [post["id"]])
+    assert order[:2] == ["project", "requirements"], order
 
 
 def test_c3_2c_bot157_an_unchanged_requirement_with_no_route_still_fails_as_now(nenv):
