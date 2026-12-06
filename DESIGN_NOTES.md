@@ -28620,8 +28620,15 @@ about where the weekly reading lives). TWO things live in a node's usage record 
    main's byte for byte; with one, main's windows are main's exactly, and the only difference is the field.
 2. *The policy's own field*, `#weekly` (`WEEKLY_FIELD`; "#" is in no runner key), runner key -> the WHOLE newest
    `seven_day` observation (percent, None for the explicit clear; reset; exhausted; `observed_at`), written only while
-   a policy is configured (`_weekly_field`, its rules all in one place): the newest observation time wins (an older
-   delayed report never replaces it, cleared or not; an equal time replaces, main's tie rule); it is kept until
+   a policy is configured (`_weekly_field`, its rules all in one place). ONE ordering rule, whatever the source: a
+   report is taken only if it is not older than the newest weekly observation the hub already holds for the runner
+   in EITHER place, the field's entry or main's windows as they stood before this hello's merge (an equal time is
+   taken, main's tie rule; nothing is copied from main's windows), so a delayed older first report after activation
+   is turned away exactly as main's merge turns it away (pins `test_a_delayed_older_first_report_after_activation_is_
+   turned_away_from_the_field`, `test_the_floor_is_mains_weekly_time_as_it_stood_before_this_hellos_merge`, `test_an_
+   equal_time_or_newer_first_report_after_activation_is_taken`, `test_a_newer_clear_in_mains_windows_turns_an_older_
+   first_report_away`; rows `... the weekly field's floor includes main's weekly time`, `... main's weekly time is
+   read before this hello's merge`); it is kept until
    RESET_HORIZON after it was seen (no older reading's reset is believed for longer, so none can come back) and while
    the node offers its runner; the 16-window cap never touches it. What it counts as is `weekly`'s: fresh within
    `stale_minutes`, then an estimate until its own credible reset, then unknown; the clear reads unknown; an exhausted
@@ -28682,7 +28689,7 @@ reservation of usage). The CLI preview is checked against `start` with the same 
 once, and a reload or report in between can change the real start's choice.
 
 **Mutation rows** (scripts/mutation_rows_account_pools.py, anchor test tests/test_account_pools_rows.py, loaded by
-steering-mutation-check.py): 56 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added; of 579469b: four added), each applied by hand on tests/test_account_pools_balance.py and
+steering-mutation-check.py): 60 rows (29; Sol's review of 961ba4c: one retired, nine added; of 97809cf: two added; of b8496ae: one; the review of 87c898d: one retired, nine added; Sol's review of 6d21164: six retired, ten added; of 579469b: four added; of ff05e92: four added), each applied by hand on tests/test_account_pools_balance.py and
 tests/test_account_pools.py and caught. No older row module anchors text in account_pools.py; cli.py's older rows
 (CL11, CL12) are in functions this change does not touch.
 
@@ -28828,7 +28835,8 @@ known})". Each is printed only in the case it describes.
 entry is gone (without a policy nothing writes it; a withdrawn runner's entry goes with it), so the policy reads that
 runner's weekly figure from main's own `seven_day` window, by main's rules (an older report than main's entry is
 turned away; one main has pruned can be taken again, exactly as main takes it), until the next weekly report writes
-the field. Not proved beyond that: the field's newest-time protection does not span such a gap.
+the field, which since the review of ff05e92 takes that report only if it is not older than main's weekly time. Not
+proved beyond that: a reading older than one main has already PRUNED (so no longer holds) can still be taken.
 
 **Sol's review of 6d21164, with the orchestrator's ruled structure**, each verified against the code first:
 1. *Cap pressure erased a verified reserve* (true: the cap turned personal's fresh 92% into a null that kept its
@@ -28867,3 +28875,21 @@ Every row in a function this round changed (`_balance`, `store_usage`, `show`) w
 2. *First activation read personal as unverified* (true): the reader rule above.
 Rows re-anchored: `... the policy reads the weekly figure only from its field`, `... the policy reads the weekly
 field`. Every row in `_balance` and `_policy_observations` was applied again by hand and caught.
+
+**Sol's review of ff05e92**, each verified first:
+1. *A delayed older first report after activation took the field* (true: with no entry the field took anything). The
+   one ordering rule above (main's windows' pre-merge time is the floor too).
+2. *The owner's-rule reason said "every other member that can be started"* (true: the predicate checks the members
+   that did not pass the screen; two unverified members can both pass). It now says "every member that did not pass
+   it was skipped only for a window shorter than the week". Pin `test_the_owners_rule_says_it_checked_the_members_
+   that_did_not_pass` (two unverified candidates); row `... the owner's rule says it checked the members that did not
+   pass`.
+3. *A `five_hour` label made any window qualify* (true). Evidence is by IDENTITY first (`_known_shorter`): `five_hour`
+   is; a weekly identity (`seven_day`, `seven_day_*`), `failed_turn` or anything unrecognised never is, whatever its
+   label; only a Codex slot (`<bucket>_primary`/`_secondary`), whose identity says nothing of its length, takes its
+   label as the evidence. Pins `test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule[... ×
+   labelled five_hour]`, `test_only_a_shorter_identity_or_a_codex_slot_of_that_length_is_known_shorter`; row `... a
+   window's identity decides before its label`.
+Rows re-anchored: `... a shorter-window skip needs affirmative evidence`, `... the weekly field keeps the newest
+observation time`, `... the weekly field holds only the all-models week`. Every row in `_balance`, `_weekly_field`
+and `store_usage` was applied again by hand and caught.
