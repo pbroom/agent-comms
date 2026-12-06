@@ -391,7 +391,7 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
         assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", (case, got)
         assert f"skipped: {WORK} was at 95% of its five_hour window" in got.why
         assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
-                "screen, and every other member that can be started was skipped only for a window shorter than the "
+                "screen, and every member that did not pass it was skipped only for a window shorter than the "
                 f"week (the owner's rule); {CODE}'s 10% reserve is unverified (its weekly usage is "
                 f"{'not known' if case == 'unknown' else 'an estimate'})") in got.why
         assert "weekly usage is known" not in got.why
@@ -404,24 +404,61 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
     assert decide(penv).agent == CODE
 
 
+def seen_labelled(env, agent, label, **obs) -> None:
+    """As `seen`, with a display `label` on the observation."""
+    info = nodes._get(env.board.conn, nodes.NODE_PREFIX + "laptop")
+    runtime = env.board.conn.execute("SELECT runtime FROM agents WHERE name = ?", (agent,)).fetchone()[0]
+    key = nodes.runner_key(info, agent, runtime)
+    report = {key: [{"percent": None, "resets_at": None, "age": 0.0, "exhausted": False, "label": label} | obs]}
+    with db.write_tx(env.board.conn) as c:
+        account_pools.store_usage(c, "laptop", account_pools.clean_report(report, info["runners"]), info["runners"],
+                                  env.board.now(), account_pools._spawn(env.board).pool_headroom)
+
+
+@pytest.mark.parametrize("label", [None, "five_hour"], ids=["unlabelled", "labelled five_hour"])
 @pytest.mark.parametrize("blocked", ["per-model weekly", "failed turn"])
 @pytest.mark.parametrize("first", [True, False], ids=["default", "flip"])
-def test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule(penv, monkeypatch, blocked, first):
-    """Sol 579469b 1: work screened out by `seven_day_opus` at 95%, or by a `failed_turn` mark (no known duration),
-    personal unverified. Neither is affirmative evidence of a window shorter than the week: the default takes
-    personal the ordinary way and never cites the owner's rule; the flip does not apply (nothing qualifies)."""
+def test_a_skip_that_is_not_known_shorter_than_the_week_is_never_the_owners_rule(penv, monkeypatch, blocked, first,
+                                                                                    label):
+    """Sol 579469b 1 and ff05e92 3: work screened out by `seven_day_opus` at 95%, or by a `failed_turn` mark (no known
+    duration), personal unverified, with or without a `five_hour` label on that observation: its IDENTITY decides,
+    so neither is affirmative evidence of a window shorter than the week. The default takes personal the ordinary way
+    and never cites the owner's rule; the flip does not apply (nothing qualifies)."""
     monkeypatch.setattr(account_pools, "UNVERIFIED_FIRST", first)
     policy(penv, reserve={CODE: 10})
     wk(penv, WORK, 40)
     if blocked == "per-model weekly":
-        seen(penv, WORK, percent=95, window="seven_day_opus", resets_in=2 * 86400)
+        seen_labelled(penv, WORK, label, window="seven_day_opus", percent=95, resets_at=penv.board.now() + 86400)
     else:
-        seen(penv, WORK, exhausted=True, window="failed_turn")
+        seen_labelled(penv, WORK, label, window="failed_turn", exhausted=True)
     got = decide(penv)
     assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", got
     assert (f"{CODE} was taken with its reserve unverified: no member with a verified weekly figure passed the "
             "screen;") in got.why and "the owner's rule" not in got.why and "shorter than the week" not in got.why
-    assert ("of its seven_day_opus window" if blocked == "per-model weekly" else f"{WORK} hit its limit") in got.why
+    shown = label or ("seven_day_opus" if blocked == "per-model weekly" else None)   # main's standing_of shows a label
+    assert (f"of its {shown} window" if blocked == "per-model weekly" else f"{WORK} hit its") in got.why
+
+
+def test_only_a_shorter_identity_or_a_codex_slot_of_that_length_is_known_shorter():
+    f = account_pools._known_shorter
+    assert f({"window": "five_hour"}) and f({"window": "codex_primary", "label": "five_hour"})
+    assert not f({"window": "codex_primary", "label": "seven_day"}) and not f({"window": "codex_secondary"})
+    for window in ("seven_day", "seven_day_opus", "failed_turn", "limiting", "whatever"):
+        assert not f({"window": window, "label": "five_hour"}), window
+
+
+def test_the_owners_rule_says_it_checked_the_members_that_did_not_pass(penv):
+    """Sol ff05e92 2: three members, two unverified candidates (personal and claude-three, both reserved, both
+    unknown) and work skipped for five hours: the reason names exactly what the rule checked."""
+    third_member(penv)
+    spawn_cfg(penv, pools={POOL: [WORK, CODE, "claude-three"]},
+              pool_headroom={"balance": {POOL: {"reserve": {CODE: 10, "claude-three": 10}}}})
+    seen(penv, WORK, percent=95, window="five_hour", resets_in=H)
+    wk(penv, WORK, 40)
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: an unverified reserve taken", got
+    assert ("every member that did not pass it was skipped only for a window shorter than the week (the owner's "
+            "rule)") in got.why and "every other member that can be started" not in got.why
 
 
 def third_member(env, own_runner=False) -> None:
@@ -707,6 +744,42 @@ def test_a_policy_enabled_with_a_fresh_reading_already_kept_holds_the_reserve_fr
     assert "unverified" not in got.why
     wk(penv, CODE, 50, resets_in=2 * H)
     assert fld(penv)["percent"] == 50, "the first weekly report under the policy writes the field"
+
+
+def test_a_delayed_older_first_report_after_activation_is_turned_away_from_the_field(penv):
+    """Sol ff05e92 1, end to end: main's windows hold personal fresh at 92%; the policy is enabled; the FIRST hello
+    after it carries an OLDER 50% with a reset in two hours. Main's merge turns it away, and so does the field (one
+    ordering rule, whatever the source): no entry, so the policy reads main's 92%, personal stays held, and work,
+    with weekly room, is taken as the primary, never the reset override."""
+    wk(penv, CODE, 92)
+    wk(penv, WORK, 40)
+    spawn_cfg(penv, pool_headroom={"skip_at_percent": 95, "balance": {POOL: {"reserve": {CODE: 10}}}})
+    wk(penv, CODE, 50, resets_in=2 * H, age=60)
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 92 and fld(penv) == {}, "turned away from both"
+    got = decide(penv)
+    assert got.agent == WORK and got.summary == "balance: the primary", got
+    assert f"{CODE} is held back by its 10% reserve (its weekly usage is at 92%)" in got.why
+    assert "reset override" not in got.why and "unverified" not in got.why
+
+
+def test_an_equal_time_or_newer_first_report_after_activation_is_taken(penv):
+    wk(penv, CODE, 92)
+    policy(penv, reserve={CODE: 10})
+    wk(penv, CODE, 50, resets_in=2 * H)         # the same time as main's reading: taken (main's tie rule)
+    assert fld(penv)["percent"] == 50 and kept(penv, "claude-code", "seven_day")["percent"] == 50
+    penv.clock.advance(1)
+    wk(penv, CODE, 60, resets_in=2 * H)         # newer
+    assert fld(penv)["percent"] == 60
+
+
+def test_a_newer_clear_in_mains_windows_turns_an_older_first_report_away(penv):
+    """Main's windows can hold the explicit clear; as the newer observation it is the floor too."""
+    wk(penv, CODE, 92, age=120)
+    seen(penv, CODE, percent=None, window="seven_day")
+    assert kept(penv, "claude-code", "seven_day")["percent"] is None, "main's windows hold the clear"
+    policy(penv, reserve={CODE: 10})
+    wk(penv, CODE, 50, resets_in=2 * H, age=60)
+    assert fld(penv) == {} and code_weekly(penv)["kind"] == "unknown", "turned away; the policy reads the clear"
 
 
 def test_an_entry_in_the_field_always_wins_over_mains_weekly_window(penv):

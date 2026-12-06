@@ -37,9 +37,15 @@ ROWS = [
      'return 3 if doubt(x) else kinds[', 'return 2 if doubt(x) else kinds['),
     ('PB1', 'Pool balance an idle unverified member is taken over one skipped for a shorter window',     # (B1(a))
      'UNVERIFIED_FIRST = True', 'UNVERIFIED_FIRST = False'),
-    ('PB1', 'Pool balance a shorter-window skip needs affirmative evidence',     # (Sol 579469b 1)
-     'if blocking and all({o.get("window"), o.get("label")} & SHORTER_WINDOWS for o in blocking):',
+    ('PB1', 'Pool balance a shorter-window skip needs affirmative evidence',     # (re-anchored: ff05e92 3)
+     'if blocking and all(_known_shorter(o) for o in blocking):',
      'if blocking and all(o.get("window") != WEEKLY for o in blocking):'),
+    ('PB1', "Pool balance a window's identity decides before its label",     # (Sol ff05e92 3)
+     '    return window.endswith(("_primary", "_secondary")) and obs.get("label") in SHORTER_WINDOWS',
+     '    return obs.get("label") in SHORTER_WINDOWS'),
+    ('PB1', "Pool balance the owner's rule says it checked the members that did not pass",     # (Sol ff05e92 2)
+     '", and every member that did not pass it was skipped only for a window "',
+     '", and every other member that can be started was skipped only for a window "'),
     ('PB1', "Pool balance the owner's rule needs every other member skipped for a shorter window",     # (579469b 1)
      'rule_a = owners_rule and UNVERIFIED_FIRST and others and len(shorter) == len(others)',
      'rule_a = owners_rule and UNVERIFIED_FIRST'),
@@ -99,15 +105,21 @@ ROWS = [
     # cut while it counted is kept as its time only" (b8496ae's cap row went in 87c898d).
     ('PB1', 'Pool balance the weekly field is written only under a policy',
      '    if rules.get("balance"):        # (opt-in) only while a policy', '    if True:        # (opt-in) only while a policy'),
-    ('PB1', 'Pool balance the weekly field keeps the newest observation time',
-     '(cur is None or not float(cur["observed_at"]) > seen)', '(cur is None or True)'),
+    ('PB1', 'Pool balance the weekly field keeps the newest observation time',     # (re-anchored: ff05e92 1)
+     '(floor is None or not floor > seen)', '(floor is None or True)'),
+    ('PB1', "Pool balance the weekly field's floor includes main's weekly time",     # (Sol ff05e92 1)
+     '(cur and float(cur["observed_at"]), (legacy or {}).get(key))', '(cur and float(cur["observed_at"]), None)'),
+    ('PB1', "Pool balance main's weekly time is read before this hello's merge",     # (Sol ff05e92 1)
+     '        weekly_side = _weekly_field(side, usage, runners, now, legacy)',
+     '        weekly_side = _weekly_field(side, usage, runners, now, {k: number(w[WEEKLY].get("observed_at")) '
+     'for k, w in pruned.items() if isinstance(w, dict) and isinstance(w.get(WEEKLY), dict)})'),
     ('PB1', 'Pool balance the weekly field is kept until its horizon',
      'if cur is not None and now < float(cur["observed_at"]) + RESET_HORIZON:',
      'if cur is not None and now < float(cur["observed_at"]) + 2 * RESET_HORIZON:'),
     ('PB1', 'Pool balance the weekly field goes with its runner',
      '    for key in runners:\n        cur = old.get(key)', '    for key in set(runners) | set(old):\n        cur = old.get(key)'),
     ('PB1', 'Pool balance the weekly field holds only the all-models week',
-     'if obs["window"] == WEEKLY and (cur is None', 'if obs["window"].startswith(WEEKLY) and (cur is None'),
+     'if obs["window"] == WEEKLY and (floor is None', 'if obs["window"].startswith(WEEKLY) and (floor is None'),
     ('PB1', 'Pool balance the policy reads the weekly figure only from its field',     # (re-anchored: 579469b 2)
      'got = [o for o in every if o.get("window") != WEEKLY]', 'got = list(every)'),
     ('PB1', "Pool balance with no field entry the policy reads main's weekly window",     # (Sol 579469b 2)

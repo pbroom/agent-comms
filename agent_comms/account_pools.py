@@ -79,7 +79,7 @@ WEEKLY = "seven_day"    # Claude's weekly ALL-MODELS window (`unifiedWindows`), 
 # (The owner's ruling, B1(a); `_balance`) when only members with an UNVERIFIED reserve pass the screen and another was
 # skipped only for a shorter window, the unverified one is taken. False: the one skipped for the shorter window.
 UNVERIFIED_FIRST = True
-SHORTER_WINDOWS = {"five_hour"}     # windows (or labels) KNOWN to be shorter than the week: that rule's evidence
+SHORTER_WINDOWS = {"five_hour"}     # windows KNOWN to be shorter than the week: that rule's evidence (`_known_shorter`)
 USAGE_PREFIX = "host.usage."       # <node>: runner key -> window -> the latest observation that node reported
 WEEKLY_FIELD = "#weekly"    # ... and, only under a policy, runner key -> the policy's own weekly observation
                             # (`_weekly_field`; "#" is in no runner key, so it is never read as one)
@@ -419,6 +419,17 @@ def standing(observations: list[dict], now: float, headroom: dict) -> tuple[str,
     return best
 
 
+def _known_shorter(obs: dict) -> bool:
+    """Whether a window is KNOWN to be shorter than the week, by its IDENTITY first: a shorter identity (`five_hour`)
+    is; a weekly one (`seven_day`, any `seven_day_*`), one of unknown duration (`failed_turn`) or anything else
+    unrecognised never is, whatever its label; only a Codex slot (`<bucket>_primary`/`_secondary`), whose identity
+    says nothing of its length, takes its label (the window's length) as the evidence."""
+    window = obs.get("window") or ""
+    if window in SHORTER_WINDOWS:
+        return True
+    return window.endswith(("_primary", "_secondary")) and obs.get("label") in SHORTER_WINDOWS
+
+
 def _policy_observations(conn, node: str | None, agent: str, runtime: str | None) -> list[dict]:
     """What the balancing policy reads for a member: main's windows EXCEPT the weekly one, and the weekly observation
     from the policy's own field (`_weekly_field`) when it has an entry for the runner: then that entry ONLY (a clear
@@ -481,7 +492,7 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         got = _policy_observations(conn, node, m, agents[m])
         facts[m] = (standing(got, now, headroom), weekly(got, now, headroom))
         blocking = [o for o in got if standing_of(o, now, headroom)[0] in ("over", "exhausted")]
-        if blocking and all({o.get("window"), o.get("label")} & SHORTER_WINDOWS for o in blocking):
+        if blocking and all(_known_shorter(o) for o in blocking):
             short_only.add(m)       # screened ONLY by windows KNOWN to be shorter than the week (never failed_turn)
     reserve = {m: r for m, r in policy["reserve"].items() if m in facts}
 
@@ -568,8 +579,8 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
                     f"no member that passed the screen has a weekly figure to compare, so {pick[0]}, the first in "
                     "order" + (" without a reserve at stake" if held_off else "") + ", was taken" if r == 2 else
                     f"{pick[0]} was taken with its reserve unverified: no member with a verified weekly figure "
-                    "passed the screen" + (", and every other member that can be started was skipped only for a "
-                                           "window shorter than the week (the owner's rule)" if rule_a else ""))
+                    "passed the screen" + (", and every member that did not pass it was skipped only for a window "
+                                           "shorter than the week (the owner's rule)" if rule_a else ""))
         short = ("balance: most weekly usage left", "balance: no figure to compare, the first in order",
                  "balance: an unverified reserve taken")[max(r - 1, 0)]
     m, w = pick[0], facts[pick[0]][1]
@@ -730,6 +741,8 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
         return
     record = dict(stored) if isinstance(stored, dict) else {}
     side = record.pop(WEEKLY_FIELD, None)       # the policy's own field: never merged, capped or pruned with main's
+    legacy = {k: number(w[WEEKLY].get("observed_at")) for k, w in record.items()   # main's weekly time, pre-merge
+              if isinstance(w, dict) and isinstance(w.get(WEEKLY), dict)}
     for key, observations in usage.items():
         windows = dict(record.get(key)) if isinstance(record.get(key), dict) else {}
         for obs in observations:
@@ -757,29 +770,35 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
         if live:
             pruned[key] = dict(live[:USAGE_WINDOWS_MAX])
     if rules.get("balance"):        # (opt-in) only while a policy is configured: else the record is main's, byte for byte
-        weekly_side = _weekly_field(side, usage, runners, now)
+        weekly_side = _weekly_field(side, usage, runners, now, legacy)
         if weekly_side:
             pruned[WEEKLY_FIELD] = weekly_side
     _put(c, USAGE_PREFIX + node, pruned, node, now)
 
 
-def _weekly_field(side: Any, usage: dict[str, list[dict]], runners: list[str], now: float) -> dict:
+def _weekly_field(side: Any, usage: dict[str, list[dict]], runners: list[str], now: float,
+                  legacy: dict | None = None) -> dict:
     """The balancing policy's OWN weekly observation per runner (DESIGN_NOTES "Account pools: the balancing policy"),
     kept beside main's windows and never merged, capped, ordered or pruned with them: the WHOLE newest `seven_day`
-    observation (percent, None for the explicit clear; reset; exhausted; `observed_at`). Its rules, all here: the
-    newest observation time wins (an older delayed report never replaces it, cleared or not; main's tie rule); it is
-    kept until RESET_HORIZON after it was seen (no older reading's reset is believed for longer, so none can come back)
-    and while the node offers its runner. What it counts as (fresh within stale_minutes, then an estimate until its own
-    reset, then unknown) is `weekly`'s, on `expires`'s rules."""
+    observation (percent, None for the explicit clear; reset; exhausted; `observed_at`). Its rules, all here. ONE
+    ordering rule, whatever the source: a report is taken only if it is not older than the newest weekly observation
+    the hub already holds for the runner in EITHER place, this field's entry or main's windows as they stood before
+    this hello's merge (`legacy`: runner key -> that time); an equal time is taken (main's tie rule); nothing is copied
+    from main's windows. It is kept until RESET_HORIZON after it was seen (no older reading's reset is believed for
+    longer, so none can come back) and while the node offers its runner. What it counts as (fresh within
+    stale_minutes, then an estimate until its own reset, then unknown) is `weekly`'s, on `expires`'s rules."""
     old, out = side if isinstance(side, dict) else {}, {}
     for key in runners:
         cur = old.get(key) if isinstance(old.get(key), dict) else None
         if cur is None or clean_usage(cur) is None or number(cur.get("observed_at")) is None:
             cur = None
+        floor = max((t for t in (cur and float(cur["observed_at"]), (legacy or {}).get(key)) if t is not None),
+                    default=None)
         for obs in usage.get(key, ()):
             seen = now - obs["age"]
-            if obs["window"] == WEEKLY and (cur is None or not float(cur["observed_at"]) > seen):
+            if obs["window"] == WEEKLY and (floor is None or not floor > seen):
                 cur = {k: obs[k] for k in ("window", "label", "percent", "resets_at", "exhausted")} | {"observed_at": seen}
+                floor = seen
         if cur is not None and now < float(cur["observed_at"]) + RESET_HORIZON:
             out[key] = cur
     return out
