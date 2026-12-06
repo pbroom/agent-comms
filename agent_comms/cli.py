@@ -429,6 +429,16 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--share", type=int, metavar="N", help="at most N sessions in all (-1: no share of its own)")
     raw(x)
 
+    s = sub.add_parser("pool", help="account pools (README \"Balancing between accounts\"): read-only; human only")
+    psub = s.add_subparsers(dest="pool_cmd", required=True)
+    x = psub.add_parser("show", help="each pool's policy and its members' usage as the hub has it (node, weekly and "
+                                     "five-hour use, resets, the reading's age); with --project, what a root start "
+                                     "there would choose now. Writes nothing")
+    x.add_argument("name", nargs="?", help="one pool (default: every pool)")
+    x.add_argument("--project", metavar="PATH", help="preview a ROOT start in this project (a relative path is made "
+                                                     "absolute)")
+    raw(x)
+
     a = ap.parse_args(argv)
     if a.cmd == 'dispatch' and a.dispatch_cmd == 'allow':
         if a.all_new_threads:
@@ -1207,6 +1217,8 @@ def _run(a, out) -> None:
         _notify_cmd(a, out, board, p)
     elif a.cmd == "dispatch":
         _dispatch_cmd(a, out, board, p)
+    elif a.cmd == "pool":
+        _pool_cmd(a, out, board)
     elif a.cmd == "dashboard":
         url = _login_link(settings, token)
         print("Opening the dashboard with a one-time sign-in link (valid for 60 seconds; your token is not in it).")
@@ -1318,6 +1330,53 @@ def _fmt_pool(pool: dict) -> str:
     """How a session's agent was chosen from an account pool (account_pools.py)."""
     return (f"asked for as pool {pool.get('name')}; the hub chose {pool.get('why')} (usage is what nodes reported, "
             "advisory; the board cannot verify which subscription a process used)")
+
+
+def _pool_cmd(a, out, board: Board) -> None:
+    """`board pool show` (account_pools.show): read-only, on the hub's own records and settings."""
+    from . import account_pools, dispatch
+    from .core import iso
+
+    project = str(Path(a.project).absolute()) if a.project else None
+    nodes_allowed = dispatch.DispatchConfig.from_dict(board.s.dispatch, settings=board.s).nodes if project else None
+    shown = account_pools.show(board, a.name, project, nodes_allowed)
+    now = board.now()
+
+    def pct(x) -> str:
+        return "unknown" if x is None else f"{x:g}%"
+
+    lines = []
+    for item in shown:
+        pol = item["policy"]
+        lines.append(f"pool {item['pool']}: {', '.join(item['members']) or '(not a pool)'}; " + (
+            f"balanced: primary {item['members'][0]} until {pol['primary_until_left_percent']:g}% weekly left, a "
+            f"weekly reset within {pol['reset_window_hours']:g} hours first, reserve "
+            + (", ".join(f"{m} {r:g}%" for m, r in pol["reserve"].items()) or "none")
+            if pol and item["members"] else "no balancing policy: the first with room, then overflow"))
+        for r in item["rows"]:
+            if r.get("node") is None:
+                lines.append(f"  {r['agent']}: cannot be started here ({r['cannot']})")
+                continue
+            w, f = r["weekly"], r["five_hour"]
+            lines.append(
+                f"  {r['agent']} on node {r['node']}: weekly {pct(w['used'])} used"
+                + (f" ({w['kind']}, seen {int(now - w['seen']) // 60} min ago)" if w["seen"] is not None else "")
+                + (f", resets {iso(w['reset'])}" if w["reset"] else "")
+                + "; five-hour " + (f"{pct(f['percent'])} ({'fresh' if f['fresh'] else 'stale'}, seen "
+                                    f"{int(now - f['seen']) // 60} min ago"
+                                    + (f", resets {iso(f['resets_at'])}" if f["resets_at"] else "") + ")"
+                                    if f else "unknown")
+                + f"; standing {r['standing'][0]}")
+        lines += [f"  note: {n}" for n in item["notes"]]
+        if "preview" in item:
+            p = item["preview"]
+            lines.append(f"  PREVIEW of a root start in {project} now: " + (
+                f"{p['agent']} on node {p['node']}: {p['why']}" if p["agent"] else f"refused: {p['why']}"))
+    if any("preview" in i for i in shown):
+        lines.append("A child's placement and an agent's spawn (their own checks, the grant) can choose differently.")
+    lines.append("Usage is what hosted sessions reported (advisory); use outside them, such as the desktop app, is not "
+                 "seen; a reserve is a selection rule, not a guarantee.")
+    out(shown, "\n".join(lines))
 
 
 def _fmt_hosted_detail(s: dict) -> str:

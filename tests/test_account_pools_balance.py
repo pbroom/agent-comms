@@ -1,0 +1,513 @@
+"""Account pools: the opt-in balancing policy (account_pools._balance, DESIGN_NOTES "Account pools: the balancing
+policy") and `board pool show`. The owner's rule: the work account until it has 25% of its weekly usage left, then
+whichever has the most left; one within 24 hours of its weekly reset first, always; a reserve left on the personal
+account while work has weekly usage. Opt-in: without a policy everything is main's (pinned here too). Temp
+directories and fakes only."""
+
+import json
+
+import pytest
+
+from agent_comms import account_pools, cli, db, hosted_spawn as hs, nodes
+from agent_comms.core import Conflict, NotFound
+from agent_comms.dispatch import DispatchConfig
+
+from conftest import PROJECT
+from test_account_pools import HUB, POOL, WORK, a_parent, kept, penv, seen, spawn_cfg, stored  # noqa: F401
+from test_hosted_sessions import P2, P3, start
+from test_hosted_spawn import bound, grant
+from test_hosted_tree import child
+
+H = 3600
+CODE = "claude"         # the second member (the agent `claude`, runner claude-code): the "personal" account here
+
+
+def policy(env, pool=POOL, **kw) -> None:
+    spawn_cfg(env, pool_headroom={"balance": {pool: kw}})
+
+
+def wk(env, agent, used, resets_in=None, age=0.0, **kw) -> None:
+    """A weekly ALL-MODELS reading (Claude's `seven_day` window) of `agent`'s account."""
+    seen(env, agent, percent=used, window="seven_day", resets_in=resets_in, age=age, **kw)
+
+
+def pick(env, project=PROJECT) -> dict:
+    s = start(env, agent=POOL, project=project)
+    return {"agent": s["agent"], "why": s["pool"]["why"], "summary": stored(env, s["session_id"])["pool"]["summary"]}
+
+
+# ------------------------------------------------------------ settings
+
+
+def cfg_of(spawn: dict) -> DispatchConfig:
+    return DispatchConfig.from_dict({"sessions": {"spawn": spawn}})
+
+
+def test_the_policy_is_a_validated_table_inside_pool_headroom_with_defaults():
+    c = cfg_of({"pools": {POOL: [WORK, CODE]},
+                "pool_headroom": {"balance": {POOL: {"reserve": {CODE: 10}}}}}).sessions.spawn
+    assert account_pools.balance_of(c, POOL) == {"primary_until_left_percent": 25, "reset_window_hours": 24,
+                                                 "reserve": {CODE: 10.0}}
+    assert account_pools.balance_of(c, "other") is None
+    off = cfg_of({"pools": {POOL: [WORK, CODE]}, "pool_headroom": {"balance": {}}}).sessions.spawn
+    assert off.pool_headroom == account_pools.HEADROOM_DEFAULTS, "an empty table is no policy: main's settings"
+    assert account_pools.balance_of(off, POOL) is None
+    for bad, why in (
+            ({"balance": []}, "must be a table"),
+            ({"balance": {POOL: 1}}, "a pool's name = a table"),
+            ({"balance": {POOL: {"primary_until_left_percent": 101}}}, "from 0 to 100"),
+            ({"balance": {POOL: {"reset_window_hours": -1}}}, "from 0 to 168"),
+            ({"balance": {POOL: {"reset_window_hours": True}}}, "from 0 to 168"),
+            ({"balance": {POOL: {"reserve": {CODE: 100}}}}, "above 0 and below 100"),
+            ({"balance": {POOL: {"reserve": {CODE: 0}}}}, "above 0 and below 100"),
+            ({"balance": {POOL: {"reserve": [CODE]}}}, "above 0 and below 100"),
+            ({"balance": {POOL: {"sometimes": 1}}}, "unknown setting")):
+        with pytest.raises(ValueError, match=why):
+            cfg_of({"pool_headroom": bad})
+
+
+# ------------------------------------------------------------ the primary, then the most left
+
+
+def test_the_primary_keeps_the_work_while_it_has_more_than_25_percent_left(penv):
+    policy(penv)
+    wk(penv, CODE, 50)
+    wk(penv, WORK, 74)
+    got = pick(penv)
+    assert got["agent"] == WORK and got["summary"] == "balance: the primary"
+    assert got["why"] == (f"{WORK} from pool {POOL}: the primary: {WORK} has 26% of its weekly usage left, more than "
+                          "25% left")
+    wk(penv, WORK, 75)      # exactly 25% left: not MORE than 25%
+    got = pick(penv, P2)
+    assert got["agent"] == CODE and got["summary"] == "balance: most weekly usage left"
+    assert got["why"] == f"{CODE} from pool {POOL}: most weekly usage left: {CODE} has 50% of its weekly usage left"
+
+
+def test_the_threshold_is_a_setting(penv):
+    policy(penv, primary_until_left_percent=40)
+    wk(penv, CODE, 50)
+    wk(penv, WORK, 61)
+    assert pick(penv)["agent"] == CODE
+
+
+def test_the_most_left_wins_and_ties_go_by_the_projects_order(penv):
+    policy(penv)
+    wk(penv, WORK, 80)
+    wk(penv, CODE, 79.9)
+    assert pick(penv)["agent"] == CODE
+    wk(penv, CODE, 80)
+    assert pick(penv, P2)["agent"] == WORK, "a tie: the pool's order"
+    spawn_cfg(penv, pool_rules={P3: {"prefer": [CODE]}})
+    assert pick(penv, P3)["agent"] == CODE, "a tie: the project's order (prefer is a tie-breaker)"
+
+
+def test_prefer_no_longer_outranks_the_primary(penv):
+    policy(penv)
+    spawn_cfg(penv, pool_rules={PROJECT: {"prefer": [CODE]}})
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 10)
+    got = pick(penv)
+    assert got["agent"] == WORK and "the primary" in got["why"]
+
+
+def test_unknown_weekly_usage(penv):
+    policy(penv)
+    got = pick(penv)
+    assert got["agent"] == WORK and "weekly usage not known, which counts as room" in got["why"]
+    wk(penv, CODE, 5)
+    assert pick(penv, P2)["agent"] == WORK, "an unknown primary is the primary: unknown counts as room"
+    wk(penv, WORK, 80)
+    seen(penv, CODE, percent=None, window="seven_day")      # the provider's explicit clear: unknown
+    got = pick(penv, P3)
+    assert got["agent"] == WORK, "a missing percentage cannot win a measured comparison"
+
+
+def test_all_unknown_without_the_primary_takes_the_eligible_order(penv):
+    policy(penv)
+    spawn_cfg(penv, pool_rules={PROJECT: {"never": [WORK]}})
+    got = pick(penv)
+    assert got["agent"] == CODE and f"no member's weekly usage is known, so {CODE}, the first in order" in got["why"]
+
+
+# ------------------------------------------------------------ the reset override
+
+
+def test_a_weekly_reset_within_24_hours_wins_even_against_a_full_primary(penv):
+    policy(penv)
+    wk(penv, WORK, 5, resets_in=6 * 86400)
+    wk(penv, CODE, 70, resets_in=24 * H)        # exactly 24 hours: inside
+    got = pick(penv)
+    assert got["agent"] == CODE and got["summary"] == "balance: the reset override"
+    assert got["why"].startswith(f"{CODE} from pool {POOL}: the reset override: {CODE}'s weekly usage resets at ")
+    assert got["why"].endswith("the earliest within 24 hours")
+    wk(penv, CODE, 70, resets_in=24 * H + 1)
+    assert pick(penv, P2)["agent"] == WORK, "one second past 24 hours: the primary"
+
+
+def test_the_window_is_a_setting(penv):
+    policy(penv, reset_window_hours=2)
+    wk(penv, WORK, 5)
+    wk(penv, CODE, 70, resets_in=3 * H)
+    assert pick(penv)["agent"] == WORK
+
+
+def test_a_near_empty_sooner_reset_still_wins(penv):
+    policy(penv)
+    wk(penv, WORK, 10, resets_in=5 * 86400)
+    wk(penv, CODE, 89, resets_in=2 * H)
+    assert pick(penv)["agent"] == CODE
+
+
+def test_both_inside_the_window_the_earlier_reset_wins_and_equal_resets_go_by_order(penv):
+    policy(penv)
+    wk(penv, WORK, 50, resets_in=10 * H)
+    wk(penv, CODE, 10, resets_in=5 * H)
+    assert pick(penv)["agent"] == CODE
+    wk(penv, WORK, 50, resets_in=4 * H)
+    assert pick(penv, P2)["agent"] == WORK
+    wk(penv, CODE, 10, resets_in=4 * H)
+    assert pick(penv, P3)["agent"] == WORK, "equal resets: the project's order"
+
+
+def test_a_passed_reset_is_no_override_and_its_reading_is_unknown(penv):
+    policy(penv)
+    wk(penv, WORK, 80)
+    wk(penv, CODE, 30, resets_in=60)
+    penv.clock.advance(61)
+    penv.node.hello()
+    got = pick(penv)
+    assert got["agent"] == WORK and "most weekly usage left" in got["why"], got
+    assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def test_a_missing_reset_cannot_win_the_override(penv):
+    policy(penv)
+    wk(penv, WORK, 50)
+    wk(penv, CODE, 10)
+    assert pick(penv)["agent"] == WORK
+
+
+def test_the_weekly_figure_is_the_all_models_window_never_a_per_model_one(penv):
+    policy(penv)
+    wk(penv, WORK, 50)
+    seen(penv, CODE, percent=10, window="seven_day_opus", resets_in=2 * H)
+    got = pick(penv)
+    assert got["agent"] == WORK and "the primary" in got["why"]
+    wk(penv, WORK, 80)
+    assert pick(penv, P2)["agent"] == WORK, "a per-model reading is no weekly remainder either"
+
+
+# ------------------------------------------------------------ the screen: five-hour and exhaustion
+
+
+def test_a_fresh_window_at_90_percent_is_skipped_as_before(penv):
+    policy(penv)
+    wk(penv, CODE, 50)
+    seen(penv, WORK, percent=90, window="five_hour")
+    got = pick(penv)
+    assert got["agent"] == CODE and f"skipped: {WORK} was at 90% of its five_hour window" in got["why"]
+    seen(penv, WORK, percent=89.9, window="five_hour")
+    assert pick(penv, P2)["agent"] == WORK
+
+
+def test_a_skipped_member_cannot_win_the_override(penv):
+    policy(penv)
+    wk(penv, WORK, 50)
+    wk(penv, CODE, 50, resets_in=2 * H)
+    seen(penv, CODE, exhausted=True, resets_in=H, window="five_hour")
+    assert pick(penv)["agent"] == WORK
+
+
+# ------------------------------------------------------------ the reserve, on every branch
+
+
+def test_the_reserve_holds_a_member_out_of_the_override(penv):
+    policy(penv, reserve={CODE: 20})
+    wk(penv, WORK, 50)
+    wk(penv, CODE, 80, resets_in=2 * H)        # at 100 - 20: held while work has weekly usage
+    got = pick(penv)
+    assert got["agent"] == WORK and f"{CODE} is held back by its 20% reserve (its weekly usage is at 80%)" in got["why"]
+    wk(penv, CODE, 79.9, resets_in=2 * H)
+    assert pick(penv, P2)["agent"] == CODE
+
+
+def test_the_reserve_holds_the_primary_out_of_its_own_step(penv):
+    policy(penv, reserve={WORK: 30})
+    wk(penv, WORK, 70)
+    wk(penv, CODE, 89.5)
+    got = pick(penv)
+    assert got["agent"] == CODE and f"{WORK} is held back by its 30% reserve" in got["why"]
+
+
+def test_the_reserve_holds_a_member_out_of_the_most_left(penv):
+    policy(penv, reserve={CODE: 20})
+    wk(penv, WORK, 85)
+    wk(penv, CODE, 81)
+    got = pick(penv)
+    assert got["agent"] == WORK and "most weekly usage left" in got["why"]
+
+
+def test_ruling_4_a_primary_skipped_only_for_five_hours_goes_before_a_reserve_is_broken(penv):
+    # skip_at_percent 95, so a weekly figure past the reserve's line (90) is not also skipped by the screen
+    spawn_cfg(penv, pool_headroom={"skip_at_percent": 95, "balance": {POOL: {"reserve": {CODE: 10}}}})
+    seen(penv, WORK, percent=96, window="five_hour", resets_in=H)
+    wk(penv, WORK, 40)
+    wk(penv, CODE, 89.9)
+    assert pick(penv)["agent"] == CODE, "under its line: not held, a candidate"
+    wk(penv, CODE, 90)
+    got = pick(penv, P2)
+    assert got["agent"] == WORK, "at its line: held, and the primary keeps it"
+    wk(penv, CODE, 92)
+    got = pick(penv, P3)
+    assert got["agent"] == WORK and got["summary"] == "balance: none passed, the first keeping every reserve taken"
+    assert f"{CODE} is held back by its 10% reserve (its weekly usage is at 92%)" in got["why"]
+    assert "the first that keeps every reserve was taken anyway: headroom never refuses work" in got["why"]
+
+
+def test_ruling_4_with_no_member_that_keeps_it_the_reserve_is_broken_and_says_why(penv):
+    spawn_cfg(penv, pool_headroom={"skip_at_percent": 95, "balance": {POOL: {"reserve": {CODE: 10}}}},
+              pool_rules={PROJECT: {"never": [WORK]}})
+    wk(penv, CODE, 92)
+    got = pick(penv)
+    assert got["agent"] == CODE and got["summary"].endswith(", a reserve not kept")
+    assert (f"{CODE}'s 10% reserve is not kept (its weekly usage is at 92%): no other member can be started here"
+            in got["why"])
+    # the primary cannot be started here (the opt-in list)
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "agent_projects": {WORK: [P3], CODE: [P2]}}
+    spawn_cfg(penv, pool_rules={})
+    got = pick(penv, P2)
+    assert got["agent"] == CODE and "no other member can be started here" in got["why"]
+    # the primary is out of weekly usage: the reserve does not hold, and the reason says so
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "agent_projects": {}}
+    wk(penv, WORK, 100)
+    got = pick(penv, P3)
+    assert got["agent"] == CODE and "every other member that can be started is out of weekly usage" in got["why"]
+
+
+def test_ruling_4_an_unknown_or_estimated_reserve_is_unverified_and_loses_to_a_measured_member(penv):
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 80)
+    got = pick(penv)
+    assert got["agent"] == WORK and f"{CODE}'s 10% reserve is unverified (its weekly usage is not known)" in got["why"]
+    wk(penv, CODE, 5, resets_in=3 * 86400, age=2 * H)        # a stale low reading: an estimate, never headroom
+    got = pick(penv, P2)
+    assert got["agent"] == WORK and f"{CODE}'s 10% reserve is unverified (its weekly usage is an estimate)" in got["why"]
+    wk(penv, CODE, 5)
+    assert pick(penv, P3)["agent"] == CODE, "a fresh reading under its line: verified room"
+
+
+def test_two_held_members_take_the_first_and_say_the_reserve_was_not_kept(penv):
+    policy(penv, reserve={WORK: 20, CODE: 20})
+    wk(penv, WORK, 85)
+    wk(penv, CODE, 85)
+    got = pick(penv)
+    assert got["agent"] == WORK and got["summary"] == "balance: none passed, the first taken, a reserve not kept"
+    assert "every other member was skipped or is held by its own reserve" in got["why"]
+
+
+# ------------------------------------------------------------ usage data: estimates
+
+
+def test_a_weekly_reading_is_kept_as_an_estimate_until_its_reset_and_fresh_outranks_it(penv):
+    policy(penv)
+    wk(penv, WORK, 80, resets_in=3 * 86400)
+    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
+    assert kept(penv, "claude-code", "seven_day")["observed_at"] == penv.board.now() - 2 * H, "its own time"
+    got = pick(penv)
+    assert got["agent"] == WORK, "a fresh reading outranks a stale estimate"
+    penv.clock.advance(2 * H)
+    penv.node.hello()
+    got = pick(penv, P2)
+    assert got["agent"] == CODE and "(an estimate: last seen " in got["why"], "both estimates: the most left"
+    penv.clock.advance(3 * 86400 + 1)
+    penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day") == {}, "after its reset: gone"
+
+
+def test_without_a_credible_reset_a_stale_weekly_reading_is_unknown_and_pruned(penv):
+    policy(penv)
+    wk(penv, CODE, 10, age=2 * H)
+    assert kept(penv, "claude-code", "seven_day") == {}
+    wk(penv, CODE, 10, age=2 * H, resets_in=30 * 86400)     # past the longest window: not believed
+    assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def test_only_the_weekly_window_is_kept_past_its_age(penv):
+    policy(penv)
+    seen(penv, CODE, percent=10, window="five_hour", resets_in=86400 * 2, age=2 * H)
+    seen(penv, CODE, percent=10, window="seven_day_opus", resets_in=86400 * 2, age=2 * H)
+    assert account_pools.usage_view(penv.board.conn, "laptop").get("claude-code") is None
+
+
+def test_the_explicit_clear_replaces_the_estimate(penv):
+    policy(penv)
+    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
+    seen(penv, CODE, percent=None, window="seven_day", age=H + 1)
+    assert kept(penv, "claude-code", "seven_day") == {}, "the clear, itself stale, is all there was"
+    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
+    seen(penv, CODE, percent=None, window="seven_day")
+    assert kept(penv, "claude-code", "seven_day")["percent"] is None
+    penv.clock.advance(61 * 60)
+    penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def test_an_exhausted_weekly_mark_keeps_its_own_expiry(penv):
+    policy(penv)
+    seen(penv, CODE, exhausted=True, window="seven_day", resets_in=2 * H)
+    penv.clock.advance(2 * H + 1)
+    penv.node.hello()
+    assert kept(penv, "claude-code", "seven_day") == {}
+
+
+# ------------------------------------------------------------ opt-in: without a policy, main's
+
+
+PARITY = [
+    ("first", []),
+    ("overflow", [(WORK, 95, "five_hour")]),
+    ("weekly", [(WORK, 93, "seven_day")]),
+    ("all near", [(WORK, 97, "five_hour"), (CODE, 99, "five_hour")]),
+]
+
+
+@pytest.mark.parametrize("case, readings", PARITY, ids=[c for c, _ in PARITY])
+def test_without_a_policy_for_the_pool_the_choice_and_its_reasons_are_mains(penv, case, readings):
+    for agent, pct, window in readings:
+        seen(penv, agent, percent=pct, window=window)
+    main = pick(penv)
+    spawn_cfg(penv, pools={POOL: [WORK, CODE], "other": ["codex"]},
+              pool_headroom={"balance": {"other": {"reserve": {"codex": 10}}}})
+    for agent, pct, window in readings:
+        seen(penv, agent, percent=pct, window=window)
+    assert pick(penv, P2) == main, "a policy for another pool changes nothing for this one"
+    expected = {"first": (WORK, f"{WORK} from pool {POOL}: first choice", "first choice"),
+                "overflow": (CODE, None, "overflow past 1 member(s) near the limit"),
+                "weekly": (CODE, None, "overflow past 1 member(s) near the limit"),
+                "all near": (WORK, None, "every member near its limit, the first taken anyway")}[case]
+    assert main["agent"] == expected[0] and main["summary"] == expected[2]
+    assert expected[1] is None or main["why"] == expected[1]
+
+
+def test_without_a_policy_a_stale_weekly_reading_is_pruned_as_before(penv):
+    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
+    assert kept(penv, "claude-code", "seven_day") == {}
+    spawn_cfg(penv, pool_headroom={"balance": {}})
+    wk(penv, CODE, 10, resets_in=3 * 86400, age=2 * H)
+    assert kept(penv, "claude-code", "seven_day") == {}
+
+
+def test_capabilities_describe_a_balanced_pool_without_promising_first_then_overflow(penv):
+    parent = a_parent(penv)
+    grant(penv, agents=("claude",))
+    policy(penv)
+    caps = hs.capabilities(penv.board, penv.p["claude"], bound(penv, parent))
+    about = caps["pools"][0]["about"]
+    assert about.startswith(f"{POOL}: {WORK}, {CODE}, balanced by the hub") and "near its limit" not in about
+
+
+# ------------------------------------------------------------ every creation path, with its own checks
+
+
+def test_a_human_child_start_follows_the_policy_with_its_own_checks(penv):
+    parent = a_parent(penv)
+    policy(penv)
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 50, resets_in=2 * H)
+    out = child(penv, parent, agent=POOL, access="read-only")
+    assert out["agent"] == CODE and "the reset override" in out["pool"]["why"]
+    info = nodes._get(penv.board.conn, nodes.NODE_PREFIX + "laptop")
+    info["session_host"]["runners"]["claude-code"] = ["read-only"]
+    with db.write_tx(penv.board.conn) as c:
+        nodes._put(c, nodes.NODE_PREFIX + "laptop", info, "laptop", penv.board.now())
+    out = child(penv, parent, agent=POOL, access="workspace")
+    assert out["agent"] == WORK and f"{CODE} cannot be started here" in out["pool"]["why"], \
+        "the policy never makes a member eligible"
+
+
+def test_an_agents_spawn_follows_the_policy_with_its_own_checks(penv):
+    parent = a_parent(penv)
+    grant(penv, agents=("claude",))
+    policy(penv)
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 50, resets_in=2 * H)
+    out = hs.spawn(penv.board, penv.p["claude"], bound(penv, parent), task="t", agent=POOL, access="read-only")
+    assert out["child"]["agent"] == CODE
+    assert "the reset override" in stored(penv, out["child"]["id"])["pool"]["why"]
+    spawn_cfg(penv, targets=[WORK])
+    out = hs.spawn(penv.board, penv.p["claude"], bound(penv, parent), task="t", agent=POOL, access="read-only")
+    assert out["child"]["agent"] == WORK and f"{CODE} is not among the targets" in stored(
+        penv, out["child"]["id"])["pool"]["why"]
+
+
+def test_a_root_start_follows_the_policy_with_its_own_checks(penv):
+    policy(penv)
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 50, resets_in=2 * H)
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "agent_projects": {CODE: [P2]}}
+    got = pick(penv)
+    assert got["agent"] == WORK and f"{CODE} cannot be started here ({CODE} is not opted in" in got["why"]
+
+
+# ------------------------------------------------------------ board pool show
+
+
+def _cli(env, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "Settings", type("S", (), {"load": staticmethod(lambda: env.settings)}))
+    monkeypatch.setattr(cli, "Board", lambda settings: env.board)
+    monkeypatch.setenv("BOARD_TOKEN", env.tokens["human"])
+
+
+def test_pool_show_writes_nothing_and_shows_usage_age_and_node(penv, monkeypatch, capsys):
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 40, resets_in=3 * 86400)
+    wk(penv, CODE, 20, resets_in=3 * 86400, age=2 * H)
+    seen(penv, WORK, percent=30, window="five_hour", resets_in=H)
+    _cli(penv, monkeypatch)
+    before = penv.board.conn.total_changes
+    cli.main(["pool", "show"])
+    text = capsys.readouterr().out
+    assert penv.board.conn.total_changes == before, "read-only"
+    assert f"pool {POOL}: {WORK}, {CODE}; balanced: primary {WORK} until 25% weekly left" in text
+    assert f"  {WORK} on node laptop: weekly 40% used (fresh, seen 0 min ago), resets " in text
+    assert f"  {CODE} on node laptop: weekly 20% used (estimate, seen 120 min ago)" in text
+    assert "five-hour 30% (fresh, seen 0 min ago, resets " in text
+    assert "PREVIEW" not in text and "a reserve is a selection rule, not a guarantee" in text
+    cli.main(["pool", "show", POOL, "--project", P2])
+    text = capsys.readouterr().out
+    assert penv.board.conn.total_changes == before, "read-only, the preview too"
+    assert f"PREVIEW of a root start in {P2} now: {WORK} on node laptop: {WORK} from pool {POOL}: the primary" in text
+    assert "A child's placement and an agent's spawn (their own checks, the grant) can choose differently." in text
+
+
+def test_pool_show_previews_what_the_root_start_then_chooses(penv, monkeypatch, capsys):
+    policy(penv)
+    wk(penv, WORK, 10)
+    wk(penv, CODE, 50, resets_in=2 * H)
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "agent_projects": {CODE: [P2]}}
+    _cli(penv, monkeypatch)
+    for project in (PROJECT, P2):
+        cli.main(["--json", "pool", "show", POOL, "--project", project])
+        [item] = json.loads(capsys.readouterr().out)
+        got = pick(penv, project)
+        assert item["preview"]["agent"] == got["agent"] and item["preview"]["why"] == got["why"]
+    assert any(r.get("cannot", "").startswith(f"{CODE} is not opted in") for r in item["rows"]) is False
+    cli.main(["--json", "pool", "show", POOL, "--project", P3])
+    [item] = json.loads(capsys.readouterr().out)
+    assert [r["agent"] for r in item["rows"] if r.get("node") is None] == [CODE]
+
+
+def test_pool_show_names_what_does_nothing_and_refuses_an_unknown_pool(penv):
+    spawn_cfg(penv, pool_headroom={"balance": {"ghost": {}, POOL: {"reserve": {"codex": 10}}}})
+    shown = account_pools.show(penv.board)
+    assert shown[0]["notes"] == [f"codex in its reserve is not a member of pool {POOL}"]
+    assert "ghost, which is not a pool" in shown[-1]["notes"][0]
+    with pytest.raises(NotFound):
+        account_pools.show(penv.board, "nope")
+
+
+def test_pool_show_says_when_no_member_can_start(penv):
+    penv.board.s.dispatch = {**penv.board.s.dispatch, "agent_projects": {WORK: [P2], CODE: [P2]}}
+    [item] = account_pools.show(penv.board, POOL, P3, HUB["nodes"])
+    assert item["preview"]["agent"] is None and "no member of pool" in item["preview"]["why"]
+    assert not isinstance(item["preview"], Conflict)
