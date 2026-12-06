@@ -710,6 +710,8 @@ def store_usage(c, node: str, usage: dict[str, list[dict]], runners: list[str], 
         if key not in runners or not isinstance(windows, dict):
             continue
         live = sorted(((s, o) for s, o in windows.items() if keep(o)), key=lambda x: -number(x[1]["observed_at"]))
+        if rules.get("balance"):    # (opt-in) newer windows never push the weekly reading's time out of the cap
+            live.sort(key=lambda x: x[0] != WEEKLY)     # stable: the weekly one first, then the rest newest first
         if live:
             pruned[key] = dict(live[:USAGE_WINDOWS_MAX])
     _put(c, USAGE_PREFIX + node, pruned, node, now)

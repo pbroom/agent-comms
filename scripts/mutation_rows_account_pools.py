@@ -77,6 +77,8 @@ ROWS = [
      'float(obs["observed_at"]) + RESET_HORIZON)', 'float(obs["observed_at"]) + 2 * RESET_HORIZON)'),
     ('PB1', 'Pool balance the record keeps the weekly estimate',
      'or _kept_weekly(clean | {"observed_at": seen}, rules, now))', 'or False)'),     # (re-anchored: 97809cf 1)
+    ('PB1', "Pool balance newer windows never push the weekly reading's time out of the cap",     # (Sol b8496ae 1)
+     '        if rules.get("balance"):    # (opt-in) newer windows never push', '        if False:    # (opt-in) newer windows never push'),
     # opt-in, and what is said of a balanced pool
     ('PB1', "Pool balance a policy is only its own pool's",
      'return b.get(pool) if isinstance(b, dict) else None',

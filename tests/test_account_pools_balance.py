@@ -451,6 +451,40 @@ def test_without_a_policy_a_stale_clear_is_pruned_as_before(penv):
     assert kept(penv, "claude-code", "seven_day") == {}
 
 
+def test_sixteen_newer_windows_never_push_the_weekly_readings_time_out(penv):
+    """Sol b8496ae 1: a newer weekly reading (its reset already past: unknown), then sixteen newer windows of the same
+    runner (the cap), which then expire; a delayed OLDER weekly reading with a reset ahead must still be turned away,
+    never an estimate nor the override. Through `store_usage`, as a hello keeps them."""
+    policy(penv)
+    wk(penv, WORK, 50)
+    wk(penv, CODE, 40, resets_in=-60, age=H)
+    for i in range(account_pools.USAGE_WINDOWS_MAX):
+        penv.clock.advance(1)       # each window strictly newer than the one before
+        seen(penv, CODE, percent=10, window=f"w{i}")
+    record =account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]
+    assert len(record) == account_pools.USAGE_WINDOWS_MAX and record["seven_day"]["percent"] == 40, \
+        "the cap holds, the weekly reading's time inside it"
+    assert "w0" not in record, "the oldest other window gave way"
+    penv.clock.advance(61 * 60)
+    penv.node.hello()
+    assert set(account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]) == {"seven_day"}, \
+        "the newer windows expired; the weekly reading's time stays"
+    wk(penv, CODE, 5, resets_in=2 * H, age=3 * H)      # delayed, older than the weekly reading kept
+    assert kept(penv, "claude-code", "seven_day")["percent"] == 40, "the older report is turned away"
+    assert code_weekly(penv)["kind"] == "unknown"
+    got = pick(penv)
+    assert got["agent"] == WORK and "the primary" in got["why"], got
+
+
+def test_without_a_policy_the_cap_keeps_the_newest_windows_as_before(penv):
+    wk(penv, CODE, 40, resets_in=3 * 86400)
+    for i in range(account_pools.USAGE_WINDOWS_MAX):
+        penv.clock.advance(1)
+        seen(penv, CODE, percent=10, window=f"w{i}")
+    assert set(account_pools.usage_view(penv.board.conn, "laptop")["claude-code"]) == {
+        f"w{i}" for i in range(account_pools.USAGE_WINDOWS_MAX)}, "main's: the newest sixteen"
+
+
 def test_an_exhausted_weekly_mark_keeps_its_own_expiry(penv):
     policy(penv)
     seen(penv, CODE, exhausted=True, window="seven_day", resets_in=2 * H)
