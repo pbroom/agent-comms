@@ -7,6 +7,8 @@ the token to the agent; tools never accept a sender name.
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 import os
 import sys
 from typing import Annotated, Any, Literal
@@ -51,7 +53,9 @@ request. board_register lists your open_obligations whether or not they are unre
 recipient and current expected_version, state='started', and a factual reason. Use state='blocked' when blocked.
 When the exact requested work is verified complete, post the evidence with state='finished' and
 disposition='completed'; use disposition='superseded' only for an explicitly obsolete obligation, never to
-claim its unfinished underlying work is complete. Supply completion evidence required by a managed request.
+claim its unfinished underlying work is complete. As its assigned agent this includes an obsolete human answer,
+routed successor (settle the successor before its original) or recovery request; managed continuations and
+shared-issue posts refuse it and name their own path. Supply completion evidence required by a managed request.
 Every request_reply needs an idempotency_key: keep the identical key and payload when retrying an uncertain
 result, and use a new key for a different lifecycle action. Check the returned request_reply source, state and
 version. Ownership, human authorization, project/host gates and task leases still apply. answer_to remains
@@ -73,10 +77,85 @@ class RequestReplyIn(BaseModel):
     completion: dict[str, Any] | None = None
 
 
+class _NoRawEnvelope(logging.Filter):
+    """The MCP SDK logs, at DEBUG and before any handler, two diagnostics whose argument is a whole inbound frame (a
+    result-data block, say): the dispatcher's "transport yielded exception" for a malformed stdio line, and the
+    runner's "dropped a frame received before the first request" once its pre-request replay buffer is full. Each
+    is kept, its argument replaced by its type's name; every other record passes as it is."""
+
+    RAW = {"transport yielded exception: %r": "transport yielded exception: %s",
+           "dropped a frame received before the first request: %r":
+               "dropped a frame received before the first request: %s"}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Never raises, and changes only what it recognises: a string message that is one of the two, with exactly
+        # one positional argument. A non-string message (a dict is unhashable), a dict as the only argument (logging
+        # keeps a lone mapping as `args` itself), no argument, or any other message passes through untouched.
+        if (isinstance(record.msg, str) and record.msg in self.RAW and isinstance(record.args, tuple)
+                and len(record.args) == 1):
+            record.msg, record.args = self.RAW[record.msg], (type(record.args[0]).__name__,)
+        return True
+
+
+RAW_FRAME_LOGGERS = ("mcp.shared.jsonrpc_dispatcher", "mcp.server.runner")     # the pinned SDK's (2.2.0)
+
+
+def _quiet_raw_envelopes() -> None:
+    for name in RAW_FRAME_LOGGERS:
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, _NoRawEnvelope) for f in lg.filters):
+            lg.addFilter(_NoRawEnvelope())
+
+
 def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions: str = INSTRUCTIONS) -> MCPServer:
+    _quiet_raw_envelopes()
     mcp = MCPServer("agent-comms", instructions=instructions)
     # stdio: one process == one agent connection, so remember the registered session for convenience.
-    state: dict[str, Any] = {"session_id": None}
+    state: dict[str, Any] = {"session_id": None,
+                             # Sticky for this server's life (stdio: one connection): it registered for a dispatched
+                             # run once, so it is a dispatched run's, whatever it registers later (hosted_spawn).
+                             "dispatched": False,
+                             # HTTP: the hub's MCP sessions (mcp-session-id) that registered for a dispatched run
+                             "dispatched_mcp": set()}
+    # What this process can say about itself to the spawn tools (hosted_spawn.Ident): a session binding from its
+    # environment, or the OS session it runs in (best effort); and, not as an identity, the project of the board
+    # session this connection registered (an interactive caller's default project).
+    try:
+        os_session = os.getsid(0) if transport == "stdio" else None
+    except OSError:
+        os_session = None
+
+    def named_board_session(ctx: Context | None) -> int | None:
+        """The board session this connection names: the server's own registration (stdio), or the bridge's header
+        (HTTP), which anyone can set: it counts only once it is known to be the caller's own (`ident`)."""
+        if transport == "stdio":
+            return state["session_id"]
+        h = ctx.headers.get("x-board-session") if ctx is not None and ctx.headers else None
+        return int(h) if h and h.isdigit() and len(h) <= 18 else None
+
+    def mcp_session(ctx: Context | None) -> str | None:
+        h = ctx.headers.get("mcp-session-id") if ctx is not None and ctx.headers else None
+        return h if isinstance(h, str) and h else None
+
+    def ident(ctx: Context | None):
+        from . import hosted_spawn
+        if transport == "stdio":
+            base = hosted_spawn.Ident.from_environ(os.environ, os_session)
+        else:
+            base = hosted_spawn.Ident.from_headers(ctx.headers if ctx is not None else None)
+        try:
+            agent = principal(ctx).name
+        except ToolError:
+            agent = None
+        # The connection's board session, only once it is known to be this caller's own: the same agent and, for a
+        # bound one, the same binding verified (hosted_spawn.session_project). One that is not gives nothing: not
+        # its project, nor whether it was a dispatched run's (exactly as if none were named).
+        sid = named_board_session(ctx)
+        own = hosted_spawn.session_project(board.conn, sid, base, agent) if sid is not None and agent else None
+        project = own if sid is not None else (os.getcwd() if transport == "stdio" else None)
+        dispatched = state["dispatched"] if transport == "stdio" else mcp_session(ctx) in state["dispatched_mcp"]
+        return dataclasses.replace(base, project=project, board_session=sid if own is not None else None,
+                                   dispatched=dispatched)
 
     def principal(ctx: Context | None) -> Principal:
         token = None
@@ -96,6 +175,18 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         return p
 
     def session(ctx: Context | None, session_id: int | None) -> int:
+        return guarded(ctx, _session(ctx, session_id))
+
+    def guarded(ctx: Context | None, sid: int) -> int:
+        # A board session registered with a session binding belongs to that session alone (hosted_spawn).
+        from . import hosted_spawn
+        try:
+            hosted_spawn.check_board_session(board.conn, sid, ident(ctx), principal(ctx).name)
+        except BoardError as e:
+            raise ToolError(f"{e.code}: {e.message}") from None
+        return sid
+
+    def _session(ctx: Context | None, session_id: int | None) -> int:
         if session_id is not None:
             return session_id
         if transport == "http" and ctx is not None and ctx.headers:
@@ -151,10 +242,28 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         p = principal(ctx)
         if project is None and transport == "stdio":
             project = os.getcwd()
-        out = run(lambda: board.register_session(p, project or "", worktree, resume_session_id,
-                                                 client=client_conversation(p), dispatch_run_id=dispatch_run_id))
+        from . import hosted_spawn
+        who, on = ident(ctx), hosted_spawn.enabled(board)
+        out = run(lambda: board.register_session(
+            p, project or "", worktree, resume_session_id, client=client_conversation(p),
+            dispatch_run_id=dispatch_run_id,
+            # in register's own write transaction: never resume a board session bound to another session, and bind
+            # this one to the session its connection proves to be (hosted_spawn)
+            on_session=lambda c, sid: (hosted_spawn.check_resume(c, resume_session_id, who, p.name)
+                                       if resume_session_id is not None else None,
+                                       hosted_spawn.bind_in_register(c, p, sid, who, board.now(), on))))
         if transport == "stdio":
             state["session_id"] = out["session_id"]
+        # The hub's own answer: is this connection a dispatched run's (hosted_spawn.dispatched_after_register)? The
+        # stdio server and the remote bridge latch on exactly this value, for their lives (remote.Bridge._registered).
+        already = state["dispatched"] if transport == "stdio" else mcp_session(ctx) in state["dispatched_mcp"]
+        out["dispatched"] = hosted_spawn.dispatched_after_register(board.conn, out["session_id"], p.name,
+                                                                   dispatch_run_id, already)
+        if out["dispatched"]:
+            if transport == "stdio":
+                state["dispatched"] = True
+            elif mcp_session(ctx) is not None:
+                state["dispatched_mcp"].add(mcp_session(ctx))
         return out
 
     @mcp.tool(description=(
@@ -213,7 +322,9 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         "pickup, blockage or verified finish, include request_reply={post_id: exact source ID, recipient: original "
         "recipient, expected_version: current request version, state: started|blocked|finished, reason}. "
         "For finished only, disposition is required: completed for verified exact work, superseded only for an "
-        "explicitly obsolete obligation (not its unfinished underlying work). Include completion for managed "
+        "explicitly obsolete obligation (not its unfinished underlying work). The assigned agent may supersede an "
+        "obsolete human answer, routed successor (the successor before its original) or recovery request too; "
+        "managed continuations and shared-issue posts refuse it and name their own path. Include completion for managed "
         "requests when required. Pair request_reply with idempotency_key; retry uncertain results with the "
         "identical key and payload, never invent completion from a reply. The returned request_reply identifies "
         "the source and resulting state/version. answer_to is human-only and does not replace request_reply. "
@@ -403,7 +514,7 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         return run(lambda: attention.close_attention(board, principal(ctx), session(ctx, session_id),
                                                       post_id, reason, evidence_post_ids))
 
-    @mcp.tool(description="Acknowledge or explicitly finish one original request recipient. Progress grants no permission. Finished and blocked require a reason; cite same-thread evidence when available. Unrelated replies never finish requests. Optional disposition on finished: completed for verified fulfillment, superseded for an explicitly obsolete generic obligation; linked or managed requests reject superseded. recover_blocked=true narrowly finishes your same-agent generic blocked request from a proven ended dispatcher session: requires exact expected_version and new current-session verification evidence in the same thread; never transfers execution or bypasses managed completion. Managed continuations require expected_version and the assigned session. Finish requires a live task lease, evidence_post_ids, and completion={descendants:[{ref,head,contains_fix:true,checks:{check_name:{head,status:'passed'}}}]}; the server verifies exact local heads/ancestry; check receipts are your attestations, not independent CI verification." + DATA_WARNING)
+    @mcp.tool(description="Acknowledge or explicitly finish one original request recipient. Progress grants no permission. Finished and blocked require a reason; cite same-thread evidence when available. Unrelated replies never finish requests. Optional disposition on finished: completed for verified fulfillment, superseded for an explicitly obsolete obligation (its assigned agent only for a human answer, routed successor or recovery request, and a successor before its original); managed continuations and shared-issue posts reject superseded. recover_blocked=true narrowly finishes your same-agent generic blocked request from a proven ended dispatcher session: requires exact expected_version and new current-session verification evidence in the same thread; never transfers execution or bypasses managed completion. Managed continuations require expected_version and the assigned session. Finish requires a live task lease, evidence_post_ids, and completion={descendants:[{ref,head,contains_fix:true,checks:{check_name:{head,status:'passed'}}}]}; the server verifies exact local heads/ancestry; check receipts are your attestations, not independent CI verification." + DATA_WARNING)
     def board_request_progress(post_id: StrictInt, recipient: str,
                                state: Literal["queued", "started", "blocked", "finished"],
                                reason: str = "", evidence_post_ids: list[StrictInt] | None = None,
@@ -456,6 +567,8 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
 
     from . import browser_mcp
     browser_mcp.install(mcp, board, principal, session, run, DATA_WARNING)
+    from . import spawn_mcp
+    spawn_mcp.install(mcp, board, principal, ident, run, DATA_WARNING)
     return mcp
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,6 +13,7 @@ from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import StrictBool, StrictInt, BaseModel, ConfigDict
+from starlette.requests import HTTPConnection
 
 from . import capabilities, requests, attention, board_settings, dispatch, human_actions, issues, resolve, summary, unstick, weblogin, workstreams
 from .config import Settings
@@ -53,6 +55,17 @@ class NodeHelloIn(Body):
     headless_browser: list[str] = []
     checkout_roots: list[str] = []
     access: dict[str, list[str]] = {}
+    sessions: dict[str, StrictInt] | None = None    # {"max_live": n}: the node hosts sessions (hosted.py)
+    session_host: dict[str, Any] | None = None      # {"tree": 1, "runners": {key: [words]}[, "dirs": {key: dir}]}
+    homes: dict[str, str] | None = None             # runner key -> its account folder (agent_accounts.py), path only
+    usage: Any = None   # runner key -> plan usage seen (account_pools.py): advisory, any shape; what is unusable is dropped
+    held_launches: Any = None   # (C3-3) the supervised launches the node restored and holds, with why (nodes.hello)
+    held_checkouts: Any = None  # (review fixes, R2) the checkouts a live node holds or is stopping, with why (nodes.hello)
+    admission_closed: Any = None    # (review fixes, R5 S1) why the node admits no work at all (nodes.hello)
+    held_checkouts_cut: Any = None  # (C3-2b-6, P4) how many waiters a held checkout's lists left out (nodes.hello)
+    supervisor: Any = None      # (C3-2b-5) {"on": true[, "refused": why]}: the node supervises its sessions (nodes.hello)
+    held_runs: Any = None       # (C3-2c-b-3) diagnostic: the restored runs' {launch, run, attempt} (nodes.hello)
+    run_attempts: Any = None    # (C3-2c-c part 2) {"version", "ready"[, "reason"]}: supervised-run readiness
 
 
 class NodeReportIn(Body):
@@ -61,6 +74,98 @@ class NodeReportIn(Body):
     exit_code: StrictInt | None = None
     error: str | None = None
     checkout: dict[str, Any] | None = None
+    # (C3-2c-b-3) a supervised run's attempt-scoped fields: Any, so a malformed one reaches `nodes.report` and is
+    # refused there (run_attempts.check_report), never coerced or repaired by validation
+    attempt: Any = None
+    disposition: Any = None
+    reason: Any = None
+    go: Any = None
+    released_by: Any = None
+
+
+class HostedEventIn(Body):
+    kind: Literal['delivered', 'turn_started', 'turn_ended', 'approval_requested', 'ended', 'worktree_removed']
+    message: StrictInt | None = None
+    restarted_by: StrictInt | None = None   # turn_ended: the restart whose interrupt the provider said ended it
+    ok: StrictBool | None = None
+    delivered: StrictBool = True
+    denials: list[str] = []
+    meta: dict[str, Any] = {}
+    detail: str = ""
+    text: str = ""
+    answered: StrictBool = False    # turn_ended: the provider itself ended the turn (session_host.HostEvent.answered)
+    steer: Any = None   # turn_ended: the owning host's word on the steer into it (hosted_steer.extension: a malformed
+                        # one is ignored there, never refused here)
+
+
+class NodeSessionReportIn(Body):
+    events: list[HostedEventIn] = []
+    state: Literal['starting', 'idle', 'running', 'waiting', 'ended'] | None = None
+    pid: StrictInt | None = None
+    resume: StrictBool | None = None
+    seq: StrictInt | None = None    # orders this node's reports on the session; an older status is ignored
+    provider_id: str | None = None  # the provider's own id for the session (Codex's thread id), for the record
+    access: str | None = None       # the access the session really has on the node (session_access.LEVELS)
+    worktree: str | None = None     # where a child session's own worktree is on the node
+    ceiling: str | None = None      # a root: the most a child may have under it now (full only once confirmed)
+    checkout: str | None = None     # a root: the directory it runs in on the node
+    modes: list[str] | None = None  # what the session's adapter can do with a turn in flight (restart)
+    held: Any = None    # Claude steering: the checkpoint of N's held native end (hosted_steer.checkpoint)
+    report_id: str | None = None    # Delivery D1: the report's id, a UUID the node chose (hosted.report: its receipt)
+    supervised: StrictBool | None = None    # (C3-2b-5) the process this status is for runs under its supervisor
+
+
+class HostedStartIn(Body):
+    project: str
+    message: str
+    agent: str | None = None
+    model: str | None = None
+    output_schema: str | None = None    # the JSON TEXT of a schema (output_schema.py decodes it strictly)
+
+
+class HostedChildIn(Body):
+    """A session started under another (hosted_tree.py). Words only: the node maps `access` and `effort` to flags."""
+    message: str
+    agent: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    title: str | None = None
+    role: str | None = None
+    isolation: str | None = None
+    access: str | None = None
+    request_id: str | None = None
+    output_schema: str | None = None    # the JSON TEXT of a schema (output_schema.py decodes it strictly)
+
+
+class HostedMessageIn(Body):
+    message: str
+    mode: Literal['auto', 'queue', 'steer', 'restart'] = 'queue'     # hosted.SEND_MODES
+    request_id: str | None = None   # a retry with the same id returns the first call's message
+    output_schema: str | None = None    # the JSON TEXT of a schema (output_schema.py decodes it strictly)
+
+
+class WaitIn(Body):
+    """An open call of a session the human opened himself (interactive_wake.py): `board wait`, run by its hook."""
+    client_session_id: str
+    projects: list[str]
+    nonce: str
+    client: str = "claude-code"
+    wait: float = 0
+    ack: str | None = None      # the id of the wake this process was offered: it has it
+
+
+class SpawnGrantIn(Body):
+    """The human lets agents start child sessions in a project (hosted_spawn.create_grant)."""
+    project: str
+    agents: list[str]
+    access: str
+    hours: float
+    hosted_only: StrictBool = False     # only sessions known by their binding (hosted sessions) may start children
+
+
+class AllowanceIn(Body):
+    may_spawn: StrictBool | None = None
+    share: StrictInt | None = None
 
 
 class RequestRouteIn(Body):
@@ -273,6 +378,35 @@ class AckIn(Body):
     session_id: int | None = None
 
 
+def is_local(request: HTTPConnection) -> bool:
+    client = request.client.host if request.client else ""
+    try:
+        loopback = client == "testclient" or ipaddress.ip_address(client).is_loopback
+    except ValueError:
+        loopback = False
+    # Host check defeats DNS rebinding from a browser tab; bearer tokens are still required on top.
+    host = request.headers.get("host", "")
+    hostname = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
+    return loopback and hostname in LOCAL_HOSTNAMES
+
+
+class LocalhostOnly:
+    """Every HTTP request must come from a loopback address and name a local Host, or it is answered 403 here.
+    Plain ASGI, not `@app.middleware("http")` (Starlette's BaseHTTPMiddleware) as before: behind that a route's
+    `request.is_disconnected()` never turned true, so a long-poll went on after its caller had hung up (DESIGN_NOTES
+    "Long-poll disconnects"). Here receive and send pass through untouched. Other scopes (lifespan) pass, as before."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and not is_local(HTTPConnection(scope)):
+            response = JSONResponse({"error": "forbidden", "message": "agent-comms only serves localhost"}, 403)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def create_app(board: Board | None = None, settings: Settings | None = None, *,
                mcp_instructions: str = INSTRUCTIONS) -> FastAPI:
     settings = settings or (board.s if board else Settings.load())
@@ -288,20 +422,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     app = FastAPI(title="agent-comms", lifespan=lifespan, docs_url="/api/docs", redoc_url=None,
                   openapi_url="/api/openapi.json")
     app.state.board = board
-
-    @app.middleware("http")
-    async def localhost_only(request: Request, call_next):
-        client = request.client.host if request.client else ""
-        try:
-            loopback = client == "testclient" or ipaddress.ip_address(client).is_loopback
-        except ValueError:
-            loopback = False
-        # Host check defeats DNS rebinding from a browser tab; bearer tokens are still required on top.
-        host = request.headers.get("host", "")
-        hostname = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
-        if not loopback or hostname not in LOCAL_HOSTNAMES:
-            return JSONResponse({"error": "forbidden", "message": "agent-comms only serves localhost"}, 403)
-        return await call_next(request)
+    app.add_middleware(LocalhostOnly)
 
     @app.exception_handler(BoardError)
     async def board_error(_: Request, e: BoardError):
@@ -355,13 +476,22 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
 
     def sid(p: Principal, request: Request, given: int | None) -> int:
         if given is not None:
-            return given
+            return guarded(p, request, given)
         h = request.headers.get("x-board-session")
         if h and h.isdigit():
-            return int(h)
+            return guarded(p, request, int(h))
         if p.is_human:
             return board.human_session(p)
         raise Invalid("session_id is required (body field or X-Board-Session header); POST /api/sessions first")
+
+    def guarded(p: Principal, request: Request, session_id: int) -> int:
+        # A board session registered with a hosted session's binding is that session's alone, here as over MCP: its
+        # use needs the same binding, verified (hosted_spawn.check_board_session).
+        if not p.is_human:
+            from . import hosted_spawn
+            hosted_spawn.check_board_session(board.conn, session_id, hosted_spawn.Ident.from_headers(request.headers),
+                                             p.name)
+        return session_id
 
     P = Depends(principal)
 
@@ -464,16 +594,27 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
             # For the thread status dots: automatic recoveries pending or escalated to the human (autorecover.py).
             from . import autorecover
             out["auto_recovery"] = autorecover.list_records(board, p)
+            # The Sessions tab's count: hosted sessions that have not ended (hosted_lineage.py).
+            from . import hosted_lineage
+            out["hosted_live"] = hosted_lineage.live_count(board)
         return out
 
     # ---------------------------------------------------------------- sessions
     @app.post("/api/sessions")
-    def register(body: SessionIn, p: Principal = P):
-        return board.register_session(p, body.project, body.worktree, body.resume_session_id, dispatch_run_id=body.dispatch_run_id)
+    def register(body: SessionIn, request: Request, p: Principal = P):
+        from . import hosted_spawn
+        who, on = hosted_spawn.Ident.from_headers(request.headers), hosted_spawn.enabled(board)
+        rid = body.resume_session_id
+        # As over MCP, in register's own transaction: no resuming another hosted session's board session; a
+        # connection that proves to be a hosted session binds this one to it.
+        return board.register_session(
+            p, body.project, body.worktree, rid, dispatch_run_id=body.dispatch_run_id,
+            on_session=lambda c, s: (hosted_spawn.check_resume(c, rid, who, p.name) if rid is not None
+                                     else None, hosted_spawn.bind_in_register(c, p, s, who, board.now(), on)))
 
     @app.post("/api/sessions/{session_id}/heartbeat")
-    def heartbeat(session_id: int, p: Principal = P):
-        return board.heartbeat(p, session_id)
+    def heartbeat(session_id: int, request: Request, p: Principal = P):
+        return board.heartbeat(p, guarded(p, request, session_id))
 
     # ---------------------------------------------------------------- threads
     @app.get("/api/threads")
@@ -774,17 +915,176 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     def node_hello(body: NodeHelloIn, p: Principal = P):
         from . import nodes
         return nodes.hello(board, p, body.projects, body.runners, body.max_concurrent,
-                           body.headless_browser, body.checkout_roots, body.access)
+                           body.headless_browser, body.checkout_roots, body.access, body.sessions,
+                           session_host=body.session_host, homes=body.homes, usage=body.usage,
+                           held_launches=body.held_launches, held_checkouts=body.held_checkouts,
+                           admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
+                           supervisor=body.supervisor, held_runs=body.held_runs, run_attempts=body.run_attempts)
 
     @app.get("/api/nodes/assignments")
-    def node_assignments(p: Principal = P):
+    def node_assignments(p: Principal = P, run_attempts: int | None = None):
         from . import nodes
-        return nodes.assignments(board, p)
+        # (C3-2c-c part 2) the run-attempt protocol the fetch states (`?run_attempts=`): only then a marked run
+        return nodes.assignments(board, p, protocol=run_attempts)
 
     @app.post("/api/nodes/runs/{run_id}")
     def node_report(run_id: str, body: NodeReportIn, p: Principal = P):
         from . import nodes
-        return nodes.report(board, p, run_id, body.state, body.pid, body.exit_code, body.error, body.checkout)
+        return nodes.report(board, p, run_id, body.state, body.pid, body.exit_code, body.error, body.checkout,
+                            attempt=body.attempt, disposition=body.disposition, reason=body.reason, go=body.go,
+                            released_by=body.released_by)
+
+    # Hosted sessions, the node's side (hosted.py): inside the node-identity gate with the routes above (`principal`
+    # lets a node identity reach only /api/nodes/*, and hosted.py refuses everyone but a node here).
+    def waiter_gone(request: Request):
+        # A waiting call ends early when its caller hung up or this server is stopping (serve() sets `stopping`):
+        # a node sits in such a wait whenever it has nothing to do, and must not hold up a restart of the hub.
+        async def gone() -> bool:
+            stopping = getattr(app.state, "stopping", None)
+            return bool(stopping and stopping()) or await request.is_disconnected()
+        return gone
+
+    @app.get("/api/nodes/sessions")
+    async def node_sessions(request: Request, wait: float = 0, seen: str | None = None, tree: int = 0,
+                            applied: str | None = None, bound: float | None = None, p: Principal = P):
+        # async: wait > 0 long-polls without holding a worker thread (as /api/updates does)
+        # tree: the node says it speaks the child-session protocol; without it no child session is listed to it.
+        from . import hosted
+        # tree 2: it also speaks the spawn protocol (bindings, interactive children, cancel: hosted_tree.node_spawns)
+        # applied: the version of the listing its session loop last applied; bound: how long it may take to stop a
+        # session's process after the hub last heard from it (hosted.may_still_run).
+        out = await hosted.node_sessions_wait(board, p, wait, seen, waiter_gone(request),
+                                              tree=max(0, min(int(tree), 1000)), applied=applied, bound=bound)
+        if tree >= 2:
+            # A successful call of the session loop (hosted.last_able). A database write: in a worker thread, as
+            # the listing's own reads are (hosted._poll), never on the event loop.
+            await run_in_threadpool(hosted.note_contact, board, p)
+        return out
+
+    async def sent_bytes(request: Request) -> bytes:
+        # (Delivery D3, P1) the request's body as the node sent it (Starlette reads and caches it once). Bytes only:
+        # parsing waits for a report with an id (review round 1, finding 4), so any other request is answered by the
+        # body's own validation, as before.
+        return await request.body()
+
+    @app.post("/api/nodes/sessions/{session_id}")
+    def node_session_report(session_id: str, body: NodeSessionReportIn, p: Principal = P,
+                            raw: bytes = Depends(sent_bytes)):
+        from . import hosted
+        # (Delivery D1) the report id only when the node sent one: a request without it makes main's call exactly
+        # (D3, P1) and with it, what the node sent, for the receipt's digest (the body validated as JSON already)
+        extra = {} if body.report_id is None else {"report_id": body.report_id, "sent": json.loads(raw)}
+        if body.supervised is not None:
+            extra["supervised"] = body.supervised   # (C3-2b-5) only when sent: without it, main's call exactly
+        out = hosted.report(board, p, session_id, [e.model_dump() for e in body.events],
+                            body.state, body.pid, body.resume, body.seq, provider_id=body.provider_id,
+                            access=body.access, worktree=body.worktree, ceiling=body.ceiling,
+                            checkout=body.checkout, modes=body.modes, held=body.held, **extra)
+        if body.held is None:
+            # whatever path it took: a successful call of the session loop. A checkpoint is not one (review round 2,
+            # ruling K): its own sender's call never counts as the node's contact. A replayed report is one (Delivery
+            # D3, P2, superseding D1's round 1): the node renews its self-stop clock on every 2xx, so the hub records
+            # the same contact (throttled as always), and never frees a checkout before the process is sure to stop.
+            hosted.note_contact(board, p)
+        return out
+
+    # A session the human opened himself waits here to be woken (interactive_wake.py): any agent, for its own
+    # conversation. Off unless [dispatch.sessions.interactive] wake = true; then it answers {"state": "off"}.
+    @app.post("/api/wait")
+    async def wake_wait(request: Request, body: WaitIn, p: Principal = P):
+        from . import interactive_wake
+        return await interactive_wake.wait(board, p, body.model_dump(), waiter_gone(request))
+
+    # Hosted sessions, the human's side: only the human starts, messages, reads or closes one (hosted.py checks on
+    # every call; a node identity never gets past `principal`). The reply text is returned here and nowhere else.
+    @app.get("/api/hosted-sessions")
+    def hosted_sessions(all: bool = False, p: Principal = P):
+        from . import hosted
+        return hosted.list_sessions(board, p, include_ended=all)
+
+    @app.get("/api/hosted-trees")
+    def hosted_trees(all: bool = False, p: Principal = P):
+        # The dashboard's lineage view (hosted_lineage.py): every session tree, read-only, human only.
+        from . import hosted_lineage
+        return hosted_lineage.trees(board, p, include_ended=all)
+
+    @app.get("/api/hosted-trees/{session_id}")
+    def hosted_tree_detail(session_id: str, p: Principal = P):
+        # ... and its details panel for one session: read-only and capped (`board session show` is unchanged).
+        from . import hosted_lineage
+        return hosted_lineage.detail(board, p, session_id)
+
+    @app.post("/api/hosted-sessions")
+    def hosted_start(body: HostedStartIn, p: Principal = P):
+        from . import hosted
+        board._require_human(p, "start a hosted session")
+        config, error = dispatch_config()
+        if error:
+            raise Conflict(f"the hub's [dispatch] settings cannot be read: {error}")
+        return hosted.start(board, p, body.project, body.message, agent=body.agent, model=body.model,
+                            allowed=config.nodes, output_schema=body.output_schema)
+
+    @app.post("/api/hosted-sessions/{session_id}/children")
+    def hosted_child(session_id: str, body: HostedChildIn, p: Principal = P):
+        # A session under another one (hosted_tree.py). Human only, like every route here, and off unless the hub
+        # says [dispatch.sessions.spawn] enabled = true.
+        from . import hosted_tree
+        board._require_human(p, "start a child session")
+        config, error = dispatch_config()
+        if error:
+            raise Conflict(f"the hub's [dispatch] settings cannot be read: {error}")
+        return hosted_tree.start_child(board, p, session_id, body.message, allowed=config.nodes,
+                                       spawn=config.sessions.spawn, **body.model_dump(exclude={"message"}))
+
+    @app.get("/api/hosted-sessions/{session_id}")
+    def hosted_show(session_id: str, p: Principal = P):
+        from . import hosted
+        return hosted.show(board, p, session_id)
+
+    @app.post("/api/hosted-sessions/{session_id}/messages")
+    def hosted_send(session_id: str, body: HostedMessageIn, p: Principal = P):
+        from . import hosted
+        return hosted.send(board, p, session_id, body.message, mode=body.mode, request_id=body.request_id,
+                           output_schema=body.output_schema)
+
+    @app.get("/api/hosted-sessions/{session_id}/messages/{n}")
+    async def hosted_message(request: Request, session_id: str, n: int, wait: float = 0, steer: bool = False,
+                             p: Principal = P):
+        # steer=1: with the terminal status of the steer into that turn (hosted_steer.view), for `send --mode steer`
+        from . import hosted
+        kw = {"steer": True} if steer else {}
+        return await hosted.message_wait(board, p, session_id, n, wait, waiter_gone(request), **kw)
+
+    @app.post("/api/hosted-sessions/{session_id}/close")
+    def hosted_close(session_id: str, p: Principal = P):
+        from . import hosted, hosted_spawn
+        board._require_human(p, "close a hosted session")
+        if hosted_spawn.is_iroot(board.conn, session_id):
+            return hosted_spawn.close_iroot(board, p, session_id)   # an interactive session's tree of children
+        return hosted.close(board, p, session_id)
+
+    # Agent-started child sessions (hosted_spawn.py): the human's grant and allowances. Human only; the gateway
+    # passes none of these routes.
+    @app.post("/api/hosted-sessions/{session_id}/allowance")
+    def hosted_allowance(session_id: str, body: AllowanceIn, p: Principal = P):
+        from . import hosted_spawn
+        return hosted_spawn.set_allowance(board, p, session_id, body.may_spawn, body.share)
+
+    @app.get("/api/spawn-grants")
+    def spawn_grants(all: bool = False, p: Principal = P):
+        from . import hosted_spawn
+        return hosted_spawn.list_grants(board, p, include_inactive=all)
+
+    @app.post("/api/spawn-grants")
+    def spawn_grant(body: SpawnGrantIn, p: Principal = P):
+        from . import hosted_spawn
+        return hosted_spawn.create_grant(board, p, body.project, body.agents, body.access, body.hours,
+                                         hosted_only=body.hosted_only)
+
+    @app.post("/api/spawn-grants/{grant_id}/revoke")
+    def spawn_grant_revoke(grant_id: int, p: Principal = P):
+        from . import hosted_spawn
+        return hosted_spawn.revoke_grant(board, p, grant_id)
 
     @app.post("/api/sessions/capabilities")
     def register_capabilities(body: CapabilitiesIn, request: Request, p: Principal = P):
@@ -831,4 +1131,13 @@ def serve(host: str | None = None, port: int | None = None) -> None:
     host = host or settings.host
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("agent-comms v1 only binds to localhost")
-    uvicorn.run(create_app(settings=settings), host=host, port=port or settings.port, log_level="info")
+    app = create_app(settings=settings)
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port or settings.port, log_level="info"))
+    app.state.stopping = lambda: server.should_exit     # lets a waiting call (hosted sessions) end when asked to stop
+    # As uvicorn.run does for one worker without reload: Ctrl-C ends quietly, a failed start exits 3.
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        raise SystemExit(3)

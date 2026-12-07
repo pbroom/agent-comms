@@ -204,3 +204,54 @@ def test_node_options_are_checked(tmp_path, monkeypatch, extra):
     monkeypatch.setattr(sys, 'argv', args + ['--dry-run'] + extra)
     with pytest.raises(SystemExit):
         installer.main()
+
+
+def _prepared(tmp_path, monkeypatch, extra):
+    args, board, config, runtimes, launchagents, sha = fixture_args(tmp_path, monkeypatch)
+    runtime = runtimes / sha
+    (runtime / 'integrations/codex').mkdir(parents=True)
+    (runtime / 'integrations/codex/stdio.sh').write_text('# fixture launcher\n')
+    (runtime / '.installed-commit').write_text(sha + '\n')
+    monkeypatch.setattr(sys, 'argv', args + extra)
+    installer.main()
+    return board, launchagents
+
+
+def test_review_r3_the_node_job_places_its_supervision_state_outside_every_checkout(tmp_path, monkeypatch):
+    """(Supervisor review fixes, R3) The node's LaunchAgent sets AGENT_COMMS_SUPERVISOR_STATE to
+    ~/Library/Application Support/Agent Comms/supervisor-state (a temp HOME here), which the installer creates 0700;
+    the hub's jobs are unchanged."""
+    board, launchagents = _prepared(tmp_path, monkeypatch, ['--node', 'laptop', '--hub', 'https://h.ts.net'])
+    job = plistlib.loads((launchagents / 'dev.agentcomms.node.plist').read_bytes())
+    state = tmp_path / 'home' / 'Library/Application Support/Agent Comms/supervisor-state'
+    assert job['EnvironmentVariables']['AGENT_COMMS_SUPERVISOR_STATE'] == str(state)
+    assert installer.SUPERVISOR_STATE_ENV == __import__('agent_comms.supervisor_state').supervisor_state.ENV
+    assert state.is_dir() and stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert board not in state.parents and state not in board.parents
+
+
+def test_review_r3_the_hubs_jobs_get_no_supervisor_state(tmp_path, monkeypatch):
+    _, launchagents = _prepared(tmp_path, monkeypatch, [])
+    for label in ('dev.agentcomms.http', 'dev.agentcomms.dispatcher'):
+        job = plistlib.loads((launchagents / (label + '.plist')).read_bytes())
+        assert 'AGENT_COMMS_SUPERVISOR_STATE' not in job['EnvironmentVariables']
+    assert not (tmp_path / 'home' / 'Library/Application Support/Agent Comms/supervisor-state').exists()
+
+
+def test_review_r3_a_board_home_holding_the_state_directory_is_refused(tmp_path, monkeypatch):
+    args, *_ = fixture_args(tmp_path, monkeypatch)
+    home = tmp_path / 'home'
+    (home / 'board.toml').write_text('[server]\nhost = "127.0.0.1"\n')
+    args[args.index('--board-home') + 1] = str(home)
+    monkeypatch.setattr(sys, 'argv', args + ['--dry-run', '--node', 'laptop', '--hub', 'https://h.ts.net'])
+    with pytest.raises(SystemExit):
+        installer.main()
+
+
+def test_sol_87a_the_board_home_check_folds_case_and_normalization():
+    """(Sol's third review, on 87a5b96; a neighbouring path) The installer's refusal of a board home holding the
+    supervisor state compares as macOS volumes do by default."""
+    import unicodedata
+    assert installer.overlaps(Path('/Users/x/Library/Application Support/A'), Path('/users/X/library'))
+    assert installer.overlaps(Path('/a/café'), Path(unicodedata.normalize('NFD', '/A/CAFÉ/sub')))
+    assert not installer.overlaps(Path('/a/b'), Path('/a/bc'))

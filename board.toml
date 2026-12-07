@@ -169,3 +169,150 @@ runners = []                # e.g. ["codex-cli"]: Codex runner keys only
 # command = "npx"           # the Playwright MCP server, run without a shell
 # args = ["--offline", "-y", "@playwright/mcp@0.0.83"]   # pinned; --offline never downloads at launch
 # browser = "chrome"        # chrome (installed Google Chrome), msedge, firefox or webkit
+
+# Hosted sessions (README "Hosted sessions"): `board node` on this machine keeps one long-lived agent process per
+# session and writes your messages to it as turns (`board session start|send|show|list|close`, human only). Off:
+# the node tells the hub nothing about sessions and starts none. Turn it on per machine in board.local.toml, and on
+# the hub allow the node its projects and agents under [dispatch.nodes.<name>] as for a node run. A runner that
+# bypasses permission checks (--dangerously-skip-permissions, --permission-mode bypassPermissions) is not hosted
+# unless this machine says allow_full_access = true (below).
+[dispatch.sessions]
+enabled = false
+# Codex too (README "Hosted sessions"): the node runs the agent's `codex exec` runner as `codex app-server` instead,
+# in the run directory, with every `-c` override kept, its --sandbox as the thread's, and approvals off (anything
+# that would ask is refused). Off: a Codex agent cannot be hosted here and nothing else changes. Read on the node only.
+codex = false
+idle_hours = 8             # a session's process idle this long is stopped; the session stays, its next message resumes it
+max_live = 4                # session processes at once; one more stops the longest-idle one, or waits when none is idle
+# Waking: a post addressed to an agent wakes its hosted session in that thread's project (starting the session is your
+# standing OK). These four are read on the hub, whatever `enabled` says there. At either maximum the session is no
+# longer woken for that thread and you get one Needs-you item; a new post of yours in the thread lifts that stop
+# (the interval and the hourly maximum themselves always hold).
+wake_min_interval_seconds = 30   # at most one wake per session in this many seconds; later posts join the next one
+max_wakes_per_hour = 12          # per session
+max_wakes_without_human = 6      # per session and thread, since your last post in that thread
+wake_grace_seconds = 120         # after a wake the dispatcher starts no run for those requests for this long
+# Full access (README "Parent and child sessions"): this machine may run a session with permission checks bypassed
+# (Claude: --permission-mode bypassPermissions; Codex: the danger-full-access sandbox). That is a runner written
+# that way, hosted as a session, or a child session asked for with --access full under such a session. Off: both
+# are refused with the reason, never narrowed. Read on the node only. Every hosted Claude session is started with an
+# explicit --permission-mode (a runner that names none gets `manual`), and every one that is not full access with
+# --settings '{"permissions":{"disableBypassPermissionsMode":"disable"}}' (merged with the runner's own settings
+# file if it names one), so nothing can select bypassPermissions in it; a session whose process reports that mode
+# without having been started as full is ended. A full session counts as full for its children only while it has
+# a live process that has reported it runs that way.
+allow_full_access = false
+# Process-group supervision (DESIGN_NOTES "Ownership C3-2b-5: the switch", "What is true when the switch is on"; macOS
+# only). On: every hosted session this node starts runs under its own supervisor, which stops the session's process
+# group and PROVES it gone before its checkout is released, also across a node crash or restart (a restarted node
+# proves each launch from its supervisor's proof, or holds it for a person: `board node-held`, `board node-release`).
+# Read on the node when it starts: a change needs a node restart. Off (the default): no supervisor is started, no
+# launch record is written, and the node does exactly what it did before; launches recorded while it was on are still
+# restored, held and proved (turning it off never forgets a held checkout). A node that cannot supervise (another
+# platform, an unreadable boot identity, a runtime the checks below refuse, an unusable marker directory, a supervision
+# state location the node cannot use or does not own) says so once at its start, in its log and to the hub, and refuses
+# every hosted session start: it never starts one unsupervised.
+# Built with it on: every hosted session's turns, close, cancel, turn timeout, the restart send mode, the node's
+# shutdown and restart, and STEERING for both providers (a Claude steer taken in N's turn, or N's end held and
+# checkpointed while S runs as its own turn; a Codex steer in N's turn), every stop by command to the supervisor.
+# The restart send mode stops nothing, with the key on or off: the CLI's own in-band interrupt ends the turn and the
+# same process goes on (Claude's `interrupt`, Codex's `turn/interrupt`), so a tool command the interrupted turn ran
+# keeps running unless the CLI ends it itself (seen with Codex: a `sleep` still running 20 s after the new turn
+# answered).
+# A steer is refused, as for any session, when its CLI cannot steer or the node's write authority is absent.
+# What stays refused with it on: supervised dispatched runs (`board node` runs are started as before; a later PR).
+# The limits, stated: the node, its supervisors and every supervised CLI run as the same macOS user. It protects
+# against accidents only. While its start is being confirmed the checkout is fenced; once a supervised CLI runs
+# normally, its checkout follows the same sharing rule as any direct start; once fenced again (at a stop, at the
+# CLI's exit, or when the supervisor is lost), the checkout stays blocked until a verified release, and a group that
+# cannot be proved gone stays held, for a person. A launch from before a reboot stays held (a reboot is not proof).
+# A stop reaches a CLI's descendants only while they stay in its process group (one that starts its own session or
+# group is outside it). A session's pipe reads stay under the node's runner lock, as on main. `board node-release` is
+# an operator override within the same-user trust boundary: it does not authenticate a person (any process of this
+# user can run it). It is not a security boundary: a hostile process of the same user can rewrite the node's files,
+# its journal and markers, signal a supervisor, or read the node's memory; anything stronger needs a separate user or
+# a sandbox.
+supervisor = false
+# Run the node from a versioned install outside every checkout it supervises: a supervised start is refused when its
+# checkout contains, or is inside, the node's package root or package directory, or contains a package file the
+# supervisor runs or its interpreter (each followed through symlinks), or when the package directory, any of the four
+# package source files the supervisor runs (__init__.py, groupshim.py, node_groups.py, hostlog.py) or the interpreter
+# is group- or world-writable, or when one of those four files has another hard link (as a hard-linked install or
+# copy of the runtime gives it); and the supervisor refuses to start unless those four are source files, never bytecode.
+# These checks sample the paths at launch, before the supervisor imports them: a deploy or a symlink changed in
+# between can invalidate them. They guard against accidents; they are not attestation.
+# What a supervised Claude session does NOT cover: Claude Code runs every Bash tool command in a process group and
+# session of its own (observed on this machine's Claude Code), so that command and anything it starts (a background
+# task, a dev server, a watcher) are outside its supervisor's stop and outside its proof. A release on proof says the
+# CLI's group is gone, not that nothing of the session still runs in the checkout. Before you reuse a checkout such a
+# session worked in, check for leftovers yourself (`lsof +D <checkout>`, or `ps`). The same holds for a supervised Codex
+# session: its tool command was seen leading a process group of its own (at the first real switch-on), outside its
+# supervisor's stop and proof.
+# A checkout held in a LIVE node (a supervised CLI not proved gone: its supervisor was lost, or its turn expired)
+# admits no work there for the life of that node process; `board node-held` lists it, with the work waiting on it, and
+# the hub shows that work's reason. To free it: make sure no process of it is left, restart the node, then follow
+# `board node-held` (the restarted node proves the launch gone itself, or hands it to you for `board node-release`).
+# A disk that hangs while a supervised launch commits its journal record stalls this node's hosted-sessions loop, hub
+# calls included, until the disk answers: the commit runs on that loop, by design (nothing starts before it is
+# durable). Dispatched runs, the restore watch and the deadline watchdog go on.
+# Where the supervision state lives: AGENT_COMMS_SUPERVISOR_STATE (the node's LaunchAgent sets it to
+# ~/Library/Application Support/Agent Comms/supervisor-state), else data/node-logs under the board home. A supervised
+# start is refused in a checkout that contains that directory or is inside it. One node process per data directory:
+# a second `board node` there is refused at its start.
+
+# Supervised DISPATCHED runs (DESIGN_NOTES "Ownership C3-2c-c part 2"): `[dispatch.runs] supervisor`, OFF by default,
+# read on BOTH sides when each starts (a change needs a restart). Off on both: everything is as before this setting
+# existed. On the DISPATCHER (the hub's machine): every run it assigns to a NODE is supervised (the hub mints its
+# attempt, marks the assignment, and owns it until its node releases it), and goes only to a node whose hello says it
+# is ready; with none ready the run waits, and `board dispatch list` says why for each node (not_advertised: its key
+# off or an older build; readiness_stale; supervision_not_working; journal_not_whole; outbox_unreadable). Runs the
+# dispatcher starts on its own machine, and hosted sessions, are untouched by it. On a NODE: it says it is ready (when
+# supervision works there, its launch journal was restored whole and its run outbox reads) and admits supervised
+# runs; turned off again it admits none.
+# With the key off, the node still recovers, stops, releases and replays attempts it already owns. If run supervision
+# is still active, the node can refuse a new marked attempt before start once its journal and outbox establish that
+# the attempt never started and is not owned. A node with no run supervision holds the attempt without reporting a
+# refusal or release. `board dispatch list` shows `not_advertised`. The attempt waits until the node restarts with the
+# key enabled or a person runs `board dispatch release-attempt`.
+# The configured state path must name the same storage across starts and throughout the node's life. Unmounting,
+# remounting, exposing an underlying mount point or replacing the directory at that path is unsupported. A false
+# "stopped before start" report can release a timed-out attempt and make it eligible for automatic retry in the same
+# checkout while the first CLI is unwatched. Until storage binding ships, enable this key only if the state root and
+# data directory are on the same filesystem device.
+# Do NOT turn this key on for the DISPATCHER with this build: readiness can change inside one dispatch pass, and
+# until a follow-up release ("one readiness decision per pass") ships, work can then fail, block or be rerouted
+# instead of waiting (DESIGN_NOTES "Known limits of the key-on dispatcher"). A node's key may be turned on as a
+# canary with the dispatcher's key off. Order: every node that will take supervised runs upgraded (keys off), then
+# one canary node's key; the dispatcher's key only after that follow-up ships, once `board dispatch list` shows the
+# node ready.
+# Rollback: the dispatcher's key off first, then `board drain-check hub|node` (DESIGN_NOTES "Ownership C3-2c-c part 1",
+# the rollback procedure); before starting an older build, remove the [dispatch.runs] table, even set to false. Not set
+# here: an older build refuses an unknown [dispatch.runs] table, so set it in board.local.toml on a build that has it.
+# [dispatch.runs]
+# supervisor = false
+
+# Child sessions (README "Parent and child sessions"): `board session start --parent <id> ...` starts a session
+# under another one, on the same node and in the same project, possibly for another agent and model, with its own
+# access (read-only, workspace or full; never above its parent's) and isolation (the parent's checkout, or a git
+# worktree of its own). Human only. Off: no session can be started under another, and nothing else changes. Read on
+# the hub. A node's max_live counts children too: it must be at least 1 + the children you want live at once.
+[dispatch.sessions.spawn]
+enabled = false
+max_children = 5            # children of one parent session that have not ended, at most (each parent's own)
+# Agents start child sessions themselves (README "Agents start child sessions"): the board tools
+# board_session_capabilities | spawn | send | status | cancel. They need `enabled` above AND a grant the human gives
+# per project (`board session grant <project> --agent A --access W --hours H [--hosted-only]`). These limits count per
+# GRANT (one agent in one project, across all its sessions), so neither depth nor a fresh session multiplies them; at
+# one, the call is refused and you get one Needs-you item.
+max_depth = 2                     # 1 to 4 levels below a root; 2: children may start children, theirs may not
+max_live_children = 5             # child sessions the agent started in the project that have not ended
+max_spawns_per_hour = 12          # child sessions it started there within the past hour
+max_turns_without_human = 40      # its children's turns there since you last messaged one of its sessions there
+# targets = ["claude/haiku", "codex", "claude"]   # optional: agent names (/model) agents may start, cheapest first
+
+# Waking a session you opened yourself (README "Waking a session you opened"): a Claude Code session with the wake
+# hooks (integrations/claude-code/install.sh --wake) waits at the hub when a turn ends, and a post addressed to its
+# agent wakes it, as a hosted session is woken, within the wake limits above. Off: the hub answers its wait with
+# "off", the hooks end at once, and nothing else changes. Read on the hub.
+[dispatch.sessions.interactive]
+wake = false

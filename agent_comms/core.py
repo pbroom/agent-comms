@@ -329,7 +329,7 @@ class Board:
         self._sync_lock = threading.Lock()
         # Settings hot reload: the files' signatures as of these settings; a bump on every applied reload.
         self._settings_lock = threading.Lock()
-        self._settings_sig = self._settings_files_sig()
+        self._settings_sig = settings.files_sig if settings.files_sig is not None else self._settings_files_sig()
         self.settings_generation = 0
         self.settings_restart_required: list[str] = []
         self.settings_error: str | None = None   # why the last reload was refused (the last good settings stay)
@@ -876,11 +876,14 @@ class Board:
     DISPATCH_TEMPORARY = ("paused", "fenced")
 
     def reserve_dispatch_launch(self, p: Principal, rule_id: int, agent: str,
-                                fence: tuple[str, str] | None = None) -> dict:
+                                fence: tuple[str, str] | None = None,
+                                check: Callable[[], str | None] | None = None) -> dict:
         """Atomically spend one launch from a rule, in one write transaction that also rechecks pause and,
         with `fence=(key, value)`, that board_state[key] still holds `value` (the dispatcher's ownership
         token, so a superseded loop cannot launch). Returns {"ok": True, "launches_left": n} or
-        {"ok": False, "reason": paused | fenced | revoked | expired | exhausted | not_allowed | invalid}."""
+        {"ok": False, "reason": paused | fenced | revoked | expired | exhausted | not_allowed | invalid}.
+        `check` runs last, inside the transaction, and refuses the launch by returning a reason (the dispatcher's
+        recheck that no hosted session took the request meanwhile, hosted_wake.reserve)."""
         self._require_human(p, "run the dispatcher")
         with db.write_tx(self.conn) as c:
             if fence is not None:
@@ -898,6 +901,9 @@ class Board:
                 return {"ok": False, "reason": state}
             if agent not in t["agents"]:
                 return {"ok": False, "reason": "not_allowed"}
+            refused = check() if check is not None else None
+            if refused:
+                return {"ok": False, "reason": refused}
             if t.get('kind') in BUDGET_KINDS and t['budget_day'] != int(self.now() // 86400):
                 t.update(budget_day=int(self.now() // 86400), launches_left=t['max_launches'], launches_used=0)
             if not t.get('unlimited'):
@@ -1053,10 +1059,13 @@ class Board:
 
     def register_session(self, p: Principal, project: str, worktree: str | None = None,
                          resume_session_id: int | None = None, client: tuple[str, str] | None = None,
-                         dispatch_run_id: str | None = None) -> dict:
+                         dispatch_run_id: str | None = None,
+                         on_session: Callable[[sqlite3.Connection, int], Any] | None = None) -> dict:
         """`client` = (kind, conversation uuid) of the client conversation this session runs in. Only server-side
         capture passes it (the stdio MCP server, from its inherited environment); no tool or HTTP parameter maps
-        to it. An invalid value is dropped. Resuming with a client moves the session to that conversation."""
+        to it. An invalid value is dropped. Resuming with a client moves the session to that conversation.
+        `on_session(c, session_id)`: run inside the same write transaction once the session is known (the spawn
+        tools' binding, hosted_spawn.bind_in_register); what it raises undoes the register."""
         project = _norm_path(project)
         if not project:
             raise Invalid("project (absolute path of the repo you are working in) is required")
@@ -1128,6 +1137,8 @@ class Board:
                     if pinned:
                         raise Conflict('an unfinished continuation pins this session environment; register a separate session')
                     c.execute('DELETE FROM session_activity WHERE session_id=?',(resume_session_id,))
+                from . import hosted_spawn      # what it read so far keeps the conversation it was read by
+                hosted_spawn.snapshot_provenance(c, resume_session_id, client, now)
                 c.execute("UPDATE sessions SET project=?, worktree=?, last_seen=?, dispatch_run_id=COALESCE(?,dispatch_run_id) WHERE id=?",
                           (project, worktree, now, dispatch_run_id, resume_session_id))
                 if client:
@@ -1140,12 +1151,15 @@ class Board:
                        client_session_id, dispatch_run_id) VALUES (?,?,?,?,?,?,?,?,?)""",
                     (p.name, p.runtime, project, worktree, now, now, *(client or (None, None)), dispatch_run_id),
                 ).lastrowid
-                # A new session starts where the agent as a whole has read up to, instead of replaying history.
-                c.execute(
-                    """INSERT INTO cursors(session_id, thread_id, agent, last_seq, updated_at)
-                       SELECT ?, thread_id, agent, MAX(last_seq), ? FROM cursors WHERE agent = ? GROUP BY thread_id""",
-                    (sid, now, p.name),
-                )
+                if on_session is not None:
+                    on_session(c, sid)      # first: what the new session is bound to decides what it starts from
+                # A new session starts where the agent as a whole has read up to, instead of replaying history, each copied
+                # cursor keeping whose read it stands for (hosted_spawn.inherit_cursors: never a child's read, and for a
+                # board session bound to a hosted session only reads that count for it).
+                from . import hosted_spawn
+                hosted_spawn.inherit_cursors(c, sid, p.name, now)
+            if on_session is not None and resume_session_id is not None:
+                on_session(c, sid)
             if dispatch_run_id is not None:
                 from . import workstreams
                 workstreams.bind_delivery(self, p, sid, dispatch_run_id)
@@ -1572,6 +1586,9 @@ class Board:
             for source_id in answer_to or []:
                 c.execute('INSERT INTO answer_links(source_post_id,answer_post_id,created_at) VALUES (?,?,?)',
                           (source_id,post_id,now))
+            if answer_to and p.is_human:
+                from . import hosted_spawn      # an exact answer to a spawn limit's item resets its count, here
+                hosted_spawn.answered(c, answer_to, post_id, now)
             unsealed: list[int] = []
             if sealed and type == "finding" and task_id is not None:
                 unsealed = self._auto_unseal(c, task_id)
@@ -1901,8 +1918,10 @@ class Board:
                 d["thread_title"] = rows[i]["thread_title"]
                 d["project"] = rows[i]["thread_project"]
                 posts.append(d)
-        from . import delivery
+        from . import delivery, hosted_wake, interactive_wake
         delivery.record(self, p, session_id, posts)
+        hosted_wake.handed(self, p, session_id, posts)
+        interactive_wake.handed(self, p, session_id, posts)
         return {"notice": UNTRUSTED_NOTICE, "session_id": session_id, "paused": self.is_paused(), "posts": posts,
                 "missing": [i for i in ids if i not in rows], "more": False, "ack_through": None,
                 "how_to_ack": "This is a view only (post_ids): it neither reads nor moves your cursor."}
@@ -1986,6 +2005,11 @@ class Board:
         if not view_only:
             from . import delivery
             delivery.record(self, p, session_id, posts)
+        # Any view, filtered ones too: what a hosted session of the reader was really shown (hosted_wake.handed). Not
+        # a delivery receipt, and nothing is read or written unless the reader has a hosted session.
+        from . import hosted_wake, interactive_wake
+        hosted_wake.handed(self, p, session_id, posts)
+        interactive_wake.handed(self, p, session_id, posts)     # ... and what a waiter's session was shown
         from . import issues
         my_tasks = [self._task_out(r) for r in self.conn.execute(
             "SELECT * FROM tasks WHERE owner_agent = ? AND status NOT IN ('done','declined')", (p.name,))]

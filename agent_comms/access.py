@@ -72,33 +72,90 @@ def routed_successor(board, post_id: int) -> dict | None:
     return json.loads(row["value"]) if row else None
 
 
-def route_successor(board, human, post_id: int, recipient: str, to_agent: str, origins: list[str], where: str) -> int:
+class HandoffDeferred(Exception):
+    """(C3-2c-d) The handoff's own revalidation (`route_successor`'s `revalidate`, inside its write transaction) found
+    that the original no longer qualifies for a handoff or the chosen successor's route no longer holds: nothing was
+    written (no successor, the original not blocked, its trigger kept). `why` is a typed word, never request text."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why
+
+
+_READ = object()    # (C3-2c-d) `_eligible`'s requirement not given: read it, as main does
+
+
+def _eligible(board, human, sid: int | None, post_id: int, recipient: str, to_agent: str, *, probe: bool = False,
+              requirement=_READ):
+    """`route_successor`'s checks before it writes, in its order (moved here unchanged, C3-2c-d): the request and
+    recipient, not sealed or managed, queued or blocked, not routed already, `to_agent`'s execution authorization, the
+    hub's opt-in list, the linked task's grant, a signed-in (desktop) requirement. Returns (source, row, requirement);
+    a refusal raises (Conflict and its kin). With `probe` (Sol's review of e21d9c4, finding 4) nothing is written: the
+    request is read as `requests._context` reads it for the human (the post as the human sees it, its recipient's
+    row) without validating, so touching, the human's session; the checks after it are reads. `requirement` (structure
+    P, the key-on dispatcher): the requirement its one snapshot captured, used in place of a second read."""
+    from . import agent_accounts, browser_readiness, decision_actions, requests, workstreams
+    from .core import Conflict, Invalid
+    if probe:
+        source = board.get_post(human, post_id)
+        row = next((r for r in source['requests'] if r['recipient'] == recipient), None)
+        if row is None:
+            raise Invalid('post has no response request for that original recipient')
+    else:
+        source, row = requests._context(board, human, sid, post_id, recipient)
+    if source['sealed'] or workstreams.get_for_post(board, post_id) is not None:
+        raise Conflict('sealed or managed requests are not routed by access')
+    if row['state'] not in ('queued', 'blocked'):
+        raise Conflict('only queued or blocked requests are routed by access')
+    if routed_successor(board, post_id) is not None:
+        raise Conflict('a request already routed by access is not routed again')
+    decision_actions.assert_execution_authorized(board, post_id, to_agent)
+    # Routing creates work for `to_agent`: the hub's opt-in list for the thread's project, in this write
+    # (agent_accounts.py), as for any start.
+    thread = board.conn.execute('SELECT project FROM threads WHERE id=?', (source['thread_id'],)).fetchone()
+    agent_accounts.check(board, to_agent, thread['project'] if thread else None)
+    if source['task_id'] is not None:   # the successor's start rechecks this task's grant for to_agent
+        task = board.conn.execute('SELECT * FROM tasks WHERE id=?', (source['task_id'],)).fetchone()
+        if (not task or task['status'] in ('done', 'declined')
+                or not board._task_authorization_active(task, to_agent)):
+            raise Conflict(f'the linked task does not authorize {to_agent}')
+    req = browser_readiness.requirement(board, post_id, recipient) if requirement is _READ else requirement
+    if req is None or req['execution_context'] != 'desktop':
+        raise Conflict('only signed-in browser requests are routed by access')
+    return source, row, req
+
+
+def handoff_refusal(board, human, post_id: int, recipient: str, to_agent: str, requirement=_READ) -> str | None:
+    """(C3-2c-d) Whether `route_successor` would refuse this handoff on its own checks (`_eligible`, probing: nothing
+    written, no session touched), read now: an EXPECTED denial (the board's own refusals, `BoardError`) gives its type
+    name (the holder is passed over, as main passes over one whose handoff raised), else None. Any other error is not a
+    denial and is raised to the caller. The key-on dispatcher asks it when it selects a successor, inside its snapshot,
+    so that a refusal INSIDE the handoff's transaction can only be drift since the selection."""
+    from .core import BoardError
+    try:
+        _eligible(board, human, None, post_id, recipient, to_agent, probe=True, requirement=requirement)
+    except BoardError as e:     # (the type only: never the message, which may carry request text)
+        return type(e).__name__
+    return None
+
+
+def route_successor(board, human, post_id: int, recipient: str, to_agent: str, origins: list[str], where: str,
+                    revalidate=None, requirement=_READ) -> int:
     """Hand a signed-in browser request to another agent whose runner holds that access, the way a human repost does
     (decision_actions.execute 'repost'): a successor request in the same thread addressed to `to_agent`, carrying the
     same bound target, and the original blocked with the destination named. The successor's evidenced completion
     finishes the original (decision_actions.reconcile_successor). No new scope is granted: the successor points at the
-    original and its existing authorization. Returns the successor post id."""
+    original and its existing authorization. Returns the successor post id. (C3-2c-d) `revalidate` (the key-on
+    dispatcher's): asked FIRST inside this write transaction, before anything is read for the handoff or written; a
+    reason (a typed word) raises `HandoffDeferred` and nothing is written. None: main's handoff. `requirement` (with
+    `revalidate`): the requirement the dispatcher's snapshot captured, which `revalidate` has just proved current."""
     import json
-    from . import browser_readiness, db, decision_actions, requests, workstreams
-    from .core import Conflict
+    from . import db, requests
     sid = board.human_session(human)
     with db.write_tx(board.conn):
-        source, row = requests._context(board, human, sid, post_id, recipient)
-        if source['sealed'] or workstreams.get_for_post(board, post_id) is not None:
-            raise Conflict('sealed or managed requests are not routed by access')
-        if row['state'] not in ('queued', 'blocked'):
-            raise Conflict('only queued or blocked requests are routed by access')
-        if routed_successor(board, post_id) is not None:
-            raise Conflict('a request already routed by access is not routed again')
-        decision_actions.assert_execution_authorized(board, post_id, to_agent)
-        if source['task_id'] is not None:   # the successor's start rechecks this task's grant for to_agent
-            task = board.conn.execute('SELECT * FROM tasks WHERE id=?', (source['task_id'],)).fetchone()
-            if (not task or task['status'] in ('done', 'declined')
-                    or not board._task_authorization_active(task, to_agent)):
-                raise Conflict(f'the linked task does not authorize {to_agent}')
-        req = browser_readiness.requirement(board, post_id, recipient)
-        if req is None or req['execution_context'] != 'desktop':
-            raise Conflict('only signed-in browser requests are routed by access')
+        if revalidate is not None and (why := revalidate()) is not None:
+            raise HandoffDeferred(why)
+        source, row, req = _eligible(board, human, sid, post_id, recipient, to_agent, requirement=requirement)
         held = ", ".join(origins)
         target = board.create_post(
             human, sid, thread_id=source['thread_id'], type='request', to=[to_agent], needs_response=True,
