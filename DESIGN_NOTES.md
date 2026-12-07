@@ -29044,6 +29044,57 @@ logs "not starting run <id> on this machine this pass (<typed reason>); it waits
 and type words only. Pin `test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason`.
 Key off: unreachable (only a marked publication or a decision's blocker raises `NotReady`).
 
+**A typed wait for an unready handoff successor (behaviour, key on only; Sol's plan check is the specification).**
+Before: `_holders` keeps only holders with a READY route, so a handoff whose only suitable holder sat on a node not
+ready now selected no one, and the request was blocked at preflight ("no machine declares one") until the preflight
+retry recovered it; a holder that was merely full got the typed wait `successor_full`. Now `_select_successor`, inside
+`_decide`'s snapshot, also lists each other active agent whose sign-in is only on nodes not ready now
+(`nodes.unready(..., browser_origins=)`: its readiness reasons), judged AFTER every ready holder by the same checks
+(approval `_dispatchable`, the hub's opt-in list `_account_blocker`, `access.handoff_refusal`). The order: a ready
+eligible holder with room wins; else `successor_full` (an eligible ready holder full or busy); else `successor_unready`
+for the first eligible unready holder; else the genuine preflight outcome, unchanged. The wait is a WAIT: the trigger
+stays pending, nothing is charged, no successor, reservation or assignment is made; it is kept as `deferred` with the
+node waited for (`nodes.unready`'s first, the most recently seen), so `board dispatch list` says it from the first
+refused pass; the log line names the holder and each node with its readiness word. Commit-time checks are unchanged
+and stay the last word: `_handoff_check` (the original request and requirement snapshot, the denial, the original
+still without any route, an unready one included) and the exact successor rechecked inside `route_successor`'s write
+transaction (approval, opt-in list, `_eligible`'s grant and access checks, and its route with readiness, liveness and
+room, and browser occupancy, at the commit's own `board.now()` for liveness and readiness; the approval check reads
+the rules at the commit and keeps the pass's `now` as the time of the post it imagines, as before); drift defers,
+never a replacement in the same pass. `_route_check` and `nodes.assign` are untouched. Like the original's own readiness wait
+(`_ready_wait`), a holder whose node is unseen past the freshness deadline (`readiness_stale`) or states no capability
+(`not_advertised`) makes the item wait too. Key off: `_decide` is never called, so none of it runs (the key-off handoff
+is main's `_access_agents` loop, which ignores readiness). The preflight retry with the key on: a `successor_unready`
+decision is no HANDOFF, so the request stays blocked there exactly as before, and is handed off once the node is
+ready.
+- Pins: `test_c3_2c_followup_an_eligible_holder_on_an_unready_node_waits_then_is_handed_the_request_once` (waits on
+  the first and second pass, `board dispatch list` says it, then one handoff and one launch on the desk),
+  `..._a_ready_holder_with_room_takes_precedence_over_an_unready_one`, `..._a_full_ready_holder_beside_an_unready_one_
+  is_successor_full`, `..._an_ineligible_holder_on_an_unready_node_reaches_the_genuine_preflight_outcome[not-approved|
+  not-listed|refused]`; the W4 successor-invalidated pin extended (readiness lost after the selection: deferred
+  `successor_route_changed`; a pass while still unready: `successor_unready` naming the desk, never a preflight block;
+  then one handoff). Kept unchanged: W4 original-route-restored [ready|unready], e21_2 [at-the-selection|before-the-
+  commit], the key-off parity pin.
+- Rows (DS13, scripts/mutation_rows_c3_2c_c.py), each applied by hand on tests/test_c3_2c_d.py and
+  tests/test_c3_2c_c_2.py, each caught: "Follow-up 157 an eligible holder on an unready node is a wait" (the new pin
+  and W4 successor: `'blocked' == 'queued'`, the old preflight block), "... a ready holder is judged before an unready
+  one" (precedence: `[] == ['codex']`; mixed: `successor_unready` for `successor_full`), "... a full ready holder waits
+  for room before an unready one" (mixed), "... an unready successor wait is said" (`[] == [(1, 'successor_unready',
+  'desk')]`), "... the unready successor wait names its node" (`None` for `'desk'`).
+- Older rows re-applied by hand, all still caught at their own pins: "Sol e21d9c4 1 the first eligible holder is the
+  one selected", "Sol e21d9c4 2 a holder without room is not selected", "... every eligible holder full is a wait",
+  "... a handoff's wait is said", "C3-2c-d the handoff's successor route must still hold", "Sol fc91a63 3 a successor
+  refused at selection is passed over" (now also the new [refused] pin), "Sol 20980fe 1 a denied request has no
+  successor", "Sol 20980fe 2 a successor whose signed-in browser is in use is not selected", "Sol e21d9c4 4 an
+  unexpected error in the eligibility check is a wait", "P the selection hands the captured requirement to the probe".
+
+**Known limit: a refusal inside the handoff that recurs (notes only, no behaviour change).** A refusal raised inside
+`access.route_successor` after the selection's eligibility check passed defers the item as `handoff_refused` on every
+pass while it lasts: the trigger stays pending, nothing is charged, and `board dispatch list` shows the reason. Each
+pass selects afresh, so passing that holder over for the rest of a pass would add nothing once the pass has ended. No
+real refusal of that kind that persists is known (the selection's probe runs `route_successor`'s own checks, so only
+drift between the two reads should reach it).
+
 ## Account pools: the balancing policy (2026-12-06)
 
 **The rule, in the owner's words.** "Use my work account until it has 25% usage left, then we switch to using
