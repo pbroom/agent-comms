@@ -342,7 +342,9 @@ def test_c3_2c_d_w4_the_originals_route_restored_just_before_the_handoff_commits
 def test_c3_2c_d_w4_the_successor_invalidated_just_before_the_handoff_commits_nothing(nenv, monkeypatch):
     """The decision hands grok's request to codex on the desk; just before the handoff's transaction the desk stops
     being ready. Inside the transaction the successor's route no longer holds: nothing written, the original queued and
-    pending. The desk ready again: the handoff commits once and codex's run is launched there, once."""
+    pending. (Follow-up to #157) A pass while the desk is still not ready: the item waits for it (`successor_unready`,
+    the desk named), never blocked at preflight, nothing written. The desk ready again: the handoff commits once and
+    codex's run is launched there, once."""
     grok, codex = handoff_world(nenv)
     grok(ready(), held=False)
     codex(ready())
@@ -352,6 +354,12 @@ def test_c3_2c_d_w4_the_successor_invalidated_just_before_the_handoff_commits_no
     nenv.d.tick()
     held(nenv, post, charged)
     assert deferred(nenv) == [(post["id"], "successor_route_changed", None)]
+    nenv.clock.advance(1)
+    grok(ready(), held=False)
+    codex(None)
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert runs(nenv) == [] and deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_UNREADY, "desk")]
     codex(ready())
     nenv.clock.advance(1)
     nenv.d.tick()
@@ -449,6 +457,32 @@ def test_c3_2c_d_w4_the_successors_approval_withdrawn_just_before_the_handoff_co
     nenv.d.tick()
     assert routed(nenv) == [] and request_state(nenv, post) == "queued"
     assert deferred(nenv) == [(post["id"], "successor_not_approved", None)]
+
+
+def test_c3_2c_followup_an_approval_arriving_after_the_pass_began_is_honoured_at_the_commit(nenv, monkeypatch):
+    """(Follow-up to #157; Sol's review of 3f319ae) Only grok is approved when the pass begins; codex's approval is
+    made after the pass's time and before the selection's snapshot, so the selection finds codex approved. The
+    handoff's transaction judges that approval at its OWN time (`board.now()`), never the pass's earlier one: the
+    handoff commits in that pass, once, to codex."""
+    grok, codex = handoff_world(nenv)        # (its approval covers both: revoked, then grok's own alone)
+    nenv.board.revoke_dispatch_rule(nenv.p["human"], nenv.board.active_dispatch_rules(nenv.p["human"])[0]["id"])
+    allow(nenv, agents=["grok"])
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+    real, made = nenv.d._decide, []
+
+    def deciding(*a, **k):
+        if not made:
+            made.append(True)
+            nenv.clock.advance(1)       # (later than the pass's `now`)
+            allow(nenv, agents=["codex"])
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    assert made and deferred(nenv) == [], deferred(nenv)
+    assert [r["routed_to"] for r in runs(nenv) if r["status"] == "routed"] == ["codex"]
+    assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
 
 
 def test_c3_2c_d_sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_pass(nenv, monkeypatch):
@@ -730,6 +764,116 @@ def test_c3_2c_e21_4_an_unexpected_error_in_the_eligibility_check_is_no_denial(n
     nenv.d.tick()
     assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
     assert deferred(nenv) == [(post["id"], dispatch.HANDOFF_CHECK_FAILED, None)]
+
+
+# ---------------------------------------------------------------- follow-up to #157: a successor on an unready node
+
+
+def attic(nenv, cap=None, approved=True) -> None:
+    """claude's runner on the attic holds the tenant's sign-in; the attic is not ready unless `cap` says so."""
+    if "attic" not in nenv.p:
+        node(nenv, "attic")
+    nenv.d.config.nodes["attic"] = {"projects": [PROJECT], "agents": ["claude"], "access": [access.browser(ORIGIN)]}
+    if approved:
+        allow(nenv, agents=["claude"])
+    hi(nenv, "attic", ["claude"], cap=cap, access={"claude": SIGNED_IN})
+
+
+def test_c3_2c_followup_an_eligible_holder_on_an_unready_node_waits_then_is_handed_the_request_once(
+        nenv, monkeypatch, capsys):
+    """grok holds no sign-in; codex holds it only on the desk, which is not ready. The decision waits for the desk
+    (`successor_unready`, the desk named) on the FIRST pass and the next: no preflight block, no successor, no
+    reservation, no assignment, nothing charged; `board dispatch list` says it after that first pass. The desk ready:
+    handed to codex once, and codex's run launched there once."""
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(None)
+    post = signed_in_request(nenv, "grok")
+    charged = left(nenv)
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert runs(nenv) == [] and deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_UNREADY, "desk")]
+    assert (f"grok thread {nenv.tid} request {post['id']}: {dispatch.SUCCESSOR_UNREADY} (node desk)"
+            in dispatch_list(nenv, monkeypatch, capsys, key=True))
+    nenv.clock.advance(1)
+    grok(ready(), held=False)
+    codex(None)
+    nenv.d.tick()
+    held(nenv, post, charged)
+    assert runs(nenv) == [] and deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_UNREADY, "desk")]
+    nenv.clock.advance(1)
+    grok(ready(), held=False)
+    codex(ready())
+    nenv.d.tick()
+    assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked" and deferred(nenv) == []
+    for _ in range(2):
+        nenv.clock.advance(1)
+        codex(ready())
+        nenv.d.tick()
+    assert len(routed(nenv)) == 1
+    [r] = [r for r in runs(nenv) if r["status"] != "routed"]
+    assert r["agent"] == "codex" and r["node"] == "desk" and r.get("supervised") is True
+    assert [a["node"] for a in assigned(nenv)] == ["desk"]
+
+
+def test_c3_2c_followup_a_ready_holder_with_room_takes_precedence_over_an_unready_one(nenv):
+    """claude (first in name order) holds the sign-in only on the attic, not ready; codex holds it on the desk, ready
+    with room: handed to codex on the first pass, no wait."""
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(ready())
+    attic(nenv)
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    assert [r["routed_to"] for r in runs(nenv) if r["status"] == "routed"] == ["codex"]
+    assert request_state(nenv, post) == "blocked" and deferred(nenv) == []
+
+
+def test_c3_2c_followup_a_full_ready_holder_beside_an_unready_one_is_successor_full(nenv):
+    """codex's desk (room for one) is full; claude holds the sign-in only on the attic, not ready: the wait is for the
+    full holder's room (`successor_full`), as before this follow-up; nothing written."""
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    nodes.hello(nenv.board, nenv.p["desk"], [PROJECT], ["codex"], 1, access={"codex": SIGNED_IN},
+                run_attempts=ready())
+    nodes.assign(nenv.board, "desk", {"run_id": "busy", "agent": "codex", "thread_id": nenv.tid, "project": PROJECT,
+                                      "prompt": "x"})
+    attic(nenv)
+    post = signed_in_request(nenv, "grok")
+    charged = left(nenv)
+    nenv.d.tick()
+    # (`held` would count the desk's own busy assignment: the same facts, checked here)
+    assert routed(nenv) == [] and request_state(nenv, post) == "queued" and runs(nenv) == []
+    assert deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_FULL, None)] and left(nenv) == charged
+
+
+@pytest.mark.parametrize("why", ["not-approved", "not-listed", "refused"])
+def test_c3_2c_followup_an_ineligible_holder_on_an_unready_node_reaches_the_genuine_preflight_outcome(
+        nenv, monkeypatch, why):
+    """claude holds the sign-in only on the attic, not ready, but would not be handed it: no approval covers it, the
+    hub's opt-in list bars it, or `route_successor`'s own checks refuse it (`handoff_refusal`). No wait: the request
+    fails its preflight exactly as with no holder at all (blocked with the blocker's sentence; nothing deferred)."""
+    from agent_comms.core import Conflict
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    attic(nenv, approved=why != "not-approved")
+    if why == "not-listed":
+        real_blocker = nenv.d._account_blocker
+        monkeypatch.setattr(nenv.d, "_account_blocker",
+                            lambda agent, item: "not listed" if agent == "claude" else real_blocker(agent, item))
+    elif why == "refused":
+        real = access._eligible
+
+        def eligible(board, human, sid, post_id, recipient, to_agent, **kw):
+            if to_agent == "claude":
+                raise Conflict("refused")
+            return real(board, human, sid, post_id, recipient, to_agent, **kw)
+        monkeypatch.setattr(access, "_eligible", eligible)
+    post = signed_in_request(nenv, "grok")
+    nenv.d.tick()
+    [r] = runs(nenv)
+    assert r["status"] == "preflight_failed" and "signed-in desktop browser" in r["error"], r
+    assert request_state(nenv, post) == "blocked" and deferred(nenv) == [] and routed(nenv) == []
 
 
 def deny(env, origin=ORIGIN) -> None:
@@ -1466,15 +1610,73 @@ def test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_eve
     assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
 
 
+def test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason(
+        nenv, tmp_path, monkeypatch, caplog):
+    """(Follow-up to #157, item B) codex runs on this machine (the hub's checkout); a headless requirement is bound
+    just before `_launch`'s browser blocker, so the launch is given back (`requirements_changed`). Its log line says the
+    run waits on this machine, with the typed reason, and names no node ("node None" was said before); no request
+    text, no exception message."""
+    import logging
+    from test_access_routing import hub_checkout
+    from test_dispatch_headless_browser import URL as HEADLESS
+    hub_checkout(nenv, tmp_path)
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["codex"])
+    post = human_post(nenv, ["codex"], body="Plain code task")
+    charged = left(nenv)
+    real, calls = nenv.d._browser_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:     # (the first is the preflight's; the second is `_launch`'s)
+            br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"], post["id"], "codex", HEADLESS)
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_browser_blocker", racing)
+    caplog.set_level(logging.INFO, logger="agent_comms")
+    nenv.d.tick()
+    assert len(calls) == 2 and nenv.spawner.calls == [] and left(nenv) == charged
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, None)]
+    said = [r.getMessage() for r in caplog.records if "it waits" in r.getMessage() and "run " in r.getMessage()]
+    [run_id] = [r["run_id"] for r in runs(nenv) if r["status"] == "unpublished"]
+    assert said == [f"not starting run {run_id} on this machine this pass ({dispatch.REQUIREMENTS_CHANGED}); it "
+                    "waits"], said
+    assert not [m for m in (r.getMessage() for r in caplog.records) if "node None" in m or "Plain code" in m]
+
+
 def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     """(Structure P, Sol's condition 4) The validation points ask `Decision.matches` and nothing else: the blockers'
     `_validated`, the reservation's and publication's `_route_check`, the handoff's `_handoff_check`, `_launch`'s own
-    check, the terminal preflight failure (`_launch_due`) and the retry requeue; the origin-only comparisons are gone."""
+    check, the terminal preflight failure (`_launch_due`) and the retry requeue; the origin-only comparisons are gone.
+    (Follow-up to #157) An INVENTORY, not a containment check: every `.matches(` call in dispatch.py by its qualified
+    scope (a nested function counts apart from the one it is in: `_launch`'s own check and its settlement guard
+    `_launch.still` separately), with its count. Dropping one call (`_launch`'s first comparison, say) fails here even
+    while another call of it remains in the same method; the scenario tests stay the behavioural proof."""
+    import ast
     import inspect
+    from pathlib import Path
+
+    def inventory(node, scope=()):
+        for child in ast.iter_child_nodes(node):
+            inner = scope + (child.name,) if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                 ast.ClassDef)) else scope
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "matches"):
+                yield ".".join(scope)
+            yield from inventory(child, inner)
+    calls: dict[str, int] = {}
+    for where in inventory(ast.parse(Path(dispatch.__file__).read_text())):
+        calls[where] = calls.get(where, 0) + 1
+    assert calls == {
+        "Dispatcher._retry_preflight_blocks": 1,    # the retry requeue's guard
+        "Dispatcher._launch_due": 1,                # the terminal preflight failure's guard
+        "Dispatcher._route_check": 1,               # the reservation's and the publication's check
+        "Dispatcher._handoff_check.check": 1,       # the handoff's revalidation, in its transaction
+        "Dispatcher._validated": 1,                 # the blockers' one read
+        "Dispatcher._launch": 1,                    # `_launch`'s own check, first
+        "Dispatcher._launch.still": 1,              # the failed start's settlement guard
+    }, calls
     src = {n: inspect.getsource(getattr(dispatch.Dispatcher, n)) for n in (
         "_validated", "_route_check", "_handoff_check", "_launch", "_launch_due", "_retry_preflight_blocks")}
-    for name, text in src.items():
-        assert ".matches(" in text, name
     for name in ("_route_check", "_handoff_check"):
         assert "_route_inputs(" not in src[name] and "_signed_in_origins(" not in src[name], name
         assert "_denied(" not in src[name] and "_denied_in(" in src[name], name

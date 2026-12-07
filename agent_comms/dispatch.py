@@ -1038,7 +1038,8 @@ HANDOFF_REFUSED = "handoff_refused"     # (C3-2c-d) the chosen successor refused
 SUCCESSOR_FULL = "successor_full"       # (C3-2c-d) every eligible holder of the sign-in is full now: it waits
 HANDOFF_CHECK_FAILED = "handoff_check_failed"   # (C3-2c-d) a handoff's eligibility could not be read: it waits
 BROWSER_DENIED = "browser_denied"       # (C3-2c-d) the request's browser target is denied by policy now
-SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)     # (C3-2c-d) the WAITs kept as `deferred` (main's waits say nothing)
+SUCCESSOR_UNREADY = "successor_unready"     # (follow-up to #157) an eligible holder's sign-in is on unready nodes only
+SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY)  # (C3-2c-d) the WAITs kept as `deferred`
 DENIAL_CLEARED = "denial_cleared"   # (C3-2c-d) a failed start's cause, a browser denial, no longer held at its settlement
 
 
@@ -1093,7 +1094,8 @@ class Decision:
     origin_routes: dict = field(default_factory=dict)   # each signed-in origin's route, room aside
     on_node: bool | None = None         # `_node_headless`: None here; else whether a node can attach a browser
     capable: str | None = None          # the node attaching a headless browser, with room
-    node: str | None = None             # where it runs: a node, or None (here)
+    node: str | None = None             # where it runs: a node, or None (here); WAIT `successor_unready`: the node
+    #                                     waited for (`nodes.unready`'s first, the most recently seen)
     wait: str | None = None             # WAIT: "node_not_ready", "browser_node_full", "signed_in_node_full",
     #                                     "signed_in_busy"
     waits: dict | None = None           # WAIT "node_not_ready": node -> its readiness reason (`nodes.readiness`)
@@ -2825,7 +2827,7 @@ class Dispatcher:
                     elif decision.waits is None and item.pop("ready_wait", None) is not None:
                         changed = True
                     if decision.wait in SAID_WAITS:     # (Sol's review of e21d9c4: a handoff's wait is said)
-                        item["deferred"] = {"reason": decision.wait, "node": None}
+                        item["deferred"] = {"reason": decision.wait, "node": decision.node}
                         changed = True
                     continue    # (a full or busy node: as behind max_concurrent, nothing said)
                 if item.pop("ready_wait", None) is not None:
@@ -3185,7 +3187,10 @@ class Dispatcher:
         eligible by `route_successor`'s own checks read without a write (`access.handoff_refusal`: an expected denial
         passes it over, as main passes over a holder whose handoff raised) and has room now. None selected: holders
         refused all, so main's preflight judges it; holders eligible but all full: a WAIT (`successor_full`), never a
-        failure. An unexpected error in the check: a WAIT (`handoff_check_failed`). Both kept as `deferred`."""
+        failure. An unexpected error in the check: a WAIT (`handoff_check_failed`). Both kept as `deferred`. (Follow-up
+        to #157) Before preflight judges it: a holder whose sign-in is only on nodes not ready now, passing the same
+        approval, opt-in list and `handoff_refusal` checks, is a WAIT (`successor_unready`, kept as `deferred` with
+        that node), after `successor_full`; the handoff happens on a later pass, once its node is ready."""
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (d.post_id,)).fetchone()
         rows = [r for r in requests.for_post(self.board, post) if r['assigned_agent'] == d.agent
                 and r['state'] in ('queued', 'blocked')] if post is not None else []
@@ -3200,7 +3205,17 @@ class Dispatcher:
         captured = next((r for r in d.snapshot.own if r['post_id'] == d.post_id
                          and r['recipient'] == rows[0]['recipient']), None)
         rules, full = self.board.active_dispatch_rules(self.human), False
-        for to_agent, route in d.successors:
+        # (follow-up to #157) then each other holder whose sign-in is only on nodes not ready now (`nodes.unready`,
+        # read in this snapshot), as (agent, None), judged by the same checks after every ready holder
+        unready = {}
+        for row in self.board.conn.execute("SELECT name FROM agents WHERE is_human=0 AND active=1 ORDER BY name"):
+            if row['name'] != d.agent and row['name'] not in dict(d.successors) and (waits := nodes.unready(
+                    self.board, d.project, row['name'], self._runtime(row['name']), self.config.nodes,
+                    browser_origins=d.signed_in)):
+                unready[row['name']] = waits
+        for to_agent, route in d.successors + [(name, None) for name in unready]:
+            if route is None and full:
+                break   # (a ready holder eligible but full or busy: it waits for that room, `successor_full`)
             if not self._dispatchable(rules, to_agent, d.thread_id, self.board.now()) or self._account_blocker(
                     to_agent, item):
                 continue
@@ -3214,6 +3229,12 @@ class Dispatcher:
                 return d
             if refused is not None:
                 continue
+            if route is None:
+                # (eligible, its node not ready: a WAIT, never a handoff now nor a preflight block; types and ids only)
+                d.kind, d.wait, d.node = WAIT, SUCCESSOR_UNREADY, next(iter(unready[to_agent]))
+                log.info("request %s waits for %s, whose sign-in is on nodes not ready now (%s)", d.post_id, to_agent,
+                         ", ".join(f"{n}: {why}" for n, why in unready[to_agent].items()))
+                return d
             if self._signed_in_route(to_agent, d.project, d.signed_in) != route:
                 full = True     # (it holds the sign-in, room aside, but has no room now)
                 continue
@@ -3433,7 +3454,8 @@ class Dispatcher:
             if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(
                     self.board, project, agent, self._runtime(agent), self.config.nodes, browser_origins=origins):
                 return "original_has_a_route"
-            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):
+            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id,
+                                      self.board.now()):    # (follow-up to #157: at the commit's own time)
                 return "successor_not_approved"
             if self._account_blocker(to_agent, item):
                 return "successor_not_listed"
@@ -4119,7 +4141,11 @@ class Dispatcher:
                         item["deferred"] = {"reason": e.why, "node": node}
                     elif e.why is not None:
                         item["ready_wait"] = {node: e.why}
-                log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
+                if node is None:    # (follow-up to #157) a run for this machine: no node; its typed reason only
+                    log.info("not starting run %s on this machine this pass (%s); it waits", run_id,
+                             e.why or type(e).__name__)
+                else:
+                    log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}

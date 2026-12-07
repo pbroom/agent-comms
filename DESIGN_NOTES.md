@@ -27894,7 +27894,9 @@ Read when each process starts; a change needs a restart.
    dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said. (C3-2c-d is that
    follow-up PR: its four windows are closed, "Ownership C3-2c-d" at the end. The dispatcher's key still needs the
    owner's separate yes, after the canary node of step 3; S, the storage-binding prerequisite for a state root off
-   the data directory's device, still stands. No file turns any key on.)
+   the data directory's device, still stands. No file turns any key on. Since the follow-ups to #157 and #158,
+   board.toml's comment on `[dispatch.runs]` says this rule, no longer "until a follow-up release ships"; it still
+   sets no key.)
 5. Rollback: part 1's procedure, where "stop minting" now means the DISPATCHER's key off (and the dispatcher
    restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
    owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
@@ -29029,6 +29031,86 @@ recover: on its next pass, decided afresh, it is requeued and launched. This hol
   `test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_even_when_it_reverts`, now catches it
   (`spawn_failed` written). This round changed tests and notes only.
 
+### Follow-ups to #157 (from its independent reviews)
+
+**A stronger comparison pin (tests only).** `test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison` only
+asked that each listed method contain `.matches(` somewhere. It is now an inventory of every `.matches(` call in
+dispatch.py by qualified AST scope, with counts: `_retry_preflight_blocks`, `_launch_due`, `_route_check`,
+`_handoff_check.check`, `_validated`, `_launch` and `_launch.still` (the failed start's settlement guard), one each.
+Row "P _launch's own check is the one comparison", applied by hand, now fails this pin too (`Dispatcher._launch`
+missing from the inventory); the scenario tests stay the behavioural proof.
+
+**The handoff's approval at the commit's own time (Sol's review of 3f319ae; supersedes the C note below where it says
+the approval keeps the pass's `now`).** `_handoff_check` asked `_dispatchable` with the `now` taken when `tick` began,
+as the creation time of the post it imagines for the successor, while the selection asks it at the snapshot's later
+time: an approval made between the two was valid at the selection and refused at the commit (`successor_not_approved`,
+deferred a pass). The commit's check now uses `board.now()` inside the handoff's own write transaction (the `now`
+parameter stays, unused there, so the call keeps its shape). Key off: `_handoff_check` runs only for a decision. Pin
+`test_c3_2c_followup_an_approval_arriving_after_the_pass_began_is_honoured_at_the_commit` (codex approved after the
+pass's time and before the snapshot: handed off in that pass, once); the withdrawal pin `..._w4_the_successors_
+approval_withdrawn_...` still passes. Rows: new "Sol 3f319ae the handoff's approval is judged at the commit's own
+time" (`now` back: `[(1, 'successor_not_approved', None)] == []`); "Sol fc91a63 the handoff's successor must still be
+approved" re-anchored on the new line and applied again (the withdrawal pin: a successor committed).
+
+**A local launch deferral's log line (log only).** A run for this machine deferred inside `_launch` (a blocker's
+`requirements_changed`, raised as `RouteChanged` with no node) logged "not publishing run … to node None". It now
+logs "not starting run <id> on this machine this pass (<typed reason>); it waits"; the remote line is unchanged. Ids
+and type words only. Pin `test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason`.
+Row (Sol's review of 3f319ae) "Sol 3f319ae a local launch deferral says it waits on this machine" (`if False:` for
+`if node is None:`): the pin fails with the old line, "not publishing run s1-codex to node None: …".
+Key off: unreachable (only a marked publication or a decision's blocker raises `NotReady`).
+
+**A typed wait for an unready handoff successor (behaviour, key on only; Sol's plan check is the specification).**
+Before: `_holders` keeps only holders with a READY route, so a handoff whose only suitable holder sat on a node not
+ready now selected no one, and the request was blocked at preflight ("no machine declares one") until the preflight
+retry recovered it; a holder that was merely full got the typed wait `successor_full`. Now `_select_successor`, inside
+`_decide`'s snapshot, also lists each other active agent whose sign-in is only on nodes not ready now
+(`nodes.unready(..., browser_origins=)`: its readiness reasons), judged AFTER every ready holder by the same checks
+(approval `_dispatchable`, the hub's opt-in list `_account_blocker`, `access.handoff_refusal`). The order: a ready
+eligible holder with room wins; else `successor_full` (an eligible ready holder full or busy); else `successor_unready`
+for the first eligible unready holder; else the genuine preflight outcome, unchanged. The wait is a WAIT: the trigger
+stays pending, nothing is charged, no successor, reservation or assignment is made; it is kept as `deferred` with the
+node waited for (`nodes.unready`'s first, the most recently seen), so `board dispatch list` says it from the first
+refused pass; the log line names the holder and each node with its readiness word. Commit-time checks are unchanged
+and stay the last word: `_handoff_check` (the original request and requirement snapshot, the denial, the original
+still without any route, an unready one included) and the exact successor rechecked inside `route_successor`'s write
+transaction (approval, opt-in list, `_eligible`'s grant and access checks, and its route with readiness, liveness and
+room, and browser occupancy, at the commit's own `board.now()` for liveness and readiness; the approval check reads
+the rules at the commit and keeps the pass's `now` as the time of the post it imagines, as before); drift defers,
+never a replacement in the same pass. `_route_check` and `nodes.assign` are untouched. Like the original's own readiness wait
+(`_ready_wait`), a holder whose node is unseen past the freshness deadline (`readiness_stale`) or states no capability
+(`not_advertised`) makes the item wait too. Key off: `_decide` is never called, so none of it runs (the key-off handoff
+is main's `_access_agents` loop, which ignores readiness). The preflight retry with the key on: a `successor_unready`
+decision is no HANDOFF, so the request stays blocked there exactly as before, and is handed off once the node is
+ready.
+- Pins: `test_c3_2c_followup_an_eligible_holder_on_an_unready_node_waits_then_is_handed_the_request_once` (waits on
+  the first and second pass, `board dispatch list` says it, then one handoff and one launch on the desk),
+  `..._a_ready_holder_with_room_takes_precedence_over_an_unready_one`, `..._a_full_ready_holder_beside_an_unready_one_
+  is_successor_full`, `..._an_ineligible_holder_on_an_unready_node_reaches_the_genuine_preflight_outcome[not-approved|
+  not-listed|refused]`; the W4 successor-invalidated pin extended (readiness lost after the selection: deferred
+  `successor_route_changed`; a pass while still unready: `successor_unready` naming the desk, never a preflight block;
+  then one handoff). Kept unchanged: W4 original-route-restored [ready|unready], e21_2 [at-the-selection|before-the-
+  commit], the key-off parity pin.
+- Rows (DS13, scripts/mutation_rows_c3_2c_c.py), each applied by hand on tests/test_c3_2c_d.py and
+  tests/test_c3_2c_c_2.py, each caught: "Follow-up 157 an eligible holder on an unready node is a wait" (the new pin
+  and W4 successor: `'blocked' == 'queued'`, the old preflight block), "... a ready holder is judged before an unready
+  one" (precedence: `[] == ['codex']`; mixed: `successor_unready` for `successor_full`), "... a full ready holder waits
+  for room before an unready one" (mixed), "... an unready successor wait is said" (`[] == [(1, 'successor_unready',
+  'desk')]`), "... the unready successor wait names its node" (`None` for `'desk'`).
+- Older rows re-applied by hand, all still caught at their own pins: "Sol e21d9c4 1 the first eligible holder is the
+  one selected", "Sol e21d9c4 2 a holder without room is not selected", "... every eligible holder full is a wait",
+  "... a handoff's wait is said", "C3-2c-d the handoff's successor route must still hold", "Sol fc91a63 3 a successor
+  refused at selection is passed over" (now also the new [refused] pin), "Sol 20980fe 1 a denied request has no
+  successor", "Sol 20980fe 2 a successor whose signed-in browser is in use is not selected", "Sol e21d9c4 4 an
+  unexpected error in the eligibility check is a wait", "P the selection hands the captured requirement to the probe".
+
+**Known limit: a refusal inside the handoff that recurs (notes only, no behaviour change).** A refusal raised inside
+`access.route_successor` after the selection's eligibility check passed defers the item as `handoff_refused` on every
+pass while it lasts: the trigger stays pending, nothing is charged, and `board dispatch list` shows the reason. Each
+pass selects afresh, so passing that holder over for the rest of a pass would add nothing once the pass has ended. No
+real refusal of that kind that persists is known (the selection's probe runs `route_successor`'s own checks, so only
+drift between the two reads should reach it).
+
 ## Account pools: the balancing policy (2026-12-06)
 
 **The rule, in the owner's words.** "Use my work account until it has 25% usage left, then we switch to using
@@ -29286,8 +29368,11 @@ applied again by hand and caught.
 - *B1: an idle reserved account taken with a false reason, and unprotected* (true: with work skipped only for its
   five-hour window, personal, its weekly figure unknown, was the only candidate and step (c) said "no member's weekly
   usage is known"; an unverified reserve ranked as a plain unknown member). (a) The owner's ruling keeps the choice:
-  `UNVERIFIED_FIRST` (one named constant; False takes the member skipped only for a shorter window instead, through
-  the fallback) applies when every candidate's reserve is unverified and another eligible member was skipped only
+  `UNVERIFIED_FIRST` (one named constant; False takes the member skipped only for a shorter window instead, by the
+  flip's own branch in `_balance`, never the general fallback: corrected in the follow-ups to #158, since Sol's review
+  of 6d21164, 3, below; the default True is the owner's choice of 2026-12-06, answering "Personal": when the work
+  account is at its five-hour limit and the hub has no figure for the personal account, the session goes to the
+  personal account) applies when every candidate's reserve is unverified and another eligible member was skipped only
   for a window shorter than the week (not for its weekly window, not held, not out). (b) Every reason is true (the
   audit below). (c) An unverified reserve ranks after a plain unknown member in step (c). Pins `test_an_idle_
   unverified_member_is_taken_over_one_skipped_for_five_hours_and_the_reason_is_true` (unknown and estimate, and the
@@ -29347,7 +29432,11 @@ members are named above it), "X was taken with its reserve unverified: no member
 the screen" (every candidate unverified); then "X's R% reserve is not kept (its weekly usage is at U%): {no other
 member can be started here | every other member that can be started is out of weekly usage | every other member was
 skipped or is held by its own reserve}" and "X's R% reserve is unverified (its weekly usage is {an estimate | not
-known})". Each is printed only in the case it describes.
+known})". Each is printed only in the case it describes. (Follow-ups to #158) The last one only for a member whose
+reserve is unverified (`doubt`: never when no other member that can be started has weekly usage) and that was taken,
+or whose doubt the deciding branch used: the flip (the members it passed over), step (c) (every candidate: an
+unverified figure is never compared), the fallback (a member ahead of the one taken, passed over for its doubt alone);
+never after the reset override or the primary step for a member not taken.
 
 *Turning a policy off and on, or a runner dropped and re-added* (as of the review of 579469b): the policy's field
 entry is gone (without a policy nothing writes it; a withdrawn runner's entry goes with it), so the policy reads that
@@ -29416,3 +29505,40 @@ field`. Every row in `_balance` and `_policy_observations` was applied again by 
 Rows re-anchored: `... a shorter-window skip needs affirmative evidence`, `... the weekly field keeps the newest
 observation time`, `... the weekly field holds only the all-models week`. Every row in `_balance`, `_weekly_field`
 and `store_usage` was applied again by hand and caught.
+
+**Follow-ups to #158** (from its independent reviews; Sol's plan check is the specification):
+1. *The unverified note was said where the reserve had no part* (true, seen live: the primary taken with 66% of its
+   week left appended "claude-code's 10% reserve is unverified (...)"). The note "X's R% reserve is unverified (...)"
+   now needs `doubt(X)` (so never when no other member that can be started has weekly usage), and then X taken, or X's
+   doubt used by the branch that decided: the flip (`used` = the candidates it passed over), step (c) (`used` = every
+   candidate: an unverified figure is not compared), the fallback (`used` = the members ahead of the one taken in the
+   project's order whose tier is "unverified", not out: their doubt alone put them behind it). Nothing for the reset
+   override or the primary step, which never ask it. The choice is unchanged in every case (only `said` reads `used`);
+   the held-back and reserve-break explanations are as they were. Order: the candidates, then the other members, in
+   the project's order (as before for every note that is still said). One case that said the note and no longer does,
+   by the `doubt` rule: personal taken as the only member that can be started (its reserve is not in play). Pins
+   `test_the_unverified_note_is_said_only_where_the_reserve_had_a_part_in_the_choice` (the primary at 66% left: the
+   exact `why`, no note; work out of weekly usage: no note; personal taken by the override: the note), and in
+   `test_the_fallback_never_counts_an_unverified_reserve_as_kept` (passed over by the fallback: said; the only member:
+   not said; the fallback's own pick: said) and `test_an_idle_unverified_member_...` (the flip: said); kept:
+   `test_ruling_4_an_unknown_or_estimated_reserve_...`, `test_two_estimates_...` (step (c)). Rows (PB1): new `... no
+   unverified note for a member the choice did not use`, `... no unverified note while no other member has weekly
+   usage`, `... the fallback says a reserve it passed over for its doubt`, `... the flip says the unverified reserves
+   it passed over`, `... the measured ranking says the reserves it did not compare`; re-anchored `... an unverified
+   reserve is said` (now: an estimate is said too), `... the fallback's own pick is said unverified` (now: the member
+   taken is said even when no branch used its doubt), `... the flip takes only a member skipped for a shorter window`
+   (its line now also sets `used`). Each applied by hand on tests/test_account_pools_balance.py and
+   tests/test_account_pools.py and caught. Older rows in `_balance` re-applied by hand and still caught: `... a
+   reserve is unverified only while another member has weekly usage`, `... the fallback never counts an unverified
+   reserve as kept`, `... the fallback takes the first member that keeps every reserve`, `... an unverified reserve's
+   figure is never compared`, `... an unverified reserve ranks below a plain unknown member`, `... an idle unverified
+   member is taken over one skipped for a shorter window`.
+2. *`UNVERIFIED_FIRST`*: the sentence under the review of 87c898d that said False works "through the fallback" was
+   stale since Sol's review of 6d21164, 3 (the flip has its own branch); corrected there, with the owner's choice of
+   2026-12-06 for the default True ("Personal").
+3. *The weekly field's tie rule, kept* (notes only). In `_weekly_field`, a report whose observation time EQUALS the
+   held one is taken: the later arrival replaces the field's entry, an explicit clear (percent None) included. That
+   is main's tie rule for its windows, kept so one ordering rule serves both places. The cost, stated: a node that
+   misreports at the same instant as a fresh reading (a clear, or a lower figure) replaces it, and can lift a reserve's
+   hold until the next report. A rule preferring the higher figure on a tie would change which evidence wins and needs
+   its own policy decision; not in this change.

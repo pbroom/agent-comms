@@ -544,9 +544,13 @@ ROWS = [
     ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",     # (re-anchored: structure P, the whole set)
      '            if not decision.matches(snap):\n                return REQUIREMENTS_CHANGED',
      '            if False:\n                return REQUIREMENTS_CHANGED'),
-    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
-     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):',
+    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",     # (re-anchored: Sol 3f319ae)
+     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id,\n'
+     '                                      self.board.now()):    # (follow-up to #157: at the commit\'s own time)',
      '            if False:'),
+    ('DS13', "Sol 3f319ae the handoff's approval is judged at the commit's own time",
+     '                                      self.board.now()):    # (follow-up to #157: at the commit\'s own time)',
+     '                                      now):    # (follow-up to #157: at the commit\'s own time)'),
     ('DS13', "Sol fc91a63 the headless blocker takes the decision's signed-in routes",
      "                if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
      "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:",
@@ -622,6 +626,9 @@ ROWS = [
     ('DS13', "Bot 157 a launch-time deferral names the decision's node",
      '        node = decision.node if decision is not None else None   # (the bot on #157',
      '        node = None   # (the bot on #157'),
+    ('DS13', 'Sol 3f319ae a local launch deferral says it waits on this machine',     # (item B of the follow-ups)
+     '                if node is None:    # (follow-up to #157) a run for this machine',
+     '                if False:    # (follow-up to #157) a run for this machine'),
     # Sol's review of 20980fe
     ('DS13', 'Sol 20980fe 1 a denied request has no successor',     # (re-anchored: structure P, the captured read)
      '        if self._denied_in(d.snapshot):\n            # (Sol\'s review of 20980fe, finding 1)',
@@ -745,4 +752,19 @@ ROWS = [
     ('HN13', 'C3-2c-d a full node does not fit the route',
      '    if room and _active_runs(board.conn, node) >= int(info.get("max_concurrent") or 1):\n        return NODE_FULL',
      '    if False:\n        return NODE_FULL'),
+    # Follow-up to #157: a handoff successor whose node is not ready is a typed wait, `successor_unready`
+    ('DS13', 'Follow-up 157 an eligible holder on an unready node is a wait',
+     '        for to_agent, route in d.successors + [(name, None) for name in unready]:',
+     '        for to_agent, route in d.successors:'),
+    ('DS13', 'Follow-up 157 a ready holder is judged before an unready one',
+     '        for to_agent, route in d.successors + [(name, None) for name in unready]:',
+     '        for to_agent, route in [(name, None) for name in unready] + d.successors:'),
+    ('DS13', 'Follow-up 157 a full ready holder waits for room before an unready one',
+     '            if route is None and full:\n                break', '            if False:\n                break'),
+    ('DS13', 'Follow-up 157 an unready successor wait is said',
+     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY)',
+     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)'),
+    ('DS13', 'Follow-up 157 the unready successor wait names its node',
+     '                        item["deferred"] = {"reason": decision.wait, "node": decision.node}',
+     '                        item["deferred"] = {"reason": decision.wait, "node": None}'),
 ]
