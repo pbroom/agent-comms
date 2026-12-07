@@ -721,17 +721,23 @@ SIGNED_IN_BROWSER_SERVER = "signed_in_browser"
 SIGNED_IN_BROWSER_TOOLS = HEADLESS_BROWSER_TOOLS + ("browser_file_upload",)
 
 
-def validate_browser_profiles(value: Any) -> dict[str, str]:
-    """origin (canonical, as access.py) -> absolute, normalized profile directory."""
+def validate_browser_profiles(value: Any) -> tuple[dict[str, str], frozenset[str]]:
+    """(origin (canonical, as access.py) -> absolute, normalized profile directory, the origins whose entry says
+    `signed_in_desktop = true`). Only those profiles count as a signed-in desktop browser (DispatchConfig.access_for):
+    the human sets it after signing the profile in, since a dispatched run drives the profile headless."""
     where = "[dispatch.browser_profiles]"
     if not isinstance(value, dict):
         raise ValueError(f"{where} maps an origin to {{ user_data_dir = \"/absolute/dir\" }}")
     out: dict[str, str] = {}
+    desktop: set[str] = set()
     home = os.path.realpath(os.path.expanduser("~"))
     for origin, entry in value.items():
         key = access.canonical(access.BROWSER + origin, where)[len(access.BROWSER):]
-        if not isinstance(entry, dict) or set(entry) != {"user_data_dir"}:
-            raise ValueError(f"{where} {origin!r} needs exactly user_data_dir")
+        if (not isinstance(entry, dict) or "user_data_dir" not in entry
+                or not set(entry) <= {"user_data_dir", "signed_in_desktop"}):
+            raise ValueError(f"{where} {origin!r} needs user_data_dir and at most signed_in_desktop")
+        if not isinstance(entry.get("signed_in_desktop", False), bool):
+            raise ValueError(f"{where} {origin!r} signed_in_desktop must be true or false")
         d = entry["user_data_dir"]
         if (not isinstance(d, str) or _has_control(d) or not os.path.isabs(d) or os.path.normpath(d) != d
                 or d in ("/", home) or "{" in d or "}" in d):
@@ -739,7 +745,9 @@ def validate_browser_profiles(value: Any) -> dict[str, str]:
         if key in out:
             raise ValueError(f"{where} lists {key} twice")
         out[key] = d
-    return out
+        if entry.get("signed_in_desktop"):
+            desktop.add(key)
+    return out, frozenset(desktop)
 
 
 def signed_in_browser_overrides(config: "HeadlessBrowserConfig", profile_dir: str, output_dir: str) -> list[str]:
@@ -766,6 +774,15 @@ def signed_in_profile(config: "DispatchConfig", agent: str, runtime: str | None,
     if len(dirs) != 1 or None in dirs:
         return None
     return dirs.pop()
+
+
+def needs_desktop_pickup(origin: str, agent: str) -> str:
+    """Why a desktop-bound browser request is held at dispatch instead of launched."""
+    return (f'needs desktop pickup: browser work for {origin} binds execution_context "desktop", and no runner for '
+            f'{agent} or another agent holds a signed-in desktop browser for it ([dispatch.runner_access]). A '
+            '[dispatch.browser_profiles] profile counts only with signed_in_desktop = true: a dispatched run drives '
+            'it headless, not the signed-in desktop browser. Pick it up from a signed-in desktop session (e.g. the '
+            'Codex desktop app).')
 
 
 def _forbidden_env(name: str) -> bool:
@@ -1410,6 +1427,7 @@ class DispatchConfig:
     headless_browser: HeadlessBrowserConfig = field(default_factory=HeadlessBrowserConfig)
     runner_access: dict[str, list[str]] = field(default_factory=dict)   # runner key -> access it holds here (access.py)
     browser_profiles: dict[str, str] = field(default_factory=dict)      # origin -> signed-in profile dir (Codex runs)
+    desktop_profiles: frozenset[str] = frozenset()   # origins whose profile counts as a signed-in desktop browser
     live_minutes: float = 2.0
     poll_seconds: float = 5.0
     timeout_minutes: float = 30.0
@@ -1522,7 +1540,7 @@ class DispatchConfig:
             elif k == "runner_access":
                 c.runner_access = access.parse_table(v)
             elif k == "browser_profiles":
-                c.browser_profiles = validate_browser_profiles(v)
+                c.browser_profiles, c.desktop_profiles = validate_browser_profiles(v)
             elif k == "sessions":
                 c.sessions = SessionsConfig.from_dict(v)
             elif k == "runs":
@@ -1612,9 +1630,19 @@ class DispatchConfig:
         return list(roots) if roots and self.writable_roots_kind(template, project) else []
 
     def access_for(self, agent: str, runtime: str | None) -> list[str]:
-        """The access this agent's runner (by name, else runtime) holds on this machine ([dispatch.runner_access])."""
+        """The access this agent's runner (by name, else runtime) holds on this machine ([dispatch.runner_access]).
+
+        A signed-in browser that would come only from a [dispatch.browser_profiles] profile counts only when its entry
+        says `signed_in_desktop = true`: the run drives that profile through a headless Playwright server, which is not
+        the human's signed-in desktop browser (execution_context "desktop"), so an unflagged profile could only land on
+        a sign-in page. That work needs desktop pickup.
+        """
         key = self.runner_key(agent, runtime)
-        return list(self.runner_access.get(key, [])) if key is not None else []
+        if key is None:
+            return []
+        return [a for a in self.runner_access.get(key, []) if not (
+            a.startswith(access.BROWSER) and a[len(access.BROWSER):] not in self.desktop_profiles
+            and signed_in_profile(self, agent, runtime, [a[len(access.BROWSER):]]))]
 
     def runner_home(self, agent: str, runtime: str | None) -> tuple[str, str] | None:
         """(variable, account folder) for this agent's runner (by name, else runtime), or None: it has no
@@ -3654,9 +3682,7 @@ class Dispatcher:
                     if (decision.origin_routes.get(req['origin']) if decision is not None else
                             self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
                         continue   # a runner here or on a node holds a signed-in browser for it
-                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
-                            f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
-                            'runner that holds that sign-in, or hand it to a signed-in desktop session.')
+                    return needs_desktop_pickup(req["origin"], agent)
                 if not headless:
                     return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
                             'inherit its probe (a Codex runner can be given a scoped headless browser with '
@@ -3690,8 +3716,7 @@ class Dispatcher:
                 project = self.board._thread_row(thread_id)['project']
                 if (decision.origin_routes.get(req['origin']) if decision is not None else
                         self._signed_in_route(agent, project, [req['origin']], room=False)) is None:
-                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}; no runner for '
-                            f'{agent} declares one ([dispatch.runner_access]). Route to a capable authorized session.')
+                    return needs_desktop_pickup(req["origin"], agent)
         desktop = sorted({req['origin'] for req in required if req['execution_context'] == 'desktop'})
         if desktop and (decision.where_any if decision is not None else self._signed_in_route(
                 agent, self.board._thread_row(thread_id)['project'], desktop, room=False)) == "local" \

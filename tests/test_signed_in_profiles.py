@@ -1,6 +1,8 @@
 """Signed-in browser profiles ([dispatch.browser_profiles]): a Codex run launched for signed-in work on an origin gets
-the persistent profile the human signed in to, as the `signed_in_browser` MCP server, for that run only. Never spawns a
-real agent CLI or browser."""
+the persistent profile the human signed in to, as the `signed_in_browser` MCP server, for that run only, but only when
+the profile's entry says `signed_in_desktop = true`. An unflagged profile does not count as a signed-in desktop browser
+(the run would drive it headless and land on a sign-in page): the request is held with "needs desktop pickup". Never
+spawns a real agent CLI or browser."""
 
 import tomllib
 
@@ -19,11 +21,12 @@ from test_nodes import nenv  # noqa: F401  (fixture)
 PROFILE = "/Users/you/Library/Application Support/Agent Comms/browser-profiles/tenant"
 
 
-def node_config(nenv, *, profiles=True):
+def node_config(nenv, *, profiles=True, desktop=True):
     return DispatchConfig.from_dict({
         "runners": {"codex": CODEX}, "worktrees": {PROJECT: nenv.node_dir}, "max_concurrent": 2,
         "headless_browser": BROWSER, "runner_access": {"codex": ["browser:https://tenant.example"]},
-        **({"browser_profiles": {"https://tenant.example": {"user_data_dir": PROFILE}}} if profiles else {})})
+        **({"browser_profiles": {"https://tenant.example": {"user_data_dir": PROFILE, "signed_in_desktop": desktop}}}
+           if profiles else {})})
 
 
 @pytest.fixture
@@ -49,13 +52,20 @@ def server_args(argv):
 def test_profiles_are_validated_and_need_the_browser_server_command():
     c = DispatchConfig.from_dict({"runners": {"codex": CODEX}, "headless_browser": BROWSER,
                                   "browser_profiles": {"https://Tenant.example/": {"user_data_dir": PROFILE}}})
-    assert c.browser_profiles == {ORIGIN: PROFILE}
+    assert c.browser_profiles == {ORIGIN: PROFILE} and c.desktop_profiles == frozenset()
+    assert c.access_for("codex", "codex-cli") == []
+    flagged = DispatchConfig.from_dict({"runners": {"codex": CODEX}, "headless_browser": BROWSER,
+                                        "runner_access": {"codex": ["browser:https://tenant.example"]},
+                                        "browser_profiles": {"https://Tenant.example/": {
+                                            "user_data_dir": PROFILE, "signed_in_desktop": True}}})
+    assert flagged.desktop_profiles == {ORIGIN} and flagged.access_for("codex", "codex-cli") == [access.browser(ORIGIN)]
     assert signed_in_profile(c, "codex", "codex-cli", [ORIGIN]) == PROFILE
     assert signed_in_profile(c, "codex", "codex-cli", [ORIGIN, "https://other.example:443"]) is None
     with pytest.raises(ValueError, match="headless_browser"):
         DispatchConfig.from_dict({"browser_profiles": {"https://tenant.example": {"user_data_dir": PROFILE}}})
     for bad in ({"user_data_dir": "relative/dir"}, {"user_data_dir": "/a/../b"}, {"user_data_dir": "/"}, {},
-                {"user_data_dir": PROFILE, "args": ["--x"]}):
+                {"user_data_dir": PROFILE, "args": ["--x"]}, {"user_data_dir": PROFILE, "signed_in_desktop": "yes"},
+                {"signed_in_desktop": True}):
         with pytest.raises(ValueError):
             DispatchConfig.from_dict({"headless_browser": BROWSER, "browser_profiles": {"https://tenant.example": bad}})
     with pytest.raises(ValueError):
@@ -80,6 +90,20 @@ def test_a_signed_in_run_on_the_node_gets_the_profile_for_that_run_only(laptop, 
     laptop.node_spawner.children[0].code = 0
     laptop.node.tick()
     assert not out_dir.exists(), "the browser output goes once the run has ended"
+
+
+def test_an_unflagged_profile_holds_a_desktop_bound_request_on_the_node(laptop):
+    """Without signed_in_desktop = true the node's only sign-in is the headless profile: it never gets the run."""
+    laptop.node.config = node_config(laptop, desktop=False)
+    laptop.node.hello()
+    assert laptop.node.config.access_for("codex", "codex-cli") == []
+    post = signed_in_request(laptop)
+    laptop.d.tick()
+    laptop.node.tick()
+    assert laptop.node_spawner.calls == [] and laptop.spawner.calls == []
+    assert all(r.get("node") is None for r in runs(laptop))
+    [req] = laptop.board.get_post(laptop.p["human"], post["id"])["requests"]
+    assert req["state"] == "blocked" and "needs desktop pickup" in req["reason"]
 
 
 def test_ordinary_work_never_gets_the_profile(laptop):
@@ -133,6 +157,7 @@ def hub(nenv, tmp_path, monkeypatch):
     c = node_config(nenv)
     nenv.d.config.runners, nenv.d.config.headless_browser = c.runners, c.headless_browser
     nenv.d.config.runner_access, nenv.d.config.browser_profiles = c.runner_access, c.browser_profiles
+    nenv.d.config.desktop_profiles = c.desktop_profiles
     return nenv
 
 
@@ -184,3 +209,18 @@ def test_signed_in_runs_on_one_machine_take_turns_with_the_profile(hub, monkeypa
     hub.clock.advance(600)
     hub.d.tick()
     assert len(hub.spawner.calls) == 2
+
+
+def test_the_hub_holds_a_desktop_bound_request_for_an_unflagged_profile(hub):
+    hub.d.config.desktop_profiles = frozenset()
+    allow(hub, agents=["codex"], max_launches=2)
+    post = signed_in_request(hub)
+    hub.d.tick()
+    assert hub.spawner.calls == [], "no Codex run is launched with the headless signed_in_browser override"
+    assert hub.board.list_dispatch_rules(hub.p["human"])[0]["launches_left"] == 2
+    assert runs(hub)[0]["status"] == "preflight_failed" and "needs desktop pickup" in runs(hub)[0]["error"]
+    [req] = hub.board.get_post(hub.p["human"], post["id"])["requests"]
+    assert req["state"] == "blocked" and "needs desktop pickup" in req["reason"]
+    hub.clock.advance(600)
+    hub.d.tick()
+    assert hub.spawner.calls == [], "the preflight retry pass keeps it held"

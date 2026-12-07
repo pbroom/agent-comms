@@ -2477,6 +2477,7 @@ origin, so ordinary Codex runs never see the profile:
 # board.local.toml on the machine that holds the sign-in
 [dispatch.browser_profiles."https://tenant.sharepoint.com"]
 user_data_dir = "/Users/you/Library/Application Support/Agent Comms/browser-profiles/tenant"
+signed_in_desktop = true   # set only once the profile is signed in (see below)
 ```
 
 Such a run gets a second Playwright MCP server, `signed_in_browser`, started headless from
@@ -2496,6 +2497,12 @@ land on the sign-in page. A run that lands there reports it and blocks; sign in 
 
 A Codex config that already defines a server named `signed_in_browser` makes the run refuse to start. A profile
 opens in one browser at a time, so signed-in runs on one machine take turns.
+
+The profile counts as the signed-in desktop browser only when its entry says `signed_in_desktop = true`. The run
+drives the profile headless, which is not your own desktop browser, so set the flag only after signing the profile in
+as above. Without it the runner holds no access for that origin (a node leaves it out of its hello). With no other
+holder, the request is held at dispatch: it is blocked with a reason starting "needs desktop pickup", and a signed-in
+desktop session (for example the Codex desktop app) picks it up.
 
 On the hub, a node's declaration counts only when the hub's grant for that node lists the same access, so a node
 cannot widen what the hub sends it:
