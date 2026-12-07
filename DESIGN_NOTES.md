@@ -29029,6 +29029,21 @@ recover: on its next pass, decided afresh, it is requeued and launched. This hol
   `test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_even_when_it_reverts`, now catches it
   (`spawn_failed` written). This round changed tests and notes only.
 
+### Follow-ups to #157 (from its independent reviews)
+
+**A stronger comparison pin (tests only).** `test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison` only
+asked that each listed method contain `.matches(` somewhere. It is now an inventory of every `.matches(` call in
+dispatch.py by qualified AST scope, with counts: `_retry_preflight_blocks`, `_launch_due`, `_route_check`,
+`_handoff_check.check`, `_validated`, `_launch` and `_launch.still` (the failed start's settlement guard), one each.
+Row "P _launch's own check is the one comparison", applied by hand, now fails this pin too (`Dispatcher._launch`
+missing from the inventory); the scenario tests stay the behavioural proof.
+
+**A local launch deferral's log line (log only).** A run for this machine deferred inside `_launch` (a blocker's
+`requirements_changed`, raised as `RouteChanged` with no node) logged "not publishing run … to node None". It now
+logs "not starting run <id> on this machine this pass (<typed reason>); it waits"; the remote line is unchanged. Ids
+and type words only. Pin `test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason`.
+Key off: unreachable (only a marked publication or a decision's blocker raises `NotReady`).
+
 ## Account pools: the balancing policy (2026-12-06)
 
 **The rule, in the owner's words.** "Use my work account until it has 25% usage left, then we switch to using

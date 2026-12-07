@@ -4119,7 +4119,11 @@ class Dispatcher:
                         item["deferred"] = {"reason": e.why, "node": node}
                     elif e.why is not None:
                         item["ready_wait"] = {node: e.why}
-                log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
+                if node is None:    # (follow-up to #157) a run for this machine: no node; its typed reason only
+                    log.info("not starting run %s on this machine this pass (%s); it waits", run_id,
+                             e.why or type(e).__name__)
+                else:
+                    log.info("not publishing run %s to node %s: the node is no longer ready; it waits", run_id, node)
                 return
             self.board.refund_dispatch_launch(self.human, rule['id'], budget_day=item.get('budget_day'))
             record |= {"status": "spawn_failed", "ended_at": now, "error": f"{type(e).__name__}: {e}"[:300]}

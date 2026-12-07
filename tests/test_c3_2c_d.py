@@ -1466,15 +1466,73 @@ def test_c3_2c_bot157_a_launch_browser_blocker_drift_is_never_a_failed_start_eve
     assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, "laptop")], deferred(nenv)
 
 
+def test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason(
+        nenv, tmp_path, monkeypatch, caplog):
+    """(Follow-up to #157, item B) codex runs on this machine (the hub's checkout); a headless requirement is bound
+    just before `_launch`'s browser blocker, so the launch is given back (`requirements_changed`). Its log line says the
+    run waits on this machine, with the typed reason, and names no node ("node None" was said before); no request
+    text, no exception message."""
+    import logging
+    from test_access_routing import hub_checkout
+    from test_dispatch_headless_browser import URL as HEADLESS
+    hub_checkout(nenv, tmp_path)
+    nenv.d.supervised_runs = True
+    allow(nenv, agents=["codex"])
+    post = human_post(nenv, ["codex"], body="Plain code task")
+    charged = left(nenv)
+    real, calls = nenv.d._browser_blocker, []
+
+    def racing(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:     # (the first is the preflight's; the second is `_launch`'s)
+            br.bind_request(nenv.board, nenv.p["human"], nenv.sid["human"], post["id"], "codex", HEADLESS)
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_browser_blocker", racing)
+    caplog.set_level(logging.INFO, logger="agent_comms")
+    nenv.d.tick()
+    assert len(calls) == 2 and nenv.spawner.calls == [] and left(nenv) == charged
+    assert deferred(nenv) == [(post["id"], dispatch.REQUIREMENTS_CHANGED, None)]
+    said = [r.getMessage() for r in caplog.records if "it waits" in r.getMessage() and "run " in r.getMessage()]
+    [run_id] = [r["run_id"] for r in runs(nenv) if r["status"] == "unpublished"]
+    assert said == [f"not starting run {run_id} on this machine this pass ({dispatch.REQUIREMENTS_CHANGED}); it "
+                    "waits"], said
+    assert not [m for m in (r.getMessage() for r in caplog.records) if "node None" in m or "Plain code" in m]
+
+
 def test_c3_2c_P_every_key_on_comparison_site_calls_the_one_comparison():
     """(Structure P, Sol's condition 4) The validation points ask `Decision.matches` and nothing else: the blockers'
     `_validated`, the reservation's and publication's `_route_check`, the handoff's `_handoff_check`, `_launch`'s own
-    check, the terminal preflight failure (`_launch_due`) and the retry requeue; the origin-only comparisons are gone."""
+    check, the terminal preflight failure (`_launch_due`) and the retry requeue; the origin-only comparisons are gone.
+    (Follow-up to #157) An INVENTORY, not a containment check: every `.matches(` call in dispatch.py by its qualified
+    scope (a nested function counts apart from the one it is in: `_launch`'s own check and its settlement guard
+    `_launch.still` separately), with its count. Dropping one call (`_launch`'s first comparison, say) fails here even
+    while another call of it remains in the same method; the scenario tests stay the behavioural proof."""
+    import ast
     import inspect
+    from pathlib import Path
+
+    def inventory(node, scope=()):
+        for child in ast.iter_child_nodes(node):
+            inner = scope + (child.name,) if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                 ast.ClassDef)) else scope
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "matches"):
+                yield ".".join(scope)
+            yield from inventory(child, inner)
+    calls: dict[str, int] = {}
+    for where in inventory(ast.parse(Path(dispatch.__file__).read_text())):
+        calls[where] = calls.get(where, 0) + 1
+    assert calls == {
+        "Dispatcher._retry_preflight_blocks": 1,    # the retry requeue's guard
+        "Dispatcher._launch_due": 1,                # the terminal preflight failure's guard
+        "Dispatcher._route_check": 1,               # the reservation's and the publication's check
+        "Dispatcher._handoff_check.check": 1,       # the handoff's revalidation, in its transaction
+        "Dispatcher._validated": 1,                 # the blockers' one read
+        "Dispatcher._launch": 1,                    # `_launch`'s own check, first
+        "Dispatcher._launch.still": 1,              # the failed start's settlement guard
+    }, calls
     src = {n: inspect.getsource(getattr(dispatch.Dispatcher, n)) for n in (
         "_validated", "_route_check", "_handoff_check", "_launch", "_launch_due", "_retry_preflight_blocks")}
-    for name, text in src.items():
-        assert ".matches(" in text, name
     for name in ("_route_check", "_handoff_check"):
         assert "_route_inputs(" not in src[name] and "_signed_in_origins(" not in src[name], name
         assert "_denied(" not in src[name] and "_denied_in(" in src[name], name
