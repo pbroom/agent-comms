@@ -51,8 +51,9 @@ ROWS = [
     ('PB1', "Pool balance the owner's rule needs every other member skipped for a shorter window",     # (579469b 1)
      'rule_a = owners_rule and UNVERIFIED_FIRST and others and len(shorter) == len(others)',
      'rule_a = owners_rule and UNVERIFIED_FIRST'),
-    ('PB1', 'Pool balance the flip takes only a member skipped for a shorter window',     # (Sol 6d21164 3)
-     '        pick = shorter[0]       # the flip', '        pick = can[0]       # the flip'),
+    ('PB1', 'Pool balance the flip takes only a member skipped for a shorter window',     # (Sol 6d21164 3; re-anchored: #158)
+     '        pick, used = shorter[0], set(names)     # the flip',
+     '        pick, used = can[0], set(names)     # the flip'),
     ('PB1', 'Pool balance an unknown primary is never said to have more than its threshold left',     # (6d21164 4)
      'weekly usage is not known, which counts as room")',
      'weekly usage is not known, which counts as room, more than {until:g}% left")'),
@@ -85,11 +86,23 @@ ROWS = [
      'and not held(m)\n                and any(not facts[x][1]["out"] for x in facts if x != m))', 'and not held(m))'),
     ('PB1', 'Pool balance a broken reserve is said',
      '    if m in reserve and w["used"] is not None and w["used"] >= 100 - reserve[m]:', '    if False:'),
-    ('PB1', 'Pool balance an unverified reserve is said',     # (re-anchored: Sol 961ba4c 2)
-     'if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x)]',
-     'if x in reserve and facts[x][1]["kind"] == "unknown" and not held(x)]'),
-    ('PB1', "Pool balance the fallback's own pick is said unverified",     # (Sol 961ba4c 2)
-     'for x in dict.fromkeys(names + [m]) if', 'for x in dict.fromkeys(names) if'),
+    ('PB1', 'Pool balance an unverified reserve is said',     # (re-anchored: Sol 961ba4c 2; follow-up to #158)
+     'if doubt(x) and (x == m or x in used)]',
+     'if doubt(x) and facts[x][1]["kind"] == "unknown" and (x == m or x in used)]'),
+    ('PB1', "Pool balance the fallback's own pick is said unverified",     # (Sol 961ba4c 2; re-anchored: #158)
+     '(x == m or x in used)]', 'x in used]'),
+    # (follow-up to #158) the unverified note only where that reserve had a part in the choice
+    ('PB1', 'Pool balance no unverified note for a member the choice did not use',
+     'if doubt(x) and (x == m or x in used)]', 'if doubt(x)]'),
+    ('PB1', 'Pool balance no unverified note while no other member has weekly usage',
+     'if doubt(x) and (x == m or x in used)]',
+     'if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x) and (x == m or x in used)]'),
+    ('PB1', 'Pool balance the fallback says a reserve it passed over for its doubt',
+     'if tier[x] == (False, 1)}', 'if False}'),
+    ('PB1', 'Pool balance the flip says the unverified reserves it passed over',
+     'pick, used = shorter[0], set(names)', 'pick, used = shorter[0], set()'),
+    ('PB1', 'Pool balance the measured ranking says the reserves it did not compare',
+     'rank(names[i]), set(names)', 'rank(names[i]), {names[i]}'),
     # the weekly figure and what the hub keeps of it
     ('PB1', 'Pool balance the weekly figure is the all-models window',
      'obs = next((o for o in observations if o.get("window") == WEEKLY), None)',

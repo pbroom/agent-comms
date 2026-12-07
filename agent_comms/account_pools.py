@@ -530,8 +530,9 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
     shorter = [e for e in others if e[0] in short_only and not held(e[0]) and not facts[e[0]][1]["out"]]
     owners_rule = bool(cands) and all(doubt(x) for x in names)     # only unverified reserves passed the screen
     rule_a = owners_rule and UNVERIFIED_FIRST and others and len(shorter) == len(others)
+    used = set()    # (follow-up to #158) whose unverified reserve the deciding branch used: its note is said below
     if owners_rule and shorter and not UNVERIFIED_FIRST:
-        pick = shorter[0]       # the flip: its own choice, never the general fallback below
+        pick, used = shorter[0], set(names)     # the flip: its own choice, never the general fallback below
         said.append(f"{pick[0]}, skipped only for a window shorter than the week, was taken rather than "
                     f"{', '.join(names)}, whose reserve is unverified")
         short = "balance: one skipped only for a shorter window taken"
@@ -540,6 +541,7 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
         tier = {x: (facts[x][1]["out"], 2 if x in reserve and (facts[x][1]["used"] or 0) >= 100 - reserve[x]
                     else 1 if doubt(x) else 0) for x, _, _ in can}
         pick = min(can, key=lambda e: tier[e[0]])
+        used = {x for x, _, _ in can[:can.index(pick)] if tier[x] == (False, 1)}    # passed over for its doubt
         outs, (out, t) = [x for x in tier if tier[x][0]], tier[pick[0]]
         said.append("no member passed the screen, so " + ("the first that keeps every reserve", "the first not known "
                     "to break its reserve", "the first at or past its reserve line (none with weekly usage left "
@@ -568,7 +570,7 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
             used = facts[names[i]][1]["used"]
             return rank(names[i]), (used if used is not None and rank(names[i]) < 2 else 0), i
         i = min(range(len(cands)), key=measure)
-        pick, w, r = cands[i], facts[names[i]][1], rank(names[i])
+        pick, w, r, used = cands[i], facts[names[i]][1], rank(names[i]), set(names)
         held_off = any(doubt(x) for x in names if x != pick[0])
         said.append(f"most weekly usage left: {pick[0]} has {_left(w)}"
                     + (" (a reserve's unverified figure is not compared)" if held_off else "") if r < 2 else
@@ -587,9 +589,12 @@ def _balance(conn, cfg: Any, pool: str, policy: dict, can: list, agents: dict, n
             "every other member that can be started is out of weekly usage" if all(facts[x][1]["out"] for x in others)
             else "every other member was skipped or is held by its own reserve"))
         short += ", a reserve not kept"
+    # (follow-up to #158) an UNVERIFIED reserve (`doubt`) is said only where it had a part in the choice: the member
+    # taken, or one whose doubt the deciding branch used (`used`: the flip, the measured ranking, the fallback's tiers);
+    # never for the reset override or the primary step, which do not ask it
     said += [f"{x}'s {reserve[x]:g}% reserve is unverified (its weekly usage is "
              + ("an estimate" if facts[x][1]["kind"] == "estimate" else "not known") + ")"
-             for x in dict.fromkeys(names + [m]) if x in reserve and facts[x][1]["kind"] != "fresh" and not held(x)]
+             for x in dict.fromkeys(names + [e[0] for e in can]) if doubt(x) and (x == m or x in used)]
     return pick, said, short
 
 

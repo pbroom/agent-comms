@@ -27894,7 +27894,9 @@ Read when each process starts; a change needs a restart.
    dispatcher restarted. Runs for nodes go only to ready nodes; the others' runs wait, said. (C3-2c-d is that
    follow-up PR: its four windows are closed, "Ownership C3-2c-d" at the end. The dispatcher's key still needs the
    owner's separate yes, after the canary node of step 3; S, the storage-binding prerequisite for a state root off
-   the data directory's device, still stands. No file turns any key on.)
+   the data directory's device, still stands. No file turns any key on. Since the follow-ups to #157 and #158,
+   board.toml's comment on `[dispatch.runs]` says this rule, no longer "until a follow-up release ships"; it still
+   sets no key.)
 5. Rollback: part 1's procedure, where "stop minting" now means the DISPATCHER's key off (and the dispatcher
    restarted): no new attempt is minted, the waiting runs fall back to main's routing, and every open attempt is still
    owned until released and settled; then the node keys off if wanted (a node with its key off still finishes what it
@@ -29352,8 +29354,11 @@ applied again by hand and caught.
 - *B1: an idle reserved account taken with a false reason, and unprotected* (true: with work skipped only for its
   five-hour window, personal, its weekly figure unknown, was the only candidate and step (c) said "no member's weekly
   usage is known"; an unverified reserve ranked as a plain unknown member). (a) The owner's ruling keeps the choice:
-  `UNVERIFIED_FIRST` (one named constant; False takes the member skipped only for a shorter window instead, through
-  the fallback) applies when every candidate's reserve is unverified and another eligible member was skipped only
+  `UNVERIFIED_FIRST` (one named constant; False takes the member skipped only for a shorter window instead, by the
+  flip's own branch in `_balance`, never the general fallback: corrected in the follow-ups to #158, since Sol's review
+  of 6d21164, 3, below; the default True is the owner's choice of 2026-12-06, answering "Personal": when the work
+  account is at its five-hour limit and the hub has no figure for the personal account, the session goes to the
+  personal account) applies when every candidate's reserve is unverified and another eligible member was skipped only
   for a window shorter than the week (not for its weekly window, not held, not out). (b) Every reason is true (the
   audit below). (c) An unverified reserve ranks after a plain unknown member in step (c). Pins `test_an_idle_
   unverified_member_is_taken_over_one_skipped_for_five_hours_and_the_reason_is_true` (unknown and estimate, and the
@@ -29413,7 +29418,11 @@ members are named above it), "X was taken with its reserve unverified: no member
 the screen" (every candidate unverified); then "X's R% reserve is not kept (its weekly usage is at U%): {no other
 member can be started here | every other member that can be started is out of weekly usage | every other member was
 skipped or is held by its own reserve}" and "X's R% reserve is unverified (its weekly usage is {an estimate | not
-known})". Each is printed only in the case it describes.
+known})". Each is printed only in the case it describes. (Follow-ups to #158) The last one only for a member whose
+reserve is unverified (`doubt`: never when no other member that can be started has weekly usage) and that was taken,
+or whose doubt the deciding branch used: the flip (the members it passed over), step (c) (every candidate: an
+unverified figure is never compared), the fallback (a member ahead of the one taken, passed over for its doubt alone);
+never after the reset override or the primary step for a member not taken.
 
 *Turning a policy off and on, or a runner dropped and re-added* (as of the review of 579469b): the policy's field
 entry is gone (without a policy nothing writes it; a withdrawn runner's entry goes with it), so the policy reads that
@@ -29482,3 +29491,40 @@ field`. Every row in `_balance` and `_policy_observations` was applied again by 
 Rows re-anchored: `... a shorter-window skip needs affirmative evidence`, `... the weekly field keeps the newest
 observation time`, `... the weekly field holds only the all-models week`. Every row in `_balance`, `_weekly_field`
 and `store_usage` was applied again by hand and caught.
+
+**Follow-ups to #158** (from its independent reviews; Sol's plan check is the specification):
+1. *The unverified note was said where the reserve had no part* (true, seen live: the primary taken with 66% of its
+   week left appended "claude-code's 10% reserve is unverified (...)"). The note "X's R% reserve is unverified (...)"
+   now needs `doubt(X)` (so never when no other member that can be started has weekly usage), and then X taken, or X's
+   doubt used by the branch that decided: the flip (`used` = the candidates it passed over), step (c) (`used` = every
+   candidate: an unverified figure is not compared), the fallback (`used` = the members ahead of the one taken in the
+   project's order whose tier is "unverified", not out: their doubt alone put them behind it). Nothing for the reset
+   override or the primary step, which never ask it. The choice is unchanged in every case (only `said` reads `used`);
+   the held-back and reserve-break explanations are as they were. Order: the candidates, then the other members, in
+   the project's order (as before for every note that is still said). One case that said the note and no longer does,
+   by the `doubt` rule: personal taken as the only member that can be started (its reserve is not in play). Pins
+   `test_the_unverified_note_is_said_only_where_the_reserve_had_a_part_in_the_choice` (the primary at 66% left: the
+   exact `why`, no note; work out of weekly usage: no note; personal taken by the override: the note), and in
+   `test_the_fallback_never_counts_an_unverified_reserve_as_kept` (passed over by the fallback: said; the only member:
+   not said; the fallback's own pick: said) and `test_an_idle_unverified_member_...` (the flip: said); kept:
+   `test_ruling_4_an_unknown_or_estimated_reserve_...`, `test_two_estimates_...` (step (c)). Rows (PB1): new `... no
+   unverified note for a member the choice did not use`, `... no unverified note while no other member has weekly
+   usage`, `... the fallback says a reserve it passed over for its doubt`, `... the flip says the unverified reserves
+   it passed over`, `... the measured ranking says the reserves it did not compare`; re-anchored `... an unverified
+   reserve is said` (now: an estimate is said too), `... the fallback's own pick is said unverified` (now: the member
+   taken is said even when no branch used its doubt), `... the flip takes only a member skipped for a shorter window`
+   (its line now also sets `used`). Each applied by hand on tests/test_account_pools_balance.py and
+   tests/test_account_pools.py and caught. Older rows in `_balance` re-applied by hand and still caught: `... a
+   reserve is unverified only while another member has weekly usage`, `... the fallback never counts an unverified
+   reserve as kept`, `... the fallback takes the first member that keeps every reserve`, `... an unverified reserve's
+   figure is never compared`, `... an unverified reserve ranks below a plain unknown member`, `... an idle unverified
+   member is taken over one skipped for a shorter window`.
+2. *`UNVERIFIED_FIRST`*: the sentence under the review of 87c898d that said False works "through the fallback" was
+   stale since Sol's review of 6d21164, 3 (the flip has its own branch); corrected there, with the owner's choice of
+   2026-12-06 for the default True ("Personal").
+3. *The weekly field's tie rule, kept* (notes only). In `_weekly_field`, a report whose observation time EQUALS the
+   held one is taken: the later arrival replaces the field's entry, an explicit clear (percent None) included. That
+   is main's tie rule for its windows, kept so one ordering rule serves both places. The cost, stated: a node that
+   misreports at the same instant as a fresh reading (a clear, or a lower figure) replaces it, and can lift a reserve's
+   hold until the next report. A rule preferring the higher figure on a tie would change which evidence wins and needs
+   its own policy decision; not in this change.
