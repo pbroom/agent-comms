@@ -29040,10 +29040,24 @@ dispatch.py by qualified AST scope, with counts: `_retry_preflight_blocks`, `_la
 Row "P _launch's own check is the one comparison", applied by hand, now fails this pin too (`Dispatcher._launch`
 missing from the inventory); the scenario tests stay the behavioural proof.
 
+**The handoff's approval at the commit's own time (Sol's review of 3f319ae; supersedes the C note below where it says
+the approval keeps the pass's `now`).** `_handoff_check` asked `_dispatchable` with the `now` taken when `tick` began,
+as the creation time of the post it imagines for the successor, while the selection asks it at the snapshot's later
+time: an approval made between the two was valid at the selection and refused at the commit (`successor_not_approved`,
+deferred a pass). The commit's check now uses `board.now()` inside the handoff's own write transaction (the `now`
+parameter stays, unused there, so the call keeps its shape). Key off: `_handoff_check` runs only for a decision. Pin
+`test_c3_2c_followup_an_approval_arriving_after_the_pass_began_is_honoured_at_the_commit` (codex approved after the
+pass's time and before the snapshot: handed off in that pass, once); the withdrawal pin `..._w4_the_successors_
+approval_withdrawn_...` still passes. Rows: new "Sol 3f319ae the handoff's approval is judged at the commit's own
+time" (`now` back: `[(1, 'successor_not_approved', None)] == []`); "Sol fc91a63 the handoff's successor must still be
+approved" re-anchored on the new line and applied again (the withdrawal pin: a successor committed).
+
 **A local launch deferral's log line (log only).** A run for this machine deferred inside `_launch` (a blocker's
 `requirements_changed`, raised as `RouteChanged` with no node) logged "not publishing run … to node None". It now
 logs "not starting run <id> on this machine this pass (<typed reason>); it waits"; the remote line is unchanged. Ids
 and type words only. Pin `test_c3_2c_followup_a_local_run_deferred_at_launch_says_it_waits_here_with_its_typed_reason`.
+Row (Sol's review of 3f319ae) "Sol 3f319ae a local launch deferral says it waits on this machine" (`if False:` for
+`if node is None:`): the pin fails with the old line, "not publishing run s1-codex to node None: …".
 Key off: unreachable (only a marked publication or a decision's blocker raises `NotReady`).
 
 **A typed wait for an unready handoff successor (behaviour, key on only; Sol's plan check is the specification).**

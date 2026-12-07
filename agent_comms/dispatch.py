@@ -3454,7 +3454,8 @@ class Dispatcher:
             if self._signed_in_route(agent, project, origins, room=False) is not None or nodes.unready(
                     self.board, project, agent, self._runtime(agent), self.config.nodes, browser_origins=origins):
                 return "original_has_a_route"
-            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):
+            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id,
+                                      self.board.now()):    # (follow-up to #157: at the commit's own time)
                 return "successor_not_approved"
             if self._account_blocker(to_agent, item):
                 return "successor_not_listed"

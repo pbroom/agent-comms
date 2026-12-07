@@ -459,6 +459,32 @@ def test_c3_2c_d_w4_the_successors_approval_withdrawn_just_before_the_handoff_co
     assert deferred(nenv) == [(post["id"], "successor_not_approved", None)]
 
 
+def test_c3_2c_followup_an_approval_arriving_after_the_pass_began_is_honoured_at_the_commit(nenv, monkeypatch):
+    """(Follow-up to #157; Sol's review of 3f319ae) Only grok is approved when the pass begins; codex's approval is
+    made after the pass's time and before the selection's snapshot, so the selection finds codex approved. The
+    handoff's transaction judges that approval at its OWN time (`board.now()`), never the pass's earlier one: the
+    handoff commits in that pass, once, to codex."""
+    grok, codex = handoff_world(nenv)        # (its approval covers both: revoked, then grok's own alone)
+    nenv.board.revoke_dispatch_rule(nenv.p["human"], nenv.board.active_dispatch_rules(nenv.p["human"])[0]["id"])
+    allow(nenv, agents=["grok"])
+    grok(ready(), held=False)
+    codex(ready())
+    post = signed_in_request(nenv, "grok")
+    real, made = nenv.d._decide, []
+
+    def deciding(*a, **k):
+        if not made:
+            made.append(True)
+            nenv.clock.advance(1)       # (later than the pass's `now`)
+            allow(nenv, agents=["codex"])
+        return real(*a, **k)
+    monkeypatch.setattr(nenv.d, "_decide", deciding)
+    nenv.d.tick()
+    assert made and deferred(nenv) == [], deferred(nenv)
+    assert [r["routed_to"] for r in runs(nenv) if r["status"] == "routed"] == ["codex"]
+    assert len(routed(nenv)) == 1 and request_state(nenv, post) == "blocked"
+
+
 def test_c3_2c_d_sol_3_a_refusal_inside_the_handoff_picks_no_other_holder_that_pass(nenv, monkeypatch):
     """Two holders, claude then codex (name order). claude passes every check at selection, then is refused inside the
     handoff's transaction (its authorization withdrawn meanwhile): nothing is written and codex is NOT taken in its

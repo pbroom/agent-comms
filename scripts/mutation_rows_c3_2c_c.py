@@ -544,9 +544,13 @@ ROWS = [
     ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",     # (re-anchored: structure P, the whole set)
      '            if not decision.matches(snap):\n                return REQUIREMENTS_CHANGED',
      '            if False:\n                return REQUIREMENTS_CHANGED'),
-    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",
-     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id, now):',
+    ('DS13', "Sol fc91a63 the handoff's successor must still be approved",     # (re-anchored: Sol 3f319ae)
+     '            if not self._dispatchable(self.board.active_dispatch_rules(self.human), to_agent, thread_id,\n'
+     '                                      self.board.now()):    # (follow-up to #157: at the commit\'s own time)',
      '            if False:'),
+    ('DS13', "Sol 3f319ae the handoff's approval is judged at the commit's own time",
+     '                                      self.board.now()):    # (follow-up to #157: at the commit\'s own time)',
+     '                                      now):    # (follow-up to #157: at the commit\'s own time)'),
     ('DS13', "Sol fc91a63 the headless blocker takes the decision's signed-in routes",
      "                if (decision.origin_routes.get(req['origin']) if decision is not None else\n"
      "                        self._signed_in_route(agent, project, [req['origin']], room=False)) is None:",
@@ -622,6 +626,9 @@ ROWS = [
     ('DS13', "Bot 157 a launch-time deferral names the decision's node",
      '        node = decision.node if decision is not None else None   # (the bot on #157',
      '        node = None   # (the bot on #157'),
+    ('DS13', 'Sol 3f319ae a local launch deferral says it waits on this machine',     # (item B of the follow-ups)
+     '                if node is None:    # (follow-up to #157) a run for this machine',
+     '                if False:    # (follow-up to #157) a run for this machine'),
     # Sol's review of 20980fe
     ('DS13', 'Sol 20980fe 1 a denied request has no successor',     # (re-anchored: structure P, the captured read)
      '        if self._denied_in(d.snapshot):\n            # (Sol\'s review of 20980fe, finding 1)',
