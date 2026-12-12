@@ -36,7 +36,8 @@ from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_co
                        with_headless_browser, with_managed_env, with_writable_roots)
 from .node_groups import POST_KILL_SECONDS, POST_KILL_STEP, key
 from .node_sessions import SessionRunner
-from .nodes import clean_refusal, under_roots
+from .core import Invalid
+from .nodes import clean_refusal, under_roots, validate_output_paths
 from .session_host import STATE_FILE as SESSION_STATE_FILE, SessionHost
 
 log = hostlog.get("agent_comms.node")     # (host-side logging: every line a deferred record, hostlog)
@@ -385,7 +386,14 @@ class Node:
         # Only the node can resolve it reliably, after rendering the assignment's actual argv.
         deferred = [key for key, template in self.config.runners.items() if dispatch.uses_codex(template)
                     and (dirs_arg := agent_accounts.codex_workspaces(template)) and dirs_arg[-1] != "{project}"]
-        return {"dirs": dirs, "roots": roots} | ({"deferred": deferred} if deferred else {})
+        paths = {"dirs": dirs, "roots": roots} | ({"deferred": deferred} if deferred else {})
+        try:
+            return validate_output_paths(paths, [p.rstrip("/") or "/" for p in self.config.worktrees],
+                                         list(self.config.runners))
+        except Invalid:
+            # Existing mappings may contain dots, repeated separators or symlink-sensitive
+            # parents. Never rewrite them or break the heartbeat. Use the actual disk checks.
+            return {"dirs": {}, "roots": {}, "deferred": sorted(self.config.runners)}
 
     def hello(self) -> dict:
         body = {"projects": sorted(self.config.worktrees), "runners": sorted(self.config.runners),

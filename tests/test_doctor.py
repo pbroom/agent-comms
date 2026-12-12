@@ -181,3 +181,23 @@ def test_plain_and_json_report_bad_settings_without_exception_or_arguments(setup
         cli.main(["doctor"])
     output = capsys.readouterr().out
     assert exc.value.code == 1 and "FAIL" in output and "private-fake" not in output
+
+
+def test_each_codex_runner_checks_its_effective_workspace_without_echoing_argv(setup, tmp_path, monkeypatch):
+    good = tmp_path / "checked-out"
+    subprocess.run(["git", "init", "-q", str(good)], check=True)
+    runners = {"relative": [*CODEX[:-1], "-Cchecked-out", "{prompt}"],
+               "absolute": [*CODEX[:-1], f"--cd={good}", "{prompt}"]}
+    s = config.Settings(dispatch={"runners": runners, "worktrees": {"/repo": str(tmp_path)}})
+    monkeypatch.setattr(config.Settings, "load", lambda: s)
+    assert statuses(doctor.check("codex"))["project '/repo'"] == "pass"
+    runners["other"] = [*CODEX[:-1], "--cd", "private-workspace", "{prompt}"]
+    result = doctor.check("codex")
+    assert statuses(result)["project '/repo'"] == "fail"
+    assert "workspace for other" in str(result) and "private-workspace" not in str(result)
+    # Even a good mapped directory cannot prove an override that depends on the request.
+    s.dispatch["worktrees"]["/repo"] = str(good)
+    runners.clear()
+    runners["one"] = [*CODEX[:-1], "-C", "{thread}", "{prompt}"]
+    result = doctor.check("codex")
+    assert statuses(result)["project '/repo'"] == "unknown" and result["exit_code"] == 3

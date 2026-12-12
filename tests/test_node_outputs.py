@@ -198,3 +198,25 @@ def test_node_downgrade_at_ordinary_publication_refunds_the_reservation(nenv, tm
     assert left(nenv) == charged and assigned(nenv) == []
     nenv.d.tick()
     assert any("upgrade and restart node laptop" in r.get("error", "") for r in runs(nenv))
+
+
+@pytest.mark.parametrize("separator", ["/./", "//"])
+@pytest.mark.parametrize("outcome", ["ordinary", "inside", "outside"])
+def test_legacy_mapping_defers_to_the_node_without_breaking_hello(nenv, tmp_path, separator, outcome):
+    folder = Path(nenv.node_dir)
+    nenv.node.config.worktrees[PROJECT] = str(folder.parent) + separator + folder.name
+    nenv.node.hello()
+    allow(nenv, agents=["grok"])
+    if outcome == "ordinary":
+        human_post(nenv, ["grok"])
+    else:
+        output(nenv, (tmp_path if outcome == "outside" else folder) / "result")
+    nenv.d.tick()
+    assert len(assigned(nenv)) == 1
+    nenv.node.tick()
+    if outcome == "outside":
+        assert not nenv.node_spawner.calls
+        nenv.d.tick()
+        assert runs(nenv)[0]["node_preflight"] == "output_unavailable"
+    else:
+        assert len(nenv.node_spawner.calls) == 1

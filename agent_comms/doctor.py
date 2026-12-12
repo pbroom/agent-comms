@@ -161,7 +161,7 @@ def _runners(c, add):
 
 def _projects(c, project, remote_hub, agent, add):
     projects = [os.path.abspath(os.path.expanduser(project))] if project else c.worktrees
-    codex = any(dispatch.uses_codex(argv) for argv in c.runners.values())
+    codex = {name: argv for name, argv in c.runners.items() if dispatch.uses_codex(argv)}
     for key in projects:
         label = f"project {ascii(key)}"
         if project and not remote_hub and agent and agent_accounts.refusal(c.agent_projects, agent, key):
@@ -171,10 +171,24 @@ def _projects(c, project, remote_hub, agent, add):
             add(label, "warn", "No local node mapping. Check [dispatch.worktrees] or checkout_roots.")
         elif not os.path.isdir(cwd):
             add(label, "fail", "Missing checkout directory. Fix [dispatch.worktrees].")
-        elif codex and dispatch.git_run_directory_blocker(cwd, {"PATH": os.defpath}):
-            add(label, "fail", "Codex needs a verified Git checkout. Check Git and [dispatch.worktrees].")
         else:
-            add(label, "pass", "Local checkout directory available.")
+            failed, unknown = [], []
+            for name, argv in codex.items():
+                dirs = agent_accounts.codex_workspaces(argv)
+                if dirs and dirs[-1] in ("{thread}", "{prompt}"):
+                    unknown.append(name)
+                    continue
+                # The effective --cd is independent of thread_id here. Never print its value.
+                workspace = dispatch.planned_workspace(cwd, argv, thread_id=0)
+                if dispatch.git_run_directory_blocker(workspace, {"PATH": os.defpath}):
+                    failed.append(name)
+            if unknown:
+                add(label, "unknown", "Workspace depends on the request for " + ", ".join(unknown) + ".")
+            if failed:
+                add(label, "fail", "Cannot verify Git workspace for " + ", ".join(failed)
+                    + ". Check Git, [dispatch.worktrees] and the runner's --cd or -C.")
+            elif not unknown:
+                add(label, "pass", "Local checkout directory available.")
         roots = c.writable_roots.get(key, [])
         if roots and not all(os.access(r, os.W_OK | os.X_OK) for r in roots):
             add(label, "fail", "Check write access for [dispatch.writable_roots] on this machine.")

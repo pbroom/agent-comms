@@ -130,7 +130,7 @@ def _access_levels() -> tuple[str, ...]:
     return LEVELS
 
 
-def _output_paths(value: Any, projects: list[str], runners: list[str]) -> dict:
+def validate_output_paths(value: Any, projects: list[str], runners: list[str]) -> dict:
     """Validate the node's path declarations lexically. The node alone checks its own disk."""
     def plain(path):
         return (isinstance(path, str) and path.startswith("/") and path != "/" and path.isprintable()
@@ -269,7 +269,7 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
             "headless_browser": headless, "checkout_roots": [x.rstrip("/") for x in roots], "access": held,
             "max_concurrent": max_concurrent, "last_seen": now}
     if output_paths is not None:
-        info["output_paths"] = _output_paths(output_paths, info["projects"], runners)
+        info["output_paths"] = validate_output_paths(output_paths, info["projects"], runners)
     if sessions is not None:
         info["sessions"] = {"max_live": sessions["max_live"]}
     if hosting is not None:

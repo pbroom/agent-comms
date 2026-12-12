@@ -398,3 +398,24 @@ def test_handoff_skips_held_profiles_and_rechecks_the_selection(nenv, supervised
     else:
         assert not runs(nenv) and request_state(nenv, post) == "queued"
         assert deferred(nenv) == [(post["id"], dispatch.SUCCESSOR_SIGN_IN, None)]
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_held_profile_cannot_defer_a_task_its_agent_cannot_accept(nenv, supervised, monkeypatch):
+    from test_c3_2c_d import deferred, handoff_world, ready
+
+    grok, codex = handoff_world(nenv)
+    grok(ready(), held=False)
+    codex(ready())
+    nenv.d.supervised_runs = supervised
+    task = nenv.board.create_task(nenv.p["human"], nenv.sid["human"], nenv.tid, title="Install preview")
+    authorized = nenv.board._task_authorization_active
+    monkeypatch.setattr(nenv.board, "_task_authorization_active",
+                        lambda task, agent=None: agent != "codex" and authorized(task, agent))
+    post = human_post(nenv, ["grok"], task_id=task["id"], browser_requirement={
+        "recipient": "grok", "target_url": URL, "execution_context": "desktop"})
+    hold_desk(nenv, post, "codex")
+    nenv.d.tick()
+    assert not deferred(nenv)
+    [blocked] = runs(nenv)
+    assert blocked["status"] == "preflight_failed" and "needs desktop pickup" in blocked["error"]

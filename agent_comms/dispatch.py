@@ -3481,11 +3481,13 @@ class Dispatcher:
                 continue   # it would never be launched: try the next holder
             if self._account_blocker(to_agent, item):
                 continue   # the hub's opt-in list bars it from the thread's project (agent_accounts.py): the next
-            if self._successor_hold(project, to_agent, route, origins):
-                held = True
-                continue
             where = "the board's machine" if route == "local" else f"node {route}"
             try:
+                if self._successor_hold(project, to_agent, route, origins):
+                    # A sign-in can only unblock a handoff that the task already authorizes.
+                    if access.handoff_refusal(self.board, self.human, post_id, rows[0]['recipient'], to_agent) is None:
+                        held = True
+                    continue
                 successor = access.route_successor(self.board, self.human, post_id, rows[0]['recipient'], to_agent,
                                                    origins, where, machine=route)
             except access.HandoffDeferred as e:
