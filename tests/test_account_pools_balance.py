@@ -356,8 +356,10 @@ def test_two_estimates_never_let_an_unverified_reserve_win_the_most_left(penv):
 
 def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
     """Sol 961ba4c 2: both skipped on their five-hour windows, personal's weekly figure unknown, the project preferring
-    personal: work, which has weekly room, is taken. Personal alone: taken (headroom never refuses work), said
-    unverified."""
+    personal: work, which has weekly room, is taken, and personal's reserve, passed over for its doubt, is said
+    unverified. Personal alone: taken (headroom never refuses work); (follow-up to #158) with no other member to start
+    its reserve has no part in the choice (`doubt` is false), so nothing is said of it."""
+    unverified = f"{CODE}'s 10% reserve is unverified (its weekly usage is not known)"
     spawn_cfg(penv, pool_headroom={"balance": {POOL: {"reserve": {CODE: 10}}}},
               pool_rules={PROJECT: {"prefer": [CODE]}, P2: {"never": [WORK]}})
     wk(penv, WORK, 40)
@@ -365,8 +367,9 @@ def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
     seen(penv, CODE, percent=95, window="five_hour", resets_in=H)
     got = decide(penv)
     assert got.agent == WORK and got.summary.endswith("balance: none passed, the first keeping every reserve taken")
+    assert unverified in got.why, "passed over by the fallback's tiers for its doubt: said"
     got = decide(penv, P2)
-    assert got.agent == CODE and f"{CODE}'s 10% reserve is unverified (its weekly usage is not known)" in got.why
+    assert got.agent == CODE and "reserve is unverified" not in got.why, got.why
     spawn_cfg(penv, pool_rules={PROJECT: {"prefer": [CODE]}})      # work out of weekly usage: no reserve applies
     wk(penv, WORK, 100)
     got = decide(penv)
@@ -376,6 +379,29 @@ def test_the_fallback_never_counts_an_unverified_reserve_as_kept(penv):
     wk(penv, WORK, 40)      # work held by its own reserve (40 >= 30), personal unverified: personal, said so
     got = decide(penv)
     assert got.agent == CODE and got.summary.endswith("balance: none passed, the first with an unverified reserve taken")
+    assert unverified in got.why, "the fallback's own pick is said unverified"
+
+
+def test_the_unverified_note_is_said_only_where_the_reserve_had_a_part_in_the_choice(penv):
+    """Follow-up to #158 (seen live): the primary taken with 66% of its week left while personal's reserve is
+    unverified appended a note about personal, which had no part in the choice. Now: silence when the primary wins
+    outright, silence when every other member that can be started is out of weekly usage; the note kept for the member
+    TAKEN (here by the reset override). The choice is the same in each case."""
+    policy(penv, reserve={CODE: 10})
+    wk(penv, WORK, 34)
+    got = decide(penv)
+    assert got.agent == WORK and got.summary == "balance: the primary", got
+    assert got.why == (f"{WORK} from pool {POOL}: the primary: {WORK} has 66% of its weekly usage left, more than "
+                       "25% left"), got.why
+    wk(penv, WORK, 100)     # work out of weekly usage: personal's reserve is not in play
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: no figure to compare, the first in order", got
+    assert "reserve is unverified" not in got.why, got.why
+    wk(penv, WORK, 34)
+    wk(penv, CODE, 20, resets_in=10 * H, age=2 * H)     # an estimate whose reset is within the window: the override
+    got = decide(penv)
+    assert got.agent == CODE and got.summary == "balance: the reset override", got
+    assert got.why.endswith(f"; {CODE}'s 10% reserve is unverified (its weekly usage is an estimate)"), got.why
 
 
 def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_the_reason_is_true(penv, monkeypatch):
@@ -400,6 +426,8 @@ def test_an_idle_unverified_member_is_taken_over_one_skipped_for_five_hours_and_
     assert got.agent == WORK and got.summary == "balance: one skipped only for a shorter window taken", got
     assert (f"{WORK}, skipped only for a window shorter than the week, was taken rather than {CODE}, whose reserve "
             "is unverified") in got.why and "no member passed the screen" not in got.why
+    assert f"{CODE}'s 10% reserve is unverified (its weekly usage is an estimate)" in got.why, \
+        "the flip used its doubt: said (follow-up to #158)"
     wk(penv, WORK, 95)      # skipped for its WEEKLY window too: the flip has nothing shorter to prefer
     assert decide(penv).agent == CODE
 

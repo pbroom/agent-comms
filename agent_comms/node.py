@@ -28,7 +28,7 @@ import httpx
 
 import threading
 
-from . import access, hostlog, node_release, node_runs, shimjournal, supervisor_state
+from . import access, agent_accounts, dispatch, hostlog, node_release, node_runs, shimjournal, supervisor_state
 from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_conflict, headless_browser_overrides,
                        plain_origins, probe_process, process_start, remove_browser_output, render_argv,
                        browser_output_path, make_browser_output,
@@ -36,7 +36,8 @@ from .dispatch import (DispatchConfig, _signal_group, child_env, codex_config_co
                        with_headless_browser, with_managed_env, with_writable_roots)
 from .node_groups import POST_KILL_SECONDS, POST_KILL_STEP, key
 from .node_sessions import SessionRunner
-from .nodes import clean_refusal
+from .core import Invalid
+from .nodes import clean_refusal, under_roots, validate_output_paths
 from .session_host import STATE_FILE as SESSION_STATE_FILE, SessionHost
 
 log = hostlog.get("agent_comms.node")     # (host-side logging: every line a deferred record, hostlog)
@@ -100,6 +101,10 @@ def checkout_state(cwd: str | None) -> dict | None:
     except Exception as e:
         blocker = f"checkout could not be inspected: {type(e).__name__}"
     return {"clean": blocker is None, "detail": (blocker or "")[:300], "path": os.path.realpath(cwd)[:4096]}
+
+
+class NodePreflightError(Exception):
+    """A fixed code, safe to send to the hub without local paths or subprocess output."""
 
 
 class Node:
@@ -169,6 +174,7 @@ class Node:
         self._restore_said: set[str] = set()
         self._held_refused = False      # (C3-3) this hub refused the held launches in a hello: not sent again
         self._held_runs_refused = False     # (C3-2c-b-2) ... and the held runs
+        self._paths_refused = False
         self._run_attempts_refused = False  # (C3-2c-c part 2) ... and the run-attempt capability
         self.hub_marked = False     # (Sol's review of fb13118, 3) the last hello's answer said marked runs wait here
         self.hub_speaks = False     # (... 2) the last fetch's answer affirmed the run-attempt protocol
@@ -365,9 +371,35 @@ class Node:
         return sorted(k for k in self.config.headless_browser.runners
                       if k in self.config.runners and self._headless_blocker(k, k) is None)
 
+    def _output_paths(self) -> dict:
+        """Advertise effective output roots, never raw config or roots withheld from a scoped runner."""
+        roots = {}
+        for key, template in self.config.runners.items():
+            for project in self.config.writable_roots:
+                if project not in self.config.worktrees and not under_roots(project, self.config.checkout_roots):
+                    continue
+                extra = self.config.extra_roots(template, project)
+                if extra:
+                    roots.setdefault(key, {})[project] = extra
+        dirs = {p: d.rstrip("/") for p, d in self.config.worktrees.items() if p != d.rstrip("/")}
+        # A custom workspace can be relative to the selected checkout or use a thread placeholder.
+        # Only the node can resolve it reliably, after rendering the assignment's actual argv.
+        deferred = [key for key, template in self.config.runners.items() if dispatch.uses_codex(template)
+                    and (dirs_arg := agent_accounts.codex_workspaces(template)) and dirs_arg[-1] != "{project}"]
+        paths = {"dirs": dirs, "roots": roots} | ({"deferred": deferred} if deferred else {})
+        try:
+            return validate_output_paths(paths, [p.rstrip("/") or "/" for p in self.config.worktrees],
+                                         list(self.config.runners))
+        except Invalid:
+            # Existing mappings may contain dots, repeated separators or symlink-sensitive
+            # parents. Never rewrite them or break the heartbeat. Use the actual disk checks.
+            return {"dirs": {}, "roots": {}, "deferred": sorted(self.config.runners)}
+
     def hello(self) -> dict:
         body = {"projects": sorted(self.config.worktrees), "runners": sorted(self.config.runners),
                 "max_concurrent": self.config.max_concurrent}
+        if not self._paths_refused:
+            body["output_paths"] = self._output_paths()
         if self.config.checkout_roots:   # only then: a hub older than this field refuses any hello that carries it
             body["checkout_roots"] = list(self.config.checkout_roots)
         headless = self.headless_runners()
@@ -462,7 +494,15 @@ class Node:
                 out = self._call("POST", "/api/nodes/hello", json=body)
                 break
             except httpx.HTTPStatusError as e:
-                if e.response.status_code != 422 or not optional:
+                # A hub predating node-local output checks may reject just this new field. Drop it
+                # first when named, preserving the supervised-run handshake and its fallback order.
+                if e.response.status_code != 422:
+                    raise
+                if "output_paths" in body and ("output_paths" in getattr(e.response, "text", "") or not optional):
+                    body.pop("output_paths")
+                    self._paths_refused = True
+                    continue
+                if not optional:
                     raise
                 field = optional.pop(0)
                 body.pop(field)
@@ -532,16 +572,17 @@ class Node:
     def fetch_assignments(self) -> Any:
         """This node's assignments. (C3-2c-c part 2) A node with run supervision (`run_sup`) states the run-attempt
         protocol it speaks (`?run_attempts=N`): only such a fetch is served a supervised (marked) run, so an older
-        process polling under the same identity never receives one. Without it (every node with the key off and no
-        run state) the request is main's, byte for byte."""
+        process polling under the same identity never receives one. State output support on every fetch for the
+        same reason: an older process would ignore the declared outputs."""
         if self.run_sup is None and not self.hub_marked:
             self.hub_speaks = False
-            return self._call("GET", "/api/nodes/assignments")
+            return self._call("GET", "/api/nodes/assignments", params={"output_paths": 1})
         # (Sol's review of fb13118, finding 3) also a node with no run supervision whose hub said marked runs wait for
         # it (`marked_runs` in its hello's answer): it fetches them stating the protocol, and HOLDS them (the structure
         # ruling, N: no claim from the absence of state); only a node whose run supervision is still active can refuse
         # one before GO, typed, once its journal and outbox establish that the attempt never started and is not owned
-        got = self._call("GET", "/api/nodes/assignments", params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION})
+        got = self._call("GET", "/api/nodes/assignments",
+                         params={"run_attempts": node_runs.RUN_ATTEMPTS_VERSION, "output_paths": 1})
         # (finding 2) the hub's affirmative word that it speaks the protocol: without it no marked run is started
         self.hub_speaks = self.affirms(got)
         return got
@@ -949,7 +990,7 @@ class Node:
                 raise LookupError(f"no runner configured on this machine for {agent}")
             cwd = self.config.checkout_for(project)
             if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
-                raise FileNotFoundError(f"this machine has no run directory for project {project!r}")
+                raise NodePreflightError("checkout_unavailable")
             if self.groups.blocked(cwd):
                 # A process group of this node is being stopped in that checkout (a session's or a run's, inside its
                 # kill grace or outliving it): the run waits, assigned, and starts on a later pass. (Asked again,
@@ -1012,6 +1053,18 @@ class Node:
             conflict = self.config.launch_blocker(agent, r.get("runtime"), cwd, argv=argv)
             if conflict:
                 raise LookupError(conflict)
+            # A path declared at the hub can constrain a launch but never grants additional access.
+            # Re-check on this disk after mapping and account checks and before either kind of spawn.
+            workspace = dispatch.execution_workspace(cwd, argv)
+            if dispatch.uses_codex(argv):
+                failure = dispatch.git_run_directory_blocker(
+                    workspace, child_env(agent, self.config, runtime=r.get("runtime")))
+                if failure:
+                    raise NodePreflightError("checkout_unavailable")
+            failure = dispatch.local_output_blocker(workspace, self.config.extra_roots(template, project),
+                                                    r.get("outputs", []))
+            if failure:
+                raise NodePreflightError("output_unavailable")
             self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             if fresh:
                 make_browser_output(self.config, out_dir)   # validated, then made exclusively
@@ -1038,12 +1091,13 @@ class Node:
             log.warning("could not start run %s: %s", rid, hostlog.facts(e))
             if made:
                 self._remove_browser_output(rid, out_dir)
+            error = str(e) if isinstance(e, NodePreflightError) else f"{type(e).__name__}: {e}"[:300]
             if hub_attempt is not None:
                 # (C3-2c-b-2, Sol's review of 7dc7ffd, finding 1) a supervised assignment that failed before its launch
                 # committed nothing: released with no GO, naming its attempt, never main's unscoped report
-                node_runs.no_go(self, rid, hub_attempt, f"{type(e).__name__}: {e}"[:300])
+                node_runs.no_go(self, rid, hub_attempt, error)
             else:
-                self._report(rid, "ended", error=f"{type(e).__name__}: {e}"[:300])
+                self._report(rid, "ended", error=error)
             return
         self.waits_said.discard(rid)
         local = _Local(rid, child, self.clock(), float(r.get("timeout_seconds") or 1800),
