@@ -658,6 +658,42 @@ def test_at_a_limit_the_call_is_refused_and_one_needs_you_item_is_raised_that_cl
     spawn(senv, ident)
 
 
+def test_default_allows_more_than_twelve_starts_but_keeps_other_budgets(senv):
+    grant(senv)
+    ident = interactive(senv)
+    caller = senv.p["claude"]
+    for _ in range(13):
+        kid = spawn(senv, ident)["child"]["id"]
+        hs.cancel(senv.board, caller, ident, kid, close=True)
+        tick(senv, times=2)
+    caps = hs.capabilities(senv.board, caller, ident)
+    assert caps["may_spawn"] and not needs_you(senv)
+    assert caps["limits"]["max_spawns_per_hour"] is None
+    assert caps["budget"]["left"] == {"live": 5, "hour": None, "turns": 27}
+    assert caps["budget"]["started_this_hour"] == 13
+    with_spawn(senv, max_spawns_per_hour=13)
+    caps = hs.capabilities(senv.board, caller, ident)
+    assert not caps["may_spawn"] and caps["budget"]["left"]["hour"] == 0
+    with pytest.raises(Conflict, match="within the past hour"):
+        spawn(senv, ident)
+    assert budget(senv)["alert"]["reasons"] == ["hour"]
+    del senv.board.s.dispatch["sessions"]["spawn"]["max_spawns_per_hour"]
+    hs.flush(senv.board)
+    assert not needs_you(senv)
+    assert spawn(senv, ident)["created"]
+
+
+def test_explicit_hour_limit_is_shown_after_charging_the_start(senv):
+    with_spawn(senv, max_spawns_per_hour=2)
+    grant(senv)
+    ident = interactive(senv)
+    kid = spawn(senv, ident)["child"]["id"]
+    tick(senv)
+    assert "1 more start(s) this hour" in kid_turns(senv, kid)[0]
+    caps = hs.capabilities(senv.board, senv.p["claude"], ident)
+    assert caps["limits"]["max_spawns_per_hour"] == 2 and caps["budget"]["left"]["hour"] == 1
+
+
 def test_the_limits_count_for_the_grant_across_every_root(senv):
     with_spawn(senv, max_spawns_per_hour=2, max_live_children=10)
     a = a_root(senv)
@@ -784,6 +820,7 @@ def test_children_may_spawn_by_default_and_the_parent_or_the_human_can_change_th
     line = text.split("\n")[1]
     assert line.startswith("You may start helper sessions of your own with the board tool board_session_spawn")
     assert "9 more session(s) live at once" in line, "the budget as it stands"
+    assert "hour" not in line and "39 more child turn(s)" in line
     ik = bound(senv, kid)
     grandchild = spawn(senv, ik, task="a part of it")["child"]
     r = stored(senv, grandchild["id"])
@@ -1277,14 +1314,19 @@ def test_the_spawn_settings_ship_off_with_the_plans_limits_and_are_parsed_strict
     from agent_comms.dispatch import DispatchConfig
     shipped = DispatchConfig.load(Path(__file__).resolve().parents[1] / "board.toml", local=False).sessions.spawn
     assert (shipped.enabled, shipped.max_depth, shipped.max_live_children, shipped.max_spawns_per_hour,
-            shipped.max_turns_without_human, shipped.targets) == (False, 2, 5, 12, 40, [])
+            shipped.max_turns_without_human, shipped.targets) == (False, 2, 5, None, 40, [])
     assert dispatch_mod.SpawnConfig().max_depth == 2, "the default is the shipped value"
+    assert dispatch_mod.SpawnConfig().max_spawns_per_hour is None
+    for n in (1, 12, 1000):
+        cfg = DispatchConfig.from_dict({"sessions": {"spawn": {"max_spawns_per_hour": n}}})
+        assert cfg.sessions.spawn.max_spawns_per_hour == n
     for n in (1, 2, 3, 4):
         assert DispatchConfig.from_dict({"sessions": {"spawn": {"max_depth": n}}}).sessions.spawn.max_depth == n
     for bad in ({"max_depth": 0}, {"max_depth": 5}, {"max_depth": True}, {"max_depth": 2.0},
                 {"max_live_children": True}, {"targets": "claude"},
                 {"targets": ["Claude"]}, {"targets": ["a", "a"]}, {"max_spawns_per_hour": 0},
-                {"max_live_per_tree": 3}):
+                {"max_spawns_per_hour": 1001}, {"max_spawns_per_hour": True}, {"max_spawns_per_hour": None},
+                {"max_spawns_per_hour": 2.5}, {"max_spawns_per_hour": "off"}, {"max_live_per_tree": 3}):
         with pytest.raises(ValueError):
             DispatchConfig.from_dict({"sessions": {"spawn": bad}})
 

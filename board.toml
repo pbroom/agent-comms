@@ -306,7 +306,7 @@ max_children = 5            # children of one parent session that have not ended
 # one, the call is refused and you get one Needs-you item.
 max_depth = 2                     # 1 to 4 levels below a root; 2: children may start children, theirs may not
 max_live_children = 5             # child sessions the agent started in the project that have not ended
-max_spawns_per_hour = 12          # child sessions it started there within the past hour
+# max_spawns_per_hour = 12        # optional rolling limit, 1 to 1000 starts (no hourly cap when omitted)
 max_turns_without_human = 40      # its children's turns there since you last messaged one of its sessions there
 # targets = ["claude/haiku", "codex", "claude"]   # optional: agent names (/model) agents may start, cheapest first
 

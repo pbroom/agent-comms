@@ -5097,7 +5097,7 @@ offers within that ceiling. For an interactive caller the grant is its ceiling. 
 
 **Limits, per grant** (`_usage`, `host.spawn_budget.<agent>.<sha256(project)[:16]>`): child sessions the agent
 started in the project that have not ended (`max_live_children` 5), sessions it started there in the past hour
-(`max_spawns_per_hour` 12), and its children's task turns there since the human last messaged one of the agent's
+(`max_spawns_per_hour` optional, uncapped when omitted), and its children's task turns there since the human last messaged one of the agent's
 hosted roots in the project (`hosted.start`/`send` -> `human_messaged`, in their transaction) or answered the
 budget's Needs-you item exactly (an `answer_links` row of a human post, consumed once in a transaction)
 (`max_turns_without_human` 40). Turns are counted by NUMBER: each charge takes the next `seq`, a reset records the

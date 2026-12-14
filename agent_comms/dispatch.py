@@ -1264,7 +1264,7 @@ class SpawnConfig:
     # one project, across all its roots (hosted or interactive), so neither depth nor a fresh root multiplies them.
     max_depth: int = 2                  # levels below a root, 1 to 4; 2: a root, its children and their children
     max_live_children: int = 5          # child sessions the agent started in the project that have not ended
-    max_spawns_per_hour: int = 12       # child sessions it started there within the past hour
+    max_spawns_per_hour: int | None = None  # optional rolling cap on starts, 1–1000 when configured
     max_turns_without_human: int = 40   # its child sessions' turns there since the human last messaged one of its
                                         # roots there or answered the limit's item
     # Optional: the targets an agent may start, cheapest first, each "agent" or "agent/model". Empty: any agent the
