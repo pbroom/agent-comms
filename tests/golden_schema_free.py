@@ -112,7 +112,10 @@ def _run(tmp_path: Path, logs: list, allow: bool, named: bool = False) -> dict:
     from test_hosted_sessions import session_env, show, start, tick, written
     from test_hosted_tree import TREE, answer, child, tree_config
 
-    env = session_env(tmp_path, dispatch=TREE, config=tree_config)
+    # The main recordings used an hourly limit of 12. Keep that input explicit so the
+    # byte-for-byte comparisons continue to cover the capped task frame.
+    dispatch = TREE | {"sessions": {"spawn": TREE["sessions"]["spawn"] | {"max_spawns_per_hour": 12}}}
+    env = session_env(tmp_path, dispatch=dispatch, config=tree_config)
     out: dict = {}
     events: list = []
     # The node's raw report and hello bodies, as it sends them (review round 1: the golden's limits). A report's

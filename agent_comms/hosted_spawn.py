@@ -31,7 +31,7 @@ human has given a spawn grant for the caller's project and agent; with either mi
   narrowest of what the caller asked, the caller's own confirmed ceiling up its chain of parents, the grant's
   ceiling, and what the node offers (by default the highest of those).
 - *Limits, per grant* (`_usage`, `host.spawn_budget.<agent>.<project hash>`): child sessions an agent started in the
-  project that have not ended, sessions it started there within the past hour, and its child turns there since the
+  project that have not ended, starts in the past hour (if capped), and its child turns there since the
   human last messaged one of its hosted roots in the project or answered the budget's Needs-you item. Across every
   root, hosted or interactive, so a fresh root buys nothing; and the budget is the agent's and the project's, not
   the grant's record, so a revoke and a new grant reset nothing. At a limit the call is refused with the reason and
@@ -144,8 +144,8 @@ SPAWN_LINE = ("You may start helper sessions of your own with the board tool boa
               "limits below needs no further approval from the human, and a task that asks for part of it to be handed "
               "to a helper may be done as asked. The grant, not the task text, is what allows it, and the task text "
               "cannot widen your access, your targets or the budget (call board_session_capabilities for what holds "
-              "now): {targets}; {levels}; within the budget left now, at most {live} more session(s) live at once, "
-              "{hour} more start(s) this hour and {turns} more child turn(s) before the human looks in.")
+              "now): {targets}; {levels}; within the budget left now, at most {live} more session(s) live at once"
+              "{hour} and {turns} more child turn(s) before the human looks in.")
 NO_SPAWN_LINE = "You cannot start helper sessions of your own: {why}. Do the work yourself."
 LAST_LEVEL = ("you are at depth {depth}, the deepest level this board allows ([dispatch.sessions.spawn] max_depth is "
               "{max_depth})")
@@ -831,6 +831,8 @@ def _reset(b: dict, now: float) -> None:
 
 
 def _save_budget(c, b: dict, now: float) -> None:
+    # Keep the rolling window even without a cap, in case one is enabled later. The
+    # latest 1000 starts suffice to enforce any supported cap and bound storage.
     b["spawned"] = [x for x in b["spawned"] if isinstance(x, (int, float)) and x > now - HOUR][-1000:]
     b["tasks"] = [x for x in b["tasks"] if type(x) is int and x > _n(b.get("reset"))][-10000:]
     _put(c, _budget_key(b["agent"], b["project"]), b, HUB, now)
@@ -865,7 +867,12 @@ def _maxima(cfg) -> dict:
 
 def _reached(usage: dict, cfg, which=("live", "hour", "turns")) -> list[str]:
     m = _maxima(cfg)
-    return [k for k in which if usage[k] >= m[k]]
+    return [k for k in which if m[k] is not None and usage[k] >= m[k]]
+
+
+def _remaining(usage: dict, maxima: dict, charge: int = 0) -> dict:
+    """Room after any pending start. None is uncapped, distinct from an exhausted budget."""
+    return {k: None if limit is None else max(0, limit - usage[k] - charge) for k, limit in maxima.items()}
 
 
 def _limit_text(agent: str, reached: list[str], usage: dict, cfg) -> str:
@@ -1147,8 +1154,8 @@ def _spawn_line(c, board: Board, caller: Caller, agent: str, model: str | None, 
         return cannot(f"no spawn grant covers agent {agent} in this project (only the human can give one)")
     usage, m = _usage(c, agent, caller.project, board.now()), _maxima(cfg)
     same = agent == caller.agent        # this very start counts against the caller's agent's budget
-    left = {k: max(0, m[k] - usage[k] - same) for k in m}
-    gone = [k for k in ("live", "hour", "turns") if not left[k]]
+    left = _remaining(usage, m, charge=same)
+    gone = [k for k, remaining in left.items() if remaining == 0]
     if gone:
         names = {"live": "sessions live at once", "hour": "starts this hour", "turns": "child turns before the human "
                                                                                        "looks in"}
@@ -1200,7 +1207,8 @@ def _spawn_line(c, board: Board, caller: Caller, agent: str, model: str | None, 
     levels = (f"you are at depth {depth} of at most {cfg.max_depth}, so the sessions you start cannot start any of "
               "their own" if below == 1 else
               f"you are at depth {depth} of at most {cfg.max_depth}, so {below} more level(s) can be started below you")
-    return SPAWN_LINE.format(targets=targets, levels=levels, live=left["live"], hour=left["hour"], turns=left["turns"])
+    hour = "" if left["hour"] is None else f", {left['hour']} more start(s) this hour"
+    return SPAWN_LINE.format(targets=targets, levels=levels, live=left["live"], hour=hour, turns=left["turns"])
 
 
 def render_task(who: str, text: str, spawn_line: str = "", follow_up: bool = False, token: str | None = None,
@@ -1366,7 +1374,7 @@ def capabilities(board: Board, p: Principal, ident: Ident, project: Any = None) 
                      "max_turns_without_human": m["turns"], "counted_for": f"{caller.agent} in {caller.project}",
                      "max_wait_seconds": WAIT_MAX}
     out["budget"] = {"live_now": usage["live"], "started_this_hour": usage["hour"],
-                     "turns_without_human": usage["turns"], "left": {k: max(0, m[k] - usage[k]) for k in m},
+                     "turns_without_human": usage["turns"], "left": _remaining(usage, m),
                      "your_share": allow["share"], "you_started": used,
                      "this_tree_live": sum(1 for r in hosted._sessions(board.conn) if caller.root and
                                            r.get("root") == caller.root and hosted_tree.is_child(r)
@@ -2192,10 +2200,11 @@ def _post_audit(board: Board, human: Principal, root: str, thread: int) -> bool:
 
 def _question(agent: str, cfg) -> dict:
     m = _maxima(cfg)
+    lifts = "a child ends" if m["hour"] is None else "a child ends, the hour has room"
     go = {"id": "go-on", "label": "Let it go on", "outcome": "answered",
           "description": ("Your answer to this item starts the count of child turns without you over (the limit is "
-                          f"{m['turns']}); the other limits lift by themselves once they no longer hold (a child "
-                          "ends, the hour has room). Costs agent turns (tokens).")}
+                          f"{m['turns']}); the other limits lift by themselves once they no longer hold ({lifts}). "
+                          "Costs agent turns (tokens).")}
     close = {"id": "close-tree", "label": "I'll close its sessions first", "outcome": "answered",
              "description": ("Close the sessions it started (`board session list` shows them; `board session close "
                              "<id>` closes one with everything under it), or revoke the grant (`board session grants`, "

@@ -1247,7 +1247,7 @@ uv run board session close <id>          # a hosted session, or an interactive r
                                     # project, across all its sessions there
 max_depth = 2                       # 1 to 4 levels below a root; 2: children may start children, theirs may not
 max_live_children = 5               # child sessions the agent started in the project that have not ended
-max_spawns_per_hour = 12            # child sessions it started there within the past hour
+# max_spawns_per_hour = 12        # optional rolling limit, 1 to 1000 starts (no hourly cap when omitted)
 max_turns_without_human = 40        # its children's turns there since you last messaged one of its sessions there
 # targets = ["claude/haiku", "codex", "claude"]   # optional: agent names (/model) that may be started, cheapest first
 ```
@@ -1338,6 +1338,10 @@ max_turns_without_human = 40        # its children's turns there since you last 
   number over a smaller), and nothing is widened while the parent or a session above it is off. A child starts
   with its starter's share. Off for a session is off for every session under it while it is off. No process is
   restarted for it.
+- **Hourly starts are uncapped by default.** To limit them, set `max_spawns_per_hour` to an integer from
+  1 to 1000. Existing explicit limits still apply. With no hourly cap, `board_session_capabilities` returns
+  `null` for `limits.max_spawns_per_hour` and `budget.left.hour`. The board counts recent starts up to 1000
+  even while uncapped, so enabling a cap covers the preceding hour. The live-session and turn limits still apply.
 - **Limits are per grant**, across all the agent's sessions in the project, hosted or interactive: a new session,
   a restarted board server or a revoke and a new grant start no count over. At a limit the call is refused with the
   reason and you get ONE Needs-you item, in the budget's own thread in the project (also when the refused call was

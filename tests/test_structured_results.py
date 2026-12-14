@@ -477,7 +477,8 @@ def test_a_frame_that_fits_only_once_the_targets_are_cut_is_accepted_and_one_tha
     """R4-08 (SR-09): with a schema the WHOLE message is measured; the spawn line's targets fall back to the pointer
     to board_session_capabilities, and only what still does not fit is refused."""
     targets = "targets " + ", ".join(f"claude/model-{i:02d}-" + "x" * 140 for i in range(50))
-    line = hs.SPAWN_LINE.format(targets=targets, levels="you are at depth 1 of at most 2", live=4, hour=11, turns=39)
+    line = hs.SPAWN_LINE.format(targets=targets, levels="you are at depth 1 of at most 2", live=4,
+                                hour=", 11 more start(s) this hour", turns=39)
     schema = {"type": "object", "properties": {f"p{i}": {"type": "string", "description": "d" * 280}
                                                for i in range(25)}}
     shown = o.prepare_schema(json.dumps(schema))[1]
